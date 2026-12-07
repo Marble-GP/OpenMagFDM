@@ -54,7 +54,9 @@ struct MeshQuality {
     double maxAngleDeg = 0.0;
     int invertedCount = 0;
     int nonConformingCount = 0;
-    double coverageLoss = 0.0;
+    // (sum of triangle areas - domain area) / domain area.
+    // Negative: uncovered hole; positive: overlapping triangles.
+    double coverageError = 0.0;
     bool passed = false;
     std::string failureReason;
 };
@@ -90,10 +92,18 @@ struct MaterialDesc {
     bool antiAliasing = false;
 };
 
+// Material index used for pixels whose RGB matches no configured material.
+// Such pixels are implicit air (mu_r = 1, no source); they are part of the
+// physical domain and are meshed, but never alias material 0.
+constexpr int kImplicitAirMaterial = -1;
+
+// Maximum |coverageError| accepted by the mesh quality gate.
+constexpr double kCoverageTolerance = 1e-6;
+
 class MeshBuilder {
 public:
     // Build a per-pixel material index mask (nx*ny) from an already-flipped
-    // RGB image. Unmatched pixels get material 0 (air). Exact RGB equality,
+    // RGB image. Unmatched pixels get kImplicitAirMaterial. Exact RGB equality,
     // matching MagneticFieldAnalyzer::setupMaterialProperties.
     static std::vector<int> buildMask(const cv::Mat& imageRgb,
                                       const std::vector<MaterialDesc>& materials);
@@ -117,6 +127,11 @@ public:
                          double dx, double dy,
                          const MeshBuildOptions& opts,
                          const std::vector<Point2D>& extraInterior = {});
+
+    // Fill mesh.quality (angles, inversion, conformity, domain coverage) and
+    // set quality.passed. Uses mesh.nx/ny/dx/dy for the domain rectangle.
+    static void evaluateQuality(FemMesh& mesh, const MeshBuildOptions& opts,
+                                bool refinementFailed = false);
 };
 
 } // namespace fem

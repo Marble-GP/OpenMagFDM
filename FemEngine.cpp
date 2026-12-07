@@ -60,6 +60,60 @@ static bool pointInTri(double px, double py, const FemMesh& m, int ti, double& l
     return l0 >= -1e-12 && l1 >= -1e-12 && l2 >= -1e-12;
 }
 
+} // namespace
+
+// Normalise a soft-magnetic B-H table to the form the FEM constitutive law
+// assumes: it starts at the origin, B strictly increases and H is
+// nondecreasing with H[1] > 0, so nu(|B|) = H/B is finite and positive for
+// every |B| >= 0 (including the origin limit and the saturating extension).
+// Mirrors the FDM array-format rules (MagneticFieldAnalyzer.cpp):
+//   - H[0] > 0          -> implicit (0,0) is prepended;
+//   - H[0] == 0, B[0]!=0 -> remanent curve; FDM treats it as a magnet, FEM
+//                           rejects it (use `magnetization:` instead);
+//   - any H < 0         -> demagnetization curve; rejected in FEM.
+bool normalizeBHTable(std::vector<double>& H, std::vector<double>& B,
+                      const std::string& name, std::string& err) {
+    const double hTol = 1e-12, bTol = 1e-9;
+    if (H.size() < 2 || H.size() != B.size()) {
+        err = "FEM_INVALID_BH: material '" + name + "' needs at least two matching H/B points";
+        return false;
+    }
+    for (double h : H) {
+        if (h < -hTol) {
+            err = "FEM_UNSUPPORTED: material '" + name +
+                  "' has a demagnetization B-H curve (H < 0); use 'magnetization' for permanent magnets";
+            return false;
+        }
+    }
+    if (H[0] > hTol) {
+        if (B[0] <= 0.0) {
+            err = "FEM_INVALID_BH: material '" + name + "' has B <= 0 at H > 0";
+            return false;
+        }
+        H.insert(H.begin(), 0.0);
+        B.insert(B.begin(), 0.0);
+    } else if (std::fabs(B[0]) > bTol) {
+        err = "FEM_UNSUPPORTED: material '" + name +
+              "' B-H curve has remanence (B != 0 at H = 0); use 'magnetization' for permanent magnets";
+        return false;
+    }
+    H[0] = 0.0;
+    B[0] = 0.0;
+    for (size_t k = 1; k < B.size(); ++k) {
+        if (B[k] <= B[k-1] || H[k] < H[k-1]) {
+            err = "FEM_INVALID_BH: material '" + name + "' requires strictly increasing B and nondecreasing H";
+            return false;
+        }
+    }
+    if (H[1] <= hTol) {
+        err = "FEM_INVALID_BH: material '" + name + "' has zero initial reluctivity (H[1] must be > 0)";
+        return false;
+    }
+    return true;
+}
+
+namespace {
+
 static int findTri(const FemMesh& m, double px, double py) {
     for (int i = 0; i < (int)m.triangles.size(); ++i) {
         double l0,l1,l2;
@@ -202,12 +256,7 @@ bool FemEngine::parseConfig(std::string& err) {
                     err = "FEM_INVALID_BH: material '" + md.name + "' needs at least two matching H/B points";
                     return false;
                 }
-                for (size_t k = 0; k < md.bhB.size(); ++k) {
-                    if (md.bhH[k] < -1e-15 || (k > 0 && (md.bhB[k] <= md.bhB[k-1] || md.bhH[k] < md.bhH[k-1]))) {
-                        err = "FEM_INVALID_BH: material '" + md.name + "' requires increasing B and nondecreasing nonnegative H";
-                        return false;
-                    }
-                }
+                if (!normalizeBHTable(md.bhH, md.bhB, md.name, err)) return false;
             }
             if (props["magnetization"]) {
                 const YAML::Node& mg = props["magnetization"];
@@ -298,8 +347,19 @@ bool FemEngine::parseConfig(std::string& err) {
         if (r["target_relative_error"]) refinementTarget_ = r["target_relative_error"].as<double>();
     }
     if (nonlinearMaxIter_ < 1 || nonlinearTol_ <= 0.0 || lineSearchMax_ < 1 ||
+        lineSearchC_ <= 0.0 || lineSearchC_ >= 1.0 ||
         lineSearchRho_ <= 0.0 || lineSearchRho_ >= 1.0 || relaxation_ <= 0.0 || relaxation_ > 1.0) {
         err = "FEM_UNSUPPORTED: invalid nonlinear solver parameters";
+        return false;
+    }
+    // Design 6.3: FEM always uses the exact element tangent. `secant` (the FDM
+    // default) is accepted for shared configs but has no FEM meaning.
+    if (jacobianMode_ == "secant") {
+        std::cerr << "[WARNING] FEM: nonlinear_solver.jacobian 'secant' is not meaningful for FEM; "
+                     "using the element tangent (Newton)" << std::endl;
+        jacobianMode_ = "tangent";
+    } else if (jacobianMode_ != "tangent") {
+        err = "FEM_UNSUPPORTED: nonlinear_solver.jacobian '" + jacobianMode_ + "' (expected tangent or secant)";
         return false;
     }
     if (refinementMaxRounds_ < 0 || refinementTheta_ <= 0.0 || refinementTheta_ > 1.0 || refinementTarget_ < 0.0 ||
@@ -335,9 +395,9 @@ bool FemEngine::buildMesh(std::string& err) {
     if (!mesh_.quality.passed) {
         std::fprintf(stderr,
             "FEM mesh quality: minAngle=%.4f deg maxAngle=%.4f deg inverted=%d "
-            "nonConforming=%d coverageLoss=%.3e triangles=%zu vertices=%zu reason=%s\n",
+            "nonConforming=%d coverageError=%.3e triangles=%zu vertices=%zu reason=%s\n",
             mesh_.quality.minAngleDeg, mesh_.quality.maxAngleDeg, mesh_.quality.invertedCount,
-            mesh_.quality.nonConformingCount, mesh_.quality.coverageLoss,
+            mesh_.quality.nonConformingCount, mesh_.quality.coverageError,
             mesh_.triangles.size(), mesh_.vertices.size(),
             mesh_.quality.failureReason.c_str());
         err = "FEM_MESH_FAILED: " + mesh_.quality.failureReason; return false;
@@ -593,7 +653,7 @@ void FemEngine::assemble() {
         std::fprintf(stderr, "FEM_PROFILE jz_area_by_material:");
         for (const auto& kv : _jzAreaAccum)
             std::fprintf(stderr, " mid%d=%.6g", kv.first, kv.second);
-        std::fprintf(stderr, " (total triangles=%zu)\\n", mesh_.triangles.size());
+        std::fprintf(stderr, " (total triangles=%zu)\n", mesh_.triangles.size());
     }
     K_.setFromTriplets(trips.begin(), trips.end());
 
@@ -1273,7 +1333,10 @@ void FemEngine::assembleJacobian(Eigen::SparseMatrix<double,Eigen::RowMajor>& J)
 
 int FemEngine::solve() {
     const int N = (int)mesh_.vertices.size();
-    A_.setZero(N);
+    // Keep a caller-provided initial guess (e.g. the solution interpolated
+    // from the previous adaptive mesh) as the Newton starting point; it only
+    // affects the nonlinear path, the linear path is a direct solve.
+    if (A_.size() != N || !A_.allFinite()) A_.setZero(N);
     auto fixed = dirichletNodes();
     for (size_t k = 0; k < periodicPairs_.size(); ++k) {
         const auto& pr = periodicPairs_[k];
@@ -1289,6 +1352,7 @@ int FemEngine::solve() {
     const std::vector<int> roots = periodicDofRoots(fixed, freeNodes, signs);
 
     if (!anyNonlinear() || !nonlinearEnabled_) {
+        lastPicardFallbacks_ = 0;
         assemble();
         const bool ok = solveLinear();
         lastIterations_ = 1;
@@ -1299,7 +1363,18 @@ int FemEngine::solve() {
     lastConverged_ = false;
     lastIterations_ = 0;
     lastResidual_ = 0.0;
+    lastPicardFallbacks_ = 0;
     double rhsNorm = 0.0;
+    // ||R(A_)|| over the free (periodic-reduced) DOFs; re-assembles at A_.
+    auto reducedResidualNorm = [&]() {
+        assemble();
+        Eigen::VectorXd Rn = K_ * A_ - rhs_;
+        for (const auto& kv : fixed) Rn[kv.first] = 0.0;
+        Eigen::VectorXd reducedRn = Eigen::VectorXd::Zero(freeNodes.size());
+        for (int vi = 0; vi < N; ++vi)
+            if (roots[vi] >= 0) reducedRn[roots[vi]] += signs[vi] * Rn[vi];
+        return reducedRn.norm();
+    };
     for (int iter = 0; iter < nonlinearMaxIter_; ++iter) {
         assemble();
         Eigen::VectorXd R = K_ * A_ - rhs_;
@@ -1315,6 +1390,9 @@ int FemEngine::solve() {
         }
         const double scale = rhsNorm > 1e-30 ? rhsNorm : 1.0;
         const double rrel = reducedR.norm() / scale;
+        if (std::getenv("OMFDM_PROFILE"))
+            std::fprintf(stderr, "FEM_PROFILE newton iter=%d rrel=%.3e picard_fallbacks=%d\n",
+                         iter, rrel, lastPicardFallbacks_);
         if (rrel < nonlinearTol_) {
             lastIterations_ = iter + 1;
             lastResidual_ = rrel;
@@ -1360,23 +1438,44 @@ int FemEngine::solve() {
         for (int ls = 0; ls < lineSearchMax_; ++ls) {
             A_ = A0 + alpha * dA;
             for (const auto& kv : fixed) A_[kv.first] = kv.second;
-            assemble();
-            Eigen::VectorXd Rn = K_ * A_ - rhs_;
-            for (const auto& kv : fixed) Rn[kv.first] = 0.0;
-            Eigen::VectorXd reducedRn = Eigen::VectorXd::Zero(freeNodes.size());
-            for (int vi = 0; vi < N; ++vi)
-                if (roots[vi] >= 0) reducedRn[roots[vi]] += signs[vi] * Rn[vi];
-            if (reducedRn.norm() <= (1.0 - lineSearchC_ * alpha) * R0 ||
-                reducedRn.norm() / scale < nonlinearTol_) {
+            const double rn = reducedResidualNorm();
+            if (rn <= (1.0 - lineSearchC_ * alpha) * R0 || rn / scale < nonlinearTol_) {
                 accepted = true;
                 break;
             }
             alpha *= lineSearchRho_;
         }
         if (!accepted) {
+            // Design 6.3: on Newton line-search failure fall back to a Picard
+            // (secant) direction for this step, K(A0) dP = -R(A0), starting at
+            // the configured `relaxation` and backtracking with the same
+            // Armijo rule. A Picard step is not guaranteed to reduce the
+            // residual for saturating B-H curves, so it is only accepted when
+            // it does; otherwise the iteration stops non-converged (exit 2).
             A_ = A0;
-            assemble();
-            return 2;
+            assemble(); // K_ = secant matrix at A0
+            Eigen::VectorXd dP;
+            if (!solveReduced(K_, -R, dP)) return 1;
+            double beta = relaxation_;
+            for (int ls = 0; ls < lineSearchMax_ && !accepted; ++ls) {
+                A_ = A0 + beta * dP;
+                for (const auto& kv : fixed) A_[kv.first] = kv.second;
+                if (A_.allFinite()) {
+                    const double rn = reducedResidualNorm();
+                    if (rn <= (1.0 - lineSearchC_ * beta) * R0 || rn / scale < nonlinearTol_)
+                        accepted = true;
+                }
+                if (!accepted) beta *= lineSearchRho_;
+            }
+            if (!accepted) {
+                A_ = A0;
+                assemble();
+                lastIterations_ = iter + 1;
+                lastResidual_ = rrel;
+                lastConverged_ = false;
+                return 2;
+            }
+            ++lastPicardFallbacks_;
         }
     }
 
@@ -1393,14 +1492,37 @@ int FemEngine::solve() {
     return lastConverged_ ? 0 : 2;
 }
 
-void FemEngine::refine(const std::string& outDir) {
-    if (!refinementEnabled_) return;
+int FemEngine::refine(const std::string& outDir, std::string& err) {
     std::vector<Point2D> extra = extraInteriorPoints_;
     std::ostringstream records;
     records << "{\"rounds\":[";
     bool firstRecord = true;
+    // refinement.status (design 6.4): rounds_exhausted | target_reached |
+    // no_new_points | solve_failed | remesh_failed | rollback_failed
+    std::string stopReason = "rounds_exhausted";
+    std::string stopMessage;
+    int rc = 0;
+    bool solved = false; // true when A_ is the solution on the current mesh_
+    auto writeRecords = [&]() {
+        std::string msg;
+        for (char ch : stopMessage) {
+            if (ch == '"' || ch == '\\') msg += '\\';
+            if (ch == '\n' || ch == '\r' || ch == '\t') { msg += ' '; continue; }
+            msg += ch;
+        }
+        records << "],\"status\":\"" << stopReason << "\"";
+        if (!msg.empty()) records << ",\"message\":\"" << msg << "\"";
+        records << "}";
+        if (stopReason == "rounds_exhausted")
+            std::cerr << "[WARNING] FEM refinement: max_rounds exhausted before target_relative_error" << std::endl;
+        fs::create_directories(fs::path(outDir) / "Mesh");
+        std::ofstream rf(fs::path(outDir) / "Mesh" / "refinement.json");
+        rf << records.str();
+    };
     for (int round = 0; round < refinementMaxRounds_; ++round) {
-        if (solve() != 0) break;
+        rc = solve();
+        solved = true;
+        if (rc != 0) { stopReason = "solve_failed"; break; }
         const int ne = (int)mesh_.triangles.size();
         const int N = (int)mesh_.vertices.size();
         std::vector<double> eta(ne, 0.0), gx(N,0.0), gy(N,0.0), w(N,0.0);
@@ -1442,7 +1564,7 @@ void FemEngine::refine(const std::string& outDir) {
         firstRecord = false;
         records << "{\"round\":" << round << ",\"nodes\":" << N << ",\"elements\":" << ne
                 << ",\"eta\":" << std::sqrt(total) << ",\"eta_rel\":" << etaRel << "}";
-        if (etaRel <= refinementTarget_ || total < 1e-30) break;
+        if (etaRel <= refinementTarget_ || total < 1e-30) { stopReason = "target_reached"; break; }
 
         std::vector<int> order(ne);
         std::iota(order.begin(), order.end(), 0);
@@ -1475,33 +1597,76 @@ void FemEngine::refine(const std::string& outDir) {
             if (!duplicate) for (const auto& p : newPts) if (std::hypot(p.x-ux, p.y-uy) < minDist) { duplicate = true; break; }
             if (!duplicate) newPts.push_back({ux,uy});
         }
-        if (newPts.empty()) break;
+        if (newPts.empty()) { stopReason = "no_new_points"; break; }
+        const std::vector<Point2D> prevExtra = extraInteriorPoints_;
         extra.insert(extra.end(), newPts.begin(), newPts.end());
         extraInteriorPoints_ = extra;
 
+        // Snapshot the old mesh and its point-location grid for interpolation.
         const FemMesh oldMesh = mesh_;
         const Eigen::VectorXd oldA = A_;
-        std::string err;
-        if (!buildMesh(err)) break;
+        const std::vector<std::vector<int>> oldGrid = triangleGrid_;
+        const double oldCell = triangleCell_;
+        const int oldGnx = gridNx_, oldGny = gridNy_;
+        std::string meshErr;
+        if (!buildMesh(meshErr)) {
+            // Roll back to the previous valid mesh. Rebuilding it from the
+            // previous point set is deterministic and restores every derived
+            // index (vertex incidence, triangle grid, Robin/periodic pairs)
+            // consistently, instead of patching them piecemeal.
+            std::cerr << "FEM refinement: remesh in round " << round << " failed (" << meshErr
+                      << "); keeping the previous mesh" << std::endl;
+            stopReason = "remesh_failed";
+            stopMessage = meshErr;
+            extraInteriorPoints_ = prevExtra;
+            extra = prevExtra;
+            std::string rebuildErr;
+            if (!buildMesh(rebuildErr)) {
+                err = "FEM_MESH_FAILED: refinement rollback could not rebuild the previous mesh: " + rebuildErr;
+                stopReason = "rollback_failed";
+                stopMessage = err;
+                writeRecords();
+                return 3;
+            }
+            parseRobinPeriodic();
+            if ((int)oldMesh.vertices.size() != (int)mesh_.vertices.size() || oldMesh.hash() != mesh_.hash()) {
+                err = "FEM_MESH_FAILED: refinement rollback rebuilt a different mesh";
+                stopReason = "rollback_failed";
+                stopMessage = err;
+                writeRecords();
+                return 3;
+            }
+            A_ = oldA;
+            break; // `solved` stays true: A_ is the solution on this mesh
+        }
         parseRobinPeriodic();
+        auto locateOld = [&](double x, double y) -> int {
+            const int ix = std::max(0, std::min(oldGnx-1, (int)std::floor(x / oldCell)));
+            const int iy = std::max(0, std::min(oldGny-1, (int)std::floor(y / oldCell)));
+            for (int ti : oldGrid[(size_t)iy * oldGnx + ix]) {
+                double l0,l1,l2;
+                if (pointInTri(x,y,oldMesh,ti,l0,l1,l2)) return ti;
+            }
+            return -1;
+        };
         Eigen::VectorXd warm = Eigen::VectorXd::Zero(mesh_.vertices.size());
         for (int vi = 0; vi < (int)mesh_.vertices.size(); ++vi) {
             const auto& p = mesh_.vertices[vi].p;
-            const int ti = findTri(oldMesh, p.x, p.y);
+            int ti = locateOld(p.x, p.y);
+            if (ti < 0) ti = findTri(oldMesh, p.x, p.y); // tolerance edge cases only
             if (ti < 0) continue;
             double l0,l1,l2;
             if (!pointInTri(p.x,p.y,oldMesh,ti,l0,l1,l2)) continue;
             const auto& t = oldMesh.triangles[ti];
             warm[vi] = l0*oldA[t.v[0]] + l1*oldA[t.v[1]] + l2*oldA[t.v[2]];
         }
-        A_ = warm;
+        A_ = warm; // initial guess for the next solve()
+        solved = false;
     }
-    records << "]}";
-    fs::create_directories(fs::path(outDir) / "Mesh");
-    std::ofstream rf(fs::path(outDir) / "Mesh" / "refinement.json");
-    rf << records.str();
-    rf.close();
-    extraInteriorPoints_ = extra;
+    // The last remesh (max_rounds reached) has not been solved yet.
+    if (!solved) rc = solve();
+    writeRecords();
+    return rc;
 }
 
 int FemEngine::run(const std::string& outDir, FemEngineResult* info) {
@@ -1524,9 +1689,19 @@ int FemEngine::run(const std::string& outDir, FemEngineResult* info) {
     mark("build_mesh");
     parseRobinPeriodic();
     int rc = 0;
-    if (refinementEnabled_) { refine(outDir); mark("refine"); rc = solve(); }
-    else { rc = solve(); }
-    mark("solve");
+    if (refinementEnabled_) {
+        // refine() leaves A_ solved on the final mesh (no extra solve here).
+        rc = refine(outDir, err);
+        mark("refine+solve");
+        if (rc == 3) {
+            res.exitCode = 1; res.error = err; if (info) *info = res;
+            std::cerr << err << std::endl;
+            return 1; // mesh state is not trustworthy: do not export
+        }
+    } else {
+        rc = solve();
+        mark("solve");
+    }
     res.nodes = (int)mesh_.vertices.size();
     res.triangles = (int)mesh_.triangles.size();
     exportResults(outDir);

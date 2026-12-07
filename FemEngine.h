@@ -16,6 +16,11 @@
 namespace omfdm {
 namespace fem {
 
+// Validate and normalise a soft-magnetic B-H table in place (see FemEngine.cpp).
+// Returns false with an FEM_INVALID_BH / FEM_UNSUPPORTED message on rejection.
+bool normalizeBHTable(std::vector<double>& H, std::vector<double>& B,
+                      const std::string& name, std::string& err);
+
 struct FemEngineResult {
     int exitCode = 0;
     std::string error;
@@ -41,6 +46,9 @@ public:
     std::array<double,2> remanentMagnetization(int materialIndex) const;
     double residual() const { return lastResidual_; }
     bool converged() const { return lastConverged_; }
+    int iterations() const { return lastIterations_; }
+    // Newton steps replaced by a relaxed Picard step after line-search failure.
+    int picardFallbacks() const { return lastPicardFallbacks_; }
     // Test hook: override the source J_z(x,y) (used by MMS).
     void setSourceFunction(std::function<double(double,double)> f) { sourceFn_ = f; }
     double dx() const { return dx_; }
@@ -96,8 +104,8 @@ private:
     bool nonlinearEnabled_ = true;
     int nonlinearMaxIter_ = 50;
     double nonlinearTol_ = 5e-4;
-    double relaxation_ = 0.7;
-    std::string jacobianMode_ = "tangent"; // tangent | secant (secant->tangent fallback)
+    double relaxation_ = 0.7;               // Picard fallback step weight (design 6.3)
+    std::string jacobianMode_ = "tangent"; // only "tangent"; "secant" warns and uses tangent
     double lineSearchC_ = 1e-4;
     double lineSearchRho_ = 0.65;
     int lineSearchMax_ = 50;
@@ -113,6 +121,7 @@ private:
     double refinementTarget_ = 1e-3;
     std::vector<Point2D> extraInteriorPoints_;
     int lastIterations_ = 0;
+    int lastPicardFallbacks_ = 0;
     double lastResidual_ = 0.0;
     bool lastConverged_ = false;
 
@@ -136,7 +145,10 @@ private:
     int findTriangle(double x, double y) const;
     void assemble();
     bool solveLinear();
-    void refine(const std::string& outDir);
+    // Adaptive loop; leaves A_ solved on the final mesh. Returns the solve()
+    // code (0/1/2), or 3 with err set when the mesh state cannot be restored.
+    // A failed remesh rolls back to the previous valid mesh and stops.
+    int refine(const std::string& outDir, std::string& err);
     void exportResults(const std::string& outDir);
 };
 

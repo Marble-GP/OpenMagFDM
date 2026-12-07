@@ -175,21 +175,18 @@ std::vector<int> MeshBuilder::buildMask(const cv::Mat& imageRgb,
     for (size_t m = 0; m < materials.size(); ++m) {
         const auto& md = materials[m];
         uint32_t k = (uint32_t(md.rgb[0]) << 16) | (uint32_t(md.rgb[1]) << 8) | md.rgb[2];
-        rgbToMat[k] = (int)m + 1; // 0 reserved for air/unmatched; material index 1-based
+        rgbToMat[k] = (int)m; // 0-based material index
     }
-    // Actually use 0-based material indices internally; air = -1 sentinel -> 0.
-    // Redo: mask stores material index (0 = first material). Unmatched = -1 -> store as materials.size() (air).
-    // Simpler: mask value = material index or -1 for air. Store -1 as -1.
+    // mask value = 0-based material index, or kImplicitAirMaterial when the
+    // colour is not configured.
     for (int y = 0; y < ny; ++y) {
         for (int x = 0; x < nx; ++x) {
             cv::Vec3b px = imageRgb.at<cv::Vec3b>(y, x);
             uint32_t k = (uint32_t(px[0]) << 16) | (uint32_t(px[1]) << 8) | px[2];
             auto it = rgbToMat.find(k);
-            mask[(size_t)y * nx + x] = (it != rgbToMat.end()) ? it->second - 1 : -1;
+            mask[(size_t)y * nx + x] = (it != rgbToMat.end()) ? it->second : kImplicitAirMaterial;
         }
     }
-    // material 0 is air if not declared; ensure unmatched -> a special air index.
-    // We'll remap: -1 means air. Keep -1.
     return mask;
 }
 
@@ -203,10 +200,10 @@ std::vector<Contour> MeshBuilder::extractContours(const std::vector<int>& mask,
     // Build a set of material ids present.
     std::set<int> mats;
     for (int v : mask) mats.insert(v);
-    // For each material id >= 0, extract its contours via OpenCV on a binary mask.
-    // Holes come free from RETR_TREE.
+    // For each region id (including kImplicitAirMaterial: unconfigured pixels
+    // are implicit air and still part of the domain), extract its contours via
+    // OpenCV on a binary mask. Holes come free from RETR_TREE.
     for (int mid : mats) {
-        if (mid < 0) continue; // air handled as background
         cv::Mat bin(ny, nx, CV_8UC1, cv::Scalar(0));
         for (int y = 0; y < ny; ++y)
             for (int x = 0; x < nx; ++x)
@@ -328,8 +325,12 @@ FemMesh MeshBuilder::build(const cv::Mat& imageRgb,
         else groups[group].push_back(ci);
     }
     for (const auto& group : groups) {
+        // A group pairs an enclosing region's hole with the enclosed region's
+        // outer boundary. Use the enclosed region's own (non-hole) contour so
+        // the interface position does not depend on material numbering (e.g.
+        // whether air is declared as material 0 or left implicit).
         int canonical = group[0];
-        for (int ci : group) if (contours[ci].materialInside != 0) { canonical = ci; break; }
+        for (int ci : group) if (!contours[ci].isHole) { canonical = ci; break; }
         const std::vector<Point2D> simplified = simplifyContour(contours[canonical].points, tol, minS, maxS);
         for (int ci : group) {
             contours[ci].points = simplified;
@@ -350,8 +351,8 @@ FemMesh MeshBuilder::build(const cv::Mat& imageRgb,
         }
     }
 
-    // Interior points: uniform grid at maxSpacing, kept if inside any non-air material.
-    // Build a set of material polygons for containment: use mask raster test instead.
+    // Interior points: uniform grid at maxSpacing over the whole domain. Implicit
+    // air is meshed exactly like a configured air material.
     std::vector<Point2D> intPts;
     std::vector<int> intMat;
     double step = maxS;
@@ -360,10 +361,8 @@ FemMesh MeshBuilder::build(const cv::Mat& imageRgb,
         for (double x = step * 0.5; x <= (mesh.nx - 1) * dx + 1e-12; x += step) {
             int ix = std::min(mesh.nx - 1, std::max(0, (int)(x / dx)));
             int iy = std::min(mesh.ny - 1, std::max(0, (int)(y / dy)));
-            int mid = mask[(size_t)iy * mesh.nx + ix];
-            if (mid < 0) continue; // air
             intPts.push_back({x, y});
-            intMat.push_back(mid);
+            intMat.push_back(mask[(size_t)iy * mesh.nx + ix]);
         }
     }
 
@@ -371,15 +370,23 @@ FemMesh MeshBuilder::build(const cv::Mat& imageRgb,
     for (const auto& p : extraInterior) {
         int ix = std::min(mesh.nx - 1, std::max(0, (int)(p.x / dx)));
         int iy = std::min(mesh.ny - 1, std::max(0, (int)(p.y / dy)));
-        int mid = mask[(size_t)iy * mesh.nx + ix];
-        if (mid < 0) continue;
         intPts.push_back(p);
-        intMat.push_back(mid);
+        intMat.push_back(mask[(size_t)iy * mesh.nx + ix]);
     }
 
-    // Assemble vertex list.
+    // Assemble vertex list. The domain corners are always vertices so the
+    // triangulation's convex hull is the full domain rectangle.
     std::vector<Point2D> allPts = bndPts;
     std::vector<int> allMat = bndMat;
+    {
+        const double Lx = (mesh.nx - 1) * dx, Ly = (mesh.ny - 1) * dy;
+        const Point2D corners[4] = {{0.0, 0.0}, {Lx, 0.0}, {Lx, Ly}, {0.0, Ly}};
+        const int cornerPix[4][2] = {{0, 0}, {mesh.nx - 1, 0}, {mesh.nx - 1, mesh.ny - 1}, {0, mesh.ny - 1}};
+        for (int k = 0; k < 4; ++k) {
+            allPts.push_back(corners[k]);
+            allMat.push_back(mask[(size_t)cornerPix[k][1] * mesh.nx + cornerPix[k][0]]);
+        }
+    }
     for (size_t i = 0; i < intPts.size(); ++i) {
         allPts.push_back(intPts[i]);
         allMat.push_back(intMat[i]);
@@ -546,7 +553,7 @@ FemMesh MeshBuilder::build(const cv::Mat& imageRgb,
         int ix = std::min(mesh.nx - 1, std::max(0, (int)(ccx / dx)));
         int iy = std::min(mesh.ny - 1, std::max(0, (int)(ccy / dy)));
         int mid = mask[(size_t)iy * mesh.nx + ix];
-        mt.material = (mid < 0) ? 0 : mid;
+        mt.material = mid; // kImplicitAirMaterial stays air, never aliases material 0
         mesh.triangles.push_back(mt);
     }
 
@@ -595,7 +602,7 @@ FemMesh MeshBuilder::build(const cv::Mat& imageRgb,
                     int ix=std::min(mesh.nx-1,std::max(0,(int)(cx/dx)));
                     int iy=std::min(mesh.ny-1,std::max(0,(int)(cy/dy)));
                     int mid=mask[(size_t)iy*mesh.nx+ix];
-                    MeshTriangle mt; mt.v[0]=v;mt.v[1]=a;mt.v[2]=b;mt.material=(mid<0?0:mid);
+                    MeshTriangle mt; mt.v[0]=v;mt.v[1]=a;mt.v[2]=b;mt.material=mid;
                     mesh.triangles.push_back(mt);
                     added=true;
                     rebuild();
@@ -606,7 +613,17 @@ FemMesh MeshBuilder::build(const cv::Mat& imageRgb,
         }
     }
 
-    // Quality metrics: configured angle gate plus real coverage loss.
+    evaluateQuality(mesh, opts, refinementFailed);
+    return mesh;
+}
+
+// ---------- evaluateQuality ----------
+// The mesh must tile the whole rectangular domain [0,(nx-1)dx] x [0,(ny-1)dy]
+// (every pixel, registered material or implicit air, is part of the physical
+// problem), so coverage is checked against the domain area: a deficit means a
+// hole, an excess means overlapping triangles. Both fail the gate.
+void MeshBuilder::evaluateQuality(FemMesh& mesh, const MeshBuildOptions& opts, bool refinementFailed) {
+    const double dx = mesh.dx, dy = mesh.dy;
     double minA = 180, maxA = 0, triangleArea = 0.0;
     int inv = 0, nonconf = 0;
     for (const auto& t : mesh.triangles) {
@@ -627,7 +644,7 @@ FemMesh MeshBuilder::build(const cv::Mat& imageRgb,
         if (a < minA) minA = a;
         if (mx > maxA) maxA = mx;
         double area = (tri[1].x-tri[0].x)*(tri[2].y-tri[0].y) - (tri[2].x-tri[0].x)*(tri[1].y-tri[0].y);
-        triangleArea += std::fabs(area);
+        triangleArea += 0.5 * std::fabs(area); // |cross| is twice the triangle area
         if (area <= 0) inv++;
     }
     std::map<std::pair<int,int>,int> edgeCount;
@@ -647,36 +664,32 @@ FemMesh MeshBuilder::build(const cv::Mat& imageRgb,
         if (kv.second == 1 && onDomainBoundary(kv.first.first) && onDomainBoundary(kv.first.second)) continue;
         ++nonconf;
     }
-    double expectedArea = 0.0;
-    for (const auto& c : mesh.contours)
-        expectedArea += c.isHole ? -std::fabs(signedPolygonArea(c.points))
-                                 :  std::fabs(signedPolygonArea(c.points));
-    const double coverageLoss = expectedArea > 1e-30 ? std::max(0.0, 1.0 - triangleArea / expectedArea) : 0.0;
+    const double expectedArea = Lx * Ly;
+    // Relative signed coverage error: < 0 hole/deficit, > 0 overlap/excess.
+    const double coverageError = expectedArea > 1e-30 ? (triangleArea - expectedArea) / expectedArea : 1.0;
     if (std::getenv("OMFDM_PROFILE")) {
-        for (const auto& c : mesh.contours)
-            std::fprintf(stderr, "FEM_PROFILE contour: matIn=%d isHole=%d pts=%zu area=%.6g\\n",
-                         c.materialInside, c.isHole, c.points.size(), std::fabs(signedPolygonArea(c.points)));
-        std::fprintf(stderr, "FEM_PROFILE mesh_area: expectedArea=%.6g triangleArea=%.6g coverageLoss=%.3e\\n",
-                     expectedArea, triangleArea, coverageLoss);
+        std::fprintf(stderr, "FEM_PROFILE mesh_area: expectedArea=%.6g triangleArea=%.6g coverageError=%.3e\n",
+                     expectedArea, triangleArea, coverageError);
     }
     if (mesh.triangles.empty()) { minA = 0; maxA = 0; }
+    const bool coverageOk = std::fabs(coverageError) <= kCoverageTolerance;
     mesh.quality.minAngleDeg = minA;
     mesh.quality.maxAngleDeg = maxA;
     mesh.quality.invertedCount = inv;
     mesh.quality.nonConformingCount = nonconf;
-    mesh.quality.coverageLoss = coverageLoss;
+    mesh.quality.coverageError = coverageError;
     mesh.quality.passed = mesh.triangles.size() > 0 && inv == 0 && nonconf == 0 &&
-                          minA + 0.05 >= opts.minAngleDeg && coverageLoss <= 0.001 && !refinementFailed;
+                          minA + 0.05 >= opts.minAngleDeg && coverageOk && !refinementFailed;
+    mesh.quality.failureReason.clear();
     if (!mesh.quality.passed) {
         if (mesh.triangles.empty()) mesh.quality.failureReason = "no triangles produced";
         else if (inv > 0) mesh.quality.failureReason = "inverted triangles";
         else if (nonconf > 0) mesh.quality.failureReason = "non-conforming or hanging edges";
         else if (refinementFailed) mesh.quality.failureReason = "CDT refinement failed";
         else if (minA + 0.05 < opts.minAngleDeg) mesh.quality.failureReason = "min angle below configured gate";
-        else mesh.quality.failureReason = "mesh coverage loss exceeds gate";
+        else if (coverageError < 0.0) mesh.quality.failureReason = "mesh does not cover the domain (coverage deficit)";
+        else mesh.quality.failureReason = "mesh triangles overlap (coverage excess)";
     }
-
-    return mesh;
 }
 
 std::string FemMesh::hash() const {

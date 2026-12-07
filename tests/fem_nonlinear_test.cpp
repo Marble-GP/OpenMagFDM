@@ -18,7 +18,7 @@ int main() {
         int n = 32;
         cv::Mat img(n, n, CV_8UC3, cv::Scalar(255,255,255));
         for (int y = n/3; y < 2*n/3; ++y)
-            for (int x = n/3; x < 2*n/3; ++x) img.at<cv::Vec3b>(y,x) = cv::Vec3b(0,0,255);
+            for (int x = n/3; x < 2*n/3; ++x) img.at<cv::Vec3b>(y,x) = cv::Vec3b(255,0,0); // BGR of rgb [0,0,255]
         cv::imwrite((dir / "model.png").string(), img);
         double dx = 0.01 / (n - 1);
         std::ofstream c(dir / "config.yaml");
@@ -31,14 +31,20 @@ int main() {
         c << "  left: { type: dirichlet, value: 0.0 }\n  right: { type: dirichlet, value: 0.0 }\n";
         c << "  bottom: { type: dirichlet, value: 0.0 }\n  top: { type: dirichlet, value: 0.0 }\n";
         c << "solver:\n  engine: fem\n";
-        c << "nonlinear_solver:\n  enabled: true\n";
         c << "  fem:\n    mesh: { min_spacing: " << dx << ", max_spacing: " << (dx*3) << ", min_angle_deg: 10 }\n";
+        c << "nonlinear_solver:\n  enabled: true\n";
         c << "export: { format: csv, async: false }\n";
+        c.close(); // flush before the engine reads the file
         FemEngine eng((dir / "config.yaml").string(), (dir / "model.png").string());
         FemEngineResult info;
         int rc = eng.run((dir / "out").string(), &info);
-        if (rc != 0) return fail("nonlinear: engine failed rc=" + std::to_string(rc));
+        if (rc != 0) return fail("nonlinear: engine failed rc=" + std::to_string(rc) + " " + info.error);
         if (!eng.converged()) return fail("nonlinear: did not converge");
+        // The iron colour must actually be matched, otherwise this is a linear air problem.
+        bool hasIron = false;
+        for (const auto& t : eng.mesh().triangles) if (t.material == 1) { hasIron = true; break; }
+        if (!hasIron) return fail("nonlinear: fixture has no iron triangles (colour mismatch)");
+        if (eng.iterations() < 2) return fail("nonlinear: fixture did not exercise Newton iterations");
         std::cout << "All fem_nonlinear checks passed. residual=" << eng.residual() << std::endl;
         return 0;
     } catch (const std::exception& e) {

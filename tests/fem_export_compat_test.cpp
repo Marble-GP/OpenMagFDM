@@ -27,6 +27,7 @@ int main() {
         c << "solver:\n  engine: fem\n";
         c << "  fem:\n    mesh: { min_spacing: " << dx << ", max_spacing: " << (dx*3) << ", min_angle_deg: 10 }\n";
         c << "export: { format: csv, async: false }\n";
+        c.close(); // flush before the engine reads the file
         FemEngine eng((dir / "config.yaml").string(), (dir / "model.png").string());
         FemEngineResult info;
         int rc = eng.run((dir / "out").string(), &info);
