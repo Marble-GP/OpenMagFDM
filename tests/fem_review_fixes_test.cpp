@@ -4,8 +4,10 @@
 //   #3 B-H table origin / reluctivity validation
 //   #4 adaptive remesh failure rolls back to the previous valid mesh
 //   #6 solve() keeps the caller's initial guess (adaptive warm start)
-//   #7 nonlinear options: jacobian validation, residual-decreasing Picard
-//      fallback with `relaxation` after Newton line-search failure
+//   #7 nonlinear options: jacobian validation, fixed-point (polarization)
+//      fallback after Newton line-search failure
+// Follow-ups: mesh angle defaults (refinement target, min_angle_deg limit),
+// adaptive refinement (per-material recovery, Ruppert-consistent insertion).
 #include "FemEngine.h"
 #include "FemMesh.h"
 
@@ -279,30 +281,46 @@ static int testNonlinearOptions(const fs::path& root) {
 
     // #7: with a single line-search trial the full Newton step from A=0 is
     // rejected (the initial-permeability linear solution overshoots into
-    // saturation). The fallback then takes a Picard step of length
-    // `relaxation`, accepted only if it reduces the residual.
-    const std::string milder =
-        "  air: { rgb: [255,255,255], mu_r: 1.0, jz: 0.0 }\n"
-        "  iron: { rgb: [0,0,255], jz: 1.0e6, B-H: [[0,100,300,1000,5000,20000],[0,0.6,1.1,1.4,1.7,1.9]] }\n";
-    writeConfig(dir / "picard.yaml", dx, milder, "",
-        "nonlinear_solver: { enabled: true, tolerance: 1.0e-6, max_iterations: 50, relaxation: 0.2,"
-        " line_search_max_trials: 1 }\n");
-    FemEngine pic((dir / "picard.yaml").string(), (dir / "model.png").string());
-    pic.run((dir / "out_picard").string());
-    if (pic.picardFallbacks() < 1) return fail("nonlinear: Picard fallback never used");
-    if (!(pic.residual() < 1.0)) return fail("nonlinear: accepted Picard step did not reduce the residual");
-    if (!pic.solution().allFinite()) return fail("nonlinear: non-finite state after Picard fallback");
+    // saturation). The fallback is the fixed-point (polarization) iteration
+    // with the constant matrix K_FP; Newton resumes once the residual has
+    // decreased. The result must be the same solution as plain Newton.
+    {
+        // nu_FP is the mid-range of the B-H slopes [lo, hi]; contraction
+        // q = (hi-lo)/(hi+lo) < 1 for a strictly increasing table.
+        const double mu0 = 4e-7 * M_PI;
+        const double lo = 100.0 / 0.6, hi = 1.0 / mu0; // first slope, slope above the table
+        const double expectNu = 0.5 * (lo + hi), expectQ = (hi - lo) / (hi + lo);
+        const int ironId = 1; // materials keep YAML order: air = 0, iron = 1
+        if (std::fabs(eng.fixedPointNu(0) - 1.0 / mu0) > 1e-9 / mu0)
+            return fail("nonlinear: nu_FP of linear air is not its reluctivity");
+        if (std::fabs(eng.fixedPointNu(ironId) - expectNu) > 1e-9 * expectNu)
+            return fail("nonlinear: nu_FP " + std::to_string(eng.fixedPointNu(ironId)) + " != " + std::to_string(expectNu));
+        if (std::fabs(eng.fixedPointContraction() - expectQ) > 1e-12 || !(eng.fixedPointContraction() < 1.0))
+            return fail("nonlinear: fixed-point contraction factor wrong: " + std::to_string(eng.fixedPointContraction()));
+    }
+    writeConfig(dir / "fixed_point.yaml", dx, mats, "",
+        "nonlinear_solver: { enabled: true, tolerance: 1.0e-8, max_iterations: 200, line_search_max_trials: 1 }\n");
+    FemEngine fp((dir / "fixed_point.yaml").string(), (dir / "model.png").string());
+    const int fprc = fp.run((dir / "out_fixed_point").string());
+    if (fp.fixedPointSteps() < 1) return fail("nonlinear: fixed-point fallback never used");
+    if (fprc != 0 || !fp.converged())
+        return fail("nonlinear: Newton + fixed-point fallback did not converge (rc=" + std::to_string(fprc) +
+                    " residual=" + std::to_string(fp.residual()) + ")");
+    {
+        const double scale = std::max(eng.solution().cwiseAbs().maxCoeff(), 1e-30);
+        const double diff = (fp.solution() - eng.solution()).cwiseAbs().maxCoeff() / scale;
+        if (diff > 1e-5) return fail("nonlinear: fixed-point fallback reached a different solution, rel diff " + std::to_string(diff));
+    }
 
-    // A Picard step that would increase the residual is rejected: exit 2 and
-    // the state is the last accepted one (here the zero initial guess).
-    writeConfig(dir / "picard_reject.yaml", dx, mats, "",
-        "nonlinear_solver: { enabled: true, max_iterations: 50, relaxation: 0.02, line_search_max_trials: 1 }\n");
-    FemEngine rej((dir / "picard_reject.yaml").string(), (dir / "model.png").string());
-    const int rrc = rej.run((dir / "out_picard_reject").string());
-    if (rrc != 2 || rej.converged()) return fail("nonlinear: failed fallback should exit 2, got " + std::to_string(rrc));
-    if (rej.picardFallbacks() != 0) return fail("nonlinear: residual-increasing Picard step was accepted");
-    if (std::fabs(rej.residual() - 1.0) > 1e-12 || rej.solution().cwiseAbs().maxCoeff() > 0.0)
-        return fail("nonlinear: rejected fallback did not restore the last accepted state");
+    // Budget exhausted (max_iterations 1 -> 20 fixed-point steps): exit 2 with
+    // the best state, whose residual never exceeds the starting residual (1).
+    writeConfig(dir / "fixed_point_budget.yaml", dx, mats, "",
+        "nonlinear_solver: { enabled: true, tolerance: 1.0e-12, max_iterations: 1, line_search_max_trials: 1 }\n");
+    FemEngine bud((dir / "fixed_point_budget.yaml").string(), (dir / "model.png").string());
+    const int brc = bud.run((dir / "out_fixed_point_budget").string());
+    if (brc != 2 || bud.converged()) return fail("nonlinear: exhausted budget should exit 2, got " + std::to_string(brc));
+    if (!(bud.residual() <= 1.0) || !bud.solution().allFinite())
+        return fail("nonlinear: non-converged state has residual above the start or is not finite");
 
     // jacobian: secant is accepted (warning, tangent used); unknown values are rejected.
     writeConfig(dir / "secant.yaml", dx, mats, "", "nonlinear_solver: { enabled: true, jacobian: secant }\n");
@@ -315,7 +333,108 @@ static int testNonlinearOptions(const fs::path& root) {
     if (info.error.find("FEM_UNSUPPORTED") == std::string::npos)
         return fail("nonlinear: unknown jacobian error lacks FEM_UNSUPPORTED: " + info.error);
     std::cout << "nonlinear options: OK coldIters=" << coldIters
-              << " picardFallbacks=" << pic.picardFallbacks() << std::endl;
+              << " fixedPointSteps=" << fp.fixedPointSteps() << " (newton+fp iterations " << fp.iterations()
+              << ") budgetResidual=" << bud.residual() << std::endl;
+    return 0;
+}
+
+// ------------------------------------------------- mesh angle defaults
+static cv::Mat slantedBarImage(int n) {
+    cv::Mat img(n, n, CV_8UC3, cv::Scalar(255,255,255));
+    for (int y = n/5; y < 4*n/5; ++y)
+        for (int x = 0; x < n; ++x)
+            if (std::fabs((x - n/2.0) - 0.37*(y - n/2.0)) < n/10.0) img.at<cv::Vec3b>(y,x) = cv::Vec3b(0,0,255);
+    return img;
+}
+
+static int testMeshAngleDefaults(const fs::path& root) {
+    if (refinementTargetDeg(5.0) != 20.0 || refinementTargetDeg(25.0) != 26.0 ||
+        refinementTargetDeg(30.0) != 31.0 || refinementTargetDeg(40.0) != kRefineTargetCapDeg)
+        return fail("angle: refinement target formula changed");
+
+    // Default gate (25 deg, target 26 deg) must mesh a round shape. The old
+    // 35 deg target exceeded max_nodes (FEM_MESH_TOO_LARGE).
+    const int n = 64;
+    const double dx = 0.01 / (n - 1);
+    const fs::path dir = root / "angle";
+    fs::create_directories(dir);
+    cv::Mat disc(n, n, CV_8UC3, cv::Scalar(255,255,255));
+    cv::circle(disc, cv::Point(n/2, n/2), n/4, cv::Scalar(0,0,255), -1);
+    cv::imwrite((dir / "disc.png").string(), disc);
+    const std::string mats =
+        "  air: { rgb: [255,255,255], mu_r: 1.0, jz: 0.0 }\n"
+        "  iron: { rgb: [255,0,0], mu_r: 100.0, jz: 1.0e6 }\n";
+    {
+        std::ofstream c(dir / "default.yaml");
+        c << "coordinate_system: cartesian\nmesh: { dx: " << dx << ", dy: " << dx << " }\nmaterials:\n" << mats
+          << "boundary_conditions:\n  left: { type: dirichlet, value: 0.0 }\n  right: { type: dirichlet, value: 0.0 }\n"
+          << "  bottom: { type: dirichlet, value: 0.0 }\n  top: { type: dirichlet, value: 0.0 }\n"
+          << "solver:\n  engine: fem\nexport: { format: csv, async: false }\n";
+    }
+    FemEngine def((dir / "default.yaml").string(), (dir / "disc.png").string());
+    FemEngineResult info;
+    if (def.run((dir / "out_default").string(), &info) != 0)
+        return fail("angle: default mesh settings failed: " + info.error);
+    if (def.mesh().quality.minAngleDeg + 0.05 < 25.0)
+        return fail("angle: default mesh below the 25 deg gate: " + std::to_string(def.mesh().quality.minAngleDeg));
+
+    // Gates above the supported maximum are rejected up front.
+    writeConfig(dir / "steep.yaml", dx, mats);
+    {
+        std::string text = readFile(dir / "steep.yaml");
+        const std::string key = "min_angle_deg: 10";
+        text.replace(text.find(key), key.size(), "min_angle_deg: 31");
+        std::ofstream(dir / "steep.yaml") << text;
+    }
+    FemEngine steep((dir / "steep.yaml").string(), (dir / "disc.png").string());
+    FemEngineResult sinfo;
+    if (steep.run((dir / "out_steep").string(), &sinfo) == 0) return fail("angle: min_angle_deg 31 accepted");
+    if (sinfo.error.find("FEM_UNSUPPORTED") == std::string::npos)
+        return fail("angle: min_angle_deg 31 error lacks FEM_UNSUPPORTED: " + sinfo.error);
+
+    // Slanted bar at 256 px: points on a constraint up to rounding used to
+    // leave zero-area slivers (FEM_MESH_FAILED: non-conforming edges).
+    std::vector<MaterialDesc> md = { {"air",{255,255,255},false}, {"bar",{255,0,0},false} };
+    MeshBuildOptions opts; opts.minAngleDeg = 25.0;
+    const double d = 0.02 / 255.0;
+    opts.minSpacing = d; opts.maxSpacing = 4.0 * d;
+    FemMesh m = MeshBuilder::build(slantedBarImage(256), md, d, d, opts);
+    if (!m.quality.passed) return fail("angle: slanted bar 256 px rejected: " + m.quality.failureReason);
+    std::cout << "mesh angle defaults: OK default minAngle=" << def.mesh().quality.minAngleDeg
+              << " slanted minAngle=" << m.quality.minAngleDeg << std::endl;
+    return 0;
+}
+
+// ------------------------------------------------- adaptive refinement
+static int testAdaptiveRefinement(const fs::path& root) {
+    const int n = 64;
+    const double dx = 0.02 / (n - 1);
+    const fs::path dir = root / "adaptive";
+    fs::create_directories(dir);
+    cv::Mat img(n, n, CV_8UC3, cv::Scalar(255,255,255));
+    for (int y = n/3; y < 2*n/3; ++y) for (int x = n/3; x < 2*n/3; ++x) img.at<cv::Vec3b>(y,x) = cv::Vec3b(0,0,255);
+    for (int y = n/4; y < 3*n/4; ++y) for (int x = n/8; x < n/8 + 3; ++x) img.at<cv::Vec3b>(y,x) = cv::Vec3b(255,0,0);
+    cv::imwrite((dir / "model.png").string(), img);
+    writeConfig(dir / "config.yaml", dx,
+        "  air: { rgb: [255,255,255], mu_r: 1.0, jz: 0.0 }\n"
+        "  iron: { rgb: [255,0,0], mu_r: 100.0, jz: 0.0 }\n"
+        "  coil: { rgb: [0,0,255], mu_r: 1.0, jz: 1.0e6 }\n",
+        "    refinement: { enabled: true, max_rounds: 4, theta: 0.3, target_relative_error: 1.0e-6 }\n");
+    FemEngine eng((dir / "config.yaml").string(), (dir / "model.png").string());
+    FemEngineResult info;
+    if (eng.run((dir / "out").string(), &info) != 0) return fail("adaptive: run failed: " + info.error);
+    const std::string json = readFile(dir / "out" / "Mesh" / "refinement.json");
+    if (json.find("\"status\":\"rounds_exhausted\"") == std::string::npos)
+        return fail("adaptive: refinement stopped early (remesh failure?): " + json);
+    std::vector<double> etas;
+    for (size_t pos = json.find("\"eta_rel\":"); pos != std::string::npos; pos = json.find("\"eta_rel\":", pos + 1))
+        etas.push_back(std::stod(json.substr(pos + 10)));
+    if (etas.size() != 4) return fail("adaptive: expected 4 recorded rounds: " + json);
+    for (size_t i = 1; i < etas.size(); ++i)
+        if (!(etas[i] < etas[i-1])) return fail("adaptive: eta_rel did not decrease: " + json);
+    if (eng.mesh().quality.minAngleDeg + 0.05 < 10.0) return fail("adaptive: refined mesh below the angle gate");
+    std::cout << "adaptive refinement: OK eta_rel " << etas.front() << " -> " << etas.back()
+              << " nodes=" << info.nodes << std::endl;
     return 0;
 }
 
@@ -330,6 +449,8 @@ int main() {
         if (int r = testBHValidation(root)) return r;
         if (int r = testRefinementRollback(root)) return r;
         if (int r = testNonlinearOptions(root)) return r;
+        if (int r = testMeshAngleDefaults(root)) return r;
+        if (int r = testAdaptiveRefinement(root)) return r;
         std::cout << "All fem_review_fixes checks passed." << std::endl;
         return 0;
     } catch (const std::exception& e) {

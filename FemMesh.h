@@ -100,6 +100,23 @@ constexpr int kImplicitAirMaterial = -1;
 // Maximum |coverageError| accepted by the mesh quality gate.
 constexpr double kCoverageTolerance = 1e-6;
 
+// Ruppert refinement target. Measured on rectangle, circle, L-shape, thin
+// coil, slanted bar and touching-material images at 128/256 px: the CDT
+// refinement reaches its target angle (within ~1 deg) up to 32 deg, while a
+// 35 deg target does not terminate before max_nodes (FEM_MESH_TOO_LARGE).
+// The target therefore sits 1 deg above the gate, never below the 20 deg
+// Ruppert range (cheap and well-shaped) and never above 32 deg.
+constexpr double kRefineTargetFloorDeg = 20.0;
+constexpr double kRefineTargetCapDeg = 32.0;
+// Largest accepted min_angle_deg gate (its target, gate + 1, stays <= cap).
+constexpr double kMaxMinAngleGateDeg = 30.0;
+inline double refinementTargetDeg(double minAngleGateDeg) {
+    double t = minAngleGateDeg + 1.0;
+    if (t < kRefineTargetFloorDeg) t = kRefineTargetFloorDeg;
+    if (t > kRefineTargetCapDeg) t = kRefineTargetCapDeg;
+    return t;
+}
+
 class MeshBuilder {
 public:
     // Build a per-pixel material index mask (nx*ny) from an already-flipped

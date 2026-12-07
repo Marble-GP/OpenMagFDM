@@ -363,9 +363,18 @@ bool FemEngine::parseConfig(std::string& err) {
         return false;
     }
     if (refinementMaxRounds_ < 0 || refinementTheta_ <= 0.0 || refinementTheta_ > 1.0 || refinementTarget_ < 0.0 ||
-        meshOpts_.maxNodes < 3 || meshOpts_.minAngleDeg < 0.0 || meshOpts_.minAngleDeg > 180.0 ||
+        meshOpts_.maxNodes < 3 || meshOpts_.minAngleDeg < 0.0 ||
         meshOpts_.maxGrowthRatio < 1.0 || meshOpts_.maxSpacing < meshOpts_.minSpacing) {
         err = "FEM_UNSUPPORTED: invalid FEM mesh/refinement parameters";
+        return false;
+    }
+    if (meshOpts_.minAngleDeg > kMaxMinAngleGateDeg) {
+        // Above ~32 deg the Ruppert refinement does not terminate before
+        // max_nodes; reject early instead of failing with FEM_MESH_TOO_LARGE.
+        std::ostringstream os;
+        os << "FEM_UNSUPPORTED: solver.fem.mesh.min_angle_deg " << meshOpts_.minAngleDeg
+           << " exceeds the supported maximum " << kMaxMinAngleGateDeg << " deg";
+        err = os.str();
         return false;
     }
     return true;
@@ -873,7 +882,11 @@ void FemEngine::exportResults(const std::string& outDir) {
        << ",\"bounds\":{\"xmin\":0,\"xmax\":" << (nx_-1)*dx_
        << ",\"ymin\":0,\"ymax\":" << (ny_-1)*dy_ << "}"
        << ",\"coordinates\":\"pixel-point-y-up\""
-       << ",\"missing_samples\":" << missingSamples << "}";
+       << ",\"missing_samples\":" << missingSamples
+       << ",\"quality\":{\"min_angle_deg\":" << mesh_.quality.minAngleDeg
+       << ",\"max_angle_deg\":" << mesh_.quality.maxAngleDeg
+       << ",\"min_angle_gate_deg\":" << meshOpts_.minAngleDeg
+       << ",\"coverage_error\":" << mesh_.quality.coverageError << "}}";
     mf.close();
     mark("mesh_hash");
 
@@ -1207,6 +1220,31 @@ double FemEngine::evalNu(double Bmag, int mid) const {
     return (H[i] + t * (H[i+1] - H[i])) / b;
 }
 
+namespace {
+// Range [lo, hi] of the differential reluctivity of a normalized B-H table.
+// H(B) is piecewise linear with slope s_i on each table segment (the first
+// slope also below the table) and 1/mu0 above it. Since H(0) = 0, the secant
+// nu(B) = H/B is an average of these slopes, so both eigenvalues of dH/dB
+// (nu across B, s along B) lie in [lo, hi].
+void bhReluctivityRange(const std::vector<double>& H, const std::vector<double>& B,
+                        double nu0, double& lo, double& hi) {
+    lo = hi = nu0;
+    for (size_t i = 0; i + 1 < B.size(); ++i) {
+        const double s = (H[i+1] - H[i]) / (B[i+1] - B[i]);
+        lo = std::min(lo, s);
+        hi = std::max(hi, s);
+    }
+}
+} // namespace
+
+double FemEngine::fixedPointNu(int mid) const {
+    if (mid < 0 || mid >= (int)matData_.size() || !matData_[mid].hasBH()) return evalNu(0.0, mid);
+    double lo = 0.0, hi = 0.0;
+    bhReluctivityRange(matData_[mid].bhH, matData_[mid].bhB, 1.0 / mu0(), lo, hi);
+    // Mid-range choice minimizes the contraction factor max|1 - lambda/nu_FP|.
+    return 0.5 * (lo + hi);
+}
+
 double FemEngine::evalDnu(double Bmag, int mid) const {
     if (mid < 0 || mid >= (int)matData_.size() || !matData_[mid].hasBH()) return 0.0;
     const auto& md = matData_[mid];
@@ -1304,6 +1342,12 @@ void FemEngine::assembleJacobian(Eigen::SparseMatrix<double,Eigen::RowMajor>& J)
             }
         }
     }
+    appendRobinPeriodicTriplets(trips);
+    J.setFromTriplets(trips.begin(), trips.end());
+}
+
+// Matrix part of the Robin and periodic terms, identical to assemble().
+void FemEngine::appendRobinPeriodicTriplets(std::vector<Eigen::Triplet<double>>& trips) const {
     for (const auto& re : robinEdges_) {
         const auto& pi = mesh_.vertices[re.i].p;
         const auto& pj = mesh_.vertices[re.j].p;
@@ -1328,7 +1372,29 @@ void FemEngine::assembleJacobian(Eigen::SparseMatrix<double,Eigen::RowMajor>& J)
         trips.push_back(Eigen::Triplet<double>(pr.first, pr.second, -P*sign));
         trips.push_back(Eigen::Triplet<double>(pr.second, pr.first, -P*sign));
     }
-    J.setFromTriplets(trips.begin(), trips.end());
+}
+
+void FemEngine::assembleFixedPointMatrix(Eigen::SparseMatrix<double,Eigen::RowMajor>& K) const {
+    const int N = (int)mesh_.vertices.size();
+    K.resize(N, N);
+    std::vector<double> nuFP(matData_.size() + 1, 1.0 / mu0()); // last slot: implicit air
+    for (int m = 0; m < (int)matData_.size(); ++m) nuFP[m] = fixedPointNu(m);
+    std::vector<Eigen::Triplet<double>> trips;
+    for (const auto& tri : mesh_.triangles) {
+        const int vi[3] = {tri.v[0], tri.v[1], tri.v[2]};
+        double g[3][2], area = 0.0, signedArea = 0.0;
+        triangleGradients(mesh_.vertices[vi[0]].p, mesh_.vertices[vi[1]].p, mesh_.vertices[vi[2]].p,
+                          g, area, signedArea);
+        if (area < 1e-30) continue;
+        const int mid = tri.material;
+        const double nu = (mid >= 0 && mid < (int)matData_.size()) ? nuFP[mid] : nuFP.back();
+        for (int a = 0; a < 3; ++a)
+            for (int c = 0; c < 3; ++c)
+                trips.push_back(Eigen::Triplet<double>(vi[a], vi[c],
+                    nu * area * (g[a][0]*g[c][0] + g[a][1]*g[c][1])));
+    }
+    appendRobinPeriodicTriplets(trips);
+    K.setFromTriplets(trips.begin(), trips.end());
 }
 
 int FemEngine::solve() {
@@ -1352,7 +1418,7 @@ int FemEngine::solve() {
     const std::vector<int> roots = periodicDofRoots(fixed, freeNodes, signs);
 
     if (!anyNonlinear() || !nonlinearEnabled_) {
-        lastPicardFallbacks_ = 0;
+        lastFixedPointSteps_ = 0;
         assemble();
         const bool ok = solveLinear();
         lastIterations_ = 1;
@@ -1363,25 +1429,59 @@ int FemEngine::solve() {
     lastConverged_ = false;
     lastIterations_ = 0;
     lastResidual_ = 0.0;
-    lastPicardFallbacks_ = 0;
+    lastFixedPointSteps_ = 0;
+    fixedPointContraction_ = 0.0;
+    for (const auto& md : matData_) {
+        if (!md.hasBH()) continue;
+        double lo = 0.0, hi = 0.0;
+        bhReluctivityRange(md.bhH, md.bhB, 1.0 / mu0(), lo, hi);
+        fixedPointContraction_ = std::max(fixedPointContraction_, (hi - lo) / (hi + lo));
+    }
     double rhsNorm = 0.0;
-    // ||R(A_)|| over the free (periodic-reduced) DOFs; re-assembles at A_.
-    auto reducedResidualNorm = [&]() {
+    // Full residual R(A_) = K(A_) A_ - rhs with fixed DOFs zeroed (assembles at A_).
+    auto fullResidual = [&]() {
         assemble();
         Eigen::VectorXd Rn = K_ * A_ - rhs_;
         for (const auto& kv : fixed) Rn[kv.first] = 0.0;
-        Eigen::VectorXd reducedRn = Eigen::VectorXd::Zero(freeNodes.size());
-        for (int vi = 0; vi < N; ++vi)
-            if (roots[vi] >= 0) reducedRn[roots[vi]] += signs[vi] * Rn[vi];
-        return reducedRn.norm();
+        return Rn;
     };
-    for (int iter = 0; iter < nonlinearMaxIter_; ++iter) {
-        assemble();
-        Eigen::VectorXd R = K_ * A_ - rhs_;
-        for (const auto& kv : fixed) R[kv.first] = 0.0;
-        Eigen::VectorXd reducedR = Eigen::VectorXd::Zero(freeNodes.size());
+    auto reduceVector = [&](const Eigen::VectorXd& full) {
+        Eigen::VectorXd r = Eigen::VectorXd::Zero(freeNodes.size());
         for (int vi = 0; vi < N; ++vi)
-            if (roots[vi] >= 0) reducedR[roots[vi]] += signs[vi] * R[vi];
+            if (roots[vi] >= 0) r[roots[vi]] += signs[vi] * full[vi];
+        return r;
+    };
+    auto expandVector = [&](const Eigen::VectorXd& x) {
+        Eigen::VectorXd full = Eigen::VectorXd::Zero(N);
+        for (int vi = 0; vi < N; ++vi)
+            if (roots[vi] >= 0) full[vi] = signs[vi] * x[roots[vi]];
+        return full;
+    };
+    auto reduceMatrix = [&](const Eigen::SparseMatrix<double,Eigen::RowMajor>& matrix) {
+        Eigen::SparseMatrix<double> reduced(freeNodes.size(), freeNodes.size());
+        std::vector<Eigen::Triplet<double>> trips;
+        for (int k = 0; k < matrix.outerSize(); ++k) {
+            for (Eigen::SparseMatrix<double,Eigen::RowMajor>::InnerIterator it(matrix, k); it; ++it) {
+                const int r = roots[it.row()], c = roots[it.col()];
+                if (r >= 0 && c >= 0)
+                    trips.push_back(Eigen::Triplet<double>(r, c, it.value() * signs[it.row()] * signs[it.col()]));
+            }
+        }
+        reduced.setFromTriplets(trips.begin(), trips.end());
+        return reduced;
+    };
+    // ||R(A_)|| over the free (periodic-reduced) DOFs.
+    auto reducedResidualNorm = [&]() { return reduceVector(fullResidual()).norm(); };
+
+    // Fixed-point (polarization) matrix K_FP: constant, so it is assembled and
+    // factorized once per solve() and only on the first line-search failure.
+    Eigen::SparseLU<Eigen::SparseMatrix<double>> fpLU;
+    bool fpReady = false;
+    const int fpBudget = 20 * nonlinearMaxIter_;
+
+    for (int iter = 0; iter < nonlinearMaxIter_; ++iter) {
+        Eigen::VectorXd R = fullResidual();
+        const Eigen::VectorXd reducedR = reduceVector(R);
         if (iter == 0) {
             rhsNorm = 0.0;
             for (int vi = 0; vi < N; ++vi)
@@ -1391,8 +1491,8 @@ int FemEngine::solve() {
         const double scale = rhsNorm > 1e-30 ? rhsNorm : 1.0;
         const double rrel = reducedR.norm() / scale;
         if (std::getenv("OMFDM_PROFILE"))
-            std::fprintf(stderr, "FEM_PROFILE newton iter=%d rrel=%.3e picard_fallbacks=%d\n",
-                         iter, rrel, lastPicardFallbacks_);
+            std::fprintf(stderr, "FEM_PROFILE newton iter=%d rrel=%.3e fixed_point_steps=%d\n",
+                         iter, rrel, lastFixedPointSteps_);
         if (rrel < nonlinearTol_) {
             lastIterations_ = iter + 1;
             lastResidual_ = rrel;
@@ -1406,26 +1506,12 @@ int FemEngine::solve() {
                                 const Eigen::VectorXd& fullRhs, Eigen::VectorXd& result) {
             result.setZero(N);
             if (freeNodes.empty()) return true;
-            Eigen::SparseMatrix<double> reduced(freeNodes.size(), freeNodes.size());
-            std::vector<Eigen::Triplet<double>> trips;
-            for (int k = 0; k < matrix.outerSize(); ++k) {
-                for (Eigen::SparseMatrix<double,Eigen::RowMajor>::InnerIterator it(matrix, k); it; ++it) {
-                    const int r = roots[it.row()], c = roots[it.col()];
-                    if (r >= 0 && c >= 0)
-                trips.push_back(Eigen::Triplet<double>(r, c, it.value() * signs[it.row()] * signs[it.col()]));
-                }
-            }
-            reduced.setFromTriplets(trips.begin(), trips.end());
-            Eigen::VectorXd rf = Eigen::VectorXd::Zero(freeNodes.size());
-            for (int vi = 0; vi < N; ++vi)
-                if (roots[vi] >= 0) rf[roots[vi]] += signs[vi] * fullRhs[vi];
             Eigen::SparseLU<Eigen::SparseMatrix<double>> solver;
-            solver.compute(reduced);
+            solver.compute(reduceMatrix(matrix));
             if (solver.info() != Eigen::Success) return false;
-            const Eigen::VectorXd x = solver.solve(rf);
+            const Eigen::VectorXd x = solver.solve(reduceVector(fullRhs));
             if (solver.info() != Eigen::Success) return false;
-            for (int vi = 0; vi < N; ++vi)
-                if (roots[vi] >= 0) result[vi] = signs[vi] * x[roots[vi]];
+            result = expandVector(x);
             return true;
         };
         Eigen::VectorXd dA;
@@ -1446,45 +1532,60 @@ int FemEngine::solve() {
             alpha *= lineSearchRho_;
         }
         if (!accepted) {
-            // Design 6.3: on Newton line-search failure fall back to a Picard
-            // (secant) direction for this step, K(A0) dP = -R(A0), starting at
-            // the configured `relaxation` and backtracking with the same
-            // Armijo rule. A Picard step is not guaranteed to reduce the
-            // residual for saturating B-H curves, so it is only accepted when
-            // it does; otherwise the iteration stops non-converged (exit 2).
+            // Design 6.3: on Newton line-search failure switch to the
+            // fixed-point (polarization) iteration, a stationary linear
+            // iteration with the constant SPD matrix K_FP:
+            //   A <- A - K_FP^{-1} R(A),
+            // which is A <- K_FP^{-1}(f + G(nu_FP B - H(B))). Element
+            // reluctivity nu_FP is the mid-range of the B-H slopes, so for a
+            // monotone B-H table the map is a contraction with factor
+            // q = (hi-lo)/(hi+lo) in the K_FP energy norm, and the residual
+            // in the K_FP^{-1} norm (= the step length) shrinks by at least q
+            // every step. No step length or relaxation is chosen. Steps
+            // continue until the Euclidean residual meets the Armijo decrease
+            // of the failed Newton point, then Newton resumes. If the
+            // fixed-point budget runs out first, the best state is kept and
+            // the solve exits 2 (non-converged).
             A_ = A0;
-            assemble(); // K_ = secant matrix at A0
-            Eigen::VectorXd dP;
-            if (!solveReduced(K_, -R, dP)) return 1;
-            double beta = relaxation_;
-            for (int ls = 0; ls < lineSearchMax_ && !accepted; ++ls) {
-                A_ = A0 + beta * dP;
-                for (const auto& kv : fixed) A_[kv.first] = kv.second;
-                if (A_.allFinite()) {
-                    const double rn = reducedResidualNorm();
-                    if (rn <= (1.0 - lineSearchC_ * beta) * R0 || rn / scale < nonlinearTol_)
-                        accepted = true;
-                }
-                if (!accepted) beta *= lineSearchRho_;
+            if (!fpReady) {
+                if (freeNodes.empty()) return 1;
+                Eigen::SparseMatrix<double,Eigen::RowMajor> Kfp;
+                assembleFixedPointMatrix(Kfp);
+                fpLU.compute(reduceMatrix(Kfp));
+                if (fpLU.info() != Eigen::Success) return 1;
+                fpReady = true;
             }
-            if (!accepted) {
-                A_ = A0;
+            Eigen::VectorXd bestA = A0;
+            double bestR = R0;
+            Eigen::VectorXd Rk = R; // residual at A0
+            bool resumed = false;
+            while (lastFixedPointSteps_ < fpBudget) {
+                const Eigen::VectorXd rk = reduceVector(Rk);
+                const Eigen::VectorXd x = fpLU.solve(rk);
+                if (fpLU.info() != Eigen::Success || !x.allFinite()) return 1;
+                if (std::getenv("OMFDM_PROFILE")) // ||R||_{K_FP^-1}: must decrease every step
+                    std::fprintf(stderr, "FEM_PROFILE fixed_point step=%d dual_residual=%.6e\n",
+                                 lastFixedPointSteps_, std::sqrt(std::max(0.0, rk.dot(x))));
+                A_ -= expandVector(x);
+                for (const auto& kv : fixed) A_[kv.first] = kv.second;
+                ++lastFixedPointSteps_;
+                Rk = fullResidual();
+                const double rn = reduceVector(Rk).norm();
+                if (rn < bestR) { bestR = rn; bestA = A_; }
+                if (rn / scale < nonlinearTol_ || rn <= (1.0 - lineSearchC_) * R0) { resumed = true; break; }
+            }
+            if (!resumed) {
+                A_ = bestA;
                 assemble();
                 lastIterations_ = iter + 1;
-                lastResidual_ = rrel;
+                lastResidual_ = bestR / scale;
                 lastConverged_ = false;
                 return 2;
             }
-            ++lastPicardFallbacks_;
         }
     }
 
-    assemble();
-    Eigen::VectorXd R = K_ * A_ - rhs_;
-    for (const auto& kv : fixed) R[kv.first] = 0.0;
-    Eigen::VectorXd reducedR = Eigen::VectorXd::Zero(freeNodes.size());
-    for (int vi = 0; vi < N; ++vi)
-        if (roots[vi] >= 0) reducedR[roots[vi]] += signs[vi] * R[vi];
+    const Eigen::VectorXd reducedR = reduceVector(fullResidual());
     const double scale = rhsNorm > 1e-30 ? rhsNorm : 1.0;
     lastIterations_ = nonlinearMaxIter_;
     lastResidual_ = reducedR.norm() / scale;
@@ -1525,50 +1626,65 @@ int FemEngine::refine(const std::string& outDir, std::string& err) {
         if (rc != 0) { stopReason = "solve_failed"; break; }
         const int ne = (int)mesh_.triangles.size();
         const int N = (int)mesh_.vertices.size();
-        std::vector<double> eta(ne, 0.0), gx(N,0.0), gy(N,0.0), w(N,0.0);
-        std::vector<double> gradX(ne,0.0), gradY(ne,0.0), elemArea(ne,0.0);
+        std::vector<double> eta(ne, 0.0);
+        std::vector<double> gradX(ne,0.0), gradY(ne,0.0), elemArea(ne,0.0), elemNu(ne,0.0);
 
-        // ZZ recovery: area-weighted average of the actual element gradient |A|.
+        // ZZ recovery per (vertex, material). B_t jumps across a material
+        // interface (H_t is continuous), so recovering one gradient per vertex
+        // across materials turns the physical jump into an "error" that does
+        // not decrease with h. Each material's patch is recovered separately.
+        struct Rec { int material; double gx, gy, w; };
+        std::vector<std::vector<Rec>> rec(N);
+        auto recFor = [&](int vi, int mid) -> Rec& {
+            for (auto& r : rec[vi]) if (r.material == mid) return r;
+            rec[vi].push_back({mid, 0.0, 0.0, 0.0});
+            return rec[vi].back();
+        };
         for (int ti = 0; ti < ne; ++ti) {
             const auto& t = mesh_.triangles[ti];
-            const auto& p0 = mesh_.vertices[t.v[0]].p;
-            const auto& p1 = mesh_.vertices[t.v[1]].p;
-            const auto& p2 = mesh_.vertices[t.v[2]].p;
             double g[3][2], area = 0.0, signedArea = 0.0;
-            triangleGradients(p0, p1, p2, g, area, signedArea);
+            triangleGradients(mesh_.vertices[t.v[0]].p, mesh_.vertices[t.v[1]].p, mesh_.vertices[t.v[2]].p,
+                              g, area, signedArea);
             if (area < 1e-30) continue;
             double ax = 0.0, ay = 0.0;
             for (int a = 0; a < 3; ++a) { ax += A_[t.v[a]]*g[a][0]; ay += A_[t.v[a]]*g[a][1]; }
             gradX[ti] = ax; gradY[ti] = ay; elemArea[ti] = area;
+            elemNu[ti] = evalNu(std::hypot(ax, ay), t.material);
             for (int a = 0; a < 3; ++a) {
-                gx[t.v[a]] += ax*area; gy[t.v[a]] += ay*area; w[t.v[a]] += area;
+                Rec& r = recFor(t.v[a], t.material);
+                r.gx += ax*area; r.gy += ay*area; r.w += area;
             }
         }
-        for (int vi = 0; vi < N; ++vi) if (w[vi] > 0.0) { gx[vi] /= w[vi]; gy[vi] /= w[vi]; }
+        for (auto& list : rec) for (auto& r : list) if (r.w > 0.0) { r.gx /= r.w; r.gy /= r.w; }
 
-        double total = 0.0, gradNorm2 = 0.0;
+        // Energy-norm indicator: eta_T^2 = integral_T nu |B_rec - B_h|^2
+        // (vertex quadrature of the linear recovered field), relative
+        // to the energy norm integral nu |B_h|^2 of the discrete solution.
+        double total = 0.0, energyNorm2 = 0.0;
         for (int ti = 0; ti < ne; ++ti) {
+            if (elemArea[ti] <= 0.0) continue;
             const auto& t = mesh_.triangles[ti];
             double e = 0.0;
             for (int a = 0; a < 3; ++a) {
-                const double dxg = gradX[ti] - gx[t.v[a]];
-                const double dyg = gradY[ti] - gy[t.v[a]];
+                const Rec& r = recFor(t.v[a], t.material);
+                const double dxg = gradX[ti] - r.gx;
+                const double dyg = gradY[ti] - r.gy;
                 e += dxg*dxg + dyg*dyg;
             }
-            eta[ti] = elemArea[ti] * e / 3.0;
+            eta[ti] = elemNu[ti] * elemArea[ti] * e / 3.0;
             total += eta[ti];
-            gradNorm2 += elemArea[ti] * (gradX[ti]*gradX[ti] + gradY[ti]*gradY[ti]);
+            energyNorm2 += elemNu[ti] * elemArea[ti] * (gradX[ti]*gradX[ti] + gradY[ti]*gradY[ti]);
         }
-        const double etaRel = std::sqrt(total / std::max(gradNorm2, 1e-30));
+        const double etaRel = std::sqrt(total / std::max(energyNorm2, 1e-300));
         if (!firstRecord) records << ",";
         firstRecord = false;
         records << "{\"round\":" << round << ",\"nodes\":" << N << ",\"elements\":" << ne
                 << ",\"eta\":" << std::sqrt(total) << ",\"eta_rel\":" << etaRel << "}";
-        if (etaRel <= refinementTarget_ || total < 1e-30) { stopReason = "target_reached"; break; }
+        if (etaRel <= refinementTarget_ || total < 1e-300) { stopReason = "target_reached"; break; }
 
         std::vector<int> order(ne);
         std::iota(order.begin(), order.end(), 0);
-        std::sort(order.begin(), order.end(), [&](int a, int b) { return eta[a] > eta[b]; });
+        std::sort(order.begin(), order.end(), [&](int a, int b) { return eta[a] > eta[b] || (eta[a] == eta[b] && a < b); });
         double cumulative = 0.0;
         const double target = refinementTheta_ * total;
         std::vector<char> marked(ne, 0);
@@ -1578,9 +1694,49 @@ int FemEngine::refine(const std::string& outDir, std::string& err) {
             cumulative += eta[ti];
         }
 
+        // Ruppert-consistent insertion. Constrained edges are the material
+        // interfaces and the domain boundary (exactly the CDT constraints).
+        // A marked triangle's circumcentre is inserted unless it encroaches a
+        // constrained edge of its Delaunay cavity (lies inside the edge's
+        // diametral circle) or lies beyond one; then the encroached edge is
+        // split at its midpoint instead. Inserting a circumcentre next to an
+        // interface, as before, created vertices the next Ruppert pass cannot
+        // remove and broke the min-angle gate.
         const double Lx = (nx_-1)*dx_, Ly = (ny_-1)*dy_;
         const double minDist = 1e-6 * std::min(dx_, dy_);
+        std::map<std::pair<int,int>, std::array<int,2>> edgeTris;
+        for (int ti = 0; ti < ne; ++ti) {
+            const auto& t = mesh_.triangles[ti];
+            for (int k = 0; k < 3; ++k) {
+                const auto e = std::minmax(t.v[k], t.v[(k+1)%3]);
+                auto it = edgeTris.find({e.first, e.second});
+                if (it == edgeTris.end()) edgeTris[{e.first, e.second}] = {ti, -1};
+                else it->second[1] = ti;
+            }
+        }
+        auto isConstrained = [&](const std::array<int,2>& tt) {
+            return tt[1] < 0 || mesh_.triangles[tt[0]].material != mesh_.triangles[tt[1]].material;
+        };
+        bool periodicX = false, periodicY = false;
+        if (config_["boundary_conditions"]) {
+            const auto& bc = config_["boundary_conditions"];
+            auto per = [&](const char* s) { return bc[s] && bc[s]["type"] && bc[s]["type"].as<std::string>("") == "periodic"; };
+            periodicX = per("left") && per("right");
+            periodicY = per("bottom") && per("top");
+        }
         std::vector<Point2D> newPts;
+        auto addPoint = [&](double px, double py) {
+            if (px < 0.0 || px > Lx || py < 0.0 || py > Ly) return;
+            for (const auto& p : extra) if (std::hypot(p.x-px, p.y-py) < minDist) return;
+            for (const auto& p : newPts) if (std::hypot(p.x-px, p.y-py) < minDist) return;
+            newPts.push_back({px, py});
+        };
+        auto addBoundaryMidpoint = [&](double px, double py) {
+            addPoint(px, py);
+            // Keep periodic sides node-matched.
+            if (periodicX && (std::fabs(px) < 1e-12 || std::fabs(px - Lx) < 1e-12)) addPoint(std::fabs(px) < 1e-12 ? Lx : 0.0, py);
+            if (periodicY && (std::fabs(py) < 1e-12 || std::fabs(py - Ly) < 1e-12)) addPoint(px, std::fabs(py) < 1e-12 ? Ly : 0.0);
+        };
         for (int ti = 0; ti < ne; ++ti) {
             if (!marked[ti]) continue;
             const auto& t = mesh_.triangles[ti];
@@ -1591,11 +1747,61 @@ int FemEngine::refine(const std::string& outDir, std::string& err) {
             if (std::fabs(D) < 1e-30) continue;
             const double ux = ((p0.x*p0.x+p0.y*p0.y)*(p1.y-p2.y)+(p1.x*p1.x+p1.y*p1.y)*(p2.y-p0.y)+(p2.x*p2.x+p2.y*p2.y)*(p0.y-p1.y))/D;
             const double uy = ((p0.x*p0.x+p0.y*p0.y)*(p2.x-p1.x)+(p1.x*p1.x+p1.y*p1.y)*(p0.x-p2.x)+(p2.x*p2.x+p2.y*p2.y)*(p1.x-p0.x))/D;
-            if (ux < 0.0 || ux > Lx || uy < 0.0 || uy > Ly) continue;
-            bool duplicate = false;
-            for (const auto& p : extra) if (std::hypot(p.x-ux, p.y-uy) < minDist) { duplicate = true; break; }
-            if (!duplicate) for (const auto& p : newPts) if (std::hypot(p.x-ux, p.y-uy) < minDist) { duplicate = true; break; }
-            if (!duplicate) newPts.push_back({ux,uy});
+            // Delaunay cavity of the circumcentre, walked from the marked
+            // triangle through unconstrained edges.
+            std::vector<int> stack = {ti};
+            std::set<int> cavity = {ti};
+            std::vector<std::pair<int,int>> encroached;
+            bool inside = false;
+            while (!stack.empty()) {
+                const int ci = stack.back(); stack.pop_back();
+                double l0, l1, l2;
+                if (pointInTri(ux, uy, mesh_, ci, l0, l1, l2)) inside = true;
+                const auto& ct = mesh_.triangles[ci];
+                for (int k = 0; k < 3; ++k) {
+                    const auto e = std::minmax(ct.v[k], ct.v[(k+1)%3]);
+                    const auto& tt = edgeTris.at({e.first, e.second});
+                    const auto& pa = mesh_.vertices[e.first].p;
+                    const auto& pb = mesh_.vertices[e.second].p;
+                    if (isConstrained(tt)) {
+                        // Encroached: the point sees the edge at an angle > 90 deg.
+                        if ((ux-pa.x)*(ux-pb.x) + (uy-pa.y)*(uy-pb.y) < 0.0)
+                            encroached.push_back({e.first, e.second});
+                        continue;
+                    }
+                    const int nb = tt[0] == ci ? tt[1] : tt[0];
+                    if (nb < 0 || cavity.count(nb)) continue;
+                    // Neighbour joins the cavity if its circumcircle holds the point.
+                    const auto& nt = mesh_.triangles[nb];
+                    const auto& q0 = mesh_.vertices[nt.v[0]].p;
+                    const auto& q1 = mesh_.vertices[nt.v[1]].p;
+                    const auto& q2 = mesh_.vertices[nt.v[2]].p;
+                    const double Dn = 2.0*(q0.x*(q1.y-q2.y)+q1.x*(q2.y-q0.y)+q2.x*(q0.y-q1.y));
+                    if (std::fabs(Dn) < 1e-30) continue;
+                    const double cx = ((q0.x*q0.x+q0.y*q0.y)*(q1.y-q2.y)+(q1.x*q1.x+q1.y*q1.y)*(q2.y-q0.y)+(q2.x*q2.x+q2.y*q2.y)*(q0.y-q1.y))/Dn;
+                    const double cy = ((q0.x*q0.x+q0.y*q0.y)*(q2.x-q1.x)+(q1.x*q1.x+q1.y*q1.y)*(q0.x-q2.x)+(q2.x*q2.x+q2.y*q2.y)*(q1.x-q0.x))/Dn;
+                    const double r2 = (q0.x-cx)*(q0.x-cx) + (q0.y-cy)*(q0.y-cy);
+                    if ((ux-cx)*(ux-cx) + (uy-cy)*(uy-cy) < r2 * (1.0 - 1e-12)) {
+                        cavity.insert(nb);
+                        stack.push_back(nb);
+                    }
+                }
+            }
+            if (!encroached.empty()) {
+                std::sort(encroached.begin(), encroached.end());
+                encroached.erase(std::unique(encroached.begin(), encroached.end()), encroached.end());
+                for (const auto& e : encroached) {
+                    const auto& pa = mesh_.vertices[e.first].p;
+                    const auto& pb = mesh_.vertices[e.second].p;
+                    addBoundaryMidpoint(0.5*(pa.x+pb.x), 0.5*(pa.y+pb.y));
+                }
+            } else if (inside) {
+                addPoint(ux, uy);
+            } else {
+                // Circumcentre beyond a constraint without encroaching a cavity
+                // edge (rare): fall back to the centroid, which is interior.
+                addPoint((p0.x+p1.x+p2.x)/3.0, (p0.y+p1.y+p2.y)/3.0);
+            }
         }
         if (newPts.empty()) { stopReason = "no_new_points"; break; }
         const std::vector<Point2D> prevExtra = extraInteriorPoints_;

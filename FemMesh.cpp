@@ -448,21 +448,22 @@ FemMesh MeshBuilder::build(const cv::Mat& imageRgb,
         }
     }
 
+    // A vertex closer than this to a constraint edge is treated as lying on it
+    // and splits the edge. With 0, interior grid points or Steiner points that
+    // sit on a constraint up to rounding left zero-area slivers and tiny
+    // unfilled gaps (FEM_MESH_FAILED on round/slanted shapes at n=256).
+    // Legitimate vertices are at least ~0.1 px from a constraint, so the
+    // snapping distance does not change any other mesh.
+    const double minDistToConstraint = 1e-6 * std::min(dx, dy);
     CDT::Triangulation<double> tri(CDT::VertexInsertionOrder::Auto,
                                     CDT::IntersectingConstraintEdges::NotAllowed,
-                                    0.0);
+                                    minDistToConstraint);
     tri.insertVertices(verts);
     bool refinementFailed = false;
     try {
         tri.insertEdges(edges);
         // Ruppert-style refinement to remove small angles from staircased boundaries.
-        // The refinement target must sit strictly above the acceptance gate:
-        // empirically the CDT refinement stops 20-30% short of its target
-        // (target 10 deg -> ~7.1 deg achieved, 15 -> ~11.9), so refining
-        // exactly to the gate value guarantees spurious FEM_MESH_FAILED
-        // rejections on faithful, corner-exact polygons.
-        const double refineTargetDeg =
-            std::min(35.0, std::max(opts.minAngleDeg * 2.0, opts.minAngleDeg + 10.0));
+        const double refineTargetDeg = refinementTargetDeg(opts.minAngleDeg);
         try {
             tri.refineTriangles((CDT::VertInd)opts.maxNodes, CDT::RefinementCriterion::SmallestAngle,
                                 CDT::degToRad(refineTargetDeg), nullptr, 1e-9,
