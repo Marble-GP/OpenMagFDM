@@ -887,88 +887,244 @@ void FemEngine::exportResults(const std::string& outDir) {
         cf.close();
     }
 
-    // Amperian forces per material: free current plus bound surface current
-    // on every material interface (permanent + induced magnetization).
+    // Amperian forces per body (material), the FEM form of the FDM contract
+    // (AmperianForce.h): each body carries its own free current and its own
+    // magnetization M = (1/mu0 - nu(|B|)) B + M_source, zero outside it, so
+    // its equivalent current is J_free + curl(M_body) and F = integral J x B
+    // with B of the whole solved system.
+    //
+    // Discrete form (Coulomb virtual work with the vacuum stress tensor):
+    // T0 = nu0 (B B - |B|^2 I / 2) is element-constant, and the field's own
+    // current density curl(B/mu0) lives on the element edges, where
+    // (n x [[B]]/mu0) x mean(B) equals the jump [[T0]] n exactly (B.n is
+    // continuous for P1). The Galerkin equations make the P1 moments of that
+    // edge current equal the moments of the sources (free current and
+    // integral M.curl(phi_i)) at every free node, i.e. the solved field
+    // carries the sources only in this weak sense. Weighting it with a P1
+    // function phi_X that is 1 on the nodes of body X, falls linearly to 0 at
+    // the third ring of source-free nodes around it and is 0 on the nodes of other
+    // bodies (an eggshell in the air around X),
+    //   F_X = integral phi_X div T0 = -sum_T area_T T0_T grad(phi_X)_T
+    //         + boundary term of the domain,
+    // uses the field's own current around X. Evaluating M x n against the
+    // mean B of the two adjacent elements instead used the strong-form
+    // sources with a field that only matches them weakly: a magnet on iron
+    // kept a 4 % action-reaction imbalance and a spurious transverse force
+    // that did not shrink with h. With this form both fall at first order
+    // (benchmarks in docs/development/IMAGE_FEM_DESIGN.md, section 8).
+    // Nodes shared by k touching bodies get phi = 1/k; on the interface edges
+    // of two touching bodies the share is then corrected to each body's own
+    // sheet current (K_X - K_Y)/2 x mean(B), K = M_T x n_T, which keeps the
+    // sum unchanged and gives the additive source decomposition of the FDM.
+    // Implicit air and source-free materials (mu_r = 1, no current, no
+    // magnetization) carry no current and get no force.
     struct ForceAccum { double fx = 0.0, fy = 0.0, tq = 0.0; int count = 0; };
     std::map<std::string, ForceAccum> frc;
-    auto addForce = [&](const std::string& name, double fx, double fy, double x, double y) {
-        auto& r = frc[name];
-        r.fx += fx; r.fy += fy; r.tq += x*fy - y*fx; ++r.count;
+    const int nTri = (int)mesh_.triangles.size();
+    const int nVert = (int)mesh_.vertices.size();
+    const double nu0 = 1.0 / mu0();
+    auto isSourceMaterial = [&](int mid) {
+        if (mid < 0 || mid >= (int)matData_.size()) return false;
+        const auto& md = matData_[mid];
+        return md.jz != 0.0 || md.hasMagnetization || md.hasBH() || std::fabs(md.mu_r - 1.0) > 1e-12;
     };
-    auto fieldAt = [&](double x, double y, double& bx, double& by, int* material = nullptr) {
-        const int ti = findTriangle(x, y);
-        if (ti < 0) return false;
+    std::vector<double> triBx(nTri, 0.0), triBy(nTri, 0.0), triMx(nTri, 0.0), triMy(nTri, 0.0);
+    for (int ti = 0; ti < nTri; ++ti) {
         const auto& t = mesh_.triangles[ti];
+        double g[3][2], area = 0.0, signedArea = 0.0;
+        triangleGradients(mesh_.vertices[t.v[0]].p, mesh_.vertices[t.v[1]].p, mesh_.vertices[t.v[2]].p,
+                          g, area, signedArea);
+        if (area < 1e-30) continue;
+        double bx = 0.0, by = 0.0;
+        for (int a = 0; a < 3; ++a) { bx += A_[t.v[a]]*g[a][1]; by += -A_[t.v[a]]*g[a][0]; }
+        triBx[ti] = bx; triBy[ti] = by;
+        const int mid = t.material;
+        if (mid < 0 || mid >= (int)matData_.size()) continue; // implicit air: M = 0
+        ++frc[matData_[mid].name].count;
+        const double chiTerm = nu0 - evalNu(std::hypot(bx, by), mid);
+        triMx[ti] = chiTerm * bx; triMy[ti] = chiTerm * by;
+        if (matData_[mid].hasMagnetization) {
+            triMx[ti] += (matData_[mid].Br/mu0()) * std::cos(matData_[mid].magAngle);
+            triMy[ti] += (matData_[mid].Br/mu0()) * std::sin(matData_[mid].magAngle);
+        }
+    }
+    // Source bodies at each node; phi_X(i) = 1/k for each of the k bodies.
+    std::vector<std::vector<int>> nodeBodies(nVert);
+    for (const auto& t : mesh_.triangles) {
+        if (!isSourceMaterial(t.material)) continue;
+        for (int a = 0; a < 3; ++a) {
+            auto& nb = nodeBodies[t.v[a]];
+            if (std::find(nb.begin(), nb.end(), t.material) == nb.end()) nb.push_back(t.material);
+        }
+    }
+    // phi_X at each node: 1/k on the nodes of X shared by k bodies; on the
+    // d-th ring of source-free nodes around the bodies (d <= eggshellLayers)
+    // (1 - d/(eggshellLayers+1)) times the mean share of the ring-(d-1)
+    // neighbours. The shares sum to one at every node, so the weights of
+    // touching bodies add up to those of their union (a body split into two
+    // identical materials keeps its total), and between nearby bodies each
+    // air node is shared, not counted twice.
+    // Two rings: with one (phi = 0 on the first air ring) the result follows
+    // the discretisation currents of the boundary elements; force benchmarks
+    // vs FDM at 512 px: iron 1.1 % -> 0.2 %, magnet on iron 0.9 % -> 0.1 %.
+    constexpr int eggshellLayers = 2;
+    std::vector<std::vector<std::pair<int,double>>> nodeW(nVert);
+    {
+        std::vector<int> depth(nVert, -1), front;
+        for (int i = 0; i < nVert; ++i) {
+            if (nodeBodies[i].empty()) continue;
+            for (int mid : nodeBodies[i]) nodeW[i].push_back({mid, 1.0 / (double)nodeBodies[i].size()});
+            depth[i] = 0; front.push_back(i);
+        }
+        std::vector<std::vector<int>> adj(nVert);
+        for (const auto& t : mesh_.triangles)
+            for (int k = 0; k < 3; ++k) { adj[t.v[k]].push_back(t.v[(k+1)%3]); adj[t.v[(k+1)%3]].push_back(t.v[k]); }
+        std::vector<std::vector<std::pair<int,double>>> share(nVert);
+        for (int i : front) share[i] = nodeW[i];
+        for (int d = 1; d <= eggshellLayers && !front.empty(); ++d) {
+            std::vector<int> next;
+            for (int i : front)
+                for (int j : adj[i])
+                    if (depth[j] < 0) { depth[j] = d; next.push_back(j); }
+            for (int j : next) {
+                int parents = 0;
+                for (int i : adj[j]) {
+                    if (depth[i] != d - 1) continue;
+                    ++parents;
+                    for (const auto& w : share[i]) {
+                        auto it = std::find_if(share[j].begin(), share[j].end(),
+                                               [&](const std::pair<int,double>& s) { return s.first == w.first; });
+                        if (it == share[j].end()) share[j].push_back(w); else it->second += w.second;
+                    }
+                }
+                const double fall = 1.0 - (double)d / (eggshellLayers + 1);
+                for (auto& w : share[j]) {
+                    w.second /= (double)parents;
+                    nodeW[j].push_back({w.first, fall * w.second});
+                }
+            }
+            front.swap(next);
+        }
+    }
+    auto phiOf = [&](int node, int mid) {
+        for (const auto& w : nodeW[node]) if (w.first == mid) return w.second;
+        return 0.0;
+    };
+    std::vector<ForceAccum> byMid(matData_.size());
+    auto addForce = [&](int mid, double fx, double fy, double px, double py) {
+        auto& acc = byMid[mid];
+        acc.fx += fx; acc.fy += fy; acc.tq += px*fy - py*fx;
+    };
+    // Volume part: F_X = -sum_T area T0 grad(phi_X); the torque uses the
+    // element centroid because T0 grad(phi_X) is constant in T and T0 is
+    // symmetric (tau = -integral r x (T0 grad phi)).
+    for (int ti = 0; ti < nTri; ++ti) {
+        const auto& t = mesh_.triangles[ti];
+        int bodies[9]; int nb = 0;
+        for (int a = 0; a < 3; ++a)
+            for (const auto& w : nodeW[t.v[a]])
+                if (const int mid = w.first; std::find(bodies, bodies + nb, mid) == bodies + nb && nb < 9) bodies[nb++] = mid;
+        if (nb == 0) continue;
         const auto& p0 = mesh_.vertices[t.v[0]].p;
         const auto& p1 = mesh_.vertices[t.v[1]].p;
         const auto& p2 = mesh_.vertices[t.v[2]].p;
         double g[3][2], area = 0.0, signedArea = 0.0;
         triangleGradients(p0, p1, p2, g, area, signedArea);
-        bx = by = 0.0;
-        for (int a = 0; a < 3; ++a) { bx += A_[t.v[a]]*g[a][1]; by += -A_[t.v[a]]*g[a][0]; }
-        if (material) *material = t.material;
-        return true;
-    };
-    auto magnetizationAt = [&](double x, double y, double& mx, double& my) {
-        double bx = 0.0, by = 0.0;
-        int mid = -1;
-        if (!fieldAt(x, y, bx, by, &mid)) { mx = my = 0.0; return; }
-        const double b = std::hypot(bx, by);
-        const double nu = evalNu(b, mid);
-        mx = (1.0/mu0() - nu) * bx;
-        my = (1.0/mu0() - nu) * by;
-        if (mid >= 0 && mid < (int)matData_.size() && matData_[mid].hasMagnetization) {
-            mx += (matData_[mid].Br/mu0()) * std::cos(matData_[mid].magAngle);
-            my += (matData_[mid].Br/mu0()) * std::sin(matData_[mid].magAngle);
-        }
-    };
-
-    for (const auto& tri : mesh_.triangles) {
-        const auto& p0 = mesh_.vertices[tri.v[0]].p;
-        const auto& p1 = mesh_.vertices[tri.v[1]].p;
-        const auto& p2 = mesh_.vertices[tri.v[2]].p;
-        double g[3][2], area = 0.0, signedArea = 0.0;
-        triangleGradients(p0, p1, p2, g, area, signedArea);
         if (area < 1e-30) continue;
-        double Bx = 0.0, By = 0.0;
-        for (int a = 0; a < 3; ++a) { Bx += A_[tri.v[a]]*g[a][1]; By += -A_[tri.v[a]]*g[a][0]; }
-        const int mid = tri.material;
-        const std::string name = (mid >= 0 && mid < (int)matData_.size()) ? matData_[mid].name : "air";
-        const double jz = (mid >= 0 && mid < (int)matData_.size()) ? matData_[mid].jz : 0.0;
-        if (jz != 0.0) {
-            // J_z z-hat x B = (-J_z By, +J_z Bx).
-            const double fx = -jz * By * area;
-            const double fy =  jz * Bx * area;
-            addForce(name, fx, fy, (p0.x+p1.x+p2.x)/3.0, (p0.y+p1.y+p2.y)/3.0);
+        const double bx = triBx[ti], by = triBy[ti], b2h = 0.5*(bx*bx + by*by);
+        const double cx = (p0.x+p1.x+p2.x)/3.0, cy = (p0.y+p1.y+p2.y)/3.0;
+        for (int k = 0; k < nb; ++k) {
+            double gx = 0.0, gy = 0.0;
+            for (int a = 0; a < 3; ++a) {
+                const double phi = phiOf(t.v[a], bodies[k]);
+                gx += phi * g[a][0]; gy += phi * g[a][1];
+            }
+            if (gx == 0.0 && gy == 0.0) continue;
+            const double tx = nu0 * ((bx*bx - b2h)*gx + bx*by*gy);
+            const double ty = nu0 * (bx*by*gx + (by*by - b2h)*gy);
+            addForce(bodies[k], -area*tx, -area*ty, cx, cy);
         }
     }
-
-    const double eps = 1e-6 * std::min(dx_, dy_);
-    for (const auto& c : mesh_.contours) {
-        const int mid = c.materialInside;
-        if (mid < 0 || mid >= (int)matData_.size()) continue;
-        const std::string name = matData_[mid].name;
-        const size_t n = c.points.size();
-        for (size_t i = 0; i < n; ++i) {
-            const auto& p0 = c.points[i];
-            const auto& p1 = c.points[(i + 1) % n];
-            const double dxs = p1.x - p0.x, dys = p1.y - p0.y;
-            const double len = std::hypot(dxs, dys);
+    // Edges: the domain-boundary term integral phi_X T0 n, and the
+    // touching-body correction.
+    std::map<std::pair<int,int>, std::array<int,2>> edgeTris;
+    for (int ti = 0; ti < nTri; ++ti) {
+        const auto& t = mesh_.triangles[ti];
+        for (int k = 0; k < 3; ++k) {
+            const auto e = std::minmax(t.v[k], t.v[(k+1)%3]);
+            auto it = edgeTris.find({e.first, e.second});
+            if (it == edgeTris.end()) edgeTris[{e.first, e.second}] = {ti, -1};
+            else it->second[1] = ti;
+        }
+    }
+    // Outward unit normal of triangle ti on its edge (va, vb), and the length.
+    auto outwardNormal = [&](int ti, int va, int vb, double& nx, double& ny, double& len) {
+        const auto& t = mesh_.triangles[ti];
+        const auto& p0 = mesh_.vertices[t.v[0]].p;
+        const auto& p1 = mesh_.vertices[t.v[1]].p;
+        const auto& p2 = mesh_.vertices[t.v[2]].p;
+        const double signed2 = (p1.x-p0.x)*(p2.y-p0.y) - (p2.x-p0.x)*(p1.y-p0.y);
+        // Walk the edge in the triangle's own order so that, for a CCW
+        // triangle, the outward normal is on the right.
+        int a = va, b = vb;
+        for (int k = 0; k < 3; ++k)
+            if (t.v[k] == vb && t.v[(k+1)%3] == va) { a = vb; b = va; }
+        const auto& pa = mesh_.vertices[a].p;
+        const auto& pb = mesh_.vertices[b].p;
+        const double ex = pb.x - pa.x, ey = pb.y - pa.y;
+        len = std::hypot(ex, ey);
+        const double orient = signed2 > 0.0 ? 1.0 : -1.0;
+        nx = len > 0.0 ? orient * ey / len : 0.0;
+        ny = len > 0.0 ? -orient * ex / len : 0.0;
+    };
+    bool sourceOnBoundary = false;
+    for (const auto& kv : edgeTris) {
+        const int va = kv.first.first, vb = kv.first.second;
+        const int t0 = kv.second[0], t1 = kv.second[1];
+        const auto& pa = mesh_.vertices[va].p;
+        const auto& pb = mesh_.vertices[vb].p;
+        const double mx = 0.5*(pa.x + pb.x), my = 0.5*(pa.y + pb.y);
+        if (t1 < 0) {
+            if (nodeW[va].empty() && nodeW[vb].empty()) continue;
+            if (!nodeBodies[va].empty() || !nodeBodies[vb].empty()) sourceOnBoundary = true;
+            double nx, ny, len;
+            outwardNormal(t0, va, vb, nx, ny, len);
             if (len < 1e-30) continue;
-            // Outer CCW / hole CW: right normal points from material to outside.
-            const double nx = dys / len, ny = -dxs / len;
-            const double mx = (p0.x + p1.x) * 0.5, my = (p0.y + p1.y) * 0.5;
-            double mix = 0.0, miy = 0.0, mox = 0.0, moy = 0.0;
-            magnetizationAt(mx - eps*nx, my - eps*ny, mix, miy);
-            magnetizationAt(mx + eps*nx, my + eps*ny, mox, moy);
-            const double Kz = (mix - mox)*ny - (miy - moy)*nx;
-            double bix = 0.0, biy = 0.0, box = 0.0, boy = 0.0;
-            fieldAt(mx - eps*nx, my - eps*ny, bix, biy);
-            fieldAt(mx + eps*nx, my + eps*ny, box, boy);
-            const double bx = 0.5*(bix + box), by = 0.5*(biy + boy);
-            addForce(name, -Kz*by*len, Kz*bx*len, mx, my);
+            const double bx = triBx[t0], by = triBy[t0], b2h = 0.5*(bx*bx + by*by);
+            const double tnx = nu0 * ((bx*bx - b2h)*nx + bx*by*ny);
+            const double tny = nu0 * (bx*by*nx + (by*by - b2h)*ny);
+            std::vector<int> bodies;
+            for (const auto& w : nodeW[va]) bodies.push_back(w.first);
+            for (const auto& w : nodeW[vb])
+                if (std::find(bodies.begin(), bodies.end(), w.first) == bodies.end()) bodies.push_back(w.first);
+            for (int mid : bodies) {
+                const double w = 0.5*(phiOf(va, mid) + phiOf(vb, mid)) * len;
+                addForce(mid, w*tnx, w*tny, mx, my);
+            }
+            continue;
         }
+        const int m0 = mesh_.triangles[t0].material, m1 = mesh_.triangles[t1].material;
+        if (m0 == m1 || !isSourceMaterial(m0) || !isSourceMaterial(m1)) continue;
+        double nx, ny, len;
+        outwardNormal(t0, va, vb, nx, ny, len);
+        if (len < 1e-30) continue;
+        const double k0 = triMx[t0]*ny - triMy[t0]*nx;    // (M_0 x n_0)_z
+        const double k1 = -(triMx[t1]*ny - triMy[t1]*nx); // n_1 = -n_0
+        const double bx = 0.5*(triBx[t0] + triBx[t1]), by = 0.5*(triBy[t0] + triBy[t1]);
+        const double d = 0.5*(k0 - k1) * len;
+        addForce(m0, -d*by, d*bx, mx, my);
+        addForce(m1, d*by, -d*bx, mx, my);
     }
+    for (int mid = 0; mid < (int)matData_.size(); ++mid) {
+        if (!isSourceMaterial(mid)) continue;
+        auto& acc = frc[matData_[mid].name];
+        acc.fx += byMid[mid].fx; acc.fy += byMid[mid].fy; acc.tq += byMid[mid].tq;
+    }
+    if (sourceOnBoundary)
+        std::cerr << "[WARNING] FEM forces: a body with current or magnetization touches the domain boundary; "
+                     "its force includes the boundary stress term but not the wall's image currents "
+                     "(the FDM refuses this case). Enlarge the domain for force results."
+                  << std::endl;
     // Total co-energy, consistent with the nonlinear B-H constitutive law.
     double E = 0.0;
     for (const auto& t : mesh_.triangles) {
@@ -993,8 +1149,9 @@ void FemEngine::exportResults(const std::string& outDir) {
     ff << "# Torque_Origin: torque about coordinate origin; multiply by axial depth [m] for N*m\n";
     ff << "# Torque_Center: Cartesian nodal-grid midpoint, or polar origin\n";
     ff << "# _SYSTEM_TOTAL: Existing co-energy diagnostic; derivatives require fixed excitation and consistent PM energy\n";
-    ff << "# Boundary_Pixels: number of selected material nodes (legacy column name)\n";
+    ff << "# Boundary_Pixels: FEM: number of material triangles (legacy column name)\n";
     ff << "# Force calculation method: Amperian, J = J_free + curl(M_source) + div((nu_body-nu0_body) grad(Az)), F = integral(J x B)\n";
+    ff << "# FEM: Coulomb form F_X = -integral T0 grad(phi_X), T0 vacuum stress, phi_X the P1 indicator of body X; touching bodies split by their own M x n\n";
     ff << "# Per-material Magnetic_Energy is not evaluated (legacy zero placeholder); use _SYSTEM_TOTAL only\n";
     ff << "# Touching-material rows are an additive source decomposition, not contact tractions\n";
     ff << std::scientific << std::setprecision(15);

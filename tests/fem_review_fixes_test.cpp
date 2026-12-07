@@ -7,15 +7,18 @@
 //   #7 nonlinear options: jacobian validation, fixed-point (polarization)
 //      fallback after Newton line-search failure
 // Follow-ups: mesh angle defaults (refinement target, min_angle_deg limit),
-// adaptive refinement (per-material recovery, Ruppert-consistent insertion).
+// adaptive refinement (per-material recovery, Ruppert-consistent insertion),
+// Amperian forces per body (#5: analytic wires, action-reaction, split body).
 #include "FemEngine.h"
 #include "FemMesh.h"
 
 #include <opencv2/opencv.hpp>
+#define _USE_MATH_DEFINES
 #include <cmath>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <map>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -476,6 +479,128 @@ static int testAdaptiveRefinement(const fs::path& root) {
     return 0;
 }
 
+// ------------------------------------------------------------- forces
+struct ForceRow { double fx = 0.0, fy = 0.0; };
+static std::map<std::string, ForceRow> readForces(const fs::path& csv) {
+    std::map<std::string, ForceRow> rows;
+    std::ifstream f(csv);
+    std::string line;
+    std::getline(f, line); // header
+    while (std::getline(f, line)) {
+        if (line.empty() || line[0] == '#') continue;
+        std::vector<std::string> cols;
+        std::stringstream ss(line);
+        for (std::string c; std::getline(ss, c, ',');) cols.push_back(c);
+        if (cols.size() >= 6) rows[cols[0]] = {std::stod(cols[4]), std::stod(cols[5])};
+    }
+    return rows;
+}
+
+static void fillRect(cv::Mat& img, int x0, int x1, int y0, int y1, cv::Vec3b bgr) {
+    for (int y = y0; y < y1; ++y) for (int x = x0; x < x1; ++x) img.at<cv::Vec3b>(y,x) = bgr;
+}
+
+static int fillDisc(cv::Mat& img, int cx, int cy, int r, cv::Vec3b bgr) {
+    int count = 0;
+    for (int y = cy - r; y <= cy + r; ++y)
+        for (int x = cx - r; x <= cx + r; ++x)
+            if ((x-cx)*(x-cx) + (y-cy)*(y-cy) <= r*r) { img.at<cv::Vec3b>(y,x) = bgr; ++count; }
+    return count;
+}
+
+static int runForceCase(const fs::path& dir, const cv::Mat& img, double dx, const std::string& materials,
+                        std::map<std::string, ForceRow>& rows) {
+    fs::create_directories(dir);
+    cv::imwrite((dir / "model.png").string(), img);
+    writeConfig(dir / "config.yaml", dx, materials);
+    FemEngine eng((dir / "config.yaml").string(), (dir / "model.png").string());
+    FemEngineResult info;
+    if (eng.run((dir / "out").string(), &info) != 0) return fail("forces: run failed in " + dir.string() + ": " + info.error);
+    rows = readForces(dir / "out" / "Forces" / "step_0001.csv");
+    return 0;
+}
+
+// Amperian forces per body (Coulomb form): parallel wires against the
+// analytic force, action-reaction for a magnet on iron (both bodies sum to
+// the force on the pair, which is zero), a source-free material gets no
+// force, and splitting one body into two identical materials keeps the sum
+// (up to the mesh change the split causes).
+static int testForces(const fs::path& root) {
+    const int n = 128;
+    const double L = 0.02, dx = L / (n - 1), mu0 = 4e-7 * M_PI;
+    const std::string air = "  air: { rgb: [255,255,255], mu_r: 1.0, jz: 0.0, calc_force: true }\n";
+    const cv::Vec3b red(0,0,255), blue(255,0,0), green(0,128,0), cyan(200,200,0), purple(128,0,128);
+    std::map<std::string, ForceRow> f;
+
+    // Two parallel wires, equal currents: attraction mu0 Ia Ib / (2 pi d).
+    {
+        cv::Mat img(n, n, CV_8UC3, cv::Scalar(255,255,255));
+        const int r = 4, d = 16;
+        const int na = fillDisc(img, n/2, n/2 - d/2, r, red);
+        const int nb = fillDisc(img, n/2, n/2 + d/2, r, blue);
+        const double J = 1.0e8;
+        std::ostringstream m;
+        m << air << "  wa: { rgb: [255,0,0], mu_r: 1.0, jz: " << J << ", calc_force: true }\n"
+                 << "  wb: { rgb: [0,0,255], mu_r: 1.0, jz: " << J << ", calc_force: true }\n";
+        if (int rc = runForceCase(root / "force_wires", img, dx, m.str(), f)) return rc;
+        const double Ia = J * na * dx * dx, Ib = J * nb * dx * dx;
+        const double ref = mu0 * Ia * Ib / (2.0 * M_PI * d * dx);
+        // wa is the upper wire in the image (larger y): pulled down.
+        const double errA = (-f["wa"].fy - ref) / ref, errB = (f["wb"].fy - ref) / ref;
+        if (std::fabs(errA) > 0.02 || std::fabs(errB) > 0.02)
+            return fail("forces: wire force vs analytic " + std::to_string(errA) + ", " + std::to_string(errB));
+        if (f["air"].fx != 0.0 || f["air"].fy != 0.0) return fail("forces: source-free material got a force (wires)");
+        std::cout << "forces wires: OK err " << errA << ", " << errB << std::endl;
+    }
+    // Magnet on iron: the two rows balance, the transverse force vanishes.
+    {
+        cv::Mat img(n, n, CV_8UC3, cv::Scalar(255,255,255));
+        fillRect(img, 60, 70, 54, 74, cyan);
+        fillRect(img, 70, 80, 54, 74, green);
+        const std::string m = air +
+            "  pm: { rgb: [0,200,200], mu_r: 1.05, jz: 0.0, calc_force: true, magnetization: { Br: 1.0, pattern: parallel, angle: 0 } }\n"
+            "  iron: { rgb: [0,128,0], mu_r: 1000.0, jz: 0.0, calc_force: true }\n";
+        if (int rc = runForceCase(root / "force_pm_iron", img, dx, m, f)) return rc;
+        const double scale = std::fabs(f["pm"].fx);
+        const double imbalance = std::hypot(f["pm"].fx + f["iron"].fx, f["pm"].fy + f["iron"].fy) / scale;
+        const double transverse = std::fabs(f["pm"].fy) / scale;
+        if (!(f["pm"].fx > 0.0 && f["iron"].fx < 0.0)) return fail("forces: magnet and iron do not attract");
+        if (imbalance > 0.03 || transverse > 0.03)
+            return fail("forces: magnet on iron imbalance " + std::to_string(imbalance) +
+                        " transverse " + std::to_string(transverse));
+        if (f["air"].fx != 0.0 || f["air"].fy != 0.0) return fail("forces: source-free material got a force (pm)");
+        std::cout << "forces magnet on iron: OK pm " << f["pm"].fx << " iron " << f["iron"].fx
+                  << " imbalance " << imbalance << " transverse " << transverse << std::endl;
+    }
+    // One iron block next to a conductor, whole and split into two
+    // identical materials.
+    {
+        double whole[2] = {0.0, 0.0};
+        for (int split = 0; split < 2; ++split) {
+            cv::Mat img(n, n, CV_8UC3, cv::Scalar(255,255,255));
+            fillDisc(img, 40, n/2, 4, red);
+            fillRect(img, 60, 70, 54, 74, green);
+            fillRect(img, 70, 80, 54, 74, split ? purple : green);
+            std::string m = air + "  wa: { rgb: [255,0,0], mu_r: 1.0, jz: 3.0e7, calc_force: true }\n"
+                                  "  ia: { rgb: [0,128,0], mu_r: 1000.0, jz: 0.0, calc_force: true }\n";
+            if (split) m += "  ib: { rgb: [128,0,128], mu_r: 1000.0, jz: 0.0, calc_force: true }\n";
+            if (int rc = runForceCase(root / (split ? "force_split" : "force_whole"), img, dx, m, f)) return rc;
+            const double fx = f["ia"].fx + (split ? f["ib"].fx : 0.0);
+            const double fy = f["ia"].fy + (split ? f["ib"].fy : 0.0);
+            if (!split) { whole[0] = fx; whole[1] = fy; continue; }
+            const double diff = std::hypot(fx - whole[0], fy - whole[1]) / std::hypot(whole[0], whole[1]);
+            // The split adds an interface constraint, so the meshes (and fields)
+            // differ: equal only to discretisation level (0.16 % here; 0.5 %,
+            // 0.03 %, 0.09 % at 128/256/512 px in the force benchmark).
+            if (diff > 5e-3) return fail("forces: split body sum differs from whole body by " + std::to_string(diff));
+            if (!(f["ia"].fx < 0.0 && f["ib"].fx < 0.0)) return fail("forces: split halves not attracted to the conductor");
+            std::cout << "forces split body: OK whole " << whole[0] << " split " << f["ia"].fx << " + "
+                      << f["ib"].fx << " diff " << diff << std::endl;
+        }
+    }
+    return 0;
+}
+
 int main() {
     try {
         const fs::path root = fs::temp_directory_path() / "omfdm_fem_review_fixes";
@@ -490,6 +615,7 @@ int main() {
         if (int r = testMeshAngleDefaults(root)) return r;
         if (int r = testPixelEdgeGeometry()) return r;
         if (int r = testAdaptiveRefinement(root)) return r;
+        if (int r = testForces(root)) return r;
         std::cout << "All fem_review_fixes checks passed." << std::endl;
         return 0;
     } catch (const std::exception& e) {
