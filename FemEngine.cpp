@@ -520,11 +520,11 @@ void FemEngine::assemble() {
     elemMu_.clear();
     elemMu_.reserve(mesh_.triangles.size());
 
-    // Per-material current-conservation scale for thin regions: OpenCV traces
-    // pixel centres, so the mesh contour is inset and the integrated Jz on
-    // coarse meshes falls below the true pixel current. Scale each material's
-    // Jz by (true pixel count) / (mesh triangle area in pixels) to conserve
-    // the total current without changing mesh geometry.
+    // Per-material current-conservation scale: Jz * (pixel count) / (mesh area
+    // in pixels). Interfaces run along pixel edges, so the mesh area equals the
+    // pixel area up to contour simplification and the half cells clipped at the
+    // domain boundary; the scale only engages for a deficit above 5 % (it
+    // compensated the former pixel-centre contour inset of thin regions).
     jzScale_.assign(matData_.size(), 1.0);
     {
         std::vector<double> truePx(matData_.size(), 0.0);
@@ -593,39 +593,22 @@ void FemEngine::assemble() {
         }
     }
 
-    // Prescribed permanent-magnet surface currents. Induced magnetization is
-    // already represented by nu(|B|) in the constitutive matrix above.
-    std::map<std::pair<long long,long long>, int> vertexIndex;
-    for (int vi = 0; vi < N; ++vi) {
-        const auto& p = mesh_.vertices[vi].p;
-        vertexIndex[{std::llround(p.x * 1e9), std::llround(p.y * 1e9)}] = vi;
-    }
-    for (const auto& c : mesh_.contours) {
-        const int mid = c.materialInside;
+    // Prescribed permanent-magnet magnetization M = Br/mu0 (the FDM source
+    // convention). Induced magnetization is represented by nu(|B|) above.
+    // Weak form: integral M . (dv/dy, -dv/dx) over the magnet elements, exact
+    // for the element-constant M. By the divergence theorem this equals the
+    // surface-current integral of K = M x n on the magnet boundary, without
+    // depending on a separate contour representation.
+    for (const auto& tri : mesh_.triangles) {
+        const int mid = tri.material;
         if (mid < 0 || mid >= (int)matData_.size() || !matData_[mid].hasMagnetization) continue;
         const double Mx = (matData_[mid].Br / mu0()) * std::cos(matData_[mid].magAngle);
         const double My = (matData_[mid].Br / mu0()) * std::sin(matData_[mid].magAngle);
-        const size_t n = c.points.size();
-        for (size_t i = 0; i < n; ++i) {
-            const auto& p0 = c.points[i];
-            const auto& p1 = c.points[(i + 1) % n];
-            const double dxs = p1.x - p0.x, dys = p1.y - p0.y;
-            const double len = std::hypot(dxs, dys);
-            if (len < 1e-30) continue;
-            // Contours are normalized to outer CCW / hole CW. The right normal
-            // therefore points from material to air for both cases.
-            const double nx = dys / len, ny = -dxs / len;
-            const double Kz = Mx * ny - My * nx;
-            auto findVertex = [&](const Point2D& p) {
-                auto it = vertexIndex.find({std::llround(p.x * 1e9), std::llround(p.y * 1e9)});
-                return it == vertexIndex.end() ? -1 : it->second;
-            };
-            const int vi0 = findVertex(p0), vi1 = findVertex(p1);
-            if (vi0 < 0 || vi1 < 0) continue;
-            const double contrib = Kz * len * 0.5;
-            rhs_[vi0] += contrib;
-            rhs_[vi1] += contrib;
-        }
+        double g[3][2], area = 0.0, signedArea = 0.0;
+        triangleGradients(mesh_.vertices[tri.v[0]].p, mesh_.vertices[tri.v[1]].p, mesh_.vertices[tri.v[2]].p,
+                          g, area, signedArea);
+        if (area < 1e-30) continue;
+        for (int a = 0; a < 3; ++a) rhs_[tri.v[a]] += area * (Mx * g[a][1] - My * g[a][0]);
     }
 
     // Robin natural BC: P1 mass matrix len/6 * [[2,1],[1,2]].

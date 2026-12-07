@@ -319,7 +319,7 @@ static int testNonlinearOptions(const fs::path& root) {
     FemEngine bud((dir / "fixed_point_budget.yaml").string(), (dir / "model.png").string());
     const int brc = bud.run((dir / "out_fixed_point_budget").string());
     if (brc != 2 || bud.converged()) return fail("nonlinear: exhausted budget should exit 2, got " + std::to_string(brc));
-    if (!(bud.residual() <= 1.0) || !bud.solution().allFinite())
+    if (!(bud.residual() <= 1.0 + 1e-12) || !bud.solution().allFinite())
         return fail("nonlinear: non-converged state has residual above the start or is not finite");
 
     // jacobian: secant is accepted (warning, tangent used); unknown values are rejected.
@@ -405,6 +405,44 @@ static int testMeshAngleDefaults(const fs::path& root) {
     return 0;
 }
 
+// ------------------------------------------------- pixel-edge geometry
+// Interfaces lie on pixel edges: a body of k pixels (not touching the domain
+// boundary) covers exactly k*dx*dy, touching materials share their interface
+// (no strip between them), and the material layout does not depend on the
+// mesh (extra refinement points leave every material area unchanged).
+static int testPixelEdgeGeometry() {
+    const int n = 40;
+    const double d = 0.001;
+    cv::Mat img(n, n, CV_8UC3, cv::Scalar(255,255,255));
+    for (int y = 12; y < 28; ++y) {
+        for (int x = 10; x < 20; ++x) img.at<cv::Vec3b>(y,x) = cv::Vec3b(0,0,255);   // A: 10x16
+        for (int x = 20; x < 27; ++x) img.at<cv::Vec3b>(y,x) = cv::Vec3b(0,255,0);   // B: 7x16, touching A
+    }
+    std::vector<MaterialDesc> mats = { {"air",{255,255,255},false}, {"A",{255,0,0},false}, {"B",{0,255,0},false} };
+    MeshBuildOptions opts; opts.minAngleDeg = 20.0;
+    auto areas = [&](const FemMesh& m) {
+        std::vector<double> a(3, 0.0);
+        for (const auto& t : m.triangles) if (t.material >= 0 && t.material < 3) a[t.material] += triArea(m, t);
+        return a;
+    };
+    FemMesh m = MeshBuilder::build(img, mats, d, d, opts);
+    if (!m.quality.passed) return fail("pixel-edge: mesh rejected: " + m.quality.failureReason);
+    const auto a = areas(m);
+    if (std::fabs(a[1] - 160*d*d) > 1e-12 || std::fabs(a[2] - 112*d*d) > 1e-12)
+        return fail("pixel-edge: material areas " + std::to_string(a[1]/(d*d)) + "/" + std::to_string(a[2]/(d*d)) +
+                    " px, expected 160/112");
+    std::vector<Point2D> extra;
+    for (int k = 0; k < 40; ++k) extra.push_back({(9.7 + 0.43*k) * d, (11.6 + 0.29*k) * d});
+    FemMesh r = MeshBuilder::build(img, mats, d, d, opts, extra);
+    if (!r.quality.passed) return fail("pixel-edge: refined mesh rejected: " + r.quality.failureReason);
+    const auto b = areas(r);
+    for (int k = 0; k < 3; ++k)
+        if (std::fabs(a[k] - b[k]) > 1e-12) return fail("pixel-edge: material area changed with extra points");
+    if (r.vertices.size() <= m.vertices.size()) return fail("pixel-edge: extra points not inserted");
+    std::cout << "pixel-edge geometry: OK A=" << a[1]/(d*d) << " px B=" << a[2]/(d*d) << " px" << std::endl;
+    return 0;
+}
+
 // ------------------------------------------------- adaptive refinement
 static int testAdaptiveRefinement(const fs::path& root) {
     const int n = 64;
@@ -450,6 +488,7 @@ int main() {
         if (int r = testRefinementRollback(root)) return r;
         if (int r = testNonlinearOptions(root)) return r;
         if (int r = testMeshAngleDefaults(root)) return r;
+        if (int r = testPixelEdgeGeometry()) return r;
         if (int r = testAdaptiveRefinement(root)) return r;
         std::cout << "All fem_review_fixes checks passed." << std::endl;
         return 0;

@@ -21,21 +21,6 @@ static uint32_t rgbKey(const cv::Vec3b& p) {
     return (uint32_t(p[0]) << 16) | (uint32_t(p[1]) << 8) | uint32_t(p[2]);
 }
 
-// Point-in-polygon (ray casting), metres.
-static bool pointInPolygon(const std::vector<Point2D>& poly, double x, double y) {
-    bool inside = false;
-    size_t j = poly.size() ? poly.size() - 1 : 0;
-    for (size_t i = 0; i < poly.size(); ++i) {
-        const Point2D& a = poly[i];
-        const Point2D& b = poly[j];
-        bool cond = ((a.y > y) != (b.y > y)) &&
-                    (x < (b.x - a.x) * (y - a.y) / (b.y - a.y + 1e-30) + a.x);
-        if (cond) inside = !inside;
-        j = i;
-    }
-    return inside;
-}
-
 static double signedPolygonArea(const std::vector<Point2D>& poly) {
     double area = 0.0;
     if (poly.size() < 3) return 0.0;
@@ -45,25 +30,6 @@ static double signedPolygonArea(const std::vector<Point2D>& poly) {
         area += a.x * b.y - b.x * a.y;
     }
     return 0.5 * area;
-}
-
-static bool sameContourGeometry(const std::vector<Point2D>& a, const std::vector<Point2D>& b, double tol) {
-    if (a.size() < 3 || b.size() < 3) return false;
-    auto metrics = [](const std::vector<Point2D>& p) {
-        double cx=0, cy=0, minx=1e300, maxx=-1e300, miny=1e300, maxy=-1e300;
-        for (const auto& q : p) {
-            cx += q.x; cy += q.y;
-            minx=std::min(minx,q.x); maxx=std::max(maxx,q.x);
-            miny=std::min(miny,q.y); maxy=std::max(maxy,q.y);
-        }
-        cx /= p.size(); cy /= p.size();
-        return std::array<double,6>{cx,cy,minx,maxx,miny,maxy};
-    };
-    const auto ma = metrics(a), mb = metrics(b);
-    if (std::hypot(ma[0]-mb[0], ma[1]-mb[1]) > 2.0*tol) return false;
-    if (std::fabs((ma[3]-ma[2])-(mb[3]-mb[2])) > 3.0*tol ||
-        std::fabs((ma[5]-ma[4])-(mb[5]-mb[4])) > 3.0*tol) return false;
-    return true;
 }
 
 // Douglas-Peucker.
@@ -190,45 +156,208 @@ std::vector<int> MeshBuilder::buildMask(const cv::Mat& imageRgb,
     return mask;
 }
 
+// ---------- pixel-edge geometry ----------
+// Pixel (i, j) (y up, after the flip) is the cell [i-0.5, i+0.5] x [j-0.5, j+0.5]
+// in pixel units around its centre (i, j), which is the FDM node position.
+// Material interfaces therefore run along pixel edges ("cracks"), halfway
+// between the nodes of two differently labelled pixels, exactly as the FDM
+// face averaging sees them. Corner (ci, cj) of the crack lattice sits at
+// (ci - 0.5, cj - 0.5) and is clamped to the nodal domain [0, nx-1] x [0, ny-1],
+// so the outermost half cells are clipped by the domain boundary.
+namespace {
+inline Point2D cornerPosition(int ci, int cj, int nx, int ny, double dx, double dy) {
+    const double x = std::min(std::max((ci - 0.5) * dx, 0.0), (nx - 1) * dx);
+    const double y = std::min(std::max((cj - 0.5) * dy, 0.0), (ny - 1) * dy);
+    return {x, y};
+}
+
+// Remove interior points collinear with their neighbours (integer corners).
+std::vector<std::pair<int,int>> dropCollinear(const std::vector<std::pair<int,int>>& in, bool closed) {
+    if (in.size() < 3) return in;
+    std::vector<std::pair<int,int>> out;
+    const size_t n = in.size();
+    for (size_t k = 0; k < n; ++k) {
+        const bool endpoint = !closed && (k == 0 || k + 1 == n);
+        if (!endpoint) {
+            const auto& a = in[(k + n - 1) % n];
+            const auto& b = in[k];
+            const auto& c = in[(k + 1) % n];
+            const long long cross = (long long)(b.first - a.first) * (c.second - a.second) -
+                                    (long long)(b.second - a.second) * (c.first - a.first);
+            if (cross == 0) continue;
+        }
+        out.push_back(in[k]);
+    }
+    return out;
+}
+
+// One interface polyline between two junctions (or a closed loop) of the
+// crack graph. Every crack between two differently labelled pixels belongs to
+// exactly one chain, so each interface is simplified once and shared by both
+// materials.
+struct CrackChain {
+    std::vector<std::pair<int,int>> corners;
+    bool closed = false;
+};
+
+std::vector<CrackChain> interfaceChains(const std::vector<int>& mask, int nx, int ny) {
+    const int W = nx + 1;
+    auto label = [&](int i, int j) { return mask[(size_t)j * nx + i]; };
+    auto key = [&](int ci, int cj) { return cj * W + ci; };
+    std::map<int, std::vector<int>> adj;
+    auto addCrack = [&](int a, int b) { adj[a].push_back(b); adj[b].push_back(a); };
+    for (int j = 0; j < ny; ++j)
+        for (int i = 0; i < nx; ++i) {
+            if (i + 1 < nx && label(i, j) != label(i + 1, j)) addCrack(key(i + 1, j), key(i + 1, j + 1));
+            if (j + 1 < ny && label(i, j) != label(i, j + 1)) addCrack(key(i, j + 1), key(i + 1, j + 1));
+        }
+    for (auto& kv : adj) std::sort(kv.second.begin(), kv.second.end());
+    auto isJunction = [&](int k) {
+        const int ci = k % W, cj = k / W;
+        // Corners whose clamped position lies on the domain boundary end a chain.
+        if (ci == 0 || cj == 0 || ci == nx || cj == ny) return true;
+        return adj.at(k).size() != 2;
+    };
+    std::set<std::pair<int,int>> used;
+    auto edgeKey = [](int a, int b) { return std::make_pair(std::min(a, b), std::max(a, b)); };
+    auto toCorner = [&](int k) { return std::make_pair(k % W, k / W); };
+    std::vector<CrackChain> chains;
+    for (const auto& kv : adj) {
+        if (!isJunction(kv.first)) continue;
+        for (int nb : kv.second) {
+            if (used.count(edgeKey(kv.first, nb))) continue;
+            CrackChain ch;
+            ch.corners.push_back(toCorner(kv.first));
+            int prev = kv.first, cur = nb;
+            used.insert(edgeKey(prev, cur));
+            ch.corners.push_back(toCorner(cur));
+            while (!isJunction(cur)) {
+                const auto& a = adj.at(cur);
+                const int next = (a[0] != prev) ? a[0] : a[1];
+                if (used.count(edgeKey(cur, next))) break;
+                used.insert(edgeKey(cur, next));
+                prev = cur; cur = next;
+                ch.corners.push_back(toCorner(cur));
+            }
+            chains.push_back(std::move(ch));
+        }
+    }
+    // Closed interfaces without a junction (an island boundary).
+    for (const auto& kv : adj) {
+        for (int nb : kv.second) {
+            if (used.count(edgeKey(kv.first, nb))) continue;
+            CrackChain ch;
+            ch.closed = true;
+            const int start = kv.first;
+            int prev = start, cur = nb;
+            used.insert(edgeKey(prev, cur));
+            ch.corners.push_back(toCorner(start));
+            while (cur != start) {
+                ch.corners.push_back(toCorner(cur));
+                const auto& a = adj.at(cur);
+                int next = -1;
+                for (int c : a) if (c != prev && !used.count(edgeKey(cur, c))) { next = c; break; }
+                if (next < 0) break;
+                used.insert(edgeKey(cur, next));
+                prev = cur; cur = next;
+            }
+            chains.push_back(std::move(ch));
+        }
+    }
+    return chains;
+}
+
+// Douglas-Peucker with both endpoints fixed (open polyline).
+std::vector<Point2D> simplifyOpen(const std::vector<Point2D>& in, double tol) {
+    if (in.size() < 3) return in;
+    std::vector<char> keep(in.size(), 0);
+    keep.front() = 1; keep.back() = 1;
+    dpRecurse(in, 0, in.size() - 1, tol, keep);
+    std::vector<Point2D> out;
+    for (size_t i = 0; i < in.size(); ++i) if (keep[i]) out.push_back(in[i]);
+    return out;
+}
+
+// Subdivide every segment to at most `spacing`, keeping the vertices.
+std::vector<Point2D> resampleOpen(const std::vector<Point2D>& in, double spacing) {
+    if (in.size() < 2 || spacing <= 0) return in;
+    std::vector<Point2D> out;
+    for (size_t i = 0; i + 1 < in.size(); ++i) {
+        const Point2D& a = in[i];
+        const Point2D& b = in[i + 1];
+        out.push_back(a);
+        const double segLen = std::hypot(b.x - a.x, b.y - a.y);
+        const int sub = std::max(1, (int)std::ceil(segLen / spacing - 1e-9));
+        for (int k = 1; k < sub; ++k) {
+            const double t = (double)k / (double)sub;
+            out.push_back({a.x + t * (b.x - a.x), a.y + t * (b.y - a.y)});
+        }
+    }
+    out.push_back(in.back());
+    return out;
+}
+} // namespace
+
 // ---------- extractContours ----------
+// Per-material boundary loops along pixel edges (outer CCW, holes CW), in
+// metres, clamped to the nodal domain. Diagonally touching pixels belong to
+// separate loops (4-connectivity, as the FDM stencil couples them).
 std::vector<Contour> MeshBuilder::extractContours(const std::vector<int>& mask,
                                                   int nx, int ny,
                                                   double dx, double dy) {
     std::vector<Contour> result;
     if (nx <= 0 || ny <= 0 || (int)mask.size() != nx * ny) return result;
-
-    // Build a set of material ids present.
-    std::set<int> mats;
-    for (int v : mask) mats.insert(v);
-    // For each region id (including kImplicitAirMaterial: unconfigured pixels
-    // are implicit air and still part of the domain), extract its contours via
-    // OpenCV on a binary mask. Holes come free from RETR_TREE.
+    const int W = nx + 1;
+    auto key = [&](int ci, int cj) { return cj * W + ci; };
+    std::set<int> mats(mask.begin(), mask.end());
     for (int mid : mats) {
-        cv::Mat bin(ny, nx, CV_8UC1, cv::Scalar(0));
-        for (int y = 0; y < ny; ++y)
-            for (int x = 0; x < nx; ++x)
-                if (mask[(size_t)y * nx + x] == mid) bin.at<uint8_t>(y, x) = 255;
-        // Pad with a 1-pixel background border so the outer boundary of a
-        // full-image material is found at the image edge (0..nx, 0..ny),
-        // not one pixel inset.
-        cv::Mat padded;
-        cv::copyMakeBorder(bin, padded, 1, 1, 1, 1, cv::BORDER_CONSTANT, cv::Scalar(0));
-        std::vector<std::vector<cv::Point>> contours;
-        std::vector<cv::Vec4i> hierarchy;
-        cv::findContours(padded, contours, hierarchy, cv::RETR_TREE, cv::CHAIN_APPROX_SIMPLE);
-        for (size_t ci = 0; ci < contours.size(); ++ci) {
-            if (contours[ci].size() < 3) continue;
-            Contour c;
-            for (const auto& pt : contours[ci]) {
-                // subtract the 1-pixel pad offset
-                c.points.push_back({(pt.x - 1) * dx, (pt.y - 1) * dy});
+        auto in = [&](int i, int j) { return i >= 0 && j >= 0 && i < nx && j < ny && mask[(size_t)j * nx + i] == mid; };
+        // Directed cracks with `mid` on the left.
+        std::map<int, std::vector<int>> out;
+        for (int j = 0; j < ny; ++j)
+            for (int i = 0; i < nx; ++i) {
+                if (!in(i, j)) continue;
+                if (!in(i, j - 1)) out[key(i, j)].push_back(key(i + 1, j));
+                if (!in(i + 1, j)) out[key(i + 1, j)].push_back(key(i + 1, j + 1));
+                if (!in(i, j + 1)) out[key(i + 1, j + 1)].push_back(key(i, j + 1));
+                if (!in(i - 1, j)) out[key(i, j + 1)].push_back(key(i, j));
             }
+        while (true) {
+            auto it = out.begin();
+            while (it != out.end() && it->second.empty()) ++it;
+            if (it == out.end()) break;
+            const int start = it->first;
+            std::vector<std::pair<int,int>> loop;
+            int cur = start, dirX = 0, dirY = 0;
+            bool first = true;
+            while (first || cur != start) {
+                auto& cand = out[cur];
+                if (cand.empty()) break;
+                // Prefer the right turn, then straight, then left: keeps
+                // diagonally touching regions apart.
+                size_t pick = 0;
+                if (!first && cand.size() > 1) {
+                    int bestRank = 9;
+                    for (size_t c = 0; c < cand.size(); ++c) {
+                        const int ex = cand[c] % W - cur % W, ey = cand[c] / W - cur / W;
+                        const int rank = (ex == dirY && ey == -dirX) ? 0 : (ex == dirX && ey == dirY) ? 1 : 2;
+                        if (rank < bestRank) { bestRank = rank; pick = c; }
+                    }
+                }
+                const int next = cand[pick];
+                cand.erase(cand.begin() + pick);
+                loop.push_back({cur % W, cur / W});
+                dirX = next % W - cur % W; dirY = next / W - cur / W;
+                cur = next;
+                first = false;
+            }
+            const auto corners = dropCollinear(loop, true);
+            if (corners.size() < 3) continue;
+            Contour c;
+            for (const auto& q : corners) c.points.push_back(cornerPosition(q.first, q.second, nx, ny, dx, dy));
             c.materialInside = mid;
             c.materialOutside = -1;
-            if (ci < hierarchy.size() && hierarchy[ci][3] != -1) c.isHole = true;
-            const double signedArea = signedPolygonArea(c.points);
-            if ((!c.isHole && signedArea < 0.0) || (c.isHole && signedArea > 0.0))
-                std::reverse(c.points.begin(), c.points.end());
+            c.isHole = signedPolygonArea(c.points) < 0.0;
             result.push_back(std::move(c));
         }
     }
@@ -293,156 +422,149 @@ FemMesh MeshBuilder::build(const cv::Mat& imageRgb,
 
     mesh.nx = flipped.cols;
     mesh.ny = flipped.rows;
+    const int nx = mesh.nx, ny = mesh.ny;
+    const double Lx = (nx - 1) * dx, Ly = (ny - 1) * dy;
 
     auto mask = buildMask(flipped, materials);
+    mesh.contours = extractContours(mask, nx, ny, dx, dy);
 
-    // material count for air: use materials.size() as air index if air not declared.
-    // extract contours
-    auto contours = extractContours(mask, mesh.nx, mesh.ny, dx, dy);
-    // Replace full-image outer contours with the exact domain rectangle.
-    for (auto& c : contours) {
-        if (c.points.empty()) continue;
-        double xmin=1e9,xmax=-1e9,ymin=1e9,ymax=-1e9;
-        for (const auto& p : c.points) { xmin=std::min(xmin,p.x); xmax=std::max(xmax,p.x); ymin=std::min(ymin,p.y); ymax=std::max(ymax,p.y); }
-        const double eps = 1e-12;
-        if (xmin < eps && ymin < eps && std::fabs(xmax - (mesh.nx-1)*dx) < 1e-9 && std::fabs(ymax - (mesh.ny-1)*dy) < 1e-9) {
-            c.points = { {0.0,0.0}, {(mesh.nx-1)*dx,0.0}, {(mesh.nx-1)*dx,(mesh.ny-1)*dy}, {0.0,(mesh.ny-1)*dy} };
-        }
-    }
-    // Simplify shared interfaces only once so adjacent regions use exactly the
-    // same constrained vertices (no hanging/disconnected boundary).
+    // Interface chains along pixel edges, each simplified exactly once so the
+    // two materials on either side share the same constrained vertices.
     const double tol = opts.boundaryTolerance > 0 ? opts.boundaryTolerance : 0.5 * dx;
     const double minS = opts.minSpacing > 0 ? opts.minSpacing : dx;
     const double maxS = opts.maxSpacing > 0 ? opts.maxSpacing : 10.0 * dx;
-    std::vector<std::vector<int>> groups;
-    for (int ci = 0; ci < (int)contours.size(); ++ci) {
-        int group = -1;
-        for (int gi = 0; gi < (int)groups.size(); ++gi) {
-            if (contours[ci].isHole != contours[groups[gi][0]].isHole &&
-                sameContourGeometry(contours[ci].points, contours[groups[gi][0]].points, std::max(dx,dy))) { group = gi; break; }
+    std::vector<std::vector<Point2D>> polylines; // constraint polylines
+    std::vector<char> polylineClosed;
+    std::vector<Point2D> boundaryStops;          // chain ends on the domain boundary
+    for (const auto& ch : interfaceChains(mask, nx, ny)) {
+        const auto corners = dropCollinear(ch.corners, ch.closed);
+        std::vector<Point2D> pts;
+        for (const auto& q : corners) pts.push_back(cornerPosition(q.first, q.second, nx, ny, dx, dy));
+        if (pts.size() < 2) continue;
+        std::vector<Point2D> simp;
+        if (ch.closed) {
+            // Anchor the loop at its first corner and at the corner farthest
+            // from it, then simplify both halves with fixed ends.
+            size_t far = 0; double best = -1.0;
+            for (size_t k = 0; k < pts.size(); ++k) {
+                const double d = std::hypot(pts[k].x - pts[0].x, pts[k].y - pts[0].y);
+                if (d > best) { best = d; far = k; }
+            }
+            std::vector<Point2D> h1(pts.begin(), pts.begin() + far + 1);
+            std::vector<Point2D> h2(pts.begin() + far, pts.end());
+            h2.push_back(pts[0]);
+            auto s1 = resampleOpen(simplifyOpen(h1, tol), minS);
+            auto s2 = resampleOpen(simplifyOpen(h2, tol), minS);
+            simp = s1;
+            simp.insert(simp.end(), s2.begin() + 1, s2.end() - 1); // drop shared ends
+        } else {
+            simp = resampleOpen(simplifyOpen(pts, tol), minS);
+            boundaryStops.push_back(simp.front());
+            boundaryStops.push_back(simp.back());
         }
-        if (group < 0) { groups.push_back({ci}); }
-        else groups[group].push_back(ci);
+        polylines.push_back(simp);
+        polylineClosed.push_back(ch.closed ? 1 : 0);
     }
-    for (const auto& group : groups) {
-        // A group pairs an enclosing region's hole with the enclosed region's
-        // outer boundary. Use the enclosed region's own (non-hole) contour so
-        // the interface position does not depend on material numbering (e.g.
-        // whether air is declared as material 0 or left implicit).
-        int canonical = group[0];
-        for (int ci : group) if (!contours[ci].isHole) { canonical = ci; break; }
-        const std::vector<Point2D> simplified = simplifyContour(contours[canonical].points, tol, minS, maxS);
-        for (int ci : group) {
-            contours[ci].points = simplified;
-            const double area = signedPolygonArea(contours[ci].points);
-            if ((!contours[ci].isHole && area < 0.0) || (contours[ci].isHole && area > 0.0))
-                std::reverse(contours[ci].points.begin(), contours[ci].points.end());
-        }
-    }
-    mesh.contours = contours;
-
-    // Collect boundary vertices from contours.
-    std::vector<Point2D> bndPts;
-    std::vector<int> bndMat;
-    for (size_t ci = 0; ci < contours.size(); ++ci) {
-        for (const auto& p : contours[ci].points) {
-            bndPts.push_back(p);
-            bndMat.push_back(contours[ci].materialInside);
-        }
-    }
-
-    // Interior points: uniform grid at maxSpacing over the whole domain. Implicit
-    // air is meshed exactly like a configured air material.
-    std::vector<Point2D> intPts;
-    std::vector<int> intMat;
-    double step = maxS;
-    if (step < minS) step = minS;
-    for (double y = step * 0.5; y <= (mesh.ny - 1) * dy + 1e-12; y += step) {
-        for (double x = step * 0.5; x <= (mesh.nx - 1) * dx + 1e-12; x += step) {
-            int ix = std::min(mesh.nx - 1, std::max(0, (int)(x / dx)));
-            int iy = std::min(mesh.ny - 1, std::max(0, (int)(y / dy)));
-            intPts.push_back({x, y});
-            intMat.push_back(mask[(size_t)iy * mesh.nx + ix]);
-        }
-    }
-
-    // Add extra interior points (from adaptive refinement).
-    for (const auto& p : extraInterior) {
-        int ix = std::min(mesh.nx - 1, std::max(0, (int)(p.x / dx)));
-        int iy = std::min(mesh.ny - 1, std::max(0, (int)(p.y / dy)));
-        intPts.push_back(p);
-        intMat.push_back(mask[(size_t)iy * mesh.nx + ix]);
-    }
-
-    // Assemble vertex list. The domain corners are always vertices so the
-    // triangulation's convex hull is the full domain rectangle.
-    std::vector<Point2D> allPts = bndPts;
-    std::vector<int> allMat = bndMat;
+    // Domain rectangle, split at every chain end lying on it.
     {
-        const double Lx = (mesh.nx - 1) * dx, Ly = (mesh.ny - 1) * dy;
+        const double eps = 1e-9 * std::max(dx, dy);
+        std::vector<std::pair<double,Point2D>> stops; // perimeter parameter
+        auto perim = [&](const Point2D& p) -> double {
+            if (std::fabs(p.y) < eps) return p.x;
+            if (std::fabs(p.x - Lx) < eps) return Lx + p.y;
+            if (std::fabs(p.y - Ly) < eps) return Lx + Ly + (Lx - p.x);
+            if (std::fabs(p.x) < eps) return 2.0 * Lx + Ly + (Ly - p.y);
+            return -1.0;
+        };
         const Point2D corners[4] = {{0.0, 0.0}, {Lx, 0.0}, {Lx, Ly}, {0.0, Ly}};
-        const int cornerPix[4][2] = {{0, 0}, {mesh.nx - 1, 0}, {mesh.nx - 1, mesh.ny - 1}, {0, mesh.ny - 1}};
-        for (int k = 0; k < 4; ++k) {
-            allPts.push_back(corners[k]);
-            allMat.push_back(mask[(size_t)cornerPix[k][1] * mesh.nx + cornerPix[k][0]]);
+        for (const auto& c : corners) stops.push_back({perim(c), c});
+        for (const auto& p : boundaryStops) {
+            const double s = perim(p);
+            if (s >= 0.0) stops.push_back({s, p});
         }
+        std::sort(stops.begin(), stops.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+        std::vector<Point2D> ring;
+        for (const auto& s : stops)
+            if (ring.empty() || std::hypot(s.second.x - ring.back().x, s.second.y - ring.back().y) > eps)
+                ring.push_back(s.second);
+        if (ring.size() > 1 && std::hypot(ring.front().x - ring.back().x, ring.front().y - ring.back().y) < eps)
+            ring.pop_back();
+        ring.push_back(ring.front());
+        std::vector<Point2D> closedRing = resampleOpen(ring, minS);
+        closedRing.pop_back();
+        polylines.push_back(closedRing);
+        polylineClosed.push_back(1);
     }
-    for (size_t i = 0; i < intPts.size(); ++i) {
-        allPts.push_back(intPts[i]);
-        allMat.push_back(intMat[i]);
+
+    // Interior points: uniform grid at maxSpacing over the whole domain.
+    std::vector<Point2D> allPts;
+    for (const auto& pl : polylines) allPts.insert(allPts.end(), pl.begin(), pl.end());
+    // A grid point much closer to a constraint than the constraint vertex
+    // spacing (e.g. on a pixel-edge line) only forces Ruppert to grade the mesh
+    // down to that distance, so grid points within 0.5*minS of a constraint
+    // segment are skipped.
+    double step = std::max(maxS, minS);
+    {
+        const double cell = step;
+        const int gx = std::max(1, (int)std::ceil(Lx / cell) + 1), gy = std::max(1, (int)std::ceil(Ly / cell) + 1);
+        std::vector<std::vector<std::pair<Point2D,Point2D>>> segGrid((size_t)gx * gy);
+        for (size_t pi = 0; pi < polylines.size(); ++pi) {
+            const auto& pl = polylines[pi];
+            const size_t n = pl.size();
+            const size_t segs = polylineClosed[pi] ? n : n - 1;
+            for (size_t i = 0; i < segs; ++i) {
+                const Point2D a = pl[i], b = pl[(i + 1) % n];
+                const int x0 = std::max(0, (int)std::floor(std::min(a.x, b.x) / cell) - 1);
+                const int x1 = std::min(gx - 1, (int)std::floor(std::max(a.x, b.x) / cell) + 1);
+                const int y0 = std::max(0, (int)std::floor(std::min(a.y, b.y) / cell) - 1);
+                const int y1 = std::min(gy - 1, (int)std::floor(std::max(a.y, b.y) / cell) + 1);
+                for (int cy = y0; cy <= y1; ++cy)
+                    for (int cx = x0; cx <= x1; ++cx) segGrid[(size_t)cy * gx + cx].push_back({a, b});
+            }
+        }
+        auto distToSegment = [](const Point2D& p, const Point2D& a, const Point2D& b) {
+            const double vx = b.x - a.x, vy = b.y - a.y, len2 = vx*vx + vy*vy;
+            double t = len2 > 0.0 ? ((p.x - a.x)*vx + (p.y - a.y)*vy) / len2 : 0.0;
+            t = std::min(1.0, std::max(0.0, t));
+            return std::hypot(p.x - (a.x + t*vx), p.y - (a.y + t*vy));
+        };
+        const double clearance = 0.5 * minS;
+        for (double y = step * 0.5; y <= Ly + 1e-12; y += step)
+            for (double x = step * 0.5; x <= Lx + 1e-12; x += step) {
+                const int cx = std::min(gx - 1, (int)std::floor(x / cell));
+                const int cy = std::min(gy - 1, (int)std::floor(y / cell));
+                bool nearConstraint = false;
+                for (const auto& s : segGrid[(size_t)cy * gx + cx])
+                    if (distToSegment({x, y}, s.first, s.second) < clearance) { nearConstraint = true; break; }
+                if (!nearConstraint) allPts.push_back({x, y});
+            }
     }
+    // Extra interior points (from adaptive refinement).
+    for (const auto& p : extraInterior) allPts.push_back(p);
 
     // Deduplicate vertices by coordinate (CDT requires unique vertices).
     std::map<std::pair<long long,long long>, int> uniqMap;
     std::vector<Point2D> uPts;
-    std::vector<int> uMat;
-    std::vector<int> idxMap(allPts.size());
-    for (size_t i = 0; i < allPts.size(); ++i) {
-        long long kx = (long long)std::llround(allPts[i].x * 1e9);
-        long long ky = (long long)std::llround(allPts[i].y * 1e9);
-        auto key = std::make_pair(kx, ky);
-        auto it = uniqMap.find(key);
-        if (it == uniqMap.end()) {
-            uniqMap[key] = (int)uPts.size();
-            uPts.push_back(allPts[i]);
-            uMat.push_back(allMat[i]);
-            idxMap[i] = (int)uPts.size() - 1;
-        } else {
-            idxMap[i] = it->second;
-        }
-    }
-    allPts = uPts;
-    allMat = uMat;
-
-    // Map each contour point to its deduplicated vertex index.
-    std::vector<std::vector<int>> contourVertIdx(contours.size());
-    for (size_t ci = 0; ci < contours.size(); ++ci) {
-        for (const auto& p : contours[ci].points) {
-            long long kx = (long long)std::llround(p.x * 1e9);
-            long long ky = (long long)std::llround(p.y * 1e9);
-            auto it = uniqMap.find({kx, ky});
-            contourVertIdx[ci].push_back(it != uniqMap.end() ? it->second : -1);
-        }
+    auto vkey = [](const Point2D& p) { return std::make_pair(std::llround(p.x * 1e9), std::llround(p.y * 1e9)); };
+    for (const auto& p : allPts) {
+        if (uniqMap.emplace(vkey(p), (int)uPts.size()).second) uPts.push_back(p);
     }
 
-    // CDT vertices.
+    // CDT vertices and constraint edges.
     std::vector<CDT::V2d<double>> verts;
-    verts.reserve(allPts.size());
-    for (const auto& p : allPts) verts.push_back(CDT::V2d<double>(p.x, p.y));
-
-    // Constraint edges from contours using deduplicated indices. Material 0
-    // (background/air) is visited first so an interface is not inserted twice
-    // with conflicting hole parity.
+    verts.reserve(uPts.size());
+    for (const auto& p : uPts) verts.push_back(CDT::V2d<double>(p.x, p.y));
     std::vector<CDT::Edge> edges;
     std::set<std::pair<int,int>> constraintSet;
-    for (size_t ci = 0; ci < contours.size(); ++ci) {
-        const auto& idxs = contourVertIdx[ci];
-        size_t n = idxs.size();
-        for (size_t i = 0; i < n; ++i) {
-            int a = idxs[i];
-            int b = idxs[(i + 1) % n];
-            if (a < 0 || b < 0 || a == b) continue;
-            auto key = std::minmax(a, b);
+    for (size_t pi = 0; pi < polylines.size(); ++pi) {
+        const auto& pl = polylines[pi];
+        const size_t n = pl.size();
+        const size_t segs = polylineClosed[pi] ? n : n - 1;
+        for (size_t i = 0; i < segs; ++i) {
+            const int a = uniqMap.at(vkey(pl[i]));
+            const int b = uniqMap.at(vkey(pl[(i + 1) % n]));
+            if (a == b) continue;
+            const auto key = std::minmax(a, b);
             if (!constraintSet.insert({key.first, key.second}).second) continue;
             edges.push_back(CDT::Edge((CDT::VertInd)a, (CDT::VertInd)b));
         }
@@ -452,8 +574,6 @@ FemMesh MeshBuilder::build(const cv::Mat& imageRgb,
     // and splits the edge. With 0, interior grid points or Steiner points that
     // sit on a constraint up to rounding left zero-area slivers and tiny
     // unfilled gaps (FEM_MESH_FAILED on round/slanted shapes at n=256).
-    // Legitimate vertices are at least ~0.1 px from a constraint, so the
-    // snapping distance does not change any other mesh.
     const double minDistToConstraint = 1e-6 * std::min(dx, dy);
     CDT::Triangulation<double> tri(CDT::VertexInsertionOrder::Auto,
                                     CDT::IntersectingConstraintEdges::NotAllowed,
@@ -472,17 +592,18 @@ FemMesh MeshBuilder::build(const cv::Mat& imageRgb,
             refinementFailed = true;
         }
     } catch (...) {
-        // constraint insertion failure -> record and return empty mesh
         mesh.quality.passed = false;
         mesh.quality.failureReason = "CDT constraint insertion failed";
         return mesh;
     }
-    // Do not use CDT's hole-parity erasure here: every material region inside
-    // the rectangular domain must be retained. Triangles outside the domain are
-    // discarded by centroid bounds below.
+    // Constrained (interface + domain boundary) edges after refinement, in
+    // CDT vertex indices; remapped below with the vertices.
+    std::vector<std::pair<int,int>> fixedCdt;
+    for (const auto& e : tri.fixedEdges) fixedCdt.push_back({(int)e.v1(), (int)e.v2()});
 
     // De-duplicate again after CDT refinement (Steiner insertion can create
     // coincident points), then discard degenerate and out-of-domain triangles.
+    std::vector<int> finalIndex(tri.vertices.size(), -1);
     {
         std::map<std::pair<long long,long long>, int> uniq;
         std::vector<int> remap(tri.vertices.size(), -1);
@@ -498,7 +619,7 @@ FemMesh MeshBuilder::build(const cv::Mat& imageRgb,
             } else remap[i] = it->second;
         }
         std::vector<CDT::Triangle> newTris;
-        const double Lx = (mesh.nx-1)*dx, Ly = (mesh.ny-1)*dy, tol = 1e-9;
+        const double tolDom = 1e-9;
         for (const auto& t : tri.triangles) {
             CDT::Triangle nt = t;
             for (int k=0;k<3;++k) nt.vertices[k] = remap[t.vertices[k]];
@@ -509,7 +630,7 @@ FemMesh MeshBuilder::build(const cv::Mat& imageRgb,
             const double area2 = (b.x-a.x)*(c.y-a.y) - (c.x-a.x)*(b.y-a.y);
             if (std::fabs(area2) < 1e-24) continue;
             const double cx = (a.x+b.x+c.x)/3.0, cy = (a.y+b.y+c.y)/3.0;
-            if (cx < -tol || cx > Lx+tol || cy < -tol || cy > Ly+tol) continue;
+            if (cx < -tolDom || cx > Lx+tolDom || cy < -tolDom || cy > Ly+tolDom) continue;
             newTris.push_back(nt);
         }
         std::vector<char> used(newVerts.size(), 0);
@@ -521,6 +642,7 @@ FemMesh MeshBuilder::build(const cv::Mat& imageRgb,
             finalVerts.push_back(newVerts[i]);
         }
         for (auto& t : newTris) for (int k=0;k<3;++k) t.vertices[k] = compact[t.vertices[k]];
+        for (size_t i = 0; i < remap.size(); ++i) finalIndex[i] = remap[i] >= 0 ? compact[remap[i]] : -1;
         tri.vertices = finalVerts;
         tri.triangles = newTris;
     }
@@ -530,12 +652,8 @@ FemMesh MeshBuilder::build(const cv::Mat& imageRgb,
     for (size_t i = 0; i < tri.vertices.size(); ++i) {
         MeshVertex mv;
         mv.p = {tri.vertices[i].x, tri.vertices[i].y};
-        // material: nearest original vertex material (fallback 0)
-        if (i < allMat.size()) mv.material = allMat[i];
-        else mv.material = 0;
         mesh.vertices.push_back(mv);
     }
-    // Fix material assignment: use centroid-in-mask for each triangle instead.
     mesh.triangles.reserve(tri.triangles.size());
     for (const auto& t : tri.triangles) {
         MeshTriangle mt;
@@ -543,18 +661,11 @@ FemMesh MeshBuilder::build(const cv::Mat& imageRgb,
         mt.v[1] = (int)t.vertices[1];
         mt.v[2] = (int)t.vertices[2];
         if (mt.v[0] == mt.v[1] || mt.v[0] == mt.v[2] || mt.v[1] == mt.v[2]) continue;
-        double ax = mesh.vertices[mt.v[0]].p.x, ay = mesh.vertices[mt.v[0]].p.y;
-        double bx = mesh.vertices[mt.v[1]].p.x, by = mesh.vertices[mt.v[1]].p.y;
-        double cx = mesh.vertices[mt.v[2]].p.x, cy = mesh.vertices[mt.v[2]].p.y;
-        double area = (bx-ax)*(cy-ay) - (cx-ax)*(by-ay);
-        if (std::fabs(area) < 1e-18) continue;
-        // centroid
-        double ccx = (ax+bx+cx)/3.0;
-        double ccy = (ay+by+cy)/3.0;
-        int ix = std::min(mesh.nx - 1, std::max(0, (int)(ccx / dx)));
-        int iy = std::min(mesh.ny - 1, std::max(0, (int)(ccy / dy)));
-        int mid = mask[(size_t)iy * mesh.nx + ix];
-        mt.material = mid; // kImplicitAirMaterial stays air, never aliases material 0
+        const auto& a = mesh.vertices[mt.v[0]].p;
+        const auto& b = mesh.vertices[mt.v[1]].p;
+        const auto& c = mesh.vertices[mt.v[2]].p;
+        if (std::fabs((b.x-a.x)*(c.y-a.y) - (c.x-a.x)*(b.y-a.y)) < 1e-18) continue;
+        mt.material = kImplicitAirMaterial; // assigned per region below
         mesh.triangles.push_back(mt);
     }
 
@@ -598,12 +709,8 @@ FemMesh MeshBuilder::build(const cv::Mat& imageRgb,
                     if (std::fabs(area2)<1e-24) continue;
                     if (area2 < 0.0) std::swap(a,b);
                     const double cx=(p0.x+p1.x+p2.x)/3.0, cy=(p0.y+p1.y+p2.y)/3.0;
-                    const double Lx=(mesh.nx-1)*dx, Ly=(mesh.ny-1)*dy;
                     if (cx<0 || cx>Lx || cy<0 || cy>Ly) continue;
-                    int ix=std::min(mesh.nx-1,std::max(0,(int)(cx/dx)));
-                    int iy=std::min(mesh.ny-1,std::max(0,(int)(cy/dy)));
-                    int mid=mask[(size_t)iy*mesh.nx+ix];
-                    MeshTriangle mt; mt.v[0]=v;mt.v[1]=a;mt.v[2]=b;mt.material=mid;
+                    MeshTriangle mt; mt.v[0]=v;mt.v[1]=a;mt.v[2]=b;mt.material=kImplicitAirMaterial;
                     mesh.triangles.push_back(mt);
                     added=true;
                     rebuild();
@@ -611,6 +718,56 @@ FemMesh MeshBuilder::build(const cv::Mat& imageRgb,
                 }
                 if (added) break;
             }
+        }
+    }
+
+    // Material per region. Constrained edges partition the mesh into regions
+    // that each lie on one side of every interface, so one material per region
+    // is exact. It is the area-weighted majority of the pixel under each
+    // triangle centroid (nearest pixel centre); a centroid near a simplified
+    // diagonal may sample the neighbouring pixel, but never the majority.
+    // Per-triangle lookup made the material layout depend on the mesh.
+    {
+        std::set<std::pair<int,int>> fixedSet;
+        for (const auto& e : fixedCdt) {
+            const int a = finalIndex[e.first], b = finalIndex[e.second];
+            if (a >= 0 && b >= 0 && a != b) fixedSet.insert(std::minmax(a, b));
+        }
+        std::map<std::pair<int,int>, std::vector<int>> edgeTris;
+        for (int ti = 0; ti < (int)mesh.triangles.size(); ++ti)
+            for (int k = 0; k < 3; ++k) {
+                const auto& t = mesh.triangles[ti];
+                edgeTris[std::minmax(t.v[k], t.v[(k+1)%3])].push_back(ti);
+            }
+        std::vector<int> region(mesh.triangles.size(), -1);
+        int regions = 0;
+        for (int seed = 0; seed < (int)mesh.triangles.size(); ++seed) {
+            if (region[seed] >= 0) continue;
+            std::vector<int> members, stack = {seed};
+            region[seed] = regions;
+            std::map<int, double> votes;
+            while (!stack.empty()) {
+                const int ti = stack.back(); stack.pop_back();
+                members.push_back(ti);
+                const auto& t = mesh.triangles[ti];
+                const auto& a = mesh.vertices[t.v[0]].p;
+                const auto& b = mesh.vertices[t.v[1]].p;
+                const auto& c = mesh.vertices[t.v[2]].p;
+                const double area = 0.5 * std::fabs((b.x-a.x)*(c.y-a.y) - (c.x-a.x)*(b.y-a.y));
+                const int ix = std::min(nx - 1, std::max(0, (int)std::lround((a.x+b.x+c.x) / (3.0*dx))));
+                const int iy = std::min(ny - 1, std::max(0, (int)std::lround((a.y+b.y+c.y) / (3.0*dy))));
+                votes[mask[(size_t)iy * nx + ix]] += area;
+                for (int k = 0; k < 3; ++k) {
+                    const auto e = std::minmax(t.v[k], t.v[(k+1)%3]);
+                    if (fixedSet.count(e)) continue;
+                    for (int nb : edgeTris[e])
+                        if (region[nb] < 0) { region[nb] = regions; stack.push_back(nb); }
+                }
+            }
+            int best = kImplicitAirMaterial; double bestArea = -1.0;
+            for (const auto& kv : votes) if (kv.second > bestArea) { bestArea = kv.second; best = kv.first; }
+            for (int ti : members) mesh.triangles[ti].material = best;
+            ++regions;
         }
     }
 

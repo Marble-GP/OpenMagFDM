@@ -64,7 +64,7 @@ struct MeshQuality {
 struct FemMesh {
     std::vector<MeshVertex> vertices;
     std::vector<MeshTriangle> triangles;
-    std::vector<Contour> contours;
+    std::vector<Contour> contours; // per-material pixel-edge loops (unsimplified)
     int nx = 0;
     int ny = 0;
     double dx = 0.0;
@@ -125,8 +125,10 @@ public:
     static std::vector<int> buildMask(const cv::Mat& imageRgb,
                                       const std::vector<MaterialDesc>& materials);
 
-    // Extract closed contours (in metres) from a material mask.
-    // Outer boundaries are CCW, holes are CW. Triple points are merged.
+    // Extract closed per-material boundary loops (in metres) along pixel
+    // edges, halfway between pixel centres (the FDM interface position),
+    // clamped to the nodal domain. Outer boundaries are CCW, holes are CW.
+    // The mesh itself is constrained by shared interface chains (build()).
     static std::vector<Contour> extractContours(const std::vector<int>& mask,
                                                 int nx, int ny,
                                                 double dx, double dy);
