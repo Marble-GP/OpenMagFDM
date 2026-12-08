@@ -11,7 +11,9 @@
     "yarn.lock",
     "pnpm-lock.yaml",
     "*.min.js",
-    "*.map"
+    "*.map",
+    "**/third_party/**"
   ],
-  "workflowMode": "actions"
+  "workflowMode": "actions",
+  "maxChunks": 5
 }

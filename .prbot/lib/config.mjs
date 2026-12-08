@@ -3,6 +3,13 @@ import { resolve } from "node:path";
 
 export const REPO_PATTERN = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 export const MODEL_PATTERN = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_./:-]+(#\w+)?$/;
+export const MAX_CHUNKS_LIMIT = 20;
+
+/** 生成するワークフローのジョブ全体のタイムアウト（分）。分割レビューの最大回数ぶん確保する */
+export function workflowTimeoutMinutes({ timeoutMinutes = 15, maxChunks = 5 } = {}) {
+  // OpenCode 実行 × 回数 + セットアップ等の余裕。GitHub ホストランナーの上限 360 分を超えない
+  return Math.min(360, timeoutMinutes * maxChunks + 15);
+}
 
 export function defaultConfig() {
   return {
@@ -11,6 +18,8 @@ export function defaultConfig() {
     maxDiffChars: 120000,
     excludePaths: [],
     timeoutMinutes: 15,
+    // 差分が maxDiffChars を超えたときに分割してレビューする最大回数（OpenCode の実行回数）
+    maxChunks: 5,
   };
 }
 
@@ -30,6 +39,9 @@ export function validateConfig(config) {
   }
   if (!Number.isInteger(merged.timeoutMinutes) || merged.timeoutMinutes < 1) {
     throw new Error("設定の timeoutMinutes は 1 以上の整数で指定してください");
+  }
+  if (!Number.isInteger(merged.maxChunks) || merged.maxChunks < 1 || merged.maxChunks > MAX_CHUNKS_LIMIT) {
+    throw new Error(`設定の maxChunks は 1 以上 ${MAX_CHUNKS_LIMIT} 以下の整数で指定してください`);
   }
   if (merged.secretName && !/^[A-Z_][A-Z0-9_]*$/.test(merged.secretName)) {
     throw new Error("設定の secretName は大文字英数字とアンダースコアで指定してください");
