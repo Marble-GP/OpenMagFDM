@@ -364,8 +364,12 @@ bool FemEngine::parseConfig(std::string& err) {
         auto periodic = [&](const char* side) {
             return bc[side] && bc[side]["type"] && bc[side]["type"].as<std::string>() == "periodic";
         };
-        meshOpts_.periodicX = periodic("left") && periodic("right");
-        meshOpts_.periodicY = periodic("bottom") && periodic("top");
+        if (periodic("left") != periodic("right") || periodic("bottom") != periodic("top")) {
+            err = "FEM_UNSUPPORTED: periodic must be set on both opposite sides (left/right or bottom/top)";
+            return false;
+        }
+        meshOpts_.periodicX = periodic("left");
+        meshOpts_.periodicY = periodic("bottom");
     }
     parseNonlinearConfig();
     // refinement config
@@ -486,6 +490,10 @@ void FemEngine::buildTriangleIndex() {
 }
 
 int FemEngine::findTriangle(double x, double y) const {
+    const double Lx = (nx_ - 1) * dx_, Ly = (ny_ - 1) * dy_;
+    // User coordinates (flux linkage) can be huge or NaN; both must be rejected
+    // before the cast to a grid index below.
+    if (!(x >= -dx_ && x <= Lx + dx_ && y >= -dy_ && y <= Ly + dy_)) return -1;
     if (!triangleGrid_.empty()) {
         const int ix = std::max(0, std::min(gridNx_-1, (int)std::floor(x / triangleCell_)));
         const int iy = std::max(0, std::min(gridNy_-1, (int)std::floor(y / triangleCell_)));
@@ -498,7 +506,6 @@ int FemEngine::findTriangle(double x, double y) const {
     // Rejecting it here keeps force/flux sampling queries that probe just
     // beyond the boundary from degrading into an O(triangles) linear scan,
     // which dominated export postprocessing on large meshes.
-    const double Lx = (nx_ - 1) * dx_, Ly = (ny_ - 1) * dy_;
     const double tol = 1e-12 * std::max({std::fabs(dx_), std::fabs(dy_), 1e-30});
     if (x < -tol || x > Lx + tol || y < -tol || y > Ly + tol) return -1;
     return findTri(mesh_, x, y);
@@ -762,12 +769,16 @@ bool FemEngine::solveLinear() {
         params.solver.maxiter = 5000;
         bool ok = true;
         try {
-            AMGSolver amg(Kff, params);
-            auto [iters, err] = amg(rhs_vec, x_vec);
-            if (err > 1e-6) ok = false;
+            // AMGCL's Eigen adapter reads the outer index as the row.
+            const Eigen::SparseMatrix<double,Eigen::RowMajor> byRow(Kff);
+            AMGSolver amg(byRow, params);
+            amg(rhs_vec, x_vec);
+            // Accept only what the residual check below will accept too.
+            const Eigen::Map<const Eigen::VectorXd> x(x_vec.data(), x_vec.size());
+            ok = (Kff * x - rf).norm() <= 1e-9 * rf.norm();
         } catch (...) { ok = false; }
         if (!ok) {
-            // Fallback to SparseLU.
+            std::cerr << "[WARNING] FEM: AMG did not converge; solving with SparseLU" << std::endl;
             Eigen::SparseLU<Eigen::SparseMatrix<double>> fb;
             fb.compute(Kff);
             if (fb.info() != Eigen::Success) { A_.setZero(K_.rows()); return false; }
@@ -878,8 +889,11 @@ void FemEngine::exportResults(const std::string& outDir) {
     bool writeCsv = false, writeTiff = true;
     if (config_["export"]) {
         const std::string fmt = config_["export"]["format"].as<std::string>("tiff");
-        writeCsv = (fmt == "csv" || fmt == "both");
-        writeTiff = (fmt == "tiff" || fmt == "both");
+        // Anything but "csv" or "tiff" writes both, as in the FDM.
+        writeCsv = fmt != "tiff";
+        writeTiff = fmt != "csv";
+        if (fmt != "csv" && fmt != "tiff" && fmt != "both")
+            std::cerr << "[WARNING] unknown export.format '" << fmt << "'; writing csv and tiff" << std::endl;
         const std::string prec = config_["export"]["precision"].as<std::string>("double");
         opts.precision = (prec == "float") ? MagneticFieldAnalyzer::ExportConfig::Precision::F32
                                            : MagneticFieldAnalyzer::ExportConfig::Precision::F64;
@@ -1667,16 +1681,27 @@ int FemEngine::solve() {
     bool fpReady = false;
     const int fpBudget = 20 * nonlinearMaxIter_;
 
+    // Convergence scale: the source norm. A problem driven only by Dirichlet
+    // values has none, so it uses their load K u_D with the reluctivity at B = 0.
+    // (Not the cold-start residual: the jump to u_D across one element
+    // saturates the material there and would loosen the test by far.)
+    assemble();
+    for (int vi = 0; vi < N; ++vi)
+        if (roots[vi] >= 0) rhsNorm += rhs_[vi]*rhs_[vi];
+    rhsNorm = std::sqrt(rhsNorm);
+    if (rhsNorm <= 1e-30) {
+        const Eigen::VectorXd initial = A_;
+        A_.setZero(N);
+        assemble();
+        for (const auto& kv : fixed) A_[kv.first] = kv.second;
+        rhsNorm = reduceVector(K_ * A_).norm();
+        A_ = initial;
+    }
+    const double scale = rhsNorm > 1e-30 ? rhsNorm : 1.0;
+
     for (int iter = 0; iter < nonlinearMaxIter_; ++iter) {
         Eigen::VectorXd R = fullResidual();
         const Eigen::VectorXd reducedR = reduceVector(R);
-        if (iter == 0) {
-            rhsNorm = 0.0;
-            for (int vi = 0; vi < N; ++vi)
-                if (roots[vi] >= 0) rhsNorm += rhs_[vi]*rhs_[vi];
-            rhsNorm = std::sqrt(rhsNorm);
-        }
-        const double scale = rhsNorm > 1e-30 ? rhsNorm : 1.0;
         const double rrel = reducedR.norm() / scale;
         if (std::getenv("OMFDM_PROFILE"))
             std::fprintf(stderr, "FEM_PROFILE newton iter=%d rrel=%.3e fixed_point_steps=%d\n",
@@ -1774,7 +1799,6 @@ int FemEngine::solve() {
     }
 
     const Eigen::VectorXd reducedR = reduceVector(fullResidual());
-    const double scale = rhsNorm > 1e-30 ? rhsNorm : 1.0;
     lastIterations_ = nonlinearMaxIter_;
     lastResidual_ = reducedR.norm() / scale;
     lastConverged_ = lastResidual_ < nonlinearTol_;

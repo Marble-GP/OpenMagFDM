@@ -813,6 +813,124 @@ static int testBoundaryReview(const fs::path& root) {
     return 0;
 }
 
+// One config per case; returns run()'s code and, optionally, what went to stderr.
+static int runCase(const fs::path& dir, const cv::Mat& img, const std::string& yaml, std::string* log = nullptr) {
+    fs::remove_all(dir);
+    fs::create_directories(dir);
+    cv::imwrite((dir / "model.png").string(), img);
+    std::ofstream(dir / "c.yaml") << yaml;
+    std::ostringstream captured;
+    std::streambuf* old = std::cerr.rdbuf(captured.rdbuf());
+    FemEngine eng((dir / "c.yaml").string(), (dir / "model.png").string());
+    const int rc = eng.run((dir / "out").string());
+    std::cerr.rdbuf(old);
+    if (log) *log = captured.str();
+    return rc;
+}
+
+static std::string yamlCase(const std::string& materials, const std::string& left, const std::string& right,
+                            const std::string& bottomTop, double maxSpacing, const std::string& extra = "",
+                            const std::string& format = "csv") {
+    std::ostringstream c;
+    c << "coordinate_system: cartesian\nmesh: { dx: " << kDx << ", dy: " << kDx << " }\nmaterials:\n" << materials
+      << "boundary_conditions:\n  left: " << left << "\n  right: " << right << "\n  bottom: " << bottomTop
+      << "\n  top: " << bottomTop << "\nsolver:\n  engine: fem\n  fem:\n    mesh: { min_spacing: " << kDx
+      << ", max_spacing: " << maxSpacing << ", min_angle_deg: 10 }\n"
+      << extra << "export: { format: " << format << ", async: false }\n";
+    return c.str();
+}
+
+// Largest |A - value*x/L| over the lattice, relative to value.
+static double linearFieldError(const std::vector<std::vector<double>>& a, double value) {
+    double m = 0.0;
+    for (const auto& r : a)
+        for (size_t i = 0; i < r.size(); ++i)
+            m = std::max(m, std::fabs(r[i] - value * (double)i / (double)(r.size() - 1)));
+    return m / std::fabs(value);
+}
+
+static int testSecondReview(const fs::path& root) {
+    const fs::path dir = root / "review2";
+    const std::string zero = "{ type: dirichlet, value: 0.0 }", neumann = "{ type: neumann }",
+                      periodic = "{ type: periodic }";
+    const std::string air = "  air: { rgb: [255,255,255], mu_r: 1.0 }\n";
+    const cv::Mat small(32, 32, CV_8UC3, cv::Scalar(255, 255, 255));
+    std::string log;
+
+    // Above 30000 free nodes the linear solve is AMG; it has to converge by
+    // itself, not only through the SparseLU fallback.
+    {
+        const int n = 200;
+        cv::Mat blank(n, n, CV_8UC3, cv::Scalar(255, 255, 255));
+        if (runCase(dir / "amg_linear", blank,
+                    yamlCase(air, zero, "{ type: dirichlet, value: 1.0 }", neumann, kDx), &log) != 0)
+            return fail("amg: run failed: " + log);
+        if (log.find("AMG did not converge") != std::string::npos) return fail("amg: fell back to SparseLU");
+        const double e = linearFieldError(readGrid(dir / "amg_linear" / "out" / "Az" / "step_0001.csv"), 1.0);
+        std::cout << "  amg linear field error " << e << std::endl;
+        if (!(e < 1e-6)) return fail("amg: wrong solution " + std::to_string(e));
+
+        cv::Mat img = blank.clone();
+        fillRect(img, 20, 60, 70, 130, cv::Vec3b(0, 0, 255));
+        fillRect(img, 100, 160, 40, 160, cv::Vec3b(255, 0, 0));
+        if (runCase(dir / "amg_periodic", img, yamlCase(kBoundaryMaterials, periodic, periodic, zero, kDx), &log) != 0)
+            return fail("amg periodic: run failed: " + log);
+        if (log.find("AMG did not converge") != std::string::npos) return fail("amg periodic: fell back to SparseLU");
+        const double m = periodicMismatch(readGrid(dir / "amg_periodic" / "out" / "Az" / "step_0001.csv"), 1.0, true);
+        if (!(m < 1e-4)) return fail("amg periodic: sides differ " + std::to_string(m));
+    }
+    // B-H material with no source, driven by a Dirichlet value small enough
+    // that the unsolved residual is below the tolerance as an absolute number.
+    // 1.0e-1 is deep in saturation (B about 3 T).
+    for (const char* value : {"1.0e-1", "1.0e-2", "1.0e-12", "1.0e-14"}) {
+        const std::string iron = "  air: { rgb: [255,255,255], B-H: [[100,1000,10000],[0.5,1.2,1.6]] }\n";
+        if (runCase(dir / "bh_dirichlet", small,
+                    yamlCase(iron, zero, std::string("{ type: dirichlet, value: ") + value + " }", neumann, 3 * kDx,
+                             "nonlinear_solver: { enabled: true }\n"), &log) != 0)
+            return fail(std::string("dirichlet-driven B-H failed at ") + value + ": " + log);
+        const double e = linearFieldError(readGrid(dir / "bh_dirichlet" / "out" / "Az" / "step_0001.csv"),
+                                          std::stod(value));
+        if (!(e < 1e-3)) return fail(std::string("dirichlet-driven B-H left unsolved at ") + value);
+    }
+    // periodic on one side only is a setting error.
+    if (runCase(dir / "one_left", small, yamlCase(air, periodic, zero, zero, 3 * kDx)) == 0)
+        return fail("periodic on the left side only accepted");
+    if (runCase(dir / "one_right", small, yamlCase(air, zero, periodic, zero, 3 * kDx)) == 0)
+        return fail("periodic on the right side only accepted");
+    // Unusable flux-linkage coordinates give nan, not an out-of-range cast.
+    {
+        const std::string paths =
+            "flux_linkage:\n"
+            "  - { name: huge, start: [1.0e300, 0.0], end: [0.0, 0.0] }\n"
+            "  - { name: nonfinite, start: [.nan, 0.0], end: [.inf, 0.0] }\n"
+            "  - { name: good, start: [0.0, 0.01], end: [0.031, 0.01] }\n";
+        if (runCase(dir / "flux", small,
+                    yamlCase(air, zero, "{ type: dirichlet, value: 1.0 }", neumann, 3 * kDx, paths), &log) != 0)
+            return fail("flux: run failed: " + log);
+        const std::string csv = readFile(dir / "flux" / "out" / "FluxLinkage" / "flux_linkage.csv");
+        std::istringstream lines(csv);
+        std::string header, row;
+        std::getline(lines, header);
+        std::getline(lines, row);
+        std::vector<std::string> cells;
+        std::istringstream cellStream(row);
+        for (std::string cell; std::getline(cellStream, cell, ',');) cells.push_back(cell);
+        if (cells.size() < 4 || cells[1].find("nan") == std::string::npos || cells[2].find("nan") == std::string::npos
+            || !(std::fabs(std::stod(cells[3]) - 1.0) < 1e-6))
+            return fail("flux: unexpected values: " + csv);
+    }
+    // An unknown export.format writes both formats, as the FDM does.
+    {
+        if (runCase(dir / "format", small, yamlCase(air, zero, zero, zero, 3 * kDx, "", "cvs"), &log) != 0)
+            return fail("format: run failed: " + log);
+        if (!fs::exists(dir / "format" / "out" / "Az" / "step_0001.csv")
+            || !fs::exists(dir / "format" / "out" / "Az" / "step_0001.tiff"))
+            return fail("format: field files missing");
+        if (log.find("unknown export.format") == std::string::npos) return fail("format: no warning");
+    }
+    return 0;
+}
+
 int main() {
     try {
         const fs::path root = fs::temp_directory_path() / "omfdm_fem_review_fixes";
@@ -829,6 +947,7 @@ int main() {
         if (int r = testAdaptiveRefinement(root)) return r;
         if (int r = testForces(root)) return r;
         if (int r = testBoundaryReview(root)) return r;
+        if (int r = testSecondReview(root)) return r;
         std::cout << "All fem_review_fixes checks passed." << std::endl;
         return 0;
     } catch (const std::exception& e) {
