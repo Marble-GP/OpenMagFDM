@@ -9,6 +9,9 @@ omfdm::StencilRow<Scalar> MagneticFieldAnalyzer::cartesianRow(int k, const MuAcc
     omfdm::StencilRow<Scalar> row;
     const bool x_periodic = bc_left.type == "periodic" && bc_right.type == "periodic";
     const bool y_periodic = bc_bottom.type == "periodic" && bc_top.type == "periodic";
+    // Anti-periodic (any negative value): the wrapped neighbour is -A.
+    const double x_wrap = x_periodic && (bc_left.value < 0 || bc_right.value < 0) ? -1.0 : 1.0;
+    const double y_wrap = y_periodic && (bc_bottom.value < 0 || bc_top.value < 0) ? -1.0 : 1.0;
         int j = k / nx, i = k % nx;
         int idx = k;
 
@@ -115,7 +118,7 @@ omfdm::StencilRow<Scalar> MagneticFieldAnalyzer::cartesianRow(int k, const MuAcc
 
                 if (!left_neighbor_is_dirichlet) {
                     // Normal interior-interior or periodic coupling
-                    row.add(idx_west, coeff_west);
+                    row.add(idx_west, (i == 0 ? x_wrap : 1.0) * coeff_west);
                 } else {
                     // Left neighbor is Dirichlet: move bc value to RHS
                     row.rhs -= coeff_west * bc_left.value;
@@ -138,7 +141,7 @@ omfdm::StencilRow<Scalar> MagneticFieldAnalyzer::cartesianRow(int k, const MuAcc
 
                 if (!right_neighbor_is_dirichlet) {
                     // Normal interior-interior or periodic coupling
-                    row.add(idx_east, coeff_east);
+                    row.add(idx_east, (i == nx - 1 ? x_wrap : 1.0) * coeff_east);
                 } else {
                     // Right neighbor is Dirichlet: move bc value to RHS
                     row.rhs -= coeff_east * bc_right.value;
@@ -172,7 +175,7 @@ omfdm::StencilRow<Scalar> MagneticFieldAnalyzer::cartesianRow(int k, const MuAcc
 
                 if (!bottom_neighbor_is_dirichlet) {
                     // Normal interior-interior or periodic coupling
-                    row.add(idx_south, coeff_south);
+                    row.add(idx_south, (j == 0 ? y_wrap : 1.0) * coeff_south);
                 } else {
                     // Bottom neighbor is Dirichlet: move bc value to RHS
                     row.rhs -= coeff_south * bc_bottom.value;
@@ -195,7 +198,7 @@ omfdm::StencilRow<Scalar> MagneticFieldAnalyzer::cartesianRow(int k, const MuAcc
 
                 if (!top_neighbor_is_dirichlet) {
                     // Normal interior-interior or periodic coupling
-                    row.add(idx_north, coeff_north);
+                    row.add(idx_north, (j == ny - 1 ? y_wrap : 1.0) * coeff_north);
                 } else {
                     // Top neighbor is Dirichlet: move bc value to RHS
                     row.rhs -= coeff_north * bc_top.value;

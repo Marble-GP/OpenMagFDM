@@ -175,6 +175,68 @@ PolarResult polar(const fs::path& root, int refinement, bool half, bool vertical
     return {torque,ark,energy,error,loads.at("rotor")[3],loads.at("rotor")[4],az};
 }
 
+// Cartesian anti-periodic sides: shifting the model across the seam, with the
+// wrapped sources reversed, shifts the solution with the sign flipped. Exact
+// on the uniform grid, for currents, magnets (their curl at the seam) and the
+// B-H tangent, along x and y.
+void cartesianAntiPeriodic(const fs::path& root) {
+    const int n=48, shift=30;
+    enum { AIR, IRON, COIL, RET, PM, PMR };
+    const cv::Vec3b colour[]={{255,255,255},{255,0,0},{0,0,255},{0,128,255},{0,200,0},{0,100,0}};
+    auto base=[&](int x,int y) {
+        if (x>=4&&x<11&&y>=16&&y<26) return IRON;
+        if (x>=13&&x<18&&y>=16&&y<26) return COIL;
+        if (x>=4&&x<9&&y>=28&&y<34) return RET;
+        if (x>=20&&x<24&&y>=16&&y<24) return PM;
+        return AIR;
+    };
+    for (const bool alongX : {true,false}) for (const bool bh : {false,true}) {
+        Eigen::MatrixXd az[2]; Loads loads[2];
+        for (int run=0;run<2;++run) {
+            const int s=run?shift:0;
+            const auto dir=root/("anti_"+std::to_string(alongX)+std::to_string(bh)+std::to_string(run));
+            fs::create_directories(dir);
+            cv::Mat im(n,n,CV_8UC3);
+            for (int y=0;y<n;++y) for (int x=0;x<n;++x) {
+                // Grid point (x,y) holds what was at (x-s,y) or (x,y-s).
+                const int c=alongX?x-s:y-s, x0=alongX?(c+n)%n:x, y0=alongX?y:(c+n)%n;
+                int m=alongX?base(x0,y0):base(y0,x0);
+                if (c<0) m=m==COIL?RET:m==RET?COIL:m==PM?PMR:m==PMR?PM:m;
+                im.at<cv::Vec3b>(n-1-y,x)=colour[m];
+            }
+            cv::imwrite((dir/"input.png").string(),im);
+            const std::string anti="{type: periodic, value: -1}", zero="{type: dirichlet, value: 0}";
+            std::ofstream yaml(dir/"input.yaml");
+            yaml << "coordinate_system: cartesian\nmesh: {dx: .001, dy: .001}\nboundary_conditions:\n"
+                 << "  left: " << (alongX?anti:zero) << "\n  right: " << (alongX?anti:zero) << "\n"
+                 << "  bottom: " << (alongX?zero:anti) << "\n  top: " << (alongX?zero:anti) << "\nmaterials:\n"
+                 << "  air: {rgb: [255,255,255], mu_r: 1}\n"
+                 << "  iron: {rgb: [0,0,255], " << (bh?"B-H: [[100,1000,10000],[0.5,1.2,1.6]]":"mu_r: 500") << ", calc_force: true}\n"
+                 << "  coil: {rgb: [255,0,0], mu_r: 1, jz: 2e6, calc_force: true}\n"
+                 << "  ret: {rgb: [255,128,0], mu_r: 1, jz: -2e6}\n"
+                 << "  pm: {rgb: [0,200,0], mu_r: 1.05, calc_force: true, magnetization: {Br: 1, pattern: parallel, angle: 30}}\n"
+                 << "  pmr: {rgb: [0,100,0], mu_r: 1.05, calc_force: true, magnetization: {Br: 1, pattern: parallel, angle: 210}}\n";
+            if (bh) yaml << "nonlinear_solver: {enabled: true, solver_type: newton-krylov, jacobian: tangent, tolerance: 1e-10, max_iterations: 100}\n";
+            yaml.close();
+            MagneticFieldAnalyzer a((dir/"input.yaml").string(),(dir/"input.png").string());
+            a.solve(); loads[run]=evaluate(a,dir); az[run]=a.getAz();
+        }
+        double err=0, scale=az[0].cwiseAbs().maxCoeff();
+        for (int y=0;y<n;++y) for (int x=0;x<n;++x) {
+            const int c=alongX?x-shift:y-shift, k=(c+n)%n;
+            const double ref=(alongX?az[0](y,k):az[0](k,x))*(c<0?-1:1);
+            err=std::max(err,std::abs(az[1](y,x)-ref));
+        }
+        std::cout << "ANTI-PERIODIC " << (alongX?"x":"y") << (bh?" B-H":"") << " shifted Az error " << err/scale << '\n';
+        near(err/scale,0,bh?1e-7:1e-11,"Anti-periodic solution is not shift invariant");
+        const double fx=loads[0].at("iron")[3], fy=loads[0].at("iron")[4];
+        near(loads[1].at("iron")[3],fx,std::abs(fx)*(bh?1e-6:1e-9)+1e-12,"Anti-periodic iron force x");
+        near(loads[1].at("iron")[4],fy,std::abs(fy)*(bh?1e-6:1e-9)+1e-12,"Anti-periodic iron force y");
+        // The magnet wrapped, so its force is on the reversed copy.
+        near(loads[1].at("pmr")[3],loads[0].at("pm")[3],std::abs(loads[0].at("pm")[3])*(bh?1e-6:1e-9),"Anti-periodic magnet force");
+    }
+}
+
 void kernelChecks() {
     using namespace openmagfdm::detail;
     const Eigen::MatrixXd zero=Eigen::MatrixXd::Zero(8,8);
@@ -210,7 +272,7 @@ int main(int argc,char**argv) {
 #endif
         const auto root=fs::absolute(argc>1?argv[1]:"amperian_force_fixture");
         fs::create_directories(root);
-        cartesian(root); transient(root); kernelChecks();
+        cartesian(root); transient(root); kernelChecks(); cartesianAntiPeriodic(root);
         const auto full=polar(root,1,false,false), half=polar(root,1,true,false);
         near(half.torque*2,full.torque,1e-10,"Anti-periodic sector torque mismatch");
         near((full.az.topRows(half.az.rows())-half.az).norm(),0,1e-13,"Full/half field mismatch");

@@ -2354,14 +2354,23 @@ void MagneticFieldAnalyzer::computeMagnetizationGrids(int step) {
 
 void MagneticFieldAnalyzer::computeMagnetizationCurl() {
     // Cartesian: Jz_mag = ∂My/∂x - ∂Mx/∂y
-    // Uses central differences in interior, one-sided at boundaries.
+    // Uses central differences in interior and across a (anti-)periodic seam,
+    // where the continuation of M is sign*M; one-sided at other boundaries.
     Jz_mag_map = Eigen::MatrixXd::Zero(ny, nx);
+    const bool x_periodic = bc_left.type == "periodic" && bc_right.type == "periodic";
+    const bool y_periodic = bc_bottom.type == "periodic" && bc_top.type == "periodic";
+    const double sx = x_periodic && (bc_left.value < 0 || bc_right.value < 0) ? -1.0 : 1.0;
+    const double sy = y_periodic && (bc_bottom.value < 0 || bc_top.value < 0) ? -1.0 : 1.0;
 
     for (int j = 0; j < ny; j++) {
         for (int i = 0; i < nx; i++) {
             // dMy/dx
             double dMy_dx;
-            if (i > 0 && i < nx - 1) {
+            if (x_periodic && (i == 0 || i == nx - 1)) {
+                const double east = i == nx - 1 ? sx * My_map(j, 0) : My_map(j, i+1);
+                const double west = i == 0 ? sx * My_map(j, nx-1) : My_map(j, i-1);
+                dMy_dx = (east - west) / (2.0 * dx);
+            } else if (i > 0 && i < nx - 1) {
                 dMy_dx = (My_map(j, i+1) - My_map(j, i-1)) / (2.0 * dx);
             } else if (i == 0) {
                 dMy_dx = (My_map(j, 1) - My_map(j, 0)) / dx;
@@ -2371,7 +2380,11 @@ void MagneticFieldAnalyzer::computeMagnetizationCurl() {
 
             // dMx/dy
             double dMx_dy;
-            if (j > 0 && j < ny - 1) {
+            if (y_periodic && (j == 0 || j == ny - 1)) {
+                const double north = j == ny - 1 ? sy * Mx_map(0, i) : Mx_map(j+1, i);
+                const double south = j == 0 ? sy * Mx_map(ny-1, i) : Mx_map(j-1, i);
+                dMx_dy = (north - south) / (2.0 * dy);
+            } else if (j > 0 && j < ny - 1) {
                 dMx_dy = (Mx_map(j+1, i) - Mx_map(j-1, i)) / (2.0 * dy);
             } else if (j == 0) {
                 dMx_dy = (Mx_map(1, i) - Mx_map(0, i)) / dy;
@@ -3128,6 +3141,12 @@ void MagneticFieldAnalyzer::generateCoarseningMask() {
         std::cout << "Adaptive mesh: deferring coarsening mask to NK (after initial solve)." << std::endl;
         return;
     }
+
+    // The Cartesian coarse-grid operators wrap periodic seams without a sign.
+    if (coarsening_enabled && coordinate_system != "polar"
+        && ((bc_left.type == "periodic" && bc_right.type == "periodic" && (bc_left.value < 0 || bc_right.value < 0))
+            || (bc_bottom.type == "periodic" && bc_top.type == "periodic" && (bc_bottom.value < 0 || bc_top.value < 0))))
+        throw std::runtime_error("anti-periodic boundaries are not supported with material 'coarsen'; remove coarsen");
 
     if (!coarsening_enabled) {
         // No coarsening - all cells are active
@@ -7336,6 +7355,9 @@ void MagneticFieldAnalyzer::calculateMagneticField() {
     // Check for periodic boundary conditions
     bool x_periodic = (bc_left.type == "periodic" && bc_right.type == "periodic");
     bool y_periodic = (bc_bottom.type == "periodic" && bc_top.type == "periodic");
+    // Across an anti-periodic seam the continuation of Az is -Az.
+    const double sx = x_periodic && (bc_left.value < 0 || bc_right.value < 0) ? -1.0 : 1.0;
+    const double sy = y_periodic && (bc_bottom.value < 0 || bc_top.value < 0) ? -1.0 : 1.0;
 
     // flat k = j*nx+i avoids collapse(2) for MSVC OpenMP 2.0 compatibility
     #pragma omp parallel for schedule(static)
@@ -7345,7 +7367,7 @@ void MagneticFieldAnalyzer::calculateMagneticField() {
             if (j == 0) {
                 if (y_periodic) {
                     // Periodic boundary: use central difference with wrap
-                    Bx(j, i) = (Az(1, i) - Az(ny-1, i)) / (2.0 * dy);
+                    Bx(j, i) = (Az(1, i) - sy * Az(ny-1, i)) / (2.0 * dy);
                 } else {
                     // Forward difference
                     Bx(j, i) = (Az(1, i) - Az(0, i)) / dy;
@@ -7353,7 +7375,7 @@ void MagneticFieldAnalyzer::calculateMagneticField() {
             } else if (j == ny - 1) {
                 if (y_periodic) {
                     // Periodic boundary: use central difference with wrap
-                    Bx(j, i) = (Az(0, i) - Az(ny-2, i)) / (2.0 * dy);
+                    Bx(j, i) = (sy * Az(0, i) - Az(ny-2, i)) / (2.0 * dy);
                 } else {
                     // Backward difference
                     Bx(j, i) = (Az(ny-1, i) - Az(ny-2, i)) / dy;
@@ -7367,7 +7389,7 @@ void MagneticFieldAnalyzer::calculateMagneticField() {
             if (i == 0) {
                 if (x_periodic) {
                     // Periodic boundary: use central difference with wrap
-                    By(j, i) = -(Az(j, 1) - Az(j, nx-1)) / (2.0 * dx);
+                    By(j, i) = -(Az(j, 1) - sx * Az(j, nx-1)) / (2.0 * dx);
                 } else {
                     // Forward difference
                     By(j, i) = -(Az(j, 1) - Az(j, 0)) / dx;
@@ -7375,7 +7397,7 @@ void MagneticFieldAnalyzer::calculateMagneticField() {
             } else if (i == nx - 1) {
                 if (x_periodic) {
                     // Periodic boundary: use central difference with wrap
-                    By(j, i) = -(Az(j, 0) - Az(j, nx-2)) / (2.0 * dx);
+                    By(j, i) = -(sx * Az(j, 0) - Az(j, nx-2)) / (2.0 * dx);
                 } else {
                     // Backward difference
                     By(j, i) = -(Az(j, nx-1) - Az(j, nx-2)) / dx;
@@ -10119,9 +10141,9 @@ void MagneticFieldAnalyzer::calculateForceDistributedAmperian(int step, double s
     g.periodic2 = g.polar
         ? bc_theta_min.type == "periodic" && bc_theta_max.type == "periodic"
         : bc_bottom.type == "periodic" && bc_top.type == "periodic";
-    // Cartesian assembly currently implements unsigned periodic wrapping only.
-    g.anti1 = false;
-    g.anti2 = g.polar && g.periodic2 && (bc_theta_min.value < 0 || bc_theta_max.value < 0);
+    g.anti1 = g.periodic1 && (bc_left.value < 0 || bc_right.value < 0);
+    g.anti2 = g.periodic2 && (g.polar ? (bc_theta_min.value < 0 || bc_theta_max.value < 0)
+                                      : (bc_bottom.value < 0 || bc_top.value < 0));
     const bool transpose = g.polar && r_orientation == "vertical";
     auto normalized = [&](const Eigen::MatrixXd& m) -> Eigen::MatrixXd {
         if (transpose) return m.transpose().eval();

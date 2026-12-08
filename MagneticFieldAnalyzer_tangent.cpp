@@ -100,6 +100,8 @@ void MagneticFieldAnalyzer::buildConsistentTangent(RowMatrix& J, const Eigen::Ve
     const bool anti = theta_periodic && (bc_theta_min.value < 0 || bc_theta_max.value < 0);
     const bool xp = bc_left.type == "periodic" && bc_right.type == "periodic";
     const bool yp = bc_bottom.type == "periodic" && bc_top.type == "periodic";
+    const bool xanti = xp && (bc_left.value < 0 || bc_right.value < 0);
+    const bool yanti = yp && (bc_bottom.value < 0 || bc_top.value < 0);
     auto materialAt = [&](int i, int j) {
         const int k = polar ? i * ntheta + j : j * nx + i;
         const int row = polar && !horizontal ? i : j;
@@ -134,14 +136,25 @@ void MagneticFieldAnalyzer::buildConsistentTangent(RowMatrix& J, const Eigen::Ve
             m.add(hi*ntheta+j, -g2/rd);
             m.add(lo*ntheta+j, g2/rd);
         } else {
+            // Same differences as calculateMagneticField, signed at an
+            // anti-periodic seam.
             int lo = std::max(0, j-1), hi = std::min(ny-1, j+1);
-            double yd = (j == 0 || j == ny-1) && !yp ? dy : 2*dy;
-            if (yp) { lo = (j-1+ny)%ny; hi = (j+1)%ny; }
-            m.add(hi*nx+i, g1/yd); m.add(lo*nx+i, -g1/yd);
+            double yd = (j == 0 || j == ny-1) && !yp ? dy : 2*dy, slo = 1, shi = 1;
+            if (yp) {
+                lo = (j-1+ny)%ny; hi = (j+1)%ny;
+                if (yanti && j == 0) slo = -1;
+                if (yanti && j == ny-1) shi = -1;
+            }
+            m.add(hi*nx+i, shi*g1/yd); m.add(lo*nx+i, -slo*g1/yd);
             lo = std::max(0, i-1); hi = std::min(nx-1, i+1);
             double xd = (i == 0 || i == nx-1) && !xp ? dx : 2*dx;
-            if (xp) { lo = (i-1+nx)%nx; hi = (i+1)%nx; }
-            m.add(j*nx+hi, -g2/xd); m.add(j*nx+lo, g2/xd);
+            slo = shi = 1;
+            if (xp) {
+                lo = (i-1+nx)%nx; hi = (i+1)%nx;
+                if (xanti && i == 0) slo = -1;
+                if (xanti && i == nx-1) shi = -1;
+            }
+            m.add(j*nx+hi, -shi*g2/xd); m.add(j*nx+lo, slo*g2/xd);
         }
         return m;
     };
