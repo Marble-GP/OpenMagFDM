@@ -1,8 +1,7 @@
 #pragma once
 // Image-based 2D FEM mesh pipeline (Phase 0).
 // Produces a constrained Delaunay triangulation of the material regions
-// described by a colour-coded model image. See
-// docs/development/IMAGE_FEM_DESIGN.md section 5.
+// described by a colour-coded model image.
 #ifndef FEMMESH_H
 #define FEMMESH_H
 

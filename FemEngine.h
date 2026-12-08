@@ -82,6 +82,7 @@ private:
         double mu_r = 1.0;
         double jz = 0.0;
         bool hasMagnetization = false;
+        bool calcForce = false;  // calc_force: write a Forces row (FDM contract)
         double Br = 0.0;
         double magAngle = 0.0;
         // B-H table (optional): pairs (H, B), monotone.
@@ -150,6 +151,7 @@ private:
 
     bool parseConfig(std::string& err);
     bool loadImage(std::string& err);
+    bool checkForceBodies(std::string& err) const;
     bool buildMesh(std::string& err);
     void buildTriangleIndex();
     int findTriangle(double x, double y) const;

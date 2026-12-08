@@ -236,6 +236,7 @@ bool FemEngine::parseConfig(std::string& err) {
                 return false;
             }
             if (md.mu_r <= 0.0) md.mu_r = 1.0;
+            if (props["calc_force"]) md.calcForce = props["calc_force"].as<bool>(false);
             if (props["B-H"]) {
                 const YAML::Node& bh = props["B-H"];
                 if (!bh.IsSequence() || bh.size() != 2 || !bh[0].IsSequence() || !bh[1].IsSequence()) {
@@ -352,7 +353,7 @@ bool FemEngine::parseConfig(std::string& err) {
         err = "FEM_UNSUPPORTED: invalid nonlinear solver parameters";
         return false;
     }
-    // Design 6.3: FEM always uses the exact element tangent. `secant` (the FDM
+    // FEM always uses the exact element tangent. `secant` (the FDM
     // default) is accepted for shared configs but has no FEM meaning.
     if (jacobianMode_ == "secant") {
         std::cerr << "[WARNING] FEM: nonlinear_solver.jacobian 'secant' is not meaningful for FEM; "
@@ -911,7 +912,8 @@ void FemEngine::exportResults(const std::string& outDir) {
     // sources with a field that only matches them weakly: a magnet on iron
     // kept a 4 % action-reaction imbalance and a spurious transverse force
     // that did not shrink with h. With this form both fall at first order
-    // (benchmarks in docs/development/IMAGE_FEM_DESIGN.md, section 8).
+    // (magnet on iron at 128/256/512 px: imbalance 1.7/0.4/0.3 %, transverse
+    // force 4.2/0.9/0.2 % of the attraction).
     // Nodes shared by k touching bodies get phi = 1/k; on the interface edges
     // of two touching bodies the share is then corrected to each body's own
     // sheet current (K_X - K_Y)/2 x mean(B), K = M_T x n_T, which keeps the
@@ -940,7 +942,7 @@ void FemEngine::exportResults(const std::string& outDir) {
         triBx[ti] = bx; triBy[ti] = by;
         const int mid = t.material;
         if (mid < 0 || mid >= (int)matData_.size()) continue; // implicit air: M = 0
-        ++frc[matData_[mid].name].count;
+        if (matData_[mid].calcForce) ++frc[matData_[mid].name].count;
         const double chiTerm = nu0 - evalNu(std::hypot(bx, by), mid);
         triMx[ti] = chiTerm * bx; triMy[ti] = chiTerm * by;
         if (matData_[mid].hasMagnetization) {
@@ -1077,7 +1079,10 @@ void FemEngine::exportResults(const std::string& outDir) {
         nx = len > 0.0 ? orient * ey / len : 0.0;
         ny = len > 0.0 ? -orient * ex / len : 0.0;
     };
-    bool sourceOnBoundary = false;
+    // On the domain boundary the term integral phi_X T0 n keeps F_X equal to
+    // integral phi_X div T0 over the domain (the force on the sources inside
+    // it). Only free-current bodies and periodic seams get here: magnetized
+    // calc_force bodies on a nonperiodic side are rejected in run().
     for (const auto& kv : edgeTris) {
         const int va = kv.first.first, vb = kv.first.second;
         const int t0 = kv.second[0], t1 = kv.second[1];
@@ -1086,7 +1091,6 @@ void FemEngine::exportResults(const std::string& outDir) {
         const double mx = 0.5*(pa.x + pb.x), my = 0.5*(pa.y + pb.y);
         if (t1 < 0) {
             if (nodeW[va].empty() && nodeW[vb].empty()) continue;
-            if (!nodeBodies[va].empty() || !nodeBodies[vb].empty()) sourceOnBoundary = true;
             double nx, ny, len;
             outwardNormal(t0, va, vb, nx, ny, len);
             if (len < 1e-30) continue;
@@ -1116,15 +1120,10 @@ void FemEngine::exportResults(const std::string& outDir) {
         addForce(m1, d*by, -d*bx, mx, my);
     }
     for (int mid = 0; mid < (int)matData_.size(); ++mid) {
-        if (!isSourceMaterial(mid)) continue;
+        if (!isSourceMaterial(mid) || !matData_[mid].calcForce) continue;
         auto& acc = frc[matData_[mid].name];
         acc.fx += byMid[mid].fx; acc.fy += byMid[mid].fy; acc.tq += byMid[mid].tq;
     }
-    if (sourceOnBoundary)
-        std::cerr << "[WARNING] FEM forces: a body with current or magnetization touches the domain boundary; "
-                     "its force includes the boundary stress term but not the wall's image currents "
-                     "(the FDM refuses this case). Enlarge the domain for force results."
-                  << std::endl;
     // Total co-energy, consistent with the nonlinear B-H constitutive law.
     double E = 0.0;
     for (const auto& t : mesh_.triangles) {
@@ -1672,7 +1671,7 @@ int FemEngine::solve() {
             alpha *= lineSearchRho_;
         }
         if (!accepted) {
-            // Design 6.3: on Newton line-search failure switch to the
+            // On Newton line-search failure switch to the
             // fixed-point (polarization) iteration, a stationary linear
             // iteration with the constant SPD matrix K_FP:
             //   A <- A - K_FP^{-1} R(A),
@@ -1738,7 +1737,7 @@ int FemEngine::refine(const std::string& outDir, std::string& err) {
     std::ostringstream records;
     records << "{\"rounds\":[";
     bool firstRecord = true;
-    // refinement.status (design 6.4): rounds_exhausted | target_reached |
+    // refinement.status: rounds_exhausted | target_reached |
     // no_new_points | solve_failed | remesh_failed | rollback_failed
     std::string stopReason = "rounds_exhausted";
     std::string stopMessage;
@@ -2015,8 +2014,44 @@ int FemEngine::refine(const std::string& outDir, std::string& err) {
     return rc;
 }
 
-int FemEngine::run(const std::string& outDir, FemEngineResult* info) {
-    FemEngineResult res;
+// FDM contract (AmperianForce.h): a calc_force body with magnetization
+// (mu_r != 1, B-H or permanent) must not touch a nonperiodic domain side; the
+// force on it would need the field outside the domain. Rejected before the
+// solve, with a warning, like the FDM run fails. Bodies with free current only
+// are accepted (their J x B needs no exterior field).
+bool FemEngine::checkForceBodies(std::string& err) const {
+    bool periodicX = false, periodicY = false;
+    if (config_["boundary_conditions"]) {
+        const auto& bc = config_["boundary_conditions"];
+        auto per = [&](const char* s) { return bc[s] && bc[s]["type"] && bc[s]["type"].as<std::string>("") == "periodic"; };
+        periodicX = per("left") && per("right");
+        periodicY = per("bottom") && per("top");
+    }
+    const double Lx = (nx_ - 1) * dx_, Ly = (ny_ - 1) * dy_;
+    const double tol = 1e-9 * std::min(dx_, dy_);
+    for (const auto& t : mesh_.triangles) {
+        const int mid = t.material;
+        if (mid < 0 || mid >= (int)matData_.size()) continue;
+        const auto& md = matData_[mid];
+        if (!md.calcForce) continue;
+        if (!(md.hasMagnetization || md.hasBH() || std::fabs(md.mu_r - 1.0) > 1e-12)) continue;
+        for (int a = 0; a < 3; ++a) {
+            const auto& p = mesh_.vertices[t.v[a]].p;
+            const bool onX = !periodicX && (p.x < tol || p.x > Lx - tol);
+            const bool onY = !periodicY && (p.y < tol || p.y > Ly - tol);
+            if (onX || onY) {
+                std::cerr << "[WARNING] FEM forces: calc_force material '" << md.name
+                          << "' is magnetized and touches a nonperiodic domain boundary" << std::endl;
+                err = "FEM_UNSUPPORTED: Amperian force requires the magnetized body '" + md.name +
+                      "' to be inside the physical domain; enlarge the domain or select an interior body";
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+int FemEngine::run(const std::string& outDir, FemEngineResult* info) {    FemEngineResult res;
     std::string err;
     const bool profile = std::getenv("OMFDM_PROFILE") != nullptr;
     auto clk = std::chrono::steady_clock::now();
@@ -2034,6 +2069,7 @@ int FemEngine::run(const std::string& outDir, FemEngineResult* info) {
     if (!buildMesh(err)) { res.exitCode = 1; res.error = err; if(info)*info=res; std::cerr << err << std::endl; return 1; }
     mark("build_mesh");
     parseRobinPeriodic();
+    if (!checkForceBodies(err)) { res.exitCode = 1; res.error = err; if(info)*info=res; std::cerr << err << std::endl; return 1; }
     int rc = 0;
     if (refinementEnabled_) {
         // refine() leaves A_ solved on the final mesh (no extra solve here).

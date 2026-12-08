@@ -8,7 +8,8 @@
 //      fallback after Newton line-search failure
 // Follow-ups: mesh angle defaults (refinement target, min_angle_deg limit),
 // adaptive refinement (per-material recovery, Ruppert-consistent insertion),
-// Amperian forces per body (#5: analytic wires, action-reaction, split body).
+// Amperian forces per body (#5: analytic wires, action-reaction, split body,
+// calc_force rows, rejection of magnetized bodies on a nonperiodic side).
 #include "FemEngine.h"
 #include "FemMesh.h"
 
@@ -597,6 +598,33 @@ static int testForces(const fs::path& root) {
             std::cout << "forces split body: OK whole " << whole[0] << " split " << f["ia"].fx << " + "
                       << f["ib"].fx << " diff " << diff << std::endl;
         }
+    }
+    // FDM contract: rows only for calc_force materials; a magnetized
+    // calc_force body touching a nonperiodic side is rejected, while a
+    // free-current body there, or the same iron without calc_force, is not.
+    {
+        cv::Mat img(n, n, CV_8UC3, cv::Scalar(255,255,255));
+        fillRect(img, 0, 10, 54, 74, green);           // iron on the left side
+        fillRect(img, n - 10, n, 54, 74, red);         // conductor on the right side
+        auto materials = [&](bool ironForce) {
+            return std::string("  air: { rgb: [255,255,255], mu_r: 1.0, jz: 0.0 }\n") +
+                   "  iron: { rgb: [0,128,0], mu_r: 1000.0, jz: 0.0, calc_force: " + (ironForce ? "true" : "false") + " }\n"
+                   "  wa: { rgb: [255,0,0], mu_r: 1.0, jz: 3.0e7, calc_force: true }\n";
+        };
+        const fs::path rej = root / "force_boundary_reject";
+        fs::create_directories(rej);
+        cv::imwrite((rej / "model.png").string(), img);
+        writeConfig(rej / "config.yaml", dx, materials(true));
+        FemEngine eng((rej / "config.yaml").string(), (rej / "model.png").string());
+        FemEngineResult info;
+        if (eng.run((rej / "out").string(), &info) == 0) return fail("forces: magnetized body on the boundary accepted");
+        if (info.error.find("FEM_UNSUPPORTED") == std::string::npos || info.error.find("iron") == std::string::npos)
+            return fail("forces: unexpected boundary rejection message: " + info.error);
+        if (int rc = runForceCase(root / "force_boundary_ok", img, dx, materials(false), f)) return rc;
+        if (f.count("air") || f.count("iron")) return fail("forces: row written for a material without calc_force");
+        if (!f.count("wa") || !(f["wa"].fx != 0.0)) return fail("forces: conductor on the boundary has no force row");
+        std::cout << "forces boundary: OK rejected '" << info.error.substr(0, 40) << "...', conductor fx "
+                  << f["wa"].fx << std::endl;
     }
     return 0;
 }

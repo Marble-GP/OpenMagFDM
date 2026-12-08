@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""FDM pathway determinism / checksum regression (design 10.6)."""
+"""FDM pathway determinism / checksum regression."""
 import hashlib, os, shutil, subprocess, sys
 from pathlib import Path
 from PIL import Image

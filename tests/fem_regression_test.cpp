@@ -285,8 +285,8 @@ static int testIntegration() {
         "  conductor: { mu_r: 1.0 }\n"
         "materials:\n"
         "  air: { rgb: [255,255,255], mu_r: 1.0, jz: 0.0 }\n"
-        "  left: { rgb: [255,0,0], preset: conductor, jz: 1.0e6 }\n"
-        "  right: { rgb: [0,0,255], preset: conductor, jz: -1.0e6 }\n";
+        "  left: { rgb: [255,0,0], preset: conductor, jz: 1.0e6, calc_force: true }\n"
+        "  right: { rgb: [0,0,255], preset: conductor, jz: -1.0e6, calc_force: true }\n";
     const std::string flux =
         "flux_linkage:\n"
         "  - { name: phi, material_a: left, material_b: right }\n";
