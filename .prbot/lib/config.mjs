@@ -5,10 +5,15 @@ export const REPO_PATTERN = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 export const MODEL_PATTERN = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_./:-]+(#\w+)?$/;
 export const MAX_CHUNKS_LIMIT = 20;
 
-/** 生成するワークフローのジョブ全体のタイムアウト（分）。分割レビューの最大回数ぶん確保する */
-export function workflowTimeoutMinutes({ timeoutMinutes = 15, maxChunks = 5 } = {}) {
+/** OpenCode の最大実行回数（分割レビュー + 統合パス） */
+export function maxOpencodeRuns({ maxChunks = 5, integrate = true } = {}) {
+  return maxChunks + (integrate !== false && maxChunks > 1 ? 1 : 0);
+}
+
+/** 生成するワークフローのジョブ全体のタイムアウト（分）。OpenCode の最大実行回数ぶん確保する */
+export function workflowTimeoutMinutes({ timeoutMinutes = 15, maxChunks = 5, integrate = true } = {}) {
   // OpenCode 実行 × 回数 + セットアップ等の余裕。GitHub ホストランナーの上限 360 分を超えない
-  return Math.min(360, timeoutMinutes * maxChunks + 15);
+  return Math.min(360, timeoutMinutes * maxOpencodeRuns({ maxChunks, integrate }) + 15);
 }
 
 export function defaultConfig() {
@@ -20,6 +25,10 @@ export function defaultConfig() {
     timeoutMinutes: 15,
     // 差分が maxDiffChars を超えたときに分割してレビューする最大回数（OpenCode の実行回数）
     maxChunks: 5,
+    // 分割した場合に、全パートの結果を突き合わせる統合パスを 1 回実行する
+    integrate: true,
+    // PR 適用後の変更ファイルを取得し、エージェントが他の実装を読めるようにする
+    fetchHeadFiles: true,
   };
 }
 
@@ -42,6 +51,9 @@ export function validateConfig(config) {
   }
   if (!Number.isInteger(merged.maxChunks) || merged.maxChunks < 1 || merged.maxChunks > MAX_CHUNKS_LIMIT) {
     throw new Error(`設定の maxChunks は 1 以上 ${MAX_CHUNKS_LIMIT} 以下の整数で指定してください`);
+  }
+  for (const key of ["integrate", "fetchHeadFiles"]) {
+    if (typeof merged[key] !== "boolean") throw new Error(`設定の ${key} は true か false で指定してください`);
   }
   if (merged.secretName && !/^[A-Z_][A-Z0-9_]*$/.test(merged.secretName)) {
     throw new Error("設定の secretName は大文字英数字とアンダースコアで指定してください");

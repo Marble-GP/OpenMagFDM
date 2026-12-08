@@ -11,7 +11,8 @@ export function sh(cmd, args, options = {}) {
     ? args.map((a) => (typeof a === "string" && /\s/.test(a) ? `"${a.replace(/"/g, '\\"')}"` : a))
     : args;
   const result = spawnSync(cmd, finalArgs, {
-    encoding: "utf8",
+    // "buffer" を指定すると stdout/stderr を Buffer で返す（バイナリや UTF-8 以外のテキスト用）
+    encoding: options.encoding ?? "utf8",
     input: options.input,
     timeout: options.timeout,
     maxBuffer: options.maxBuffer ?? 256 * 1024 * 1024,

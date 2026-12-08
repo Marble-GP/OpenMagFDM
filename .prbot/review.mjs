@@ -1,12 +1,14 @@
 #!/usr/bin/env node
 // prbot review runner
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { join, relative, resolve, sep } from "node:path";
 import { parseArgs } from "node:util";
 
 import { loadConfig } from "./lib/config.mjs";
-import { buildChunks, filterDiff } from "./lib/diff.mjs";
-import { buildInstructions, buildReviewBody } from "./lib/prompt.mjs";
+import { CrosscheckBoard, parseCrosscheck } from "./lib/crosscheck.mjs";
+import { buildChunks, filterDiff, splitDiff } from "./lib/diff.mjs";
+import { fetchHeadFiles } from "./lib/headfiles.mjs";
+import { buildInstructions, buildIntegrationInstructions, buildPartsDigest, buildReviewBody } from "./lib/prompt.mjs";
 import { must, sh } from "./lib/shell.mjs";
 
 // OpenCode 子プロセスへ渡してよい環境変数の許可リスト。
@@ -45,9 +47,51 @@ export function buildOpencodeEnv(model, source = process.env) {
   return env;
 }
 
+// PR 適用後のファイルの取得に使う時間の上限
+const HEAD_FETCH_BUDGET_MS = 5 * 60 * 1000;
+// 統合パスを始めるのに必要な最低の残り時間（これ未満なら実行せず、パート別の結果を投稿する）
+const MIN_INTEGRATION_MS = 3 * 60 * 1000;
+// ジョブのタイムアウトから差し引く余裕（セットアップ、取得、投稿の時間）
+const JOB_MARGIN_MS = 10 * 60 * 1000;
+
+/**
+ * GitHub Actions 上で、チェックアウトしたワークフローの timeout-minutes から使える時間を求める。
+ * Actions 外で実行している場合や、読み取れない場合は null（設定上の持ち時間だけを使う）。
+ */
+export function jobBudgetMs({ env = process.env, cwd = process.cwd() } = {}) {
+  if (env.GITHUB_ACTIONS !== "true") return null;
+  const wf = join(cwd, ".github", "workflows", "prbot-review.yml");
+  if (!existsSync(wf)) return null;
+  const m = readFileSync(wf, "utf8").match(/^\s*timeout-minutes:\s*(\d+)\s*$/m);
+  if (!m) return null;
+  return Math.max(60 * 1000, Number(m[1]) * 60 * 1000 - JOB_MARGIN_MS);
+}
+
+// OpenCode を 1 回実行する。失敗の詳細（stderr）はジョブログにだけ出し、呼び出し側には短い理由を返す
+function runOpencode({ config, files, timeoutMs, log, label }) {
+  const run = sh("opencode", [
+    "run", "--standalone", "--auto", "--agent", "prbot-review", "--model", config.model,
+    ...files.flatMap((f) => ["--file", f]),
+    "Follow the attached instructions and review the attached files.",
+  ], { timeout: timeoutMs, env: buildOpencodeEnv(config.model) });
+  const en = config.language === "en";
+  if (run.status !== 0 || run.error) {
+    const timedOut = run.error?.code === "ETIMEDOUT" || run.status === null;
+    const detail = `opencode run が失敗しました (${timedOut ? "タイムアウト" : `exit ${run.status}`}): ${run.stderr.trim().slice(-2000)}`;
+    log(`${label}: ${detail}`);
+    return { error: timedOut ? (en ? "timed out" : "タイムアウト") : `exit ${run.status}`, detail };
+  }
+  if (!run.stdout.trim()) {
+    log(`${label}: OpenCode の出力が空でした`);
+    return { error: en ? "empty output" : "出力が空でした", detail: "OpenCode の出力が空でした" };
+  }
+  return { output: run.stdout };
+}
+
 export async function runReview(options) {
   const config = loadConfig(options.config ?? ".prbot.json");
   const log = (m) => console.log(`[prbot] ${m}`);
+  const en = config.language === "en";
 
   const pr = options.pr;
   if (!pr || !/^\d+$/.test(String(pr))) throw new Error("--pr <番号> を指定してください");
@@ -57,7 +101,7 @@ export async function runReview(options) {
 
   const meta = JSON.parse(
     must("gh", ["pr", "view", String(pr), "--repo", config.repo, "--json",
-      "number,title,body,author,isDraft,baseRefName,headRefName,additions,deletions,changedFiles"], { env: ghEnv }).stdout,
+      "number,title,body,author,isDraft,baseRefName,headRefName,headRefOid,additions,deletions,changedFiles"], { env: ghEnv }).stdout,
   );
 
   if (meta.isDraft && config.skipDrafts) {
@@ -75,7 +119,8 @@ export async function runReview(options) {
   // 最大 maxChunks 回に分けてレビューする。先頭だけを切り出して残りを捨てることはしない。
   const plan = buildChunks(filtered.text, { maxChars: config.maxDiffChars, maxChunks: config.maxChunks });
   const total = plan.chunks.length;
-  if (total > 1 || plan.skippedFiles.length > 0) {
+  const split = total > 1 || plan.totalChunks > total || plan.skippedFiles.length > 0;
+  if (split) {
     log(`差分 ${filtered.text.length} 文字を ${total} 回に分けてレビューします` +
       (plan.totalChunks > total ? `（必要回数 ${plan.totalChunks} 回のうち上限 maxChunks=${config.maxChunks} 回まで）` : ""));
   }
@@ -98,20 +143,44 @@ export async function runReview(options) {
   mkdirSync(workRoot, { recursive: true });
   const workDir = mkdtempSync(join(workRoot, "run-"));
   try {
-    // 全体の持ち時間。ワークフローのジョブタイムアウトより先に打ち切り、取れた結果だけでも投稿する
+    // 全体の持ち時間。ワークフローのジョブタイムアウトより先に打ち切り、取れた結果だけでも投稿する。
+    // - 設定上の最大: timeoutMinutes × (maxChunks + 統合パス 1 回)
+    // - Actions では、チェックアウトしたワークフローの timeout-minutes から余裕を引いた時間も上限にする
+    //   （古いワークフローの短い timeout-minutes のままでも、ジョブが打ち切られる前に投稿する）
+    // PR 適用後のファイルの取得もこの持ち時間に含める。
     const perRunMs = config.timeoutMinutes * 60 * 1000;
-    const deadline = Date.now() + perRunMs * config.maxChunks;
+    const integrate = config.integrate && total > 1;
+    const startedAt = Date.now();
+    const jobLimitMs = jobBudgetMs();
+    const deadline = startedAt + Math.min(perRunMs * (config.maxChunks + (integrate ? 1 : 0)), jobLimitMs ?? Infinity);
+    const partsDeadline = Math.min(startedAt + perRunMs * config.maxChunks, deadline);
+    if (jobLimitMs !== null) log(`ジョブの残り時間から、持ち時間を ${Math.round((deadline - startedAt) / 60000)} 分とします`);
+
+    // PR 適用後の変更ファイルを置き、各パートと統合パスが他の実装を読めるようにする。
+    // 分割しない場合も、差分の外側（同じファイルの変更されていない部分など）を読めるので取得する。
+    let headFiles;
+    if (config.fetchHeadFiles) {
+      const headDir = join(workDir, "pr-head");
+      const res = fetchHeadFiles({
+        repo: config.repo, sha: meta.headRefOid, files: splitDiff(filtered.text), destDir: headDir, env: ghEnv,
+        deadline: Math.min(startedAt + HEAD_FETCH_BUDGET_MS, partsDeadline - 60 * 1000),
+      });
+      const rel = relative(process.cwd(), headDir).split(sep).join("/");
+      headFiles = { dir: rel, paths: res.fetched };
+      log(`PR 適用後のファイルを ${res.fetched.length} 件取得しました` +
+        (res.skipped.length ? `（取得しなかったもの ${res.skipped.length} 件: ${res.skipped.map((s) => `${s.path} (${s.reason})`).join(", ")}）` : ""));
+    }
+
+    const board = new CrosscheckBoard();
     const parts = [];
     let lastFailure = "";
     for (let i = 0; i < total; i++) {
       const chunk = plan.chunks[i];
       const part = { index: i + 1, total, entries: chunk.entries };
       parts.push(part);
-      const remaining = deadline - Date.now();
+      const remaining = partsDeadline - Date.now();
       if (remaining < 60 * 1000) {
-        part.error = config.language === "en"
-          ? "skipped because the overall time limit was reached"
-          : "全体の制限時間に達したため実行しませんでした";
+        part.error = en ? "skipped because the overall time limit was reached" : "全体の制限時間に達したため実行しませんでした";
         log(`パート ${part.index}/${total}: ${part.error}`);
         continue;
       }
@@ -122,7 +191,12 @@ export async function runReview(options) {
       const diffPath = join(partDir, "diff.patch");
       writeFileSync(instructionsPath, buildInstructions({
         language: config.language, meta, truncated: false, excludedFiles: filtered.excluded,
-        chunk: { index: part.index, total, entries: chunk.entries, allFiles: plan.files },
+        chunk: {
+          index: part.index, total, needed: plan.totalChunks, entries: chunk.entries,
+          allFiles: plan.files, skippedFiles: plan.skippedFiles,
+        },
+        headFiles,
+        crosscheck: total > 1 ? { open: board.openFor(part.index) } : undefined,
       }), "utf8");
       writeFileSync(diffPath, chunk.text, "utf8");
 
@@ -131,33 +205,59 @@ export async function runReview(options) {
       // OpenCode には最小限の環境変数のみを渡す。
       // GH_TOKEN / GITHUB_TOKEN は含めないため、diff 経由のプロンプトインジェクションで
       // トークンを窃取・悪用されることはない。
-      const run = sh("opencode", [
-        "run", "--standalone", "--auto", "--agent", "prbot-review", "--model", config.model,
-        "--file", instructionsPath, "--file", diffPath,
-        "Follow the attached instructions and review the attached diff.",
-      ], { timeout: Math.min(perRunMs, remaining), env: buildOpencodeEnv(config.model) });
-      if (run.status !== 0 || run.error) {
-        // 詳細（stderr）はジョブログにのみ出す。PR のコメントには載せない
-        const timedOut = run.error?.code === "ETIMEDOUT" || run.status === null;
-        lastFailure = `opencode run が失敗しました (${timedOut ? "タイムアウト" : `exit ${run.status}`}): ${run.stderr.trim().slice(-2000)}`;
-        log(`パート ${part.index}/${total}: ${lastFailure}`);
-        part.error = timedOut ? (config.language === "en" ? "timed out" : "タイムアウト") : `exit ${run.status}`;
-        continue;
+      const r = runOpencode({
+        config, files: [instructionsPath, diffPath], timeoutMs: Math.min(perRunMs, remaining),
+        log, label: `パート ${part.index}/${total}`,
+      });
+      if (r.error) { part.error = r.error; lastFailure = r.detail; continue; }
+      if (total > 1) {
+        const cc = parseCrosscheck(r.output);
+        board.record(part.index, cc);
+        // 出力が共有ボードのブロックだけだった場合も、見出しだけの空のパートにしない
+        part.review = cc.review || (en ? "_(No review text; only cross-part notes were given.)_" : "_（レビュー本文はなく、パート間の確認事項のみでした）_");
+        if (cc.asks.length || cc.answers.length) log(`パート ${part.index}/${total}: 確認事項 ${cc.asks.length} 件、回答 ${cc.answers.length} 件`);
+      } else {
+        part.review = r.output;
       }
-      if (!run.stdout.trim()) {
-        lastFailure = "OpenCode の出力が空でした";
-        log(`パート ${part.index}/${total}: ${lastFailure}`);
-        part.error = config.language === "en" ? "empty output" : "出力が空でした";
-        continue;
-      }
-      part.review = run.stdout;
     }
     // 1 パートも成功しなかった場合は投稿せずに失敗させる（従来どおり）
     if (parts.every((p) => p.error)) throw new Error(lastFailure || "すべてのパートのレビューに失敗しました");
 
+    // 統合パス: 全パートの結果と共有ボードを突き合わせ、PR 全体の最終レビューを 1 つにまとめる
+    let integrated;
+    if (integrate) {
+      const remaining = deadline - Date.now();
+      if (remaining < MIN_INTEGRATION_MS) {
+        integrated = { error: en ? "time limit reached" : "制限時間に達したため" };
+        log(`統合パス: ${integrated.error}`);
+      } else {
+        const dir = join(workDir, "integrate");
+        mkdirSync(dir);
+        const instructionsPath = join(dir, "instructions.md");
+        const digestPath = join(dir, "parts.md");
+        writeFileSync(instructionsPath, buildIntegrationInstructions({
+          language: config.language, meta, parts, questions: board.all(),
+          skippedFiles: plan.skippedFiles, partialFiles: plan.partialFiles, excludedFiles: filtered.excluded, headFiles,
+        }), "utf8");
+        writeFileSync(digestPath, buildPartsDigest({ language: config.language, parts, questions: board.all() }), "utf8");
+        log(`統合パスを実行中（パート ${total} 件、確認事項 ${board.all().length} 件）`);
+        const r = runOpencode({
+          config, files: [instructionsPath, digestPath], timeoutMs: Math.min(perRunMs, remaining), log, label: "統合パス",
+        });
+        // 統合パスの出力にブロックが混ざっていても本文からは除く
+        if (r.error) {
+          integrated = { error: r.error };
+        } else {
+          const review = parseCrosscheck(r.output).review;
+          integrated = review ? { review } : { error: en ? "empty output" : "出力が空でした" };
+        }
+        if (integrated.error) log(`統合パス: ${integrated.error}（パート別の結果を投稿します）`);
+      }
+    }
+
     const body = buildReviewBody({
       model: config.model, parts, truncated: false, excludedFiles: filtered.excluded, language: config.language,
-      skippedFiles: plan.skippedFiles, partialFiles: plan.partialFiles,
+      skippedFiles: plan.skippedFiles, partialFiles: plan.partialFiles, integrated,
     });
 
     if (options.dryRun) {

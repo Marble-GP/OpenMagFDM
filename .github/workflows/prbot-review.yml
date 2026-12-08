@@ -1,10 +1,14 @@
 # prbot PR Review
 #
 # 信頼モデル:
-# - pull_request_target を使い、ワークフロー定義は常にベースブランチ側のものを使う。
+# - pull_request_target を使い、ワークフロー定義は常にデフォルトブランチの最新のものを使う。
 #   PR 側でこのワークフローを書き換えても、マージされるまで実行されない。
-# - チェックアウトするのはベースコミットのみ。PR のコードはチェックアウトも実行もしない。
-#   PR の差分は gh pr diff でテキストとして取得するだけ。
+# - チェックアウトするのは github.sha（デフォルトブランチの最新コミット）のみ。
+#   ワークフロー定義と同じコミットのランナー（.prbot/）が動く。
+#   github.event.pull_request.base.sha は PR 作成時のベースのまま更新されないため使わない
+#   （使うと、main で prbot を更新しても既存 PR では古いランナーが動き続ける）。
+# - PR のコードはチェックアウトも実行もしない。差分は gh pr diff、PR 適用後のファイルは
+#   GitHub API でテキストとして取得するだけ。
 # - フォークからの PR には Secrets と書き込みトークンを与えないため、既定でスキップする。
 #   （フォーク PR もレビューしたい場合は if 条件を外す前に必ず脅威モデルを確認すること）
 name: prbot PR Review
@@ -23,12 +27,12 @@ jobs:
       github.event.pull_request.draft == false &&
       github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 105
     steps:
-      - name: Checkout trusted base commit
+      - name: Checkout trusted default-branch commit
         uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.pull_request.base.sha }}
+          ref: ${{ github.sha }}
           persist-credentials: false
 
       - name: Setup Node.js
