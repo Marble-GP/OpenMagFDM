@@ -5,7 +5,7 @@ import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 
 import { loadConfig } from "./lib/config.mjs";
-import { filterDiff, truncateText } from "./lib/diff.mjs";
+import { buildChunks, filterDiff } from "./lib/diff.mjs";
 import { buildInstructions, buildReviewBody } from "./lib/prompt.mjs";
 import { must, sh } from "./lib/shell.mjs";
 
@@ -71,7 +71,25 @@ export async function runReview(options) {
     log(`PR #${meta.number} にレビュー対象の差分がないためスキップします`);
     return { skipped: true, reason: "no-diff" };
   }
-  const { text: diffText, truncated } = truncateText(filtered.text, config.maxDiffChars);
+  // 差分が maxDiffChars を超える場合は、ファイル（必要ならハンク）単位で分割し、
+  // 最大 maxChunks 回に分けてレビューする。先頭だけを切り出して残りを捨てることはしない。
+  const plan = buildChunks(filtered.text, { maxChars: config.maxDiffChars, maxChunks: config.maxChunks });
+  const total = plan.chunks.length;
+  if (total > 1 || plan.skippedFiles.length > 0) {
+    log(`差分 ${filtered.text.length} 文字を ${total} 回に分けてレビューします` +
+      (plan.totalChunks > total ? `（必要回数 ${plan.totalChunks} 回のうち上限 maxChunks=${config.maxChunks} 回まで）` : ""));
+  }
+  if (plan.skippedFiles.length > 0) log(`上限を超えたためレビューしないファイル: ${plan.skippedFiles.join(", ")}`);
+  if (plan.partialFiles.length > 0) log(`一部のみレビューするファイル: ${plan.partialFiles.join(", ")}`);
+
+  // prbot 専用エージェント（.opencode/agents/prbot-review.md）を使用する。
+  // 権限はこのエージェントにのみ適用され、開発セッションには影響しない。
+  const agentFile = join(process.cwd(), ".opencode", "agents", "prbot-review.md");
+  if (!existsSync(agentFile)) {
+    throw new Error(
+      ".opencode/agents/prbot-review.md が見つかりません。\n" +
+      "`prbot init` を実行して生成し、コミットしてください。");
+  }
 
   // 作業ファイルはリポジトリ内の .prbot/work/ に置く。
   // システムの一時ディレクトリを使うとエージェントの外部ディレクトリ参照が必要になるため、
@@ -80,37 +98,66 @@ export async function runReview(options) {
   mkdirSync(workRoot, { recursive: true });
   const workDir = mkdtempSync(join(workRoot, "run-"));
   try {
-    const instructionsPath = join(workDir, "instructions.md");
-    const diffPath = join(workDir, "diff.patch");
-    writeFileSync(instructionsPath, buildInstructions({
-      language: config.language, meta, truncated, excludedFiles: filtered.excluded,
-    }), "utf8");
-    writeFileSync(diffPath, diffText, "utf8");
+    // 全体の持ち時間。ワークフローのジョブタイムアウトより先に打ち切り、取れた結果だけでも投稿する
+    const perRunMs = config.timeoutMinutes * 60 * 1000;
+    const deadline = Date.now() + perRunMs * config.maxChunks;
+    const parts = [];
+    let lastFailure = "";
+    for (let i = 0; i < total; i++) {
+      const chunk = plan.chunks[i];
+      const part = { index: i + 1, total, entries: chunk.entries };
+      parts.push(part);
+      const remaining = deadline - Date.now();
+      if (remaining < 60 * 1000) {
+        part.error = config.language === "en"
+          ? "skipped because the overall time limit was reached"
+          : "全体の制限時間に達したため実行しませんでした";
+        log(`パート ${part.index}/${total}: ${part.error}`);
+        continue;
+      }
+      // 1 パートごとにディレクトリを分け、添付ファイル名は常に instructions.md / diff.patch とする
+      const partDir = join(workDir, `part-${part.index}`);
+      mkdirSync(partDir);
+      const instructionsPath = join(partDir, "instructions.md");
+      const diffPath = join(partDir, "diff.patch");
+      writeFileSync(instructionsPath, buildInstructions({
+        language: config.language, meta, truncated: false, excludedFiles: filtered.excluded,
+        chunk: { index: part.index, total, entries: chunk.entries, allFiles: plan.files },
+      }), "utf8");
+      writeFileSync(diffPath, chunk.text, "utf8");
 
-    log(`PR #${meta.number} をレビュー中（model: ${config.model}）`);
-    // prbot 専用エージェント（.opencode/agents/prbot-review.md）を使用する。
-    // 権限はこのエージェントにのみ適用され、開発セッションには影響しない。
-    const agentFile = join(process.cwd(), ".opencode", "agents", "prbot-review.md");
-    if (!existsSync(agentFile)) {
-      throw new Error(
-        ".opencode/agents/prbot-review.md が見つかりません。\n" +
-        "`prbot init` を実行して生成し、コミットしてください。");
+      log(`PR #${meta.number} をレビュー中（model: ${config.model}）` +
+        (total > 1 ? ` パート ${part.index}/${total}: ${chunk.entries.length} ファイル, ${chunk.text.length} 文字` : ""));
+      // OpenCode には最小限の環境変数のみを渡す。
+      // GH_TOKEN / GITHUB_TOKEN は含めないため、diff 経由のプロンプトインジェクションで
+      // トークンを窃取・悪用されることはない。
+      const run = sh("opencode", [
+        "run", "--standalone", "--auto", "--agent", "prbot-review", "--model", config.model,
+        "--file", instructionsPath, "--file", diffPath,
+        "Follow the attached instructions and review the attached diff.",
+      ], { timeout: Math.min(perRunMs, remaining), env: buildOpencodeEnv(config.model) });
+      if (run.status !== 0 || run.error) {
+        // 詳細（stderr）はジョブログにのみ出す。PR のコメントには載せない
+        const timedOut = run.error?.code === "ETIMEDOUT" || run.status === null;
+        lastFailure = `opencode run が失敗しました (${timedOut ? "タイムアウト" : `exit ${run.status}`}): ${run.stderr.trim().slice(-2000)}`;
+        log(`パート ${part.index}/${total}: ${lastFailure}`);
+        part.error = timedOut ? (config.language === "en" ? "timed out" : "タイムアウト") : `exit ${run.status}`;
+        continue;
+      }
+      if (!run.stdout.trim()) {
+        lastFailure = "OpenCode の出力が空でした";
+        log(`パート ${part.index}/${total}: ${lastFailure}`);
+        part.error = config.language === "en" ? "empty output" : "出力が空でした";
+        continue;
+      }
+      part.review = run.stdout;
     }
-    // OpenCode には最小限の環境変数のみを渡す。
-    // GH_TOKEN / GITHUB_TOKEN は含めないため、diff 経由のプロンプトインジェクションで
-    // トークンを窃取・悪用されることはない。
-    const run = sh("opencode", [
-      "run", "--standalone", "--auto", "--agent", "prbot-review", "--model", config.model,
-      "--file", instructionsPath, "--file", diffPath,
-      "Follow the attached instructions and review the attached diff.",
-    ], { timeout: config.timeoutMinutes * 60 * 1000, env: buildOpencodeEnv(config.model) });
-    if (run.status !== 0) {
-      throw new Error(`opencode run が失敗しました (exit ${run.status}): ${run.stderr.trim().slice(-2000)}`);
-    }
-    if (!run.stdout.trim()) throw new Error("OpenCode の出力が空でした");
+    // 1 パートも成功しなかった場合は投稿せずに失敗させる（従来どおり）
+    if (parts.every((p) => p.error)) throw new Error(lastFailure || "すべてのパートのレビューに失敗しました");
 
     const body = buildReviewBody({
-      model: config.model, review: run.stdout, truncated, excludedFiles: filtered.excluded, language: config.language,
+      model: config.model, parts, truncated: false, excludedFiles: filtered.excluded, language: config.language,
+      skippedFiles: plan.skippedFiles, partialFiles: plan.partialFiles,
     });
 
     if (options.dryRun) {
