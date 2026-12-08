@@ -629,6 +629,190 @@ static int testForces(const fs::path& root) {
     return 0;
 }
 
+// ------------------------------------------------ boundary / output review
+static std::vector<std::vector<double>> readGrid(const fs::path& csv) {
+    std::ifstream in(csv);
+    std::vector<std::vector<double>> rows;
+    for (std::string line; std::getline(in, line);) {
+        std::vector<double> row;
+        std::stringstream ss(line);
+        for (std::string cell; std::getline(ss, cell, ',');) row.push_back(std::stod(cell));
+        if (!row.empty()) rows.push_back(row);
+    }
+    return rows;
+}
+
+struct BoundaryCase {
+    std::string leftRight = "{ type: neumann }", bottomTop = "{ type: neumann }";
+    std::string left, right;       // override leftRight per side
+    std::string meshExtra;         // appended inside solver.fem.mesh
+    std::string solverExtra, topExtra;
+};
+
+static const double kDx = 1.0e-3;
+static const char* kBoundaryMaterials =
+    "  coil: { rgb: [255,0,0], mu_r: 1.0, jz: 1.0e6 }\n"
+    "  iron: { rgb: [0,0,255], mu_r: 1000 }\n"
+    "  air: { rgb: [255,255,255], mu_r: 1.0 }\n";
+
+static int runBoundaryCase(const fs::path& dir, const cv::Mat& img, const BoundaryCase& bc) {
+    fs::remove_all(dir);
+    fs::create_directories(dir);
+    cv::imwrite((dir / "model.png").string(), img);
+    std::ofstream c(dir / "c.yaml");
+    c << "coordinate_system: cartesian\nmesh: { dx: " << kDx << ", dy: " << kDx << " }\n"
+      << "materials:\n" << kBoundaryMaterials << "boundary_conditions:\n"
+      << "  left: " << (bc.left.empty() ? bc.leftRight : bc.left) << "\n"
+      << "  right: " << (bc.right.empty() ? bc.leftRight : bc.right) << "\n"
+      << "  bottom: " << bc.bottomTop << "\n  top: " << bc.bottomTop << "\n"
+      << "solver:\n  engine: fem\n  fem:\n    mesh: { min_spacing: " << kDx << ", max_spacing: " << 3 * kDx
+      << ", min_angle_deg: 10" << bc.meshExtra << " }\n"
+      << bc.solverExtra << bc.topExtra << "export: { format: csv, async: false }\n";
+    c.close();
+    FemEngine eng((dir / "c.yaml").string(), (dir / "model.png").string());
+    return eng.run((dir / "out").string());
+}
+
+static double maxAbs(const std::vector<std::vector<double>>& a) {
+    double m = 0.0;
+    for (const auto& r : a) for (double v : r) m = std::max(m, std::fabs(v));
+    return m;
+}
+
+// Largest |A(left) - sign*A(right)| (or bottom/top), relative to max|A|.
+static double periodicMismatch(const std::vector<std::vector<double>>& a, double sign, bool alongX) {
+    double m = 0.0;
+    const size_t n = alongX ? a.size() : a[0].size();
+    for (size_t k = 0; k < n; ++k)
+        m = std::max(m, std::fabs(alongX ? a[k].front() - sign * a[k].back() : a.front()[k] - sign * a.back()[k]));
+    return m / maxAbs(a);
+}
+
+static double columnSpread(const std::vector<std::vector<double>>& a) {
+    double m = 0.0;
+    for (size_t i = 0; i < a[0].size(); ++i) {
+        double lo = a[0][i], hi = a[0][i];
+        for (const auto& r : a) { lo = std::min(lo, r[i]); hi = std::max(hi, r[i]); }
+        m = std::max(m, hi - lo);
+    }
+    return m / maxAbs(a);
+}
+
+static int testBoundaryReview(const fs::path& root) {
+    const int n = 64;
+    const double L = (n - 1) * kDx, mu = 4.0e-7 * M_PI;
+    const cv::Vec3b coil(0, 0, 255), iron(255, 0, 0); // BGR
+    auto blank = [&] { return cv::Mat(n, n, CV_8UC3, cv::Scalar(255, 255, 255)); };
+    // Full-height strip off centre: the solution depends on x only.
+    cv::Mat strip = blank();
+    fillRect(strip, 8, 20, 0, n, coil);
+    const double current = 1.0e6 * 12 * kDx, centroid = 13.5 * kDx;
+    const fs::path dir = root / "boundary";
+
+    // Any negative periodic value is anti-periodic, written as int or float.
+    for (const auto& v : std::vector<std::pair<std::string, double>>{
+             {"1", 1.0}, {"1.0", 1.0}, {"-1", -1.0}, {"-1.0", -1.0}, {"-2", -1.0}}) {
+        BoundaryCase bc;
+        bc.leftRight = "{ type: periodic, value: " + v.first + " }";
+        if (v.second > 0) bc.bottomTop = "{ type: dirichlet, value: 0.0 }";
+        if (runBoundaryCase(dir / "value", strip, bc) != 0) return fail("periodic value " + v.first + " rejected");
+        const auto A = readGrid(dir / "value" / "out" / "Az" / "step_0001.csv");
+        const double miss = periodicMismatch(A, v.second, true);
+        if (miss > 1e-3) return fail("periodic value " + v.first + ": mismatch " + std::to_string(miss));
+    }
+    // Anti-periodic: no gauge pin. A(0) = mu I (L/2 - centroid) / 2.
+    {
+        BoundaryCase bc;
+        bc.leftRight = "{ type: periodic, value: -1 }";
+        if (runBoundaryCase(dir / "anti", strip, bc) != 0) return fail("anti-periodic run failed");
+        const auto A = readGrid(dir / "anti" / "out" / "Az" / "step_0001.csv");
+        const double exact = mu * current * (L / 2 - centroid) / 2, got = A[n / 2][0];
+        if (std::fabs(got / exact - 1.0) > 0.01 || columnSpread(A) > 0.01)
+            return fail("anti-periodic: A(0)/exact " + std::to_string(got / exact) +
+                        ", y-variation " + std::to_string(columnSpread(A)));
+    }
+    // Robin with alpha != 0 fixes the level too: A(0) = beta mu I / alpha.
+    {
+        BoundaryCase bc;
+        bc.left = "{ type: robin, alpha: 100.0, beta: 1.0, gamma: 0.0 }";
+        bc.right = "{ type: neumann }";
+        if (runBoundaryCase(dir / "robin", strip, bc) != 0) return fail("robin run failed");
+        const auto A = readGrid(dir / "robin" / "out" / "Az" / "step_0001.csv");
+        const double exact = mu * current / 100.0;
+        if (std::fabs(A[n / 2][0] / exact - 1.0) > 0.01 || columnSpread(A) > 0.01)
+            return fail("robin: A(0)/exact " + std::to_string(A[n / 2][0] / exact));
+    }
+    // Different materials on the two sides: every node still has its partner.
+    {
+        cv::Mat img = blank();
+        fillRect(img, 0, 6, 13, 42, iron);
+        fillRect(img, 30, 40, 20, 45, coil);
+        for (int pass = 0; pass < 3; ++pass) {
+            BoundaryCase bc;
+            const bool alongX = pass != 1;
+            const std::string per = std::string("{ type: periodic, value: ") + (pass == 2 ? "-1" : "1") + " }";
+            const std::string dirichlet = "{ type: dirichlet, value: 0.0 }";
+            bc.leftRight = alongX ? per : dirichlet;
+            bc.bottomTop = alongX ? dirichlet : per;
+            cv::Mat model = img;
+            if (!alongX) cv::rotate(img, model, cv::ROTATE_90_CLOCKWISE);
+            if (pass == 2) bc.solverExtra = "    refinement: { enabled: true, max_rounds: 3 }\n";
+            if (runBoundaryCase(dir / "pair", model, bc) != 0) return fail("periodic pairing run failed");
+            const auto A = readGrid(dir / "pair" / "out" / "Az" / "step_0001.csv");
+            const double miss = periodicMismatch(A, pass == 2 ? -1.0 : 1.0, alongX);
+            if (miss > 1e-3) return fail("periodic pairing pass " + std::to_string(pass) + ": " + std::to_string(miss));
+        }
+    }
+    // Non-finite settings are rejected before solving.
+    for (const auto& s : std::vector<BoundaryCase>{
+             {"{ type: neumann }", "{ type: dirichlet, value: 0.0 }", "", "", "", "", "nonlinear_solver: { tolerance: .inf }\n"},
+             {"{ type: neumann }", "{ type: dirichlet, value: 0.0 }", "", "", "", "", "nonlinear_solver: { tolerance: .nan }\n"},
+             {"{ type: neumann }", "{ type: dirichlet, value: 0.0 }", "", "", ", boundary_tolerance: -.inf", "", ""},
+             {"{ type: neumann }", "{ type: dirichlet, value: 0.0 }", "", "", ", max_growth_ratio: .nan", "", ""},
+             {"{ type: neumann }", "{ type: dirichlet, value: 0.0 }", "", "", "", "    refinement: { theta: .nan }\n", ""},
+             {"{ type: periodic, value: .nan }", "{ type: dirichlet, value: 0.0 }", "", "", "", "", ""}}) {
+        if (runBoundaryCase(dir / "nonfinite", strip, s) == 0) return fail("a non-finite setting was accepted");
+    }
+    const std::string zero = "{ type: dirichlet, value: 0.0 }";
+    // A conductor on the domain edge is not rescaled: its half cells lie outside.
+    {
+        cv::Mat img = blank();
+        fillRect(img, 0, 4, 20, 44, coil);
+        BoundaryCase bc;
+        bc.leftRight = bc.bottomTop = zero;
+        if (runBoundaryCase(dir / "edge", img, bc) != 0) return fail("edge conductor run failed");
+        const double jmax = maxAbs(readGrid(dir / "edge" / "out" / "Jz" / "step_0001.csv"));
+        if (std::fabs(jmax / 1.0e6 - 1.0) > 1e-9) return fail("edge conductor Jz scaled: " + std::to_string(jmax));
+    }
+    // Where simplification loses area, the exported Jz is the rescaled density
+    // that was solved, so it still integrates to the pixel current.
+    {
+        cv::Mat img = blank();
+        const int pixels = fillDisc(img, n / 2, n / 2, 8, coil);
+        BoundaryCase bc;
+        bc.leftRight = bc.bottomTop = zero;
+        bc.meshExtra = ", boundary_tolerance: 2.5e-3";
+        if (runBoundaryCase(dir / "scaled", img, bc) != 0) return fail("scaled conductor run failed");
+        const auto J = readGrid(dir / "scaled" / "out" / "Jz" / "step_0001.csv");
+        double total = 0.0;
+        for (const auto& r : J) for (double v : r) total += v;
+        const double ratio = total / (1.0e6 * pixels);
+        std::cout << "  scaled conductor: Jz max/jz " << maxAbs(J) / 1.0e6 << ", integral ratio " << ratio << std::endl;
+        if (maxAbs(J) < 1.05e6) return fail("fixture did not engage the current scale");
+        if (std::fabs(ratio - 1.0) > 0.05) return fail("exported Jz does not match the assembled current");
+
+        // An output that cannot be written is an error, not a partial success.
+        for (const char* name : {"Energy.txt", "Forces/step_0001.csv"}) {
+            const fs::path blocked = dir / "blocked";
+            fs::remove_all(blocked);
+            fs::create_directories(blocked / "out" / name);
+            FemEngine eng((dir / "scaled" / "c.yaml").string(), (dir / "scaled" / "model.png").string());
+            if (eng.run((blocked / "out").string()) == 0) return fail(std::string("unwritable ") + name + " reported success");
+        }
+    }
+    return 0;
+}
+
 int main() {
     try {
         const fs::path root = fs::temp_directory_path() / "omfdm_fem_review_fixes";
@@ -644,6 +828,7 @@ int main() {
         if (int r = testPixelEdgeGeometry()) return r;
         if (int r = testAdaptiveRefinement(root)) return r;
         if (int r = testForces(root)) return r;
+        if (int r = testBoundaryReview(root)) return r;
         std::cout << "All fem_review_fixes checks passed." << std::endl;
         return 0;
     } catch (const std::exception& e) {

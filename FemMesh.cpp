@@ -402,11 +402,14 @@ std::vector<Point2D> MeshBuilder::simplifyContour(const std::vector<Point2D>& in
 }
 
 // ---------- build ----------
-FemMesh MeshBuilder::build(const cv::Mat& imageRgb,
-                           const std::vector<MaterialDesc>& materials,
-                           double dx, double dy,
-                           const MeshBuildOptions& opts,
-                           const std::vector<Point2D>& extraInterior) {
+namespace {
+// One meshing pass; forcedBoundary are extra nodes on the domain rectangle.
+FemMesh buildOnce(const cv::Mat& imageRgb,
+                  const std::vector<MaterialDesc>& materials,
+                  double dx, double dy,
+                  const MeshBuildOptions& opts,
+                  const std::vector<Point2D>& extraInterior,
+                  const std::vector<Point2D>& forcedBoundary) {
     FemMesh mesh;
     mesh.dx = dx; mesh.dy = dy;
 
@@ -425,8 +428,8 @@ FemMesh MeshBuilder::build(const cv::Mat& imageRgb,
     const int nx = mesh.nx, ny = mesh.ny;
     const double Lx = (nx - 1) * dx, Ly = (ny - 1) * dy;
 
-    auto mask = buildMask(flipped, materials);
-    mesh.contours = extractContours(mask, nx, ny, dx, dy);
+    auto mask = MeshBuilder::buildMask(flipped, materials);
+    mesh.contours = MeshBuilder::extractContours(mask, nx, ny, dx, dy);
 
     // Interface chains along pixel edges, each simplified exactly once so the
     // two materials on either side share the same constrained vertices.
@@ -435,7 +438,7 @@ FemMesh MeshBuilder::build(const cv::Mat& imageRgb,
     const double maxS = opts.maxSpacing > 0 ? opts.maxSpacing : 10.0 * dx;
     std::vector<std::vector<Point2D>> polylines; // constraint polylines
     std::vector<char> polylineClosed;
-    std::vector<Point2D> boundaryStops;          // chain ends on the domain boundary
+    std::vector<Point2D> boundaryStops = forcedBoundary; // plus chain ends on the domain boundary
     for (const auto& ch : interfaceChains(mask, nx, ny)) {
         const auto corners = dropCollinear(ch.corners, ch.closed);
         std::vector<Point2D> pts;
@@ -476,6 +479,15 @@ FemMesh MeshBuilder::build(const cv::Mat& imageRgb,
             if (std::fabs(p.x) < eps) return 2.0 * Lx + Ly + (Ly - p.y);
             return -1.0;
         };
+        // Periodic sides take the same stops, so that they are subdivided alike.
+        const size_t nStops = boundaryStops.size();
+        for (size_t k = 0; k < nStops; ++k) {
+            const Point2D p = boundaryStops[k];
+            if (opts.periodicX && std::fabs(p.x) < eps) boundaryStops.push_back({Lx, p.y});
+            if (opts.periodicX && std::fabs(p.x - Lx) < eps) boundaryStops.push_back({0.0, p.y});
+            if (opts.periodicY && std::fabs(p.y) < eps) boundaryStops.push_back({p.x, Ly});
+            if (opts.periodicY && std::fabs(p.y - Ly) < eps) boundaryStops.push_back({p.x, 0.0});
+        }
         const Point2D corners[4] = {{0.0, 0.0}, {Lx, 0.0}, {Lx, Ly}, {0.0, Ly}};
         for (const auto& c : corners) stops.push_back({perim(c), c});
         for (const auto& p : boundaryStops) {
@@ -771,8 +783,59 @@ FemMesh MeshBuilder::build(const cv::Mat& imageRgb,
         }
     }
 
-    evaluateQuality(mesh, opts, refinementFailed);
+    MeshBuilder::evaluateQuality(mesh, opts, refinementFailed);
     return mesh;
+}
+
+// For one periodic direction, append the mirror image of every boundary node
+// that has no partner on the opposite side.
+void mirrorUnmatched(const FemMesh& mesh, bool xSides, std::vector<Point2D>& forced) {
+    const double length = xSides ? (mesh.nx - 1) * mesh.dx : (mesh.ny - 1) * mesh.dy;
+    const double tol = 1e-6 * std::min(mesh.dx, mesh.dy);
+    std::vector<double> lo, hi; // coordinate along each of the two sides
+    for (const auto& v : mesh.vertices) {
+        const double across = xSides ? v.p.x : v.p.y;
+        const double along = xSides ? v.p.y : v.p.x;
+        if (std::fabs(across) < tol) lo.push_back(along);
+        if (std::fabs(across - length) < tol) hi.push_back(along);
+    }
+    std::sort(lo.begin(), lo.end());
+    std::sort(hi.begin(), hi.end());
+    auto mirror = [&](const std::vector<double>& from, const std::vector<double>& to, double across) {
+        for (double c : from) {
+            const auto it = std::lower_bound(to.begin(), to.end(), c - tol);
+            if (it != to.end() && *it <= c + tol) continue;
+            forced.push_back(xSides ? Point2D{across, c} : Point2D{c, across});
+        }
+    };
+    mirror(lo, hi, length);
+    mirror(hi, lo, 0.0);
+}
+} // anon
+
+FemMesh MeshBuilder::build(const cv::Mat& imageRgb,
+                           const std::vector<MaterialDesc>& materials,
+                           double dx, double dy,
+                           const MeshBuildOptions& opts,
+                           const std::vector<Point2D>& extraInterior) {
+    // Periodic sides need the same nodes on both sides, including those that
+    // Ruppert refinement adds: mirror the unmatched ones and remesh until the
+    // two sides agree.
+    constexpr int kMaxPeriodicPasses = 10;
+    std::vector<Point2D> forced;
+    for (int pass = 0; ; ++pass) {
+        FemMesh mesh = buildOnce(imageRgb, materials, dx, dy, opts, extraInterior, forced);
+        if (!mesh.quality.passed) return mesh;
+        const size_t before = forced.size();
+        if (opts.periodicX) mirrorUnmatched(mesh, true, forced);
+        if (opts.periodicY) mirrorUnmatched(mesh, false, forced);
+        if (forced.size() == before) return mesh;
+        if (pass == kMaxPeriodicPasses) {
+            mesh.quality.passed = false;
+            mesh.quality.failureReason = "periodic boundary nodes could not be matched";
+            return mesh;
+        }
+    }
 }
 
 // ---------- evaluateQuality ----------

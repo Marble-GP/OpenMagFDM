@@ -135,7 +135,8 @@ private:
     // helpers
     bool anyNonlinear() const;
     void parseNonlinearConfig();
-    void parseRobinPeriodic();
+    // Fails if opposite periodic sides do not have matching nodes.
+    bool parseRobinPeriodic(std::string& err);
     double evalNu(double Bmag, int mid) const;
     double evalDnu(double Bmag, int mid) const;
     double coEnergyDensity(double Bmag, int mid) const;

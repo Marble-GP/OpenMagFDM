@@ -82,6 +82,9 @@ struct MeshBuildOptions {
     double maxGrowthRatio = 1.4;
     int maxNodes = 200000;
     bool subpixelBoundaries = false;
+    // Opposite sides get identical node positions (left/right, bottom/top).
+    bool periodicX = false;
+    bool periodicY = false;
 };
 
 // Material descriptor used by the mask builder.

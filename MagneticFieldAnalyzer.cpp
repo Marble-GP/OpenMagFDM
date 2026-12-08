@@ -7177,6 +7177,9 @@ void MagneticFieldAnalyzer::writeMatrixCSV(const Eigen::MatrixXd& m, const std::
     }
     file.write(buf.data(), static_cast<std::streamsize>(buf.size()));
     file.close();
+    if (file.fail()) {
+        throw std::runtime_error("Failed to write output file: " + output_path);
+    }
 }
 
 // TIFF writer using libtiff directly. Earlier versions used cv::imwrite, but

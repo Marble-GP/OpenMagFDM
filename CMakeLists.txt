@@ -115,12 +115,19 @@ if(BUILD_TESTING)
 endif()
 
 if(BUILD_TESTING)
-    find_program(PYTHON_EXECUTABLE py)
-    if(PYTHON_EXECUTABLE)
+    find_package(Python3 COMPONENTS Interpreter)
+    set(OMFDM_PIL_STATUS 1)
+    if(Python3_Interpreter_FOUND)
+        execute_process(COMMAND ${Python3_EXECUTABLE} -c "import PIL"
+                        RESULT_VARIABLE OMFDM_PIL_STATUS OUTPUT_QUIET ERROR_QUIET)
+    endif()
+    if(OMFDM_PIL_STATUS EQUAL 0)
         add_test(NAME fdm_checksum
-            COMMAND ${PYTHON_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/fdm_checksum.py
-                    ${CMAKE_CURRENT_BINARY_DIR}/Release/MagFDMsolver.exe
+            COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/fdm_checksum.py
+                    $<TARGET_FILE:MagFDMsolver>
                     ${CMAKE_CURRENT_BINARY_DIR}/fdm_checksum_artifacts)
+    else()
+        message(STATUS "fdm_checksum test not registered: it needs Python 3 with Pillow")
     endif()
 endif()
 
