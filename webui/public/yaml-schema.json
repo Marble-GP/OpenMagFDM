@@ -40,12 +40,6 @@
       "example": "boundary_tolerance: 0.0005",
       "validParents": ["mesh"]
     },
-    "boundary_attraction": {
-      "description": "FEM boundary attraction parameter.",
-      "type": "number",
-      "example": "boundary_attraction: 0.6",
-      "validParents": ["mesh"]
-    },
     "min_angle_deg": {
       "description": "FEM minimum triangle angle gate [degrees].",
       "type": "number",
@@ -56,12 +50,6 @@
       "description": "FEM mesh node budget.",
       "type": "integer",
       "example": "max_nodes: 200000",
-      "validParents": ["mesh"]
-    },
-    "max_growth_ratio": {
-      "description": "FEM maximum adjacent edge growth ratio.",
-      "type": "number",
-      "example": "max_growth_ratio: 1.4",
       "validParents": ["mesh"]
     },
     "refinement": {

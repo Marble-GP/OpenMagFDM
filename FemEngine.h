@@ -140,15 +140,23 @@ private:
     double evalNu(double Bmag, int mid) const;
     double evalDnu(double Bmag, int mid) const;
     double coEnergyDensity(double Bmag, int mid) const;
+    DomainRect domain() const {
+        return domainRect(nx_, ny_, dx_, dy_, meshOpts_.periodicX, meshOpts_.periodicY);
+    }
+    // Periodic partners are one unknown: A_v = sign[v] * A_root[v].
+    void periodicClasses(std::vector<int>& root, std::vector<int>& sign) const;
+    // False if nothing fixes the level of A_z, so no net current can flow.
+    bool hasCurrentReturn() const;
+    bool checkNetCurrent(std::string& err) const;
     std::map<int,double> dirichletNodes() const;
     std::vector<int> periodicDofRoots(const std::map<int,double>& fixed,
                                       std::vector<int>& freeNodes,
                                       std::vector<int>& signs) const;
     void assembleJacobian(Eigen::SparseMatrix<double,Eigen::RowMajor>& J) const;
     // Constant fixed-point matrix: element stiffness with nu_FP, plus the same
-    // Robin/periodic terms as assemble().
+    // Robin terms as assemble().
     void assembleFixedPointMatrix(Eigen::SparseMatrix<double,Eigen::RowMajor>& K) const;
-    void appendRobinPeriodicTriplets(std::vector<Eigen::Triplet<double>>& trips) const;
+    void appendRobinTriplets(std::vector<Eigen::Triplet<double>>& trips) const;
 
     bool parseConfig(std::string& err);
     bool loadImage(std::string& err);

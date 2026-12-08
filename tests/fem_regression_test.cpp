@@ -152,7 +152,7 @@ static int testNonlinear() {
 static int testBoundaryConditions() {
     const fs::path dir = root / "bc";
     fs::create_directories(dir);
-    const int n = 21;
+    const int n = 41;
     const double dx = 0.001;
     cv::imwrite((dir / "model.png").string(), whiteImage(n));
     const std::string materials = "materials:\n  air: { rgb: [255,255,255], mu_r: 1.0, jz: 0.0 }";
@@ -194,6 +194,8 @@ static int testBoundaryConditions() {
     if (maxErr > 2.0e-3)
         return fail("bc: Robin natural boundary is incorrect: " + std::to_string(maxErr));
 
+    // A periodic direction spans the full cells [-dx/2, (n-1/2) dx].
+    const double P = n * dx, left = -0.5 * dx, right = left + P;
     const std::string periodic =
         "boundary_conditions:\n"
         "  left: { type: periodic }\n"
@@ -203,24 +205,24 @@ static int testBoundaryConditions() {
     writeText(dir / "periodic.yaml", baseConfig(dx, materials, periodic));
     FemEngine per((dir / "periodic.yaml").string(), (dir / "model.png").string());
     const double nu = 1.0 / (4.0 * M_PI * 1e-7);
+    const double kp = 2.0 * M_PI / P;
     per.setSourceFunction([&](double x, double y) {
-        (void)x;
-        return nu * (M_PI*M_PI/(L*L)) * std::sin(M_PI*y/L);
+        return nu * (kp*kp + M_PI*M_PI/(L*L)) * std::cos(kp*x + 0.7) * std::sin(M_PI*y/L);
     });
     if (per.run((dir / "periodic_out").string()) != 0)
         return fail("bc: periodic solve failed");
     double sum = 0.0, exactSum = 0.0, mismatch = 0.0;
     for (int i = 0; i < per.solution().size(); ++i) {
         const auto& p = per.mesh().vertices[i].p;
-        const double exact = std::sin(M_PI*p.y/L);
+        const double exact = std::cos(kp*p.x + 0.7) * std::sin(M_PI*p.y/L);
         const double error = per.solution()[i] - exact;
         sum += error*error;
         exactSum += exact*exact;
-        if (std::fabs(p.x) < 1e-12) {
+        if (std::fabs(p.x - left) < 1e-12) {
             double best = 1e300;
             for (int j = 0; j < per.solution().size(); ++j) {
                 const auto& q = per.mesh().vertices[j].p;
-                if (std::fabs(q.x - L) < 1e-12 && std::fabs(q.y - p.y) < 1e-12) {
+                if (std::fabs(q.x - right) < 1e-12 && std::fabs(q.y - p.y) < 1e-12) {
                     best = std::fabs(per.solution()[i] - per.solution()[j]);
                     break;
                 }
@@ -239,22 +241,23 @@ static int testBoundaryConditions() {
         "  top: { type: dirichlet, value: 0.0 }\n";
     writeText(dir / "antiperiodic.yaml", baseConfig(dx, materials, antiperiodic));
     FemEngine anti((dir / "antiperiodic.yaml").string(), (dir / "model.png").string());
+    const double ka = M_PI / P;
     anti.setSourceFunction([&](double x, double y) {
-        const double kx = M_PI/L, ky = M_PI/L;
-        return nu * (kx*kx + ky*ky) * std::sin(kx*x) * std::sin(ky*y);
+        const double ky = M_PI/L;
+        return nu * (ka*ka + ky*ky) * std::sin(ka*x + 0.7) * std::sin(ky*y);
     });
     if (anti.run((dir / "antiperiodic_out").string()) != 0)
         return fail("bc: antiperiodic solve failed");
     double antiSum = 0.0, antiExactSum = 0.0, antiMismatch = 0.0;
     for (int i = 0; i < anti.solution().size(); ++i) {
         const auto& p = anti.mesh().vertices[i].p;
-        const double exact = std::sin(M_PI*p.x/L) * std::sin(M_PI*p.y/L);
+        const double exact = std::sin(ka*p.x + 0.7) * std::sin(M_PI*p.y/L);
         const double error = anti.solution()[i] - exact;
         antiSum += error*error; antiExactSum += exact*exact;
-        if (std::fabs(p.x) < 1e-12) {
+        if (std::fabs(p.x - left) < 1e-12) {
             for (int j = 0; j < anti.solution().size(); ++j) {
                 const auto& q = anti.mesh().vertices[j].p;
-                if (std::fabs(q.x-L)<1e-12 && std::fabs(q.y-p.y)<1e-12) {
+                if (std::fabs(q.x-right)<1e-12 && std::fabs(q.y-p.y)<1e-12) {
                     antiMismatch = std::max(antiMismatch, std::fabs(anti.solution()[i]+anti.solution()[j]));
                     break;
                 }

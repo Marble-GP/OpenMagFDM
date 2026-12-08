@@ -40,20 +40,21 @@ static double perpDist(const Point2D& p, const Point2D& a, const Point2D& b) {
     return std::fabs(dy * (p.x - a.x) - dx * (p.y - a.y)) / len;
 }
 
+// Every dropped point i stays within tol[i] of the line of its segment.
 static void dpRecurse(const std::vector<Point2D>& pts, size_t first, size_t last,
-                      double tol, std::vector<char>& keep) {
+                      const std::vector<double>& tol, std::vector<char>& keep) {
     std::vector<std::pair<size_t,size_t>> stack;
     stack.push_back({first, last});
     while (!stack.empty()) {
         const auto range = stack.back();
         stack.pop_back();
-        double maxD = 0.0;
+        double excess = 0.0;
         size_t idx = 0;
         for (size_t i = range.first + 1; i < range.second; ++i) {
-            const double d = perpDist(pts[i], pts[range.first], pts[range.second]);
-            if (d > maxD) { maxD = d; idx = i; }
+            const double d = perpDist(pts[i], pts[range.first], pts[range.second]) - tol[i];
+            if (d > excess) { excess = d; idx = i; }
         }
-        if (maxD > tol && idx != 0) {
+        if (idx != 0) {
             keep[idx] = 1;
             stack.push_back({range.first, idx});
             stack.push_back({idx, range.second});
@@ -65,7 +66,7 @@ static std::vector<Point2D> douglasPeucker(const std::vector<Point2D>& in, doubl
     if (in.size() < 3) return in;
     std::vector<char> keep(in.size(), 0);
     keep.front() = 1; keep.back() = 1;
-    dpRecurse(in, 0, in.size() - 1, tol, keep);
+    dpRecurse(in, 0, in.size() - 1, std::vector<double>(in.size(), tol), keep);
     std::vector<Point2D> out;
     for (size_t i = 0; i < in.size(); ++i) if (keep[i]) out.push_back(in[i]);
     if (out.size() < 3) return in;
@@ -162,13 +163,63 @@ std::vector<int> MeshBuilder::buildMask(const cv::Mat& imageRgb,
 // Material interfaces therefore run along pixel edges ("cracks"), halfway
 // between the nodes of two differently labelled pixels, exactly as the FDM
 // face averaging sees them. Corner (ci, cj) of the crack lattice sits at
-// (ci - 0.5, cj - 0.5) and is clamped to the nodal domain [0, nx-1] x [0, ny-1],
-// so the outermost half cells are clipped by the domain boundary.
+// (ci - 0.5, cj - 0.5) and is clamped to the domain (domainRect), so in a
+// nonperiodic direction the outermost half cells are clipped by the boundary.
 namespace {
-inline Point2D cornerPosition(int ci, int cj, int nx, int ny, double dx, double dy) {
-    const double x = std::min(std::max((ci - 0.5) * dx, 0.0), (nx - 1) * dx);
-    const double y = std::min(std::max((cj - 0.5) * dy, 0.0), (ny - 1) * dy);
+inline Point2D cornerPosition(int ci, int cj, const DomainRect& d, double dx, double dy) {
+    const double x = std::min(std::max((ci - 0.5) * dx, d.x0), d.x1);
+    const double y = std::min(std::max((cj - 0.5) * dy, d.y0), d.y1);
     return {x, y};
+}
+
+// A pixel that is a region of its own across x or y (a 1 px wire or gap; the
+// image edge counts as a wall).
+bool thinPixel(const std::vector<int>& mask, int nx, int ny, int i, int j) {
+    const int m = mask[(size_t)j * nx + i];
+    const bool acrossX = (i == 0 || mask[(size_t)j * nx + i - 1] != m) &&
+                         (i == nx - 1 || mask[(size_t)j * nx + i + 1] != m);
+    const bool acrossY = (j == 0 || mask[(size_t)(j - 1) * nx + i] != m) &&
+                         (j == ny - 1 || mask[(size_t)(j + 1) * nx + i] != m);
+    return acrossX || acrossY;
+}
+
+double distToSegment(const Point2D& p, const Point2D& a, const Point2D& b) {
+    const double vx = b.x - a.x, vy = b.y - a.y, len2 = vx*vx + vy*vy;
+    double t = len2 > 0.0 ? ((p.x - a.x)*vx + (p.y - a.y)*vy) / len2 : 0.0;
+    t = std::min(1.0, std::max(0.0, t));
+    return std::hypot(p.x - (a.x + t*vx), p.y - (a.y + t*vy));
+}
+
+// First pixel of a 4-connected pixel region that no triangle of its material
+// lies in, or -1.
+int lostRegionPixel(const std::vector<int>& mask, const FemMesh& mesh) {
+    const int nx = mesh.nx, ny = mesh.ny;
+    std::vector<int> region((size_t)nx * ny, -1), first, stack;
+    for (int seed = 0; seed < nx * ny; ++seed) {
+        if (region[seed] >= 0) continue;
+        region[seed] = (int)first.size();
+        stack.assign(1, seed);
+        while (!stack.empty()) {
+            const int p = stack.back(); stack.pop_back();
+            const int i = p % nx, j = p / nx;
+            const int next[4] = {i > 0 ? p - 1 : -1, i + 1 < nx ? p + 1 : -1,
+                                 j > 0 ? p - nx : -1, j + 1 < ny ? p + nx : -1};
+            for (int q : next)
+                if (q >= 0 && region[q] < 0 && mask[q] == mask[p]) { region[q] = region[p]; stack.push_back(q); }
+        }
+        first.push_back(seed);
+    }
+    std::vector<char> found(first.size(), 0);
+    for (const auto& t : mesh.triangles) {
+        const auto& a = mesh.vertices[t.v[0]].p;
+        const auto& b = mesh.vertices[t.v[1]].p;
+        const auto& c = mesh.vertices[t.v[2]].p;
+        const int i = std::min(nx - 1, std::max(0, (int)std::lround((a.x+b.x+c.x) / (3.0*mesh.dx))));
+        const int j = std::min(ny - 1, std::max(0, (int)std::lround((a.y+b.y+c.y) / (3.0*mesh.dy))));
+        if (mask[(size_t)j * nx + i] == t.material) found[region[(size_t)j * nx + i]] = 1;
+    }
+    for (size_t r = 0; r < found.size(); ++r) if (!found[r]) return first[r];
+    return -1;
 }
 
 // Remove interior points collinear with their neighbours (integer corners).
@@ -268,7 +319,7 @@ std::vector<CrackChain> interfaceChains(const std::vector<int>& mask, int nx, in
 }
 
 // Douglas-Peucker with both endpoints fixed (open polyline).
-std::vector<Point2D> simplifyOpen(const std::vector<Point2D>& in, double tol) {
+std::vector<Point2D> simplifyOpen(const std::vector<Point2D>& in, const std::vector<double>& tol) {
     if (in.size() < 3) return in;
     std::vector<char> keep(in.size(), 0);
     keep.front() = 1; keep.back() = 1;
@@ -300,11 +351,13 @@ std::vector<Point2D> resampleOpen(const std::vector<Point2D>& in, double spacing
 
 // ---------- extractContours ----------
 // Per-material boundary loops along pixel edges (outer CCW, holes CW), in
-// metres, clamped to the nodal domain. Diagonally touching pixels belong to
+// metres, clamped to the domain. Diagonally touching pixels belong to
 // separate loops (4-connectivity, as the FDM stencil couples them).
 std::vector<Contour> MeshBuilder::extractContours(const std::vector<int>& mask,
                                                   int nx, int ny,
-                                                  double dx, double dy) {
+                                                  double dx, double dy,
+                                                  bool periodicX, bool periodicY) {
+    const DomainRect domain = domainRect(nx, ny, dx, dy, periodicX, periodicY);
     std::vector<Contour> result;
     if (nx <= 0 || ny <= 0 || (int)mask.size() != nx * ny) return result;
     const int W = nx + 1;
@@ -354,7 +407,7 @@ std::vector<Contour> MeshBuilder::extractContours(const std::vector<int>& mask,
             const auto corners = dropCollinear(loop, true);
             if (corners.size() < 3) continue;
             Contour c;
-            for (const auto& q : corners) c.points.push_back(cornerPosition(q.first, q.second, nx, ny, dx, dy));
+            for (const auto& q : corners) c.points.push_back(cornerPosition(q.first, q.second, domain, dx, dy));
             c.materialInside = mid;
             c.materialOutside = -1;
             c.isHole = signedPolygonArea(c.points) < 0.0;
@@ -426,14 +479,19 @@ FemMesh buildOnce(const cv::Mat& imageRgb,
     mesh.nx = flipped.cols;
     mesh.ny = flipped.rows;
     const int nx = mesh.nx, ny = mesh.ny;
-    const double Lx = (nx - 1) * dx, Ly = (ny - 1) * dy;
+    const DomainRect domain = domainRect(nx, ny, dx, dy, opts.periodicX, opts.periodicY);
+    const double x0 = domain.x0, x1 = domain.x1, y0 = domain.y0, y1 = domain.y1;
+    const double Lx = x1 - x0, Ly = y1 - y0;
 
     auto mask = MeshBuilder::buildMask(flipped, materials);
-    mesh.contours = MeshBuilder::extractContours(mask, nx, ny, dx, dy);
+    mesh.contours = MeshBuilder::extractContours(mask, nx, ny, dx, dy, opts.periodicX, opts.periodicY);
 
     // Interface chains along pixel edges, each simplified exactly once so the
     // two materials on either side share the same constrained vertices.
-    const double tol = opts.boundaryTolerance > 0 ? opts.boundaryTolerance : 0.5 * dx;
+    const double tol = opts.boundaryTolerance > 0 ? opts.boundaryTolerance : 0.5 * std::min(dx, dy);
+    // Next to 1 px features the interface stays less than half a pixel from the
+    // pixel edges, so that it cannot reach the pixel centres and erase them.
+    const double thinTol = std::min(tol, 0.499 * std::min(dx, dy));
     const double minS = opts.minSpacing > 0 ? opts.minSpacing : dx;
     const double maxS = opts.maxSpacing > 0 ? opts.maxSpacing : 10.0 * dx;
     std::vector<std::vector<Point2D>> polylines; // constraint polylines
@@ -442,7 +500,15 @@ FemMesh buildOnce(const cv::Mat& imageRgb,
     for (const auto& ch : interfaceChains(mask, nx, ny)) {
         const auto corners = dropCollinear(ch.corners, ch.closed);
         std::vector<Point2D> pts;
-        for (const auto& q : corners) pts.push_back(cornerPosition(q.first, q.second, nx, ny, dx, dy));
+        std::vector<double> ptTol;
+        for (const auto& q : corners) {
+            pts.push_back(cornerPosition(q.first, q.second, domain, dx, dy));
+            bool thin = false;
+            for (int j = std::max(0, q.second - 1); j <= std::min(ny - 1, q.second); ++j)
+                for (int i = std::max(0, q.first - 1); i <= std::min(nx - 1, q.first); ++i)
+                    thin = thin || thinPixel(mask, nx, ny, i, j);
+            ptTol.push_back(thin ? thinTol : tol);
+        }
         if (pts.size() < 2) continue;
         std::vector<Point2D> simp;
         if (ch.closed) {
@@ -456,12 +522,15 @@ FemMesh buildOnce(const cv::Mat& imageRgb,
             std::vector<Point2D> h1(pts.begin(), pts.begin() + far + 1);
             std::vector<Point2D> h2(pts.begin() + far, pts.end());
             h2.push_back(pts[0]);
-            auto s1 = resampleOpen(simplifyOpen(h1, tol), minS);
-            auto s2 = resampleOpen(simplifyOpen(h2, tol), minS);
+            std::vector<double> t1(ptTol.begin(), ptTol.begin() + far + 1);
+            std::vector<double> t2(ptTol.begin() + far, ptTol.end());
+            t2.push_back(ptTol[0]);
+            auto s1 = resampleOpen(simplifyOpen(h1, t1), minS);
+            auto s2 = resampleOpen(simplifyOpen(h2, t2), minS);
             simp = s1;
             simp.insert(simp.end(), s2.begin() + 1, s2.end() - 1); // drop shared ends
         } else {
-            simp = resampleOpen(simplifyOpen(pts, tol), minS);
+            simp = resampleOpen(simplifyOpen(pts, ptTol), minS);
             boundaryStops.push_back(simp.front());
             boundaryStops.push_back(simp.back());
         }
@@ -473,22 +542,22 @@ FemMesh buildOnce(const cv::Mat& imageRgb,
         const double eps = 1e-9 * std::max(dx, dy);
         std::vector<std::pair<double,Point2D>> stops; // perimeter parameter
         auto perim = [&](const Point2D& p) -> double {
-            if (std::fabs(p.y) < eps) return p.x;
-            if (std::fabs(p.x - Lx) < eps) return Lx + p.y;
-            if (std::fabs(p.y - Ly) < eps) return Lx + Ly + (Lx - p.x);
-            if (std::fabs(p.x) < eps) return 2.0 * Lx + Ly + (Ly - p.y);
+            if (std::fabs(p.y - y0) < eps) return p.x - x0;
+            if (std::fabs(p.x - x1) < eps) return Lx + (p.y - y0);
+            if (std::fabs(p.y - y1) < eps) return Lx + Ly + (x1 - p.x);
+            if (std::fabs(p.x - x0) < eps) return 2.0 * Lx + Ly + (y1 - p.y);
             return -1.0;
         };
         // Periodic sides take the same stops, so that they are subdivided alike.
         const size_t nStops = boundaryStops.size();
         for (size_t k = 0; k < nStops; ++k) {
             const Point2D p = boundaryStops[k];
-            if (opts.periodicX && std::fabs(p.x) < eps) boundaryStops.push_back({Lx, p.y});
-            if (opts.periodicX && std::fabs(p.x - Lx) < eps) boundaryStops.push_back({0.0, p.y});
-            if (opts.periodicY && std::fabs(p.y) < eps) boundaryStops.push_back({p.x, Ly});
-            if (opts.periodicY && std::fabs(p.y - Ly) < eps) boundaryStops.push_back({p.x, 0.0});
+            if (opts.periodicX && std::fabs(p.x - x0) < eps) boundaryStops.push_back({x1, p.y});
+            if (opts.periodicX && std::fabs(p.x - x1) < eps) boundaryStops.push_back({x0, p.y});
+            if (opts.periodicY && std::fabs(p.y - y0) < eps) boundaryStops.push_back({p.x, y1});
+            if (opts.periodicY && std::fabs(p.y - y1) < eps) boundaryStops.push_back({p.x, y0});
         }
-        const Point2D corners[4] = {{0.0, 0.0}, {Lx, 0.0}, {Lx, Ly}, {0.0, Ly}};
+        const Point2D corners[4] = {{x0, y0}, {x1, y0}, {x1, y1}, {x0, y1}};
         for (const auto& c : corners) stops.push_back({perim(c), c});
         for (const auto& p : boundaryStops) {
             const double s = perim(p);
@@ -526,25 +595,19 @@ FemMesh buildOnce(const cv::Mat& imageRgb,
             const size_t segs = polylineClosed[pi] ? n : n - 1;
             for (size_t i = 0; i < segs; ++i) {
                 const Point2D a = pl[i], b = pl[(i + 1) % n];
-                const int x0 = std::max(0, (int)std::floor(std::min(a.x, b.x) / cell) - 1);
-                const int x1 = std::min(gx - 1, (int)std::floor(std::max(a.x, b.x) / cell) + 1);
-                const int y0 = std::max(0, (int)std::floor(std::min(a.y, b.y) / cell) - 1);
-                const int y1 = std::min(gy - 1, (int)std::floor(std::max(a.y, b.y) / cell) + 1);
-                for (int cy = y0; cy <= y1; ++cy)
-                    for (int cx = x0; cx <= x1; ++cx) segGrid[(size_t)cy * gx + cx].push_back({a, b});
+                const int ix0 = std::max(0, (int)std::floor((std::min(a.x, b.x) - x0) / cell) - 1);
+                const int ix1 = std::min(gx - 1, (int)std::floor((std::max(a.x, b.x) - x0) / cell) + 1);
+                const int iy0 = std::max(0, (int)std::floor((std::min(a.y, b.y) - y0) / cell) - 1);
+                const int iy1 = std::min(gy - 1, (int)std::floor((std::max(a.y, b.y) - y0) / cell) + 1);
+                for (int cy = iy0; cy <= iy1; ++cy)
+                    for (int cx = ix0; cx <= ix1; ++cx) segGrid[(size_t)cy * gx + cx].push_back({a, b});
             }
         }
-        auto distToSegment = [](const Point2D& p, const Point2D& a, const Point2D& b) {
-            const double vx = b.x - a.x, vy = b.y - a.y, len2 = vx*vx + vy*vy;
-            double t = len2 > 0.0 ? ((p.x - a.x)*vx + (p.y - a.y)*vy) / len2 : 0.0;
-            t = std::min(1.0, std::max(0.0, t));
-            return std::hypot(p.x - (a.x + t*vx), p.y - (a.y + t*vy));
-        };
         const double clearance = 0.5 * minS;
-        for (double y = step * 0.5; y <= Ly + 1e-12; y += step)
-            for (double x = step * 0.5; x <= Lx + 1e-12; x += step) {
-                const int cx = std::min(gx - 1, (int)std::floor(x / cell));
-                const int cy = std::min(gy - 1, (int)std::floor(y / cell));
+        for (double y = y0 + step * 0.5; y <= y1 + 1e-12; y += step)
+            for (double x = x0 + step * 0.5; x <= x1 + 1e-12; x += step) {
+                const int cx = std::min(gx - 1, (int)std::floor((x - x0) / cell));
+                const int cy = std::min(gy - 1, (int)std::floor((y - y0) / cell));
                 bool nearConstraint = false;
                 for (const auto& s : segGrid[(size_t)cy * gx + cx])
                     if (distToSegment({x, y}, s.first, s.second) < clearance) { nearConstraint = true; break; }
@@ -642,7 +705,7 @@ FemMesh buildOnce(const cv::Mat& imageRgb,
             const double area2 = (b.x-a.x)*(c.y-a.y) - (c.x-a.x)*(b.y-a.y);
             if (std::fabs(area2) < 1e-24) continue;
             const double cx = (a.x+b.x+c.x)/3.0, cy = (a.y+b.y+c.y)/3.0;
-            if (cx < -tolDom || cx > Lx+tolDom || cy < -tolDom || cy > Ly+tolDom) continue;
+            if (cx < x0-tolDom || cx > x1+tolDom || cy < y0-tolDom || cy > y1+tolDom) continue;
             newTris.push_back(nt);
         }
         std::vector<char> used(newVerts.size(), 0);
@@ -721,7 +784,7 @@ FemMesh buildOnce(const cv::Mat& imageRgb,
                     if (std::fabs(area2)<1e-24) continue;
                     if (area2 < 0.0) std::swap(a,b);
                     const double cx=(p0.x+p1.x+p2.x)/3.0, cy=(p0.y+p1.y+p2.y)/3.0;
-                    if (cx<0 || cx>Lx || cy<0 || cy>Ly) continue;
+                    if (cx<x0 || cx>x1 || cy<y0 || cy>y1) continue;
                     MeshTriangle mt; mt.v[0]=v;mt.v[1]=a;mt.v[2]=b;mt.material=kImplicitAirMaterial;
                     mesh.triangles.push_back(mt);
                     added=true;
@@ -784,20 +847,33 @@ FemMesh buildOnce(const cv::Mat& imageRgb,
     }
 
     MeshBuilder::evaluateQuality(mesh, opts, refinementFailed);
+    if (mesh.quality.passed) {
+        // A region that disappeared would silently drop its current or gap.
+        const int lost = lostRegionPixel(mask, mesh);
+        if (lost >= 0) {
+            const int m = mask[lost];
+            const std::string name = m >= 0 && m < (int)materials.size() ? materials[m].name : "air";
+            mesh.quality.passed = false;
+            mesh.quality.failureReason = "a region of material '" + name + "' at image pixel (" +
+                std::to_string(lost % nx) + ", " + std::to_string(ny - 1 - lost / nx) +
+                ") has no area in the mesh; lower solver.fem.mesh.boundary_tolerance";
+        }
+    }
     return mesh;
 }
 
 // For one periodic direction, append the mirror image of every boundary node
 // that has no partner on the opposite side.
 void mirrorUnmatched(const FemMesh& mesh, bool xSides, std::vector<Point2D>& forced) {
-    const double length = xSides ? (mesh.nx - 1) * mesh.dx : (mesh.ny - 1) * mesh.dy;
+    const DomainRect d = domainRect(mesh.nx, mesh.ny, mesh.dx, mesh.dy, xSides, !xSides);
+    const double low = xSides ? d.x0 : d.y0, high = xSides ? d.x1 : d.y1;
     const double tol = 1e-6 * std::min(mesh.dx, mesh.dy);
     std::vector<double> lo, hi; // coordinate along each of the two sides
     for (const auto& v : mesh.vertices) {
         const double across = xSides ? v.p.x : v.p.y;
         const double along = xSides ? v.p.y : v.p.x;
-        if (std::fabs(across) < tol) lo.push_back(along);
-        if (std::fabs(across - length) < tol) hi.push_back(along);
+        if (std::fabs(across - low) < tol) lo.push_back(along);
+        if (std::fabs(across - high) < tol) hi.push_back(along);
     }
     std::sort(lo.begin(), lo.end());
     std::sort(hi.begin(), hi.end());
@@ -808,8 +884,8 @@ void mirrorUnmatched(const FemMesh& mesh, bool xSides, std::vector<Point2D>& for
             forced.push_back(xSides ? Point2D{across, c} : Point2D{c, across});
         }
     };
-    mirror(lo, hi, length);
-    mirror(hi, lo, 0.0);
+    mirror(lo, hi, high);
+    mirror(hi, lo, low);
 }
 } // anon
 
@@ -839,7 +915,7 @@ FemMesh MeshBuilder::build(const cv::Mat& imageRgb,
 }
 
 // ---------- evaluateQuality ----------
-// The mesh must tile the whole rectangular domain [0,(nx-1)dx] x [0,(ny-1)dy]
+// The mesh must tile the whole rectangular domain (domainRect)
 // (every pixel, registered material or implicit air, is part of the physical
 // problem), so coverage is checked against the domain area: a deficit means a
 // hole, an excess means overlapping triangles. Both fail the gate.
@@ -875,10 +951,12 @@ void MeshBuilder::evaluateQuality(FemMesh& mesh, const MeshBuildOptions& opts, b
             ++edgeCount[{e.first,e.second}];
         }
     }
-    const double Lx = (mesh.nx-1)*dx, Ly = (mesh.ny-1)*dy, boundaryTol = 1e-9;
+    const DomainRect d = domainRect(mesh.nx, mesh.ny, dx, dy, opts.periodicX, opts.periodicY);
+    const double Lx = d.x1 - d.x0, Ly = d.y1 - d.y0, boundaryTol = 1e-9;
     auto onDomainBoundary = [&](int vi) {
         const auto& p = mesh.vertices[vi].p;
-        return std::fabs(p.x)<boundaryTol || std::fabs(p.x-Lx)<boundaryTol || std::fabs(p.y)<boundaryTol || std::fabs(p.y-Ly)<boundaryTol;
+        return std::fabs(p.x-d.x0)<boundaryTol || std::fabs(p.x-d.x1)<boundaryTol ||
+               std::fabs(p.y-d.y0)<boundaryTol || std::fabs(p.y-d.y1)<boundaryTol;
     };
     for (const auto& kv : edgeCount) {
         if (kv.second == 2) continue;

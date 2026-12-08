@@ -679,12 +679,29 @@ static double maxAbs(const std::vector<std::vector<double>>& a) {
     return m;
 }
 
-// Largest |A(left) - sign*A(right)| (or bottom/top), relative to max|A|.
-static double periodicMismatch(const std::vector<std::vector<double>>& a, double sign, bool alongX) {
+// The image shifted cyclically by s pixels towards +x (or +y, image row 0 on top).
+static cv::Mat shifted(const cv::Mat& img, int s, bool alongX) {
+    cv::Mat out(img.size(), img.type());
+    for (int r = 0; r < img.rows; ++r)
+        for (int c = 0; c < img.cols; ++c)
+            out.at<cv::Vec3b>(r, c) = alongX ? img.at<cv::Vec3b>(r, (c - s + img.cols) % img.cols)
+                                             : img.at<cv::Vec3b>((r + s) % img.rows, c);
+    return out;
+}
+
+// Largest |B(p) - A(p - s)| relative to max|A|, with period = the pixel count;
+// samples that wrapped around are multiplied by sign.
+static double shiftMismatch(const std::vector<std::vector<double>>& a, const std::vector<std::vector<double>>& b,
+                            int s, double sign, bool alongX) {
     double m = 0.0;
-    const size_t n = alongX ? a.size() : a[0].size();
-    for (size_t k = 0; k < n; ++k)
-        m = std::max(m, std::fabs(alongX ? a[k].front() - sign * a[k].back() : a.front()[k] - sign * a.back()[k]));
+    const int ny = (int)a.size(), nx = (int)a[0].size(), n = alongX ? nx : ny;
+    for (int j = 0; j < ny; ++j)
+        for (int i = 0; i < nx; ++i) {
+            int k = (alongX ? i : j) - s;
+            const double f = k < 0 ? sign : 1.0;
+            if (k < 0) k += n;
+            m = std::max(m, std::fabs(b[j][i] - f * (alongX ? a[j][k] : a[k][i])));
+        }
     return m / maxAbs(a);
 }
 
@@ -717,8 +734,12 @@ static int testBoundaryReview(const fs::path& root) {
         if (v.second > 0) bc.bottomTop = "{ type: dirichlet, value: 0.0 }";
         if (runBoundaryCase(dir / "value", strip, bc) != 0) return fail("periodic value " + v.first + " rejected");
         const auto A = readGrid(dir / "value" / "out" / "Az" / "step_0001.csv");
-        const double miss = periodicMismatch(A, v.second, true);
-        if (miss > 1e-3) return fail("periodic value " + v.first + ": mismatch " + std::to_string(miss));
+        // The strip does not wrap, so the shift also holds for anti-periodic.
+        if (runBoundaryCase(dir / "value", shifted(strip, 40, true), bc) != 0)
+            return fail("periodic value " + v.first + " rejected when shifted");
+        const auto B = readGrid(dir / "value" / "out" / "Az" / "step_0001.csv");
+        const double miss = shiftMismatch(A, B, 40, v.second, true);
+        if (miss > 2e-2) return fail("periodic value " + v.first + ": shift mismatch " + std::to_string(miss));
     }
     // Anti-periodic: no gauge pin. A(0) = mu I (L/2 - centroid) / 2.
     {
@@ -726,7 +747,10 @@ static int testBoundaryReview(const fs::path& root) {
         bc.leftRight = "{ type: periodic, value: -1 }";
         if (runBoundaryCase(dir / "anti", strip, bc) != 0) return fail("anti-periodic run failed");
         const auto A = readGrid(dir / "anti" / "out" / "Az" / "step_0001.csv");
-        const double exact = mu * current * (L / 2 - centroid) / 2, got = A[n / 2][0];
+        // Period n*dx: A at x = -dx/2 is mu I (P/2 - d) / 2, d from that side,
+        // and A is linear in x outside the strip.
+        const double P = n * kDx, side = mu * current * (P / 2 - (centroid + kDx / 2)) / 2;
+        const double exact = side + mu * current / 2 * (kDx / 2), got = A[n / 2][0];
         if (std::fabs(got / exact - 1.0) > 0.01 || columnSpread(A) > 0.01)
             return fail("anti-periodic: A(0)/exact " + std::to_string(got / exact) +
                         ", y-variation " + std::to_string(columnSpread(A)));
@@ -759,8 +783,13 @@ static int testBoundaryReview(const fs::path& root) {
             if (pass == 2) bc.solverExtra = "    refinement: { enabled: true, max_rounds: 3 }\n";
             if (runBoundaryCase(dir / "pair", model, bc) != 0) return fail("periodic pairing run failed");
             const auto A = readGrid(dir / "pair" / "out" / "Az" / "step_0001.csv");
-            const double miss = periodicMismatch(A, pass == 2 ? -1.0 : 1.0, alongX);
-            if (miss > 1e-3) return fail("periodic pairing pass " + std::to_string(pass) + ": " + std::to_string(miss));
+            // Nothing wraps for a shift of 20 along x (the rotated model's y).
+            if (runBoundaryCase(dir / "pair", shifted(model, 20, alongX), bc) != 0)
+                return fail("periodic pairing shifted run failed");
+            const auto B = readGrid(dir / "pair" / "out" / "Az" / "step_0001.csv");
+            const double miss = shiftMismatch(A, B, 20, pass == 2 ? -1.0 : 1.0, alongX);
+            std::cout << "  periodic shift pass " << pass << " mismatch " << miss << std::endl;
+            if (miss > 2e-2) return fail("periodic pairing pass " + std::to_string(pass) + ": " + std::to_string(miss));
         }
     }
     // Non-finite settings are rejected before solving.
@@ -876,8 +905,13 @@ static int testSecondReview(const fs::path& root) {
         if (runCase(dir / "amg_periodic", img, yamlCase(kBoundaryMaterials, periodic, periodic, zero, kDx), &log) != 0)
             return fail("amg periodic: run failed: " + log);
         if (log.find("AMG did not converge") != std::string::npos) return fail("amg periodic: fell back to SparseLU");
-        const double m = periodicMismatch(readGrid(dir / "amg_periodic" / "out" / "Az" / "step_0001.csv"), 1.0, true);
-        if (!(m < 1e-4)) return fail("amg periodic: sides differ " + std::to_string(m));
+        const auto A = readGrid(dir / "amg_periodic" / "out" / "Az" / "step_0001.csv");
+        if (runCase(dir / "amg_periodic", shifted(img, 90, true),
+                    yamlCase(kBoundaryMaterials, periodic, periodic, zero, kDx), &log) != 0)
+            return fail("amg periodic: shifted run failed: " + log);
+        const double m = shiftMismatch(A, readGrid(dir / "amg_periodic" / "out" / "Az" / "step_0001.csv"), 90, 1.0, true);
+        std::cout << "  amg periodic shift mismatch " << m << std::endl;
+        if (!(m < 5e-3)) return fail("amg periodic: shift mismatch " + std::to_string(m));
     }
     // B-H material with no source, driven by a Dirichlet value small enough
     // that the unsolved residual is below the tolerance as an absolute number.
@@ -931,6 +965,108 @@ static int testSecondReview(const fs::path& root) {
     return 0;
 }
 
+// Third review: periodic seam forces, 1 px features, currents without a return
+// path and settings that were silently ignored.
+static int testThirdReview(const fs::path& root) {
+    const fs::path dir = root / "review3";
+    const std::string zero = "{ type: dirichlet, value: 0.0 }", neumann = "{ type: neumann }",
+                      periodic = "{ type: periodic }", anti = "{ type: periodic, value: -1 }";
+    const cv::Vec3b coil(0, 0, 255), iron(255, 0, 0), back(0, 255, 0); // BGR
+    auto blank = [](int n) { return cv::Mat(n, n, CV_8UC3, cv::Scalar(255, 255, 255)); };
+    const std::string materials =
+        "  coil: { rgb: [255,0,0], mu_r: 1.0, jz: 1.0e6 }\n"
+        "  back: { rgb: [0,255,0], mu_r: 1.0, jz: -1.0e6 }\n"
+        "  iron: { rgb: [0,0,255], mu_r: 1000, calc_force: true }\n"
+        "  air: { rgb: [255,255,255], mu_r: 1.0 }\n";
+    std::string log;
+
+    // The force on a body does not depend on where the periodic seam is.
+    for (const std::string& side : {periodic, anti}) {
+        const int n = 64;
+        cv::Mat img = blank(n);
+        fillRect(img, 10, 18, 24, 40, iron);
+        fillRect(img, 26, 32, 24, 40, coil);
+        double reference = 0.0;
+        for (int s : {0, 50, 54}) { // 50: iron straddles the seam; 54: just past it
+            if (runCase(dir / "seam", shifted(img, s, true), yamlCase(materials, side, side, zero, 3 * kDx), &log) != 0)
+                return fail("seam: run failed: " + log);
+            // The coil (columns 26..31) must not wrap, for the anti-periodic case.
+            const double fx = readForces(dir / "seam" / "out" / "Forces" / "step_0001.csv").at("iron").fx;
+            std::cout << "  seam " << side << " shift " << s << " fx " << fx << std::endl;
+            if (s == 0) reference = fx;
+            else if (!(std::fabs(fx / reference - 1.0) < 0.05))
+                return fail("seam: force " + std::to_string(fx) + " vs " + std::to_string(reference));
+        }
+    }
+
+    // 1 px conductors keep their current: on the domain edge with default
+    // settings, and inside with a tolerance above the pixel size.
+    for (const bool onEdge : {true, false}) {
+        const int n = 48, column = onEdge ? 0 : 20, pixels = 24;
+        cv::Mat img = blank(n);
+        fillRect(img, column, column + 1, 12, 12 + pixels, coil);
+        std::string yaml = yamlCase(materials, zero, zero, zero, 3 * kDx);
+        if (!onEdge) yaml.replace(yaml.find("min_angle_deg: 10"), 17, "min_angle_deg: 10, boundary_tolerance: 2.5e-3");
+        if (runCase(dir / "thin", img, yaml, &log) != 0) return fail("thin: run failed: " + log);
+        double total = 0.0;
+        for (const auto& r : readGrid(dir / "thin" / "out" / "Jz" / "step_0001.csv")) for (double v : r) total += v;
+        const double ratio = total / (1.0e6 * pixels);
+        if (!(std::fabs(ratio - 1.0) < 0.05))
+            return fail(std::string("thin: current lost ") + (onEdge ? "on the edge " : "inside ") + std::to_string(ratio));
+    }
+    // A region that a coarse tolerance would erase is an error, not a silent loss.
+    {
+        cv::Mat img = blank(48);
+        fillRect(img, 20, 22, 20, 22, coil);
+        std::string yaml = yamlCase(materials, zero, zero, zero, 3 * kDx);
+        yaml.replace(yaml.find("min_angle_deg: 10"), 17, "min_angle_deg: 10, boundary_tolerance: 5.0e-3");
+        if (runCase(dir / "lost", img, yaml, &log) == 0 || log.find("has no area in the mesh") == std::string::npos)
+            return fail("lost region accepted: " + log);
+    }
+    // Pixel noise: every 4-connected region survives the default settings.
+    {
+        cv::Mat img = blank(48);
+        cv::RNG rng(7);
+        const cv::Vec3b colours[4] = {coil, back, iron, {255, 255, 255}};
+        for (int r = 4; r < 44; ++r)
+            for (int c = 4; c < 44; ++c) img.at<cv::Vec3b>(r, c) = colours[rng.uniform(0, 4)];
+        std::string yaml = yamlCase(materials, zero, zero, zero, 3 * kDx);
+        yaml.replace(yaml.find("calc_force: true"), 16, "calc_force: false");
+        if (runCase(dir / "noise", img, yaml, &log) != 0) return fail("noise image rejected: " + log);
+    }
+
+    // A net current needs a boundary that fixes the level of A.
+    {
+        cv::Mat single = blank(48), balanced = blank(48);
+        fillRect(single, 10, 16, 20, 30, coil);
+        fillRect(balanced, 10, 16, 20, 30, coil);
+        fillRect(balanced, 30, 36, 20, 30, back);
+        for (const std::string& sides : {neumann, periodic}) {
+            if (runCase(dir / "net", single, yamlCase(materials, sides, sides, sides, 3 * kDx), &log) == 0
+                || log.find("no return path") == std::string::npos)
+                return fail("net current without return accepted: " + sides + " " + log);
+            if (runCase(dir / "net", balanced, yamlCase(materials, sides, sides, sides, 3 * kDx), &log) != 0)
+                return fail("balanced currents rejected: " + sides + " " + log);
+        }
+        if (runCase(dir / "net", single, yamlCase(materials, anti, anti, neumann, 3 * kDx), &log) != 0)
+            return fail("anti-periodic net current rejected: " + log);
+    }
+
+    // Settings the FEM ignores are reported; a wrong type is an error, not a throw.
+    {
+        const std::string smooth = "  air: { rgb: [255,255,255], mu_r: 1.0, anti_aliasing: true }\n";
+        std::string yaml = yamlCase(smooth, zero, zero, zero, 3 * kDx);
+        yaml.replace(yaml.find("min_angle_deg: 10"), 17, "min_angle_deg: 10, max_growth_ratio: 1.4");
+        if (runCase(dir / "ignored", blank(32), yaml, &log) != 0) return fail("ignored settings rejected: " + log);
+        if (log.find("anti_aliasing") == std::string::npos || log.find("max_growth_ratio has no effect") == std::string::npos)
+            return fail("ignored settings not reported: " + log);
+        yaml.replace(yaml.find("max_growth_ratio: 1.4"), 21, "max_nodes: many");
+        if (runCase(dir / "type", blank(32), yaml, &log) != 1 || log.find("invalid configuration value") == std::string::npos)
+            return fail("wrong type not reported: " + log);
+    }
+    return 0;
+}
+
 int main() {
     try {
         const fs::path root = fs::temp_directory_path() / "omfdm_fem_review_fixes";
@@ -948,6 +1084,7 @@ int main() {
         if (int r = testForces(root)) return r;
         if (int r = testBoundaryReview(root)) return r;
         if (int r = testSecondReview(root)) return r;
+        if (int r = testThirdReview(root)) return r;
         std::cout << "All fem_review_fixes checks passed." << std::endl;
         return 0;
     } catch (const std::exception& e) {

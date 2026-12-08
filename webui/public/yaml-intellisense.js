@@ -22,7 +22,7 @@
         'solver': ['engine', 'fem'],
         'solver.fem': ['mesh', 'refinement'],
         'solver.fem.mesh': ['boundary_tolerance', 'min_spacing', 'max_spacing',
-            'boundary_attraction', 'min_angle_deg', 'max_nodes', 'max_growth_ratio'],
+            'min_angle_deg', 'max_nodes'],
         'solver.fem.refinement': ['enabled', 'max_rounds', 'theta', 'target_relative_error'],
         'materials.*': ['coarsen', 'coarsen_ratio'],
     };

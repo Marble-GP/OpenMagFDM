@@ -60,6 +60,22 @@ struct MeshQuality {
     std::string failureReason;
 };
 
+// Rectangle covered by the mesh. Pixel (i, j) is the point (i*dx, j*dy). A
+// nonperiodic direction spans the pixel points [0, (n-1)*d], so its edge pixels
+// are half cells; a periodic one spans the full cells [-d/2, (n-1/2)*d], so its
+// period is n*d, as in the FDM.
+struct DomainRect {
+    double x0 = 0.0, x1 = 0.0, y0 = 0.0, y1 = 0.0;
+};
+inline DomainRect domainRect(int nx, int ny, double dx, double dy, bool periodicX, bool periodicY) {
+    DomainRect d;
+    d.x0 = periodicX ? -0.5 * dx : 0.0;
+    d.x1 = periodicX ? (nx - 0.5) * dx : (nx - 1) * dx;
+    d.y0 = periodicY ? -0.5 * dy : 0.0;
+    d.y1 = periodicY ? (ny - 0.5) * dy : (ny - 1) * dy;
+    return d;
+}
+
 struct FemMesh {
     std::vector<MeshVertex> vertices;
     std::vector<MeshTriangle> triangles;
@@ -74,7 +90,7 @@ struct FemMesh {
 
 // Options for the mesh pipeline. All lengths are in metres.
 struct MeshBuildOptions {
-    double boundaryTolerance = 0.0; // 0 -> 0.5*dx
+    double boundaryTolerance = 0.0; // 0 -> 0.5*min(dx,dy)
     double minSpacing = 0.0;        // 0 -> dx
     double maxSpacing = 0.0;        // 0 -> 10*dx
     double boundaryAttraction = 0.6;
@@ -129,11 +145,13 @@ public:
 
     // Extract closed per-material boundary loops (in metres) along pixel
     // edges, halfway between pixel centres (the FDM interface position),
-    // clamped to the nodal domain. Outer boundaries are CCW, holes are CW.
+    // clamped to the domain (domainRect). Outer boundaries are CCW, holes CW.
     // The mesh itself is constrained by shared interface chains (build()).
     static std::vector<Contour> extractContours(const std::vector<int>& mask,
                                                 int nx, int ny,
-                                                double dx, double dy);
+                                                double dx, double dy,
+                                                bool periodicX = false,
+                                                bool periodicY = false);
 
     // Douglas-Peucker + arc-length resampling. Returns the simplified contour.
     static std::vector<Point2D> simplifyContour(const std::vector<Point2D>& in,
@@ -150,7 +168,7 @@ public:
                          const std::vector<Point2D>& extraInterior = {});
 
     // Fill mesh.quality (angles, inversion, conformity, domain coverage) and
-    // set quality.passed. Uses mesh.nx/ny/dx/dy for the domain rectangle.
+    // set quality.passed. The domain is domainRect(mesh.nx/ny/dx/dy, opts).
     static void evaluateQuality(FemMesh& mesh, const MeshBuildOptions& opts,
                                 bool refinementFailed = false);
 };

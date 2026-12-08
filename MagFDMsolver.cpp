@@ -663,6 +663,9 @@ int main(int argc, char* argv[]) {
             std::cout << "========================================" << std::endl;
             return rc;
         }
+        // A typo must not silently run the other engine.
+        if (engine != "fdm")
+            throw std::runtime_error("unknown solver.engine '" + engine + "' (expected fdm or fem)");
 
         MagneticFieldAnalyzer analyzer(config_path, image_path);
 
