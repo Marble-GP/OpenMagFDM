@@ -231,9 +231,61 @@ static void triangleGradients(const Point2D& p0, const Point2D& p1, const Point2
 FemEngine::FemEngine(const std::string& configPath, const std::string& imagePath)
     : configPath_(configPath), imagePath_(imagePath) {}
 
+FemEngine::~FemEngine() = default;
+
+// Permeability law of a material from the model: constant mu_r, or the B-H
+// curve the FDM evaluates (formula or table mu_r(|H|), B-H formula), sampled
+// densely so that the FEM's piecewise-linear B-H follows the FDM's curve.
+bool FemEngine::modelPermeability(MatData& md, std::string& err) {
+    using MFA = MagneticFieldAnalyzer;
+    const MFA::MuValue* mv = model_->modelMu(md.name);
+    if (!mv) return true; // the constant mu_r read from the configuration
+    if (mv->type == MFA::MuType::STATIC) {
+        md.mu_r = mv->static_value > 0.0 ? mv->static_value : 1.0;
+        return true;
+    }
+    std::vector<double> H;
+    const double hMax = std::max(1e6, mv->H_table.empty() ? 0.0 : 10.0 * mv->H_table.back());
+    for (int k = 0; k <= 600; ++k) H.push_back(1e-3 * std::pow(hMax / 1e-3, k / 600.0));
+    for (double h : mv->H_table) if (h > 0.0) H.push_back(h);
+    std::sort(H.begin(), H.end());
+    H.erase(std::unique(H.begin(), H.end(), [](double a, double b) { return std::fabs(a - b) <= 1e-12 * b; }), H.end());
+    std::vector<double> B;
+    double muMin = std::numeric_limits<double>::infinity(), muMax = 0.0;
+    for (double h : H) {
+        const double mr = model_->evaluateMu(*mv, h);
+        if (!std::isfinite(mr) || mr <= 0.0) {
+            err = "FEM_INVALID_BH: material '" + md.name + "' has a non-finite or non-positive mu_r";
+            return false;
+        }
+        muMin = std::min(muMin, mr); muMax = std::max(muMax, mr);
+        B.push_back(mu0() * mr * h);
+    }
+    if (muMax - muMin <= 1e-12 * muMax) { md.mu_r = muMax; return true; } // H-independent
+    md.bhH = H; md.bhB = B;
+    return normalizeBHTable(md.bhH, md.bhB, md.name, err);
+}
+
 bool FemEngine::parseConfig(std::string& err) {
     try { config_ = YAML::LoadFile(configPath_); }
     catch (const std::exception& e) { err = std::string("config load failed: ") + e.what(); return false; }
+    {
+        const std::string coord = config_["coordinate_system"] ? config_["coordinate_system"].as<std::string>() : "cartesian";
+        if (coord != "cartesian") { err = "FEM_UNSUPPORTED: polar coordinates not supported in FEM mode"; return false; }
+    }
+    // The FDM model of the same configuration: user variables are expanded
+    // in its copy of the configuration, and it evaluates jz formulas,
+    // permeability laws, magnetization patterns and transient slides
+    // exactly as the FDM does. Without it only constant properties work.
+    model_.reset();
+    try {
+        model_ = std::make_unique<MagneticFieldAnalyzer>(configPath_, imagePath_);
+        config_ = YAML::Clone(model_->modelConfig());
+    } catch (const std::exception& e) {
+        model_.reset();
+        std::cerr << "[WARNING] FEM: the configuration model could not be built (" << e.what()
+                  << "); variables, formulas, magnetization patterns and transient analysis are unavailable" << std::endl;
+    }
 
     // mesh
     nx_ = 0; ny_ = 0; dx_ = 1.0; dy_ = 1.0;
@@ -245,9 +297,6 @@ bool FemEngine::parseConfig(std::string& err) {
         err = "FEM_UNSUPPORTED: mesh dx/dy must be finite and positive";
         return false;
     }
-    // polar rejection
-    std::string coord = config_["coordinate_system"] ? config_["coordinate_system"].as<std::string>() : "cartesian";
-    if (coord != "cartesian") { err = "FEM_UNSUPPORTED: polar coordinates not supported in FEM mode"; return false; }
 
     // materials (presets and numeric properties follow the FDM configuration contract)
     matData_.clear();
@@ -284,20 +333,34 @@ bool FemEngine::parseConfig(std::string& err) {
                 }
                 md.rgb = {(uint8_t)std::lround(vr), (uint8_t)std::lround(vg), (uint8_t)std::lround(vb)};
             }
-            if (props["mu_r"] && !readFiniteDouble(props["mu_r"], md.mu_r)) {
+            // Formula and table mu_r come from the model (below).
+            const bool muLaw = props["mu_r"] && !readFiniteDouble(props["mu_r"], md.mu_r);
+            if (muLaw && !model_) {
                 err = "FEM_UNSUPPORTED: formula mu_r is not supported for material '" + md.name + "'";
                 return false;
             }
             if (props["jz"] && !readFiniteDouble(props["jz"], md.jz)) {
-                err = "FEM_UNSUPPORTED: formula jz is not supported for material '" + md.name + "'";
-                return false;
+                if (!model_) {
+                    err = "FEM_UNSUPPORTED: formula jz is not supported for material '" + md.name + "'";
+                    return false;
+                }
+                md.jzOfStep = true;
+                md.jz = model_->modelMaterialJz(md.name, 0);
+                if (!std::isfinite(md.jz)) {
+                    err = "FEM_UNSUPPORTED: jz of material '" + md.name + "' is not finite at step 1";
+                    return false;
+                }
             }
             if (md.mu_r <= 0.0) md.mu_r = 1.0;
             if (props["anti_aliasing"].as<bool>(false) || props["antialias"].as<bool>(false))
                 std::cerr << "[WARNING] FEM: anti_aliasing of material '" << md.name
                           << "' is ignored; pixels are classified by exact RGB" << std::endl;
             if (props["calc_force"]) md.calcForce = props["calc_force"].as<bool>(false);
-            if (props["B-H"]) {
+            // A B-H curve with remanence is a magnet in the model: its
+            // recoil permeability and magnetization come from there.
+            const bool modelMagnet = model_ && model_->modelMagnetized(md.name);
+            const bool bhFormula = props["B-H"] && props["B-H"].IsScalar() && model_;
+            if (props["B-H"] && !modelMagnet && !bhFormula) {
                 const YAML::Node& bh = props["B-H"];
                 if (!bh.IsSequence() || bh.size() != 2 || !bh[0].IsSequence() || !bh[1].IsSequence()) {
                     err = "FEM_INVALID_BH: material '" + md.name + "' must use [[H,...],[B,...]]";
@@ -319,9 +382,26 @@ bool FemEngine::parseConfig(std::string& err) {
                 }
                 if (!normalizeBHTable(md.bhH, md.bhB, md.name, err)) return false;
             }
-            if (props["magnetization"]) {
-                const YAML::Node& mg = props["magnetization"];
+            if (model_ && !md.hasBH()) {
+                if (!modelPermeability(md, err)) return false;
+            }
+            if (props["magnetization"] || modelMagnet) {
+                const YAML::Node mg = props["magnetization"] ? props["magnetization"] : YAML::Node(YAML::NodeType::Map);
                 const std::string pattern = mg["pattern"] ? mg["pattern"].as<std::string>() : "parallel";
+                if (model_) {
+                    // Any pattern: the model's magnetization grid, sampled
+                    // per element (computeElementMagnetization).
+                    md.hasMagnetization = model_->modelMagnetized(md.name);
+                    if (pattern == "parallel" && (mg["Br"] || mg["Hc"])) {
+                        if (mg["Br"]) readFiniteDouble(mg["Br"], md.Br);
+                        else if (readFiniteDouble(mg["Hc"], md.Br)) md.Br *= mu0();
+                        double angleDeg = 0.0;
+                        if (mg["angle"]) readFiniteDouble(mg["angle"], angleDeg);
+                        md.magAngle = angleDeg * M_PI / 180.0;
+                    }
+                    matData_.push_back(md);
+                    continue;
+                }
                 if (pattern != "parallel") {
                     err = "FEM_UNSUPPORTED: magnetization pattern '" + pattern + "' is not supported";
                     return false;
@@ -514,7 +594,51 @@ bool FemEngine::buildMesh(std::string& err) {
             vertexTriangles_[mesh_.triangles[ti].v[k]].push_back(ti);
     }
     buildTriangleIndex();
+    computeElementMagnetization();
     return true;
+}
+
+void FemEngine::computeElementMagnetization() {
+    const int nT = (int)mesh_.triangles.size();
+    elemMx_.assign(nT, 0.0);
+    elemMy_.assign(nT, 0.0);
+    const bool grid = model_ && model_->modelMx().rows() == ny_ && model_->modelMx().cols() == nx_ &&
+                      (int)mask_.size() == nx_ * ny_;
+    int unmatched = 0;
+    for (int ti = 0; ti < nT; ++ti) {
+        const auto& t = mesh_.triangles[ti];
+        const int mid = t.material;
+        if (mid < 0 || mid >= (int)matData_.size() || !matData_[mid].hasMagnetization) continue;
+        if (!grid) {
+            const double m = matData_[mid].Br / mu0();
+            elemMx_[ti] = m * std::cos(matData_[mid].magAngle);
+            elemMy_[ti] = m * std::sin(matData_[mid].magAngle);
+            continue;
+        }
+        // The grid point (i*dx, j*dy) of the element's own material nearest
+        // to its centroid.
+        const auto& p0 = mesh_.vertices[t.v[0]].p;
+        const auto& p1 = mesh_.vertices[t.v[1]].p;
+        const auto& p2 = mesh_.vertices[t.v[2]].p;
+        const double cx = (p0.x + p1.x + p2.x) / 3.0, cy = (p0.y + p1.y + p2.y) / 3.0;
+        const int i0 = std::max(0, std::min(nx_ - 1, (int)std::lround(cx / dx_)));
+        const int j0 = std::max(0, std::min(ny_ - 1, (int)std::lround(cy / dy_)));
+        int bi = -1, bj = -1;
+        double best = std::numeric_limits<double>::infinity();
+        for (int r = 0; r <= 3 && bi < 0; ++r)
+            for (int j = std::max(0, j0 - r); j <= std::min(ny_ - 1, j0 + r); ++j)
+                for (int i = std::max(0, i0 - r); i <= std::min(nx_ - 1, i0 + r); ++i) {
+                    if (mask_[(size_t)j * nx_ + i] != mid) continue;
+                    const double d = std::hypot(i * dx_ - cx, j * dy_ - cy);
+                    if (d < best) { best = d; bi = i; bj = j; }
+                }
+        if (bi < 0) { ++unmatched; bi = i0; bj = j0; }
+        elemMx_[ti] = model_->modelMx()(bj, bi);
+        elemMy_[ti] = model_->modelMy()(bj, bi);
+    }
+    if (unmatched > 0)
+        std::cerr << "[WARNING] FEM: " << unmatched << " magnet elements have no pixel of their material "
+                     "within 3 pixels; their magnetization is taken at the nearest pixel" << std::endl;
 }
 
 void FemEngine::buildTriangleIndex() {
@@ -799,11 +923,11 @@ void FemEngine::assemble() {
     // for the element-constant M. By the divergence theorem this equals the
     // surface-current integral of K = M x n on the magnet boundary, without
     // depending on a separate contour representation.
-    for (const auto& tri : mesh_.triangles) {
-        const int mid = tri.material;
-        if (mid < 0 || mid >= (int)matData_.size() || !matData_[mid].hasMagnetization) continue;
-        const double Mx = (matData_[mid].Br / mu0()) * std::cos(matData_[mid].magAngle);
-        const double My = (matData_[mid].Br / mu0()) * std::sin(matData_[mid].magAngle);
+    if (elemMx_.size() != mesh_.triangles.size()) computeElementMagnetization();
+    for (size_t ti = 0; ti < mesh_.triangles.size(); ++ti) {
+        const auto& tri = mesh_.triangles[ti];
+        const double Mx = elemMx_[ti], My = elemMy_[ti];
+        if (Mx == 0.0 && My == 0.0) continue;
         double g[3][2], area = 0.0, signedArea = 0.0;
         triangleGradients(mesh_.vertices[tri.v[0]].p, mesh_.vertices[tri.v[1]].p, mesh_.vertices[tri.v[2]].p,
                           g, area, signedArea);
@@ -1397,10 +1521,8 @@ void FemEngine::exportResults(const std::string& outDir) {
         if (matData_[mid].calcForce) ++frc[matData_[mid].name].count;
         const double chiTerm = nu0 - evalNu(std::hypot(bx, by), mid);
         triMx[ti] = chiTerm * bx; triMy[ti] = chiTerm * by;
-        if (matData_[mid].hasMagnetization) {
-            triMx[ti] += (matData_[mid].Br/mu0()) * std::cos(matData_[mid].magAngle);
-            triMy[ti] += (matData_[mid].Br/mu0()) * std::sin(matData_[mid].magAngle);
-        }
+        triMx[ti] += elemMx_[ti];
+        triMy[ti] += elemMy_[ti];
     }
     // Edges keyed by periodic roots, so the two sides of a seam are one edge.
     // Value: first triangle, second triangle (-1 on the domain boundary), the

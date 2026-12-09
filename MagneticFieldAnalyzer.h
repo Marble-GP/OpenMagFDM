@@ -414,6 +414,45 @@ public:
      */
     double fixedPointPermeability(const MuValue& mu_val);
 
+    // ---- Model access for the FEM engine (solver.engine: fem) ----------
+    // FemEngine builds this analyzer from the same configuration and reads
+    // the model from it (variables, materials, magnetization patterns,
+    // transient slides), so both engines interpret a configuration alike.
+    // Nothing here changes the FDM path.
+    // The configuration after `$variable` expansion.
+    const YAML::Node& modelConfig() const { return config; }
+    // The image of the current step: RGB, rows top-down (as loaded), slid.
+    const cv::Mat& modelImage() const { return image; }
+    // Per-pixel +1/-1 of the antiperiodic slide wrap (CV_8S, image rows
+    // top-down); empty before the first slide.
+    const cv::Mat& modelSlideSign() const { return slide_sign_map; }
+    // Material sources of step `step` (0-based): jz_map and Mx_map/My_map,
+    // (ny, nx) with row j at y = j*dy, slide signs applied.
+    void modelPrepareStep(int step) { setupMaterialPropertiesForStep(step); }
+    void modelAdvanceSlide() { slideImageRegion(); }
+    const Eigen::MatrixXd& modelJz() const { return jz_map; }
+    const Eigen::MatrixXd& modelMx() const { return Mx_map; }
+    const Eigen::MatrixXd& modelMy() const { return My_map; }
+    // Current density of a material at a step (before slide signs).
+    double modelMaterialJz(const std::string& name, int step) {
+        auto it = material_jz.find(name);
+        return it == material_jz.end() ? 0.0 : evaluateJz(it->second, step, name);
+    }
+    // Permeability law of a material (nullptr: none parsed, mu_r = 1).
+    const MuValue* modelMu(const std::string& name) const {
+        auto it = material_mu.find(name);
+        return it == material_mu.end() ? nullptr : &it->second;
+    }
+    bool modelMagnetized(const std::string& name) const {
+        auto it = material_magnetization.find(name);
+        return it != material_magnetization.end() && it->second.enabled;
+    }
+    bool modelTransient() const { return transient_config.enabled; }
+    bool modelSliding() const { return transient_config.enable_sliding; }
+    int modelTotalSteps() const { return transient_config.total_steps; }
+    int modelParallelChunks() const { return transient_config.parallel_chunks; }
+    const std::vector<std::string>& modelExportFields() const { return transient_config.export_fields; }
+
 private:
     omfdm::LinearSolveCounters linear_profile_;
     std::vector<int> last_chunk_openmp_teams_;

@@ -1,0 +1,178 @@
+// FEM engine on the FDM configuration model: user variables, jz formulas,
+// permeability laws, magnets from a B-H curve with remanence and the
+// magnetization patterns are read through the FDM model, so a configuration
+// means the same in both engines. Each check compares two FEM runs that the
+// model must make identical (or the FEM against an analytic value).
+#include "FemEngine.h"
+
+#include <opencv2/opencv.hpp>
+#define _USE_MATH_DEFINES
+#include <cmath>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <map>
+#include <sstream>
+#include <string>
+#include <vector>
+
+using namespace omfdm::fem;
+namespace fs = std::filesystem;
+
+static int fail(const std::string& msg) { std::cerr << "FAIL: " << msg << std::endl; return 1; }
+
+struct ForceRow { double fx = 0.0, fy = 0.0; };
+
+static std::map<std::string, ForceRow> readForces(const fs::path& csv) {
+    std::map<std::string, ForceRow> rows;
+    std::ifstream f(csv);
+    std::string line;
+    std::getline(f, line);
+    while (std::getline(f, line)) {
+        if (line.empty() || line[0] == '#') continue;
+        std::vector<std::string> cols;
+        std::stringstream ss(line);
+        for (std::string c; std::getline(ss, c, ',');) cols.push_back(c);
+        if (cols.size() >= 6) rows[cols[0]] = {std::stod(cols[4]), std::stod(cols[5])};
+    }
+    return rows;
+}
+
+static void fillRect(cv::Mat& img, int x0, int x1, int y0, int y1, cv::Vec3b bgr) {
+    for (int y = y0; y < y1; ++y) for (int x = x0; x < x1; ++x) img.at<cv::Vec3b>(y, x) = bgr;
+}
+
+static const int kN = 64;
+static const double kDx = 0.02 / (kN - 1);
+
+// Runs the FEM on img with the given materials (and extra top-level YAML)
+// and returns the force rows.
+static int runCase(const fs::path& dir, const cv::Mat& img, const std::string& materials,
+                   const std::string& extraTop, std::map<std::string, ForceRow>& rows) {
+    fs::create_directories(dir);
+    cv::imwrite((dir / "model.png").string(), img);
+    {
+        std::ofstream c(dir / "config.yaml");
+        c << "coordinate_system: cartesian\n";
+        c << "mesh: { dx: " << kDx << ", dy: " << kDx << " }\n";
+        c << extraTop;
+        c << "materials:\n" << materials;
+        c << "boundary_conditions:\n";
+        c << "  left: { type: dirichlet, value: 0.0 }\n  right: { type: dirichlet, value: 0.0 }\n";
+        c << "  bottom: { type: dirichlet, value: 0.0 }\n  top: { type: dirichlet, value: 0.0 }\n";
+        c << "solver:\n  engine: fem\n";
+        c << "nonlinear_solver: { enabled: true, max_iterations: 100 }\n";
+        c << "export: { format: csv, async: false }\n";
+    }
+    FemEngine eng((dir / "config.yaml").string(), (dir / "model.png").string());
+    FemEngineResult info;
+    if (eng.run((dir / "out").string(), &info) != 0) return fail("run failed in " + dir.string() + ": " + info.error);
+    rows = readForces(dir / "out" / "Forces" / "step_0001.csv");
+    return 0;
+}
+
+static bool close(const ForceRow& a, const ForceRow& b, double rel) {
+    const double scale = std::max(std::hypot(a.fx, a.fy), 1e-12);
+    return std::hypot(a.fx - b.fx, a.fy - b.fy) <= rel * scale;
+}
+
+static std::string show(const ForceRow& r) {
+    std::ostringstream os; os << "(" << r.fx << ", " << r.fy << ")"; return os.str();
+}
+
+// A coil pair with jz "$I/$A" (variables, area of the material) and the same
+// current density written out.
+static int testJzFormula(const fs::path& root) {
+    cv::Mat img(kN, kN, CV_8UC3, cv::Scalar(255,255,255));
+    fillRect(img, 30, 38, 24, 40, cv::Vec3b(0,0,255));
+    fillRect(img, 46, 54, 24, 40, cv::Vec3b(0,128,255));
+    fillRect(img, 6, 16, 8, 56, cv::Vec3b(255,0,0));
+    const std::string iron = "  iron: { rgb: [0,0,255], mu_r: 500, calc_force: true }\n";
+    const int pixels = 8 * 16;
+    const double I = 1500.0, J = I / (pixels * kDx * kDx);
+    std::map<std::string, ForceRow> a, b;
+    if (int rc = runCase(root / "jz_formula", img,
+            "  c1: { rgb: [255,0,0], jz: \"$I/$A\", calc_force: true }\n"
+            "  c2: { rgb: [255,128,0], jz: \"-$I/$A\", calc_force: true }\n" + iron,
+            "variables:\n  I: 1500\n", a)) return rc;
+    std::ostringstream m;
+    m.precision(17);
+    m << "  c1: { rgb: [255,0,0], jz: " << J << ", calc_force: true }\n"
+      << "  c2: { rgb: [255,128,0], jz: " << -J << ", calc_force: true }\n" << iron;
+    if (int rc = runCase(root / "jz_number", img, m.str(), "", b)) return rc;
+    // 1e-5: the configuration holds dx to 6 digits, J above the exact one.
+    for (const char* k : {"c1", "c2", "iron"})
+        if (!close(a[k], b[k], 1e-5)) return fail(std::string("jz formula: ") + k + " " + show(a[k]) + " vs " + show(b[k]));
+    if (!(std::fabs(a["c1"].fx) > 0.0)) return fail("jz formula: no force on the coil");
+    std::cout << "jz formula ($I/$A): OK c1 " << show(a["c1"]) << std::endl;
+    return 0;
+}
+
+// mu_r without $H is a constant; a demagnetization B-H curve is the magnet
+// with that remanence and recoil permeability.
+static int testPermeabilityAndMagnets(const fs::path& root) {
+    cv::Mat img(kN, kN, CV_8UC3, cv::Scalar(255,255,255));
+    fillRect(img, 30, 38, 24, 40, cv::Vec3b(0,200,0));
+    fillRect(img, 6, 16, 8, 56, cv::Vec3b(255,0,0));
+    std::map<std::string, ForceRow> a, b, c, d;
+    if (int rc = runCase(root / "demag", img,
+            "  pm: { rgb: [0,200,0], B-H: [[-900000,0],[0,1.2]], calc_force: true }\n"
+            "  iron: { rgb: [0,0,255], mu_r: \"10*50\", calc_force: true }\n", "", a)) return rc;
+    std::ostringstream m;
+    m.precision(17);
+    m << "  pm: { rgb: [0,200,0], mu_r: " << 1.2 / (4e-7 * M_PI * 900000.0)
+      << ", magnetization: { Br: 1.2, angle: 0 }, calc_force: true }\n"
+      << "  iron: { rgb: [0,0,255], mu_r: 500, calc_force: true }\n";
+    if (int rc = runCase(root / "parallel", img, m.str(), "", b)) return rc;
+    for (const char* k : {"pm", "iron"})
+        if (!close(a[k], b[k], 1e-6)) return fail(std::string("demag magnet: ") + k + " " + show(a[k]) + " vs " + show(b[k]));
+    if (!(a["pm"].fx < 0.0 && a["iron"].fx > 0.0)) return fail("demag magnet: magnet and iron do not attract");
+    // Saturating iron given as mu_r($H) and as the same law in a B-H formula.
+    if (int rc = runCase(root / "mu_formula", img,
+            "  pm: { rgb: [0,200,0], mu_r: 1.05, magnetization: { Br: 1.2, angle: 0 }, calc_force: true }\n"
+            "  iron: { rgb: [0,0,255], mu_r: \"1 + 2000/(1 + $H/2000)\", calc_force: true }\n", "", c)) return rc;
+    if (int rc = runCase(root / "bh_formula", img,
+            "  pm: { rgb: [0,200,0], mu_r: 1.05, magnetization: { Br: 1.2, angle: 0 }, calc_force: true }\n"
+            "  iron: { rgb: [0,0,255], B-H: \"mu0*$H*(1 + 2000/(1 + $H/2000))\", calc_force: true }\n", "", d)) return rc;
+    for (const char* k : {"pm", "iron"})
+        if (!close(c[k], d[k], 5e-3)) return fail(std::string("mu_r($H) vs B-H formula: ") + k + " " + show(c[k]) + " vs " + show(d[k]));
+    std::cout << "permeability laws and B-H magnet: OK pm " << show(a["pm"]) << ", saturating " << show(c["pm"]) << std::endl;
+    return 0;
+}
+
+// A radial magnet about the origin and the same magnetization as a custom
+// pattern (theta of the custom pattern is about the origin).
+static int testPatterns(const fs::path& root) {
+    cv::Mat img(kN, kN, CV_8UC3, cv::Scalar(255,255,255));
+    fillRect(img, 24, 40, 20, 44, cv::Vec3b(0,200,0));
+    fillRect(img, 46, 56, 8, 56, cv::Vec3b(255,0,0));
+    const std::string iron = "  iron: { rgb: [0,0,255], mu_r: 1000, calc_force: true }\n";
+    std::map<std::string, ForceRow> a, b;
+    if (int rc = runCase(root / "radial", img,
+            "  pm: { rgb: [0,200,0], mu_r: 1.05, calc_force: true, magnetization: { pattern: radial, Br: 1.2, cx: 0, cy: 0 } }\n" + iron,
+            "", a)) return rc;
+    if (int rc = runCase(root / "custom", img,
+            "  pm: { rgb: [0,200,0], mu_r: 1.05, calc_force: true, magnetization: { pattern: custom, Br: 1.2, "
+            "Mx: \"Hc*cos(theta)\", My: \"Hc*sin(theta)\" } }\n" + iron, "", b)) return rc;
+    for (const char* k : {"pm", "iron"})
+        if (!close(a[k], b[k], 1e-6)) return fail(std::string("radial vs custom: ") + k + " " + show(a[k]) + " vs " + show(b[k]));
+    if (!(std::hypot(a["pm"].fx, a["pm"].fy) > 1.0)) return fail("radial magnet: no force " + show(a["pm"]));
+    std::cout << "magnetization patterns: OK radial " << show(a["pm"]) << std::endl;
+    return 0;
+}
+
+int main() {
+    try {
+        const fs::path root = fs::temp_directory_path() / "omfdm_fem_model";
+        fs::remove_all(root);
+        fs::create_directories(root);
+        if (int r = testJzFormula(root)) return r;
+        if (int r = testPermeabilityAndMagnets(root)) return r;
+        if (int r = testPatterns(root)) return r;
+        std::cout << "All fem_model checks passed." << std::endl;
+        return 0;
+    } catch (const std::exception& e) {
+        std::cerr << "EXCEPTION: " << e.what() << std::endl;
+        return 1;
+    }
+}

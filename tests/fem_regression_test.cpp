@@ -130,11 +130,17 @@ static int testNonlinear() {
             "materials:\n  air: { rgb: [255,255,255], mu_r: 1.0 }\n"
             "  formula: { rgb: [255,0,0], mu_r: \"2*pi\" }\n",
             zeroBoundaries));
+    // A formula mu_r is evaluated as the FDM does; without $H it is constant.
     FemEngine formula((dir / "formula.yaml").string(), (dir / "model.png").string());
     FemEngineResult formulaInfo;
-    if (formula.run((dir / "formula_out").string(), &formulaInfo) != 1 ||
-        formulaInfo.error.find("FEM_UNSUPPORTED") == std::string::npos)
-        return fail("nonlinear: formula material was not rejected explicitly");
+    if (formula.run((dir / "formula_out").string(), &formulaInfo) != 0)
+        return fail("nonlinear: formula mu_r did not run: " + formulaInfo.error);
+    {
+        double hi = 0.0;
+        for (double mu : formula.elementMu()) hi = std::max(hi, mu);
+        if (std::fabs(hi / mu0 - 2.0 * M_PI) > 1e-9)
+            return fail("nonlinear: formula mu_r 2*pi gave " + std::to_string(hi / mu0));
+    }
 
     writeText(dir / "nonconverged.yaml",
         baseConfig(dx, materials, zeroBoundaries,

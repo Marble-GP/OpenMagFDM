@@ -12,6 +12,9 @@
 #include <string>
 #include <vector>
 #include <map>
+#include <memory>
+
+class MagneticFieldAnalyzer;
 
 namespace omfdm {
 namespace fem {
@@ -32,6 +35,7 @@ struct FemEngineResult {
 class FemEngine {
 public:
     FemEngine(const std::string& configPath, const std::string& imagePath);
+    ~FemEngine();
     // Run the full pipeline and write results under outDir. Returns exit code.
     int run(const std::string& outDir, FemEngineResult* info = nullptr);
 
@@ -89,6 +93,8 @@ private:
         bool calcForce = false;  // calc_force: write a Forces row (FDM contract)
         double Br = 0.0;
         double magAngle = 0.0;
+        // jz is a formula or an array of the step (evaluated by the model).
+        bool jzOfStep = false;
         // B-H table (optional): pairs (H, B), monotone.
         std::vector<double> bhH, bhB;
         bool hasBH() const { return bhH.size() >= 2 && bhH.size() == bhB.size(); }
@@ -97,6 +103,13 @@ private:
     std::vector<double> nodeMu_;   // per-vertex mu (for export)
     std::vector<double> jzScale_;  // per-material current-conservation scale for thin regions
     std::vector<double> elemMu_;   // per-element secant mu
+    // Per-element source magnetization M_source [A/m] (zero outside magnets).
+    std::vector<double> elemMx_, elemMy_;
+    // The FDM model of the same configuration (variables, materials,
+    // magnetization patterns, transient slides); null if it could not be
+    // built, in which case only constant properties are supported.
+    std::unique_ptr<MagneticFieldAnalyzer> model_;
+    int step_ = 0; // 0-based analysis step
     std::vector<std::vector<int>> vertexTriangles_; // vertex -> incident elements
     std::vector<std::vector<int>> triangleGrid_;    // uniform point-location grid
     double triangleCell_ = 0.0;
@@ -174,10 +187,16 @@ private:
     void appendRobinTriplets(std::vector<Eigen::Triplet<double>>& trips) const;
 
     bool parseConfig(std::string& err);
+    // Constant mu_r or B-H curve of a material from the model.
+    bool modelPermeability(MatData& md, std::string& err);
     bool loadImage(std::string& err);
     bool checkForceBodies(std::string& err) const;
     bool buildMesh(std::string& err);
     void buildTriangleIndex();
+    // elemMx_/elemMy_ of the current mesh: the model's magnetization grid at
+    // each element (its own material's nearest pixel), or the material's
+    // uniform parallel magnetization without a model.
+    void computeElementMagnetization();
     int findTriangle(double x, double y) const;
     void assemble();
     // K(A_) A_ - rhs_ without assembling K. rhs_ does not depend on A_ and

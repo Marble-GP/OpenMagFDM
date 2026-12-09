@@ -206,11 +206,12 @@ static int testBHValidation(const fs::path& root) {
     writeConfig(dir / "remanent.yaml", dx,
         "  air: { rgb: [255,255,255], mu_r: 1.0, jz: 0.0 }\n"
         "  iron: { rgb: [0,0,255], jz: 1.0e6, B-H: [[0,1000],[0.5,1.2]] }\n");
-    FemEngine bad((dir / "remanent.yaml").string(), (dir / "model.png").string());
+    // A curve with remanence is a permanent magnet, as in the FDM (its
+    // remanence and recoil permeability; parallel at 0 deg by default).
+    FemEngine magnet((dir / "remanent.yaml").string(), (dir / "model.png").string());
     FemEngineResult info;
-    if (bad.run((dir / "out_bad").string(), &info) == 0) return fail("bh: remanent table accepted by run()");
-    if (info.error.find("FEM_UNSUPPORTED") == std::string::npos)
-        return fail("bh: remanent table error lacks FEM_UNSUPPORTED: " + info.error);
+    if (magnet.run((dir / "out_magnet").string(), &info) != 0)
+        return fail("bh: remanent table did not run as a magnet: " + info.error);
     std::cout << "bh validation: OK" << std::endl;
     return 0;
 }
