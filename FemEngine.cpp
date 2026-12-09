@@ -1,0 +1,2908 @@
+#include "FemEngine.h"
+
+#include <amgcl/adapter/eigen.hpp>
+#include <amgcl/amg.hpp>
+#include <amgcl/backend/builtin.hpp>
+#include <amgcl/coarsening/smoothed_aggregation.hpp>
+#include <amgcl/relaxation/spai0.hpp>
+#include <amgcl/solver/cg.hpp>
+
+#include "MagneticFieldAnalyzer.h"
+
+#include <Eigen/Sparse>
+#include <Eigen/Cholesky>
+#include <opencv2/opencv.hpp>
+#include <yaml-cpp/yaml.h>
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <future>
+#include <cmath>
+#include <complex>
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <functional>
+#include <iostream>
+#include <limits>
+#include <map>
+#include <numeric>
+#include <set>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <tuple>
+#include <vector>
+
+AMGCL_USE_EIGEN_VECTORS_WITH_BUILTIN_BACKEND();
+
+namespace omfdm {
+namespace fem {
+
+namespace fs = std::filesystem;
+
+namespace {
+
+static double mu0() { return 4.0 * M_PI * 1e-7; }
+
+static std::string engineName(const YAML::Node& c) {
+    if (c["solver"] && c["solver"]["engine"]) return c["solver"]["engine"].as<std::string>();
+    return "fdm";
+}
+
+static bool pointInTri(double px, double py, const FemMesh& m, int ti, double& l0, double& l1, double& l2) {
+    const auto& t = m.triangles[ti];
+    const auto& a = m.vertices[t.v[0]].p;
+    const auto& b = m.vertices[t.v[1]].p;
+    const auto& c = m.vertices[t.v[2]].p;
+    double denom = (b.y - c.y)*(a.x - c.x) + (c.x - b.x)*(a.y - c.y);
+    if (std::fabs(denom) < 1e-30) return false;
+    l0 = ((b.y - c.y)*(px - c.x) + (c.x - b.x)*(py - c.y)) / denom;
+    l1 = ((c.y - a.y)*(px - c.x) + (a.x - c.x)*(py - c.y)) / denom;
+    l2 = 1.0 - l0 - l1;
+    return l0 >= -1e-12 && l1 >= -1e-12 && l2 >= -1e-12;
+}
+
+// The FEM matrices (K, the Newton tangent for a monotone B-H table, K_FP)
+// are symmetric, so a sparse LDL^T replaces SparseLU. The solution is
+// accepted only if its residual is small; otherwise (an indefinite tangent
+// of a non-monotone table) SparseLU solves the system.
+using SpMat = Eigen::SparseMatrix<double>;
+static bool ldltSolveChecked(Eigen::SimplicialLDLT<SpMat>& ldlt, const SpMat& M,
+                             const Eigen::VectorXd& b, Eigen::VectorXd& x) {
+    if (ldlt.info() != Eigen::Success) return false;
+    x = ldlt.solve(b);
+    return ldlt.info() == Eigen::Success && x.allFinite() &&
+           (M * x - b).norm() <= 1e-9 * std::max(b.norm(), 1e-300);
+}
+static bool luSolve(const SpMat& M, const Eigen::VectorXd& b, Eigen::VectorXd& x) {
+    Eigen::SparseLU<SpMat> lu;
+    lu.compute(M);
+    if (lu.info() != Eigen::Success) return false;
+    x = lu.solve(b);
+    return lu.info() == Eigen::Success && x.allFinite();
+}
+static std::string jsonString(const std::string& s) {
+    std::string out = "\"";
+    for (char ch : s) {
+        if (ch == '"' || ch == '\\') { out += '\\'; out += ch; }
+        else if ((unsigned char)ch < 0x20) out += ' ';
+        else out += ch;
+    }
+    return out + "\"";
+}
+static std::string jsonNumber(double v) {
+    if (!std::isfinite(v)) return "null";
+    std::ostringstream os;
+    os.precision(10);
+    os << v;
+    return os.str();
+}
+
+static bool solveSymmetric(const SpMat& M, const Eigen::VectorXd& b, Eigen::VectorXd& x) {
+    Eigen::SimplicialLDLT<SpMat> ldlt(M);
+    return ldltSolveChecked(ldlt, M, b, x) || luSolve(M, b, x);
+}
+
+} // namespace
+
+// Normalise a soft-magnetic B-H table to the form the FEM constitutive law
+// assumes: it starts at the origin, B strictly increases and H is
+// nondecreasing with H[1] > 0, so nu(|B|) = H/B is finite and positive for
+// every |B| >= 0 (including the origin limit and the saturating extension).
+// Mirrors the FDM array-format rules (MagneticFieldAnalyzer.cpp):
+//   - H[0] > 0          -> implicit (0,0) is prepended;
+//   - H[0] == 0, B[0]!=0 -> remanent curve; FDM treats it as a magnet, FEM
+//                           rejects it (use `magnetization:` instead);
+//   - any H < 0         -> demagnetization curve; rejected in FEM.
+bool normalizeBHTable(std::vector<double>& H, std::vector<double>& B,
+                      const std::string& name, std::string& err) {
+    const double hTol = 1e-12, bTol = 1e-9;
+    if (H.size() < 2 || H.size() != B.size()) {
+        err = "FEM_INVALID_BH: material '" + name + "' needs at least two matching H/B points";
+        return false;
+    }
+    for (double h : H) {
+        if (h < -hTol) {
+            err = "FEM_UNSUPPORTED: material '" + name +
+                  "' has a demagnetization B-H curve (H < 0); use 'magnetization' for permanent magnets";
+            return false;
+        }
+    }
+    if (H[0] > hTol) {
+        if (B[0] <= 0.0) {
+            err = "FEM_INVALID_BH: material '" + name + "' has B <= 0 at H > 0";
+            return false;
+        }
+        H.insert(H.begin(), 0.0);
+        B.insert(B.begin(), 0.0);
+    } else if (std::fabs(B[0]) > bTol) {
+        err = "FEM_UNSUPPORTED: material '" + name +
+              "' B-H curve has remanence (B != 0 at H = 0); use 'magnetization' for permanent magnets";
+        return false;
+    }
+    H[0] = 0.0;
+    B[0] = 0.0;
+    for (size_t k = 1; k < B.size(); ++k) {
+        if (B[k] <= B[k-1] || H[k] < H[k-1]) {
+            err = "FEM_INVALID_BH: material '" + name + "' requires strictly increasing B and nondecreasing H";
+            return false;
+        }
+    }
+    if (H[1] <= hTol) {
+        err = "FEM_INVALID_BH: material '" + name + "' has zero initial reluctivity (H[1] must be > 0)";
+        return false;
+    }
+    return true;
+}
+
+namespace {
+
+static int findTri(const FemMesh& m, double px, double py) {
+    for (int i = 0; i < (int)m.triangles.size(); ++i) {
+        double l0,l1,l2;
+        if (pointInTri(px,py,m,i,l0,l1,l2)) return i;
+    }
+    return -1;
+}
+
+static YAML::Node mergeYaml(const YAML::Node& base, const YAML::Node& over) {
+    if (!base.IsDefined()) return YAML::Clone(over);
+    if (!over.IsDefined()) return YAML::Clone(base);
+    if (base.IsMap() && over.IsMap()) {
+        YAML::Node out = YAML::Clone(base);
+        for (auto it = over.begin(); it != over.end(); ++it) {
+            const std::string key = it->first.as<std::string>();
+            out[key] = mergeYaml(base[key], it->second);
+        }
+        return out;
+    }
+    return YAML::Clone(over);
+}
+
+static bool readFiniteDouble(const YAML::Node& n, double& value) {
+    if (!n.IsDefined() || !n.IsScalar()) return false;
+    try { value = n.as<double>(); }
+    catch (...) { return false; }
+    return std::isfinite(value);
+}
+
+// ofstream reports failures only through its state: check before declaring an
+// output written.
+static void closeChecked(std::ofstream& out, const fs::path& path) {
+    const bool opened = out.is_open();
+    out.close();
+    if (!opened || out.fail()) throw std::runtime_error("cannot write " + path.string());
+}
+
+static void writeImageChecked(const std::string& path, const cv::Mat& image) {
+    if (!cv::imwrite(path, image)) throw std::runtime_error("cannot write " + path);
+}
+
+static double polygonSignedArea(const std::vector<Point2D>& points) {
+    double area = 0.0;
+    if (points.size() < 3) return 0.0;
+    for (size_t i = 0; i < points.size(); ++i) {
+        const auto& a = points[i];
+        const auto& b = points[(i + 1) % points.size()];
+        area += a.x * b.y - b.x * a.y;
+    }
+    return 0.5 * area;
+}
+
+static void triangleGradients(const Point2D& p0, const Point2D& p1, const Point2D& p2,
+                              double g[3][2], double& area, double& signedArea) {
+    signedArea = 0.5 * ((p1.x - p0.x) * (p2.y - p0.y) -
+                        (p2.x - p0.x) * (p1.y - p0.y));
+    area = std::fabs(signedArea);
+    if (area < 1e-30) {
+        for (int i = 0; i < 3; ++i) { g[i][0] = 0.0; g[i][1] = 0.0; }
+        return;
+    }
+    const double inv2A = 1.0 / (2.0 * signedArea);
+    g[0][0] = (p1.y - p2.y) * inv2A; g[0][1] = (p2.x - p1.x) * inv2A;
+    g[1][0] = (p2.y - p0.y) * inv2A; g[1][1] = (p0.x - p2.x) * inv2A;
+    g[2][0] = (p0.y - p1.y) * inv2A; g[2][1] = (p1.x - p0.x) * inv2A;
+}
+
+} // anon
+
+FemEngine::FemEngine(const std::string& configPath, const std::string& imagePath)
+    : configPath_(configPath), imagePath_(imagePath) {}
+
+bool FemEngine::parseConfig(std::string& err) {
+    try { config_ = YAML::LoadFile(configPath_); }
+    catch (const std::exception& e) { err = std::string("config load failed: ") + e.what(); return false; }
+
+    // mesh
+    nx_ = 0; ny_ = 0; dx_ = 1.0; dy_ = 1.0;
+    if (config_["mesh"]) {
+        if (config_["mesh"]["dx"]) dx_ = config_["mesh"]["dx"].as<double>();
+        if (config_["mesh"]["dy"]) dy_ = config_["mesh"]["dy"].as<double>();
+    }
+    if (!std::isfinite(dx_) || !std::isfinite(dy_) || dx_ <= 0.0 || dy_ <= 0.0) {
+        err = "FEM_UNSUPPORTED: mesh dx/dy must be finite and positive";
+        return false;
+    }
+    // polar rejection
+    std::string coord = config_["coordinate_system"] ? config_["coordinate_system"].as<std::string>() : "cartesian";
+    if (coord != "cartesian") { err = "FEM_UNSUPPORTED: polar coordinates not supported in FEM mode"; return false; }
+
+    // materials (presets and numeric properties follow the FDM configuration contract)
+    matData_.clear();
+    std::map<std::string, YAML::Node> presets;
+    if (config_["material_presets"]) {
+        for (auto it = config_["material_presets"].begin(); it != config_["material_presets"].end(); ++it)
+            presets[it->first.as<std::string>()] = it->second;
+    }
+    if (config_["materials"]) {
+        for (auto it = config_["materials"].begin(); it != config_["materials"].end(); ++it) {
+            MatData md;
+            md.name = it->first.as<std::string>();
+            YAML::Node props = it->second;
+            if (props["preset"]) {
+                const std::string presetName = props["preset"].as<std::string>();
+                auto pit = presets.find(presetName);
+                if (pit == presets.end()) {
+                    err = "FEM_UNSUPPORTED: unknown material preset '" + presetName + "'";
+                    return false;
+                }
+                props = mergeYaml(pit->second, props);
+            }
+            if (props["rgb"]) {
+                const YAML::Node& r = props["rgb"];
+                if (!r.IsSequence() || r.size() < 3) {
+                    err = "FEM_UNSUPPORTED: material '" + md.name + "' rgb must contain three values";
+                    return false;
+                }
+                double vr = 0, vg = 0, vb = 0;
+                if (!readFiniteDouble(r[0], vr) || !readFiniteDouble(r[1], vg) || !readFiniteDouble(r[2], vb) ||
+                    vr < 0 || vr > 255 || vg < 0 || vg > 255 || vb < 0 || vb > 255) {
+                    err = "FEM_UNSUPPORTED: material '" + md.name + "' has invalid rgb";
+                    return false;
+                }
+                md.rgb = {(uint8_t)std::lround(vr), (uint8_t)std::lround(vg), (uint8_t)std::lround(vb)};
+            }
+            if (props["mu_r"] && !readFiniteDouble(props["mu_r"], md.mu_r)) {
+                err = "FEM_UNSUPPORTED: formula mu_r is not supported for material '" + md.name + "'";
+                return false;
+            }
+            if (props["jz"] && !readFiniteDouble(props["jz"], md.jz)) {
+                err = "FEM_UNSUPPORTED: formula jz is not supported for material '" + md.name + "'";
+                return false;
+            }
+            if (md.mu_r <= 0.0) md.mu_r = 1.0;
+            if (props["anti_aliasing"].as<bool>(false) || props["antialias"].as<bool>(false))
+                std::cerr << "[WARNING] FEM: anti_aliasing of material '" << md.name
+                          << "' is ignored; pixels are classified by exact RGB" << std::endl;
+            if (props["calc_force"]) md.calcForce = props["calc_force"].as<bool>(false);
+            if (props["B-H"]) {
+                const YAML::Node& bh = props["B-H"];
+                if (!bh.IsSequence() || bh.size() != 2 || !bh[0].IsSequence() || !bh[1].IsSequence()) {
+                    err = "FEM_INVALID_BH: material '" + md.name + "' must use [[H,...],[B,...]]";
+                    return false;
+                }
+                for (auto v : bh[0]) {
+                    double x = 0.0;
+                    if (!readFiniteDouble(v, x)) { err = "FEM_INVALID_BH: non-finite H value"; return false; }
+                    md.bhH.push_back(x);
+                }
+                for (auto v : bh[1]) {
+                    double x = 0.0;
+                    if (!readFiniteDouble(v, x)) { err = "FEM_INVALID_BH: non-finite B value"; return false; }
+                    md.bhB.push_back(x);
+                }
+                if (md.bhH.size() < 2 || md.bhH.size() != md.bhB.size()) {
+                    err = "FEM_INVALID_BH: material '" + md.name + "' needs at least two matching H/B points";
+                    return false;
+                }
+                if (!normalizeBHTable(md.bhH, md.bhB, md.name, err)) return false;
+            }
+            if (props["magnetization"]) {
+                const YAML::Node& mg = props["magnetization"];
+                const std::string pattern = mg["pattern"] ? mg["pattern"].as<std::string>() : "parallel";
+                if (pattern != "parallel") {
+                    err = "FEM_UNSUPPORTED: magnetization pattern '" + pattern + "' is not supported";
+                    return false;
+                }
+                md.hasMagnetization = true;
+                if (mg["Br"]) {
+                    if (!readFiniteDouble(mg["Br"], md.Br)) { err = "FEM_UNSUPPORTED: invalid magnetization Br"; return false; }
+                } else if (mg["Hc"]) {
+                    double hc = 0.0;
+                    if (!readFiniteDouble(mg["Hc"], hc)) { err = "FEM_UNSUPPORTED: invalid magnetization Hc"; return false; }
+                    md.Br = hc * mu0();
+                }
+                double angleDeg = 0.0;
+                if (mg["angle"] && !readFiniteDouble(mg["angle"], angleDeg)) {
+                    err = "FEM_UNSUPPORTED: invalid magnetization angle";
+                    return false;
+                }
+                md.magAngle = angleDeg * M_PI / 180.0;
+            }
+            matData_.push_back(md);
+        }
+    }
+    // ensure at least air
+    if (matData_.empty()) { MatData md; md.name = "air"; matData_.push_back(md); }
+
+    // mesh opts
+    meshOpts_ = MeshBuildOptions();
+    if (config_["solver"] && config_["solver"]["fem"] && config_["solver"]["fem"]["mesh"]) {
+        const auto& mm = config_["solver"]["fem"]["mesh"];
+        if (mm["boundary_tolerance"]) meshOpts_.boundaryTolerance = mm["boundary_tolerance"].as<double>();
+        if (mm["min_spacing"]) meshOpts_.minSpacing = mm["min_spacing"].as<double>();
+        if (mm["max_spacing"]) meshOpts_.maxSpacing = mm["max_spacing"].as<double>();
+        if (mm["boundary_attraction"]) meshOpts_.boundaryAttraction = mm["boundary_attraction"].as<double>();
+        if (mm["min_angle_deg"]) meshOpts_.minAngleDeg = mm["min_angle_deg"].as<double>();
+        if (mm["max_nodes"]) meshOpts_.maxNodes = mm["max_nodes"].as<int>();
+        if (mm["max_growth_ratio"]) meshOpts_.maxGrowthRatio = mm["max_growth_ratio"].as<double>();
+        for (const char* key : {"boundary_attraction", "max_growth_ratio"})
+            if (mm[key]) std::cerr << "[WARNING] FEM: solver.fem.mesh." << key << " has no effect" << std::endl;
+    }
+    // NaN passes every range comparison below, so reject non-finite values first.
+    for (double v : {meshOpts_.boundaryTolerance, meshOpts_.minSpacing, meshOpts_.maxSpacing,
+                     meshOpts_.boundaryAttraction, meshOpts_.minAngleDeg, meshOpts_.maxGrowthRatio}) {
+        if (!std::isfinite(v)) { err = "FEM_UNSUPPORTED: invalid FEM mesh/refinement parameters (not finite)"; return false; }
+    }
+    if (meshOpts_.minSpacing <= 0) meshOpts_.minSpacing = dx_;
+    if (meshOpts_.maxSpacing <= 0) meshOpts_.maxSpacing = 10.0 * dx_;
+    if (meshOpts_.boundaryTolerance <= 0) meshOpts_.boundaryTolerance = 0.5 * std::min(dx_, dy_);
+
+    // transient rejection
+    if (config_["transient"] && config_["transient"]["enabled"]) {
+        bool en = false;
+        try { en = config_["transient"]["enabled"].as<bool>(); } catch (...) {}
+        if (en) { err = "FEM_UNSUPPORTED: transient analysis not supported in FEM mode"; return false; }
+    }
+    if (config_["domain_decomposition"] && config_["domain_decomposition"]["enabled"]) {
+        bool en = false;
+        try { en = config_["domain_decomposition"]["enabled"].as<bool>(); } catch (...) {}
+        if (en) { err = "FEM_UNSUPPORTED: domain decomposition not supported in FEM mode"; return false; }
+    }
+    if (config_["boundary_conditions"]) {
+        const auto& bc = config_["boundary_conditions"];
+        for (const char* side : {"left", "right", "bottom", "top"}) {
+            if (!bc[side]) continue;
+            const std::string type = bc[side]["type"] ? bc[side]["type"].as<std::string>() : "dirichlet";
+            if (type != "dirichlet" && type != "neumann" && type != "robin" && type != "periodic") {
+                err = std::string("FEM_UNSUPPORTED: unknown boundary condition '") + type + "'";
+                return false;
+            }
+            if (type == "dirichlet" && bc[side]["value"]) {
+                double value = 0.0;
+                if (!readFiniteDouble(bc[side]["value"], value)) { err = "FEM_UNSUPPORTED: invalid Dirichlet value"; return false; }
+            }
+            if (type == "periodic" && bc[side]["value"]) {
+                double value = 0.0;
+                if (!readFiniteDouble(bc[side]["value"], value)) { err = "FEM_UNSUPPORTED: invalid periodic value"; return false; }
+            }
+            if (type == "robin") {
+                double alpha = 0.0, beta = 0.0, gamma = 0.0;
+                if (!readFiniteDouble(bc[side]["alpha"], alpha) || !readFiniteDouble(bc[side]["beta"], beta) ||
+                    !readFiniteDouble(bc[side]["gamma"], gamma) || std::fabs(beta) < 1e-30) {
+                    err = "FEM_UNSUPPORTED: robin requires finite alpha,beta,gamma with beta != 0";
+                    return false;
+                }
+            }
+        }
+    }
+    if (config_["boundary_conditions"]) {
+        const auto& bc = config_["boundary_conditions"];
+        auto periodic = [&](const char* side) {
+            return bc[side] && bc[side]["type"] && bc[side]["type"].as<std::string>() == "periodic";
+        };
+        if (periodic("left") != periodic("right") || periodic("bottom") != periodic("top")) {
+            err = "FEM_UNSUPPORTED: periodic must be set on both opposite sides (left/right or bottom/top)";
+            return false;
+        }
+        meshOpts_.periodicX = periodic("left");
+        meshOpts_.periodicY = periodic("bottom");
+    }
+    parseNonlinearConfig();
+    meshOnly_ = false;
+    if (config_["solver"] && config_["solver"]["fem"] && config_["solver"]["fem"]["mesh_only"])
+        meshOnly_ = config_["solver"]["fem"]["mesh_only"].as<bool>();
+    // refinement config
+    refinementEnabled_ = false; refinementMaxRounds_ = 8; refinementTheta_ = 0.5; refinementTarget_ = 1e-3;
+    if (config_["solver"] && config_["solver"]["fem"] && config_["solver"]["fem"]["refinement"]) {
+        const auto& r = config_["solver"]["fem"]["refinement"];
+        if (r["enabled"]) refinementEnabled_ = r["enabled"].as<bool>();
+        if (r["max_rounds"]) refinementMaxRounds_ = r["max_rounds"].as<int>();
+        if (r["theta"]) refinementTheta_ = r["theta"].as<double>();
+        if (r["target_relative_error"]) refinementTarget_ = r["target_relative_error"].as<double>();
+    }
+    for (double v : {nonlinearTol_, relaxation_, lineSearchC_, lineSearchRho_}) {
+        if (!std::isfinite(v)) { err = "FEM_UNSUPPORTED: invalid nonlinear solver parameters (not finite)"; return false; }
+    }
+    if (!std::isfinite(refinementTheta_) || !std::isfinite(refinementTarget_)) {
+        err = "FEM_UNSUPPORTED: invalid FEM mesh/refinement parameters (not finite)";
+        return false;
+    }
+    if (nonlinearMaxIter_ < 1 || nonlinearTol_ <= 0.0 || lineSearchMax_ < 1 ||
+        lineSearchC_ <= 0.0 || lineSearchC_ >= 1.0 ||
+        lineSearchRho_ <= 0.0 || lineSearchRho_ >= 1.0 || relaxation_ <= 0.0 || relaxation_ > 1.0) {
+        err = "FEM_UNSUPPORTED: invalid nonlinear solver parameters";
+        return false;
+    }
+    // FEM always uses the exact element tangent. `secant` (the FDM
+    // default) is accepted for shared configs but has no FEM meaning.
+    if (jacobianMode_ == "secant") {
+        std::cerr << "[WARNING] FEM: nonlinear_solver.jacobian 'secant' is not meaningful for FEM; "
+                     "using the element tangent (Newton)" << std::endl;
+        jacobianMode_ = "tangent";
+    } else if (jacobianMode_ != "tangent") {
+        err = "FEM_UNSUPPORTED: nonlinear_solver.jacobian '" + jacobianMode_ + "' (expected tangent or secant)";
+        return false;
+    }
+    if (refinementMaxRounds_ < 0 || refinementTheta_ <= 0.0 || refinementTheta_ > 1.0 || refinementTarget_ < 0.0 ||
+        meshOpts_.maxNodes < 3 || meshOpts_.minAngleDeg < 0.0 ||
+        meshOpts_.maxGrowthRatio < 1.0 || meshOpts_.maxSpacing < meshOpts_.minSpacing) {
+        err = "FEM_UNSUPPORTED: invalid FEM mesh/refinement parameters";
+        return false;
+    }
+    if (meshOpts_.minAngleDeg > kMaxMinAngleGateDeg) {
+        // Above ~32 deg the Ruppert refinement does not terminate before
+        // max_nodes; reject early instead of failing with FEM_MESH_TOO_LARGE.
+        std::ostringstream os;
+        os << "FEM_UNSUPPORTED: solver.fem.mesh.min_angle_deg " << meshOpts_.minAngleDeg
+           << " exceeds the supported maximum " << kMaxMinAngleGateDeg << " deg";
+        err = os.str();
+        return false;
+    }
+    return true;
+}
+
+bool FemEngine::loadImage(std::string& err) {
+    imageRaw_ = cv::imread(imagePath_, cv::IMREAD_COLOR);
+    if (imageRaw_.empty()) { err = "FEM_UNSUPPORTED: cannot load image"; return false; }
+    cv::cvtColor(imageRaw_, imageFlippedRgb_, cv::COLOR_BGR2RGB);
+    cv::flip(imageFlippedRgb_, imageFlippedRgb_, 0);
+    nx_ = imageFlippedRgb_.cols;
+    ny_ = imageFlippedRgb_.rows;
+    // materials_ for MeshBuilder (MaterialDesc)
+    materials_.clear();
+    for (const auto& md : matData_) {
+        MaterialDesc m; m.name = md.name; m.rgb = md.rgb; m.antiAliasing = false;
+        materials_.push_back(m);
+    }
+    if (materials_.empty()) { MaterialDesc m; m.name = "air"; m.rgb = {255,255,255}; materials_.push_back(m); }
+    return true;
+}
+
+bool FemEngine::buildMesh(std::string& err) {
+    try {
+        mesh_ = MeshBuilder::build(imageRaw_, materials_, dx_, dy_, meshOpts_, extraInteriorPoints_);
+    } catch (const std::exception& e) { err = std::string("mesh build failed: ") + e.what(); return false; }
+    if (!mesh_.quality.passed) {
+        std::fprintf(stderr,
+            "FEM mesh quality: minAngle=%.4f deg maxAngle=%.4f deg inverted=%d "
+            "nonConforming=%d coverageError=%.3e triangles=%zu vertices=%zu reason=%s\n",
+            mesh_.quality.minAngleDeg, mesh_.quality.maxAngleDeg, mesh_.quality.invertedCount,
+            mesh_.quality.nonConformingCount, mesh_.quality.coverageError,
+            mesh_.triangles.size(), mesh_.vertices.size(),
+            mesh_.quality.failureReason.c_str());
+        err = "FEM_MESH_FAILED: " + mesh_.quality.failureReason; return false;
+    }
+    if (mesh_.vertices.size() > (size_t)meshOpts_.maxNodes) { err = "FEM_MESH_TOO_LARGE"; return false; }
+    // mask and vertex incidence (shared by export, forces and refinement)
+    mask_ = MeshBuilder::buildMask(imageFlippedRgb_, materials_);
+    vertexTriangles_.assign(mesh_.vertices.size(), {});
+    for (int ti = 0; ti < (int)mesh_.triangles.size(); ++ti) {
+        for (int k = 0; k < 3; ++k)
+            vertexTriangles_[mesh_.triangles[ti].v[k]].push_back(ti);
+    }
+    buildTriangleIndex();
+    return true;
+}
+
+void FemEngine::buildTriangleIndex() {
+    const DomainRect d = domain();
+    const double Lx = d.x1 - d.x0, Ly = d.y1 - d.y0;
+    triangleCell_ = std::max({meshOpts_.maxSpacing, dx_, dy_, 1e-30});
+    gridNx_ = std::max(1, (int)std::ceil(Lx / triangleCell_) + 1);
+    gridNy_ = std::max(1, (int)std::ceil(Ly / triangleCell_) + 1);
+    triangleGrid_.assign((size_t)gridNx_ * gridNy_, {});
+    for (int ti = 0; ti < (int)mesh_.triangles.size(); ++ti) {
+        const auto& t = mesh_.triangles[ti];
+        double minx = 1e300, maxx = -1e300, miny = 1e300, maxy = -1e300;
+        for (int k = 0; k < 3; ++k) {
+            const auto& p = mesh_.vertices[t.v[k]].p;
+            minx = std::min(minx, p.x); maxx = std::max(maxx, p.x);
+            miny = std::min(miny, p.y); maxy = std::max(maxy, p.y);
+        }
+        const int ix0 = std::max(0, (int)std::floor((minx - d.x0) / triangleCell_));
+        const int ix1 = std::min(gridNx_-1, (int)std::floor((maxx - d.x0) / triangleCell_));
+        const int iy0 = std::max(0, (int)std::floor((miny - d.y0) / triangleCell_));
+        const int iy1 = std::min(gridNy_-1, (int)std::floor((maxy - d.y0) / triangleCell_));
+        for (int iy = iy0; iy <= iy1; ++iy)
+            for (int ix = ix0; ix <= ix1; ++ix)
+                triangleGrid_[(size_t)iy * gridNx_ + ix].push_back(ti);
+    }
+}
+
+int FemEngine::findTriangle(double x, double y) const {
+    const DomainRect d = domain();
+    // User coordinates (flux linkage) can be huge or NaN; both must be rejected
+    // before the cast to a grid index below.
+    if (!(x >= d.x0 - dx_ && x <= d.x1 + dx_ && y >= d.y0 - dy_ && y <= d.y1 + dy_)) return -1;
+    if (!triangleGrid_.empty()) {
+        const int ix = std::max(0, std::min(gridNx_-1, (int)std::floor((x - d.x0) / triangleCell_)));
+        const int iy = std::max(0, std::min(gridNy_-1, (int)std::floor((y - d.y0) / triangleCell_)));
+        for (int ti : triangleGrid_[(size_t)iy * gridNx_ + ix]) {
+            double l0,l1,l2;
+            if (pointInTri(x,y,mesh_,ti,l0,l1,l2)) return ti;
+        }
+    }
+    // A point outside the domain rectangle cannot be inside any triangle.
+    // Rejecting it here keeps force/flux sampling queries that probe just
+    // beyond the boundary from degrading into an O(triangles) linear scan,
+    // which dominated export postprocessing on large meshes.
+    const double tol = 1e-12 * std::max({std::fabs(dx_), std::fabs(dy_), 1e-30});
+    if (x < d.x0 - tol || x > d.x1 + tol || y < d.y0 - tol || y > d.y1 + tol) return -1;
+    return findTri(mesh_, x, y);
+}
+
+void FemEngine::periodicClasses(std::vector<int>& root, std::vector<int>& sign) const {
+    const int N = (int)mesh_.vertices.size();
+    root.resize(N);
+    std::iota(root.begin(), root.end(), 0);
+    sign.assign(N, 1);
+    auto find = [&](int v) {
+        int s = 1;
+        while (root[v] != v) { s *= sign[v]; v = root[v]; }
+        return std::make_pair(v, s);
+    };
+    for (size_t k = 0; k < periodicPairs_.size(); ++k) {
+        // A_second = periodicSigns_ * A_first; the left/bottom node stays root.
+        const auto a = find(periodicPairs_[k].first), b = find(periodicPairs_[k].second);
+        if (a.first == b.first) continue;
+        root[b.first] = a.first;
+        sign[b.first] = a.second * periodicSigns_[k] * b.second;
+    }
+    for (int v = 0; v < N; ++v) {
+        const auto r = find(v);
+        root[v] = r.first;
+        sign[v] = r.second;
+    }
+}
+
+bool FemEngine::hasCurrentReturn() const {
+    for (const char* side : {"left", "right", "bottom", "top"}) {
+        std::string type = "dirichlet";
+        if (config_["boundary_conditions"] && config_["boundary_conditions"][side]) {
+            const auto& bc = config_["boundary_conditions"][side];
+            if (bc["type"]) type = bc["type"].as<std::string>();
+        }
+        if (type == "dirichlet") return true;
+    }
+    for (int sign : periodicSigns_) if (sign < 0) return true;
+    for (const auto& re : robinEdges_) if (re.alpha != 0.0) return true;
+    return false;
+}
+
+// Without a return path the system only has a solution for zero net current;
+// the gauge pin would otherwise take the whole current as a point sink.
+bool FemEngine::checkNetCurrent(std::string& err) const {
+    if (sourceFn_ || hasCurrentReturn()) return true;
+    double net = 0.0, gross = 0.0;
+    for (int y = 0; y < ny_; ++y)
+        for (int x = 0; x < nx_; ++x) {
+            const int m = mask_[(size_t)y * nx_ + x];
+            if (m < 0 || m >= (int)matData_.size()) continue;
+            const double inside = ((!meshOpts_.periodicX && (x == 0 || x == nx_ - 1)) ? 0.5 : 1.0) *
+                                  ((!meshOpts_.periodicY && (y == 0 || y == ny_ - 1)) ? 0.5 : 1.0);
+            const double current = matData_[m].jz * inside * dx_ * dy_;
+            net += current;
+            gross += std::fabs(current);
+        }
+    for (const auto& re : robinEdges_) { // alpha = 0 here: gamma is a source
+        const auto& pi = mesh_.vertices[re.i].p;
+        const auto& pj = mesh_.vertices[re.j].p;
+        const int mx = std::max(0, std::min(nx_-1, (int)std::llround(((pi.x+pj.x)*0.5)/dx_)));
+        const int my = std::max(0, std::min(ny_-1, (int)std::llround(((pi.y+pj.y)*0.5)/dy_)));
+        const double flux = evalNu(0.0, mask_[(size_t)my * nx_ + mx]) * (re.gamma / re.beta) *
+                            std::hypot(pj.x-pi.x, pj.y-pi.y);
+        net += flux;
+        gross += std::fabs(flux);
+    }
+    if (std::fabs(net) <= 1e-6 * gross) return true;
+    std::ostringstream os;
+    os << "FEM_UNSUPPORTED: net current " << net << " A has no return path (no Dirichlet, "
+          "anti-periodic or Robin alpha != 0 boundary); balance the currents or add such a boundary";
+    err = os.str();
+    return false;
+}
+
+std::map<int,double> FemEngine::dirichletNodes() const {
+    std::map<int,double> fixed;
+    if (mesh_.vertices.empty()) return fixed;
+    const DomainRect d = domain();
+    const double tol = 1e-9 * std::max({std::fabs(dx_), std::fabs(dy_), 1e-12});
+    auto onSide = [&](int vi, const std::string& side) {
+        const auto& p = mesh_.vertices[vi].p;
+        if (side == "left")   return std::fabs(p.x - d.x0) < tol;
+        if (side == "right")  return std::fabs(p.x - d.x1) < tol;
+        if (side == "bottom") return std::fabs(p.y - d.y0) < tol;
+        if (side == "top")    return std::fabs(p.y - d.y1) < tol;
+        return false;
+    };
+    const char* sides[] = {"left", "right", "bottom", "top"};
+    for (const char* side : sides) {
+        std::string type = "dirichlet";
+        double value = 0.0;
+        if (config_["boundary_conditions"] && config_["boundary_conditions"][side]) {
+            const auto& bc = config_["boundary_conditions"][side];
+            type = bc["type"] ? bc["type"].as<std::string>() : "dirichlet";
+            if (type == "dirichlet" && bc["value"]) value = bc["value"].as<double>();
+        }
+        if (type != "dirichlet") continue;
+        for (int vi = 0; vi < (int)mesh_.vertices.size(); ++vi)
+            if (onSide(vi, side)) fixed[vi] = value;
+    }
+    // Gauge for pure Neumann / periodic domains, only where A -> A + C leaves
+    // every condition unchanged. Anti-periodic pairs and Robin sides with
+    // alpha != 0 already fix the level; pinning a node there would add a
+    // constraint to the problem.
+    bool constantFree = true;
+    for (int sign : periodicSigns_) if (sign < 0) constantFree = false;
+    for (const auto& re : robinEdges_) if (re.alpha != 0.0) constantFree = false;
+    if (fixed.empty() && constantFree) fixed[0] = 0.0;
+    // A value on one periodic partner holds for the others; where two disagree,
+    // the left/bottom node's wins.
+    std::vector<int> root, sign;
+    periodicClasses(root, sign);
+    std::map<int,double> atRoot;
+    for (const auto& kv : fixed) if (root[kv.first] == kv.first) atRoot[kv.first] = kv.second;
+    for (const auto& kv : fixed) atRoot.emplace(root[kv.first], sign[kv.first] * kv.second);
+    for (int vi = 0; vi < (int)mesh_.vertices.size(); ++vi) {
+        const auto it = atRoot.find(root[vi]);
+        if (it != atRoot.end()) fixed[vi] = sign[vi] * it->second;
+    }
+    return fixed;
+}
+
+std::vector<int> FemEngine::periodicDofRoots(const std::map<int,double>& fixed,
+                                             std::vector<int>& freeNodes,
+                                             std::vector<int>& signs) const {
+    const int N = (int)mesh_.vertices.size();
+    std::vector<int> root, sign;
+    periodicClasses(root, sign);
+    std::vector<int> roots(N, -1), dofOfRoot(N, -1);
+    signs.assign(N, 0);
+    freeNodes.clear(); // one representative node per unknown
+    for (int vi = 0; vi < N; ++vi) {
+        if (fixed.count(vi)) continue;
+        int& dof = dofOfRoot[root[vi]];
+        if (dof < 0) { dof = (int)freeNodes.size(); freeNodes.push_back(root[vi]); }
+        roots[vi] = dof;
+        signs[vi] = sign[vi];
+    }
+    return roots;
+}
+
+std::vector<double> FemEngine::currentScales() const {
+    const bool exactCurrent = !hasCurrentReturn();
+    std::vector<double> scales(matData_.size(), 1.0);
+    std::vector<double> truePx(matData_.size(), 0.0);
+    for (int y = 0; y < ny_; ++y)
+        for (int x = 0; x < nx_; ++x) {
+            int m = (x + y * nx_ < (int)mask_.size()) ? mask_[y * nx_ + x] : -1;
+            // Pixel area inside the domain: edge pixels of a nonperiodic
+            // direction are half cells.
+            const double inside = ((!meshOpts_.periodicX && (x == 0 || x == nx_ - 1)) ? 0.5 : 1.0) *
+                                  ((!meshOpts_.periodicY && (y == 0 || y == ny_ - 1)) ? 0.5 : 1.0);
+            if (m >= 0 && m < (int)matData_.size() && matData_[m].jz != 0.0) truePx[m] += inside;
+        }
+    std::vector<double> meshPx(matData_.size(), 0.0);
+    for (const auto& tri : mesh_.triangles) {
+        const auto& p0 = mesh_.vertices[tri.v[0]].p;
+        const auto& p1 = mesh_.vertices[tri.v[1]].p;
+        const auto& p2 = mesh_.vertices[tri.v[2]].p;
+        double a = (p1.x - p0.x) * (p2.y - p0.y) - (p2.x - p0.x) * (p1.y - p0.y);
+        a = std::fabs(a) * 0.5;
+        if (tri.material >= 0 && tri.material < (int)matData_.size())
+            meshPx[tri.material] += a / (dx_ * dy_);
+    }
+    for (size_t m = 0; m < matData_.size(); ++m) {
+        if (meshPx[m] > 1e-12 && truePx[m] > 0.0) {
+            double sc = truePx[m] / meshPx[m];
+            // Only correct significant inset (thin regions). Materials whose
+            // mesh already covers their pixel area (e.g. background air)
+            // keep scale 1 to avoid spurious amplitude drift.
+            if (sc < 1.05 && !exactCurrent) sc = 1.0;
+            scales[m] = sc;
+        }
+    }
+    return scales;
+}
+
+void FemEngine::assemble() {
+    const int N = (int)mesh_.vertices.size();
+    K_.resize(N, N);
+    std::vector<Eigen::Triplet<double>> trips;
+    rhs_.setZero(N);
+    elemMu_.clear();
+    elemMu_.reserve(mesh_.triangles.size());
+
+    // Per-material current-conservation scale: Jz * (pixel count) / (mesh area
+    // in pixels). Interfaces run along pixel edges, so the mesh area equals the
+    // pixel area up to contour simplification and the half cells clipped at the
+    // domain boundary; the scale only engages for a deficit above 5 % (it
+    // compensated the former pixel-centre contour inset of thin regions).
+    // Without a current return path it is exact, so that balanced pixel
+    // currents stay balanced on the mesh.
+    jzScale_ = currentScales();
+
+    // Element stiffness evaluated at the current A_z. For B-H materials this
+    // makes K_ * A_ - rhs_ the actual nonlinear residual, not a linear surrogate.
+    std::map<int, double> _jzAreaAccum;
+    for (const auto& tri : mesh_.triangles) {
+        const int vi[3] = {tri.v[0], tri.v[1], tri.v[2]};
+        const auto& p0 = mesh_.vertices[vi[0]].p;
+        const auto& p1 = mesh_.vertices[vi[1]].p;
+        const auto& p2 = mesh_.vertices[vi[2]].p;
+        double g[3][2], area = 0.0, signedArea = 0.0;
+        triangleGradients(p0, p1, p2, g, area, signedArea);
+        const int mid = tri.material;
+        if (area < 1e-30) { elemMu_.push_back(mu0()); continue; }
+
+        double Bx = 0.0, By = 0.0;
+        for (int a = 0; a < 3; ++a) {
+            Bx += A_[vi[a]] * g[a][1];
+            By += -A_[vi[a]] * g[a][0];
+        }
+        const double Bmag = std::hypot(Bx, By);
+        const double nu = evalNu(Bmag, mid);
+        elemMu_.push_back(1.0 / nu);
+        for (int a = 0; a < 3; ++a)
+            for (int b = 0; b < 3; ++b)
+                trips.push_back(Eigen::Triplet<double>(vi[a], vi[b],
+                    nu * area * (g[a][0]*g[b][0] + g[a][1]*g[b][1])));
+
+        const double matJz = (mid >= 0 && mid < (int)matData_.size()) ? matData_[mid].jz : 0.0;
+        double jz = matJz;
+        if (mid >= 0 && mid < (int)jzScale_.size()) jz *= jzScale_[mid];
+        if (sourceFn_) {
+            jz = sourceFn_((p0.x + p1.x + p2.x) / 3.0, (p0.y + p1.y + p2.y) / 3.0);
+        }
+        if (jz != 0.0) {
+            for (int a = 0; a < 3; ++a) rhs_[vi[a]] += jz * area / 3.0;
+            _jzAreaAccum[mid] += jz * area;
+        }
+    }
+
+    // Prescribed permanent-magnet magnetization M = Br/mu0 (the FDM source
+    // convention). Induced magnetization is represented by nu(|B|) above.
+    // Weak form: integral M . (dv/dy, -dv/dx) over the magnet elements, exact
+    // for the element-constant M. By the divergence theorem this equals the
+    // surface-current integral of K = M x n on the magnet boundary, without
+    // depending on a separate contour representation.
+    for (const auto& tri : mesh_.triangles) {
+        const int mid = tri.material;
+        if (mid < 0 || mid >= (int)matData_.size() || !matData_[mid].hasMagnetization) continue;
+        const double Mx = (matData_[mid].Br / mu0()) * std::cos(matData_[mid].magAngle);
+        const double My = (matData_[mid].Br / mu0()) * std::sin(matData_[mid].magAngle);
+        double g[3][2], area = 0.0, signedArea = 0.0;
+        triangleGradients(mesh_.vertices[tri.v[0]].p, mesh_.vertices[tri.v[1]].p, mesh_.vertices[tri.v[2]].p,
+                          g, area, signedArea);
+        if (area < 1e-30) continue;
+        for (int a = 0; a < 3; ++a) rhs_[tri.v[a]] += area * (Mx * g[a][1] - My * g[a][0]);
+    }
+
+    // Robin natural BC: P1 mass matrix len/6 * [[2,1],[1,2]].
+    for (const auto& re : robinEdges_) {
+        const auto& pi = mesh_.vertices[re.i].p;
+        const auto& pj = mesh_.vertices[re.j].p;
+        const double len = std::hypot(pj.x-pi.x, pj.y-pi.y);
+        if (len < 1e-30 || std::fabs(re.beta) < 1e-30) continue;
+        const int mx = std::max(0, std::min(nx_-1, (int)std::llround(((pi.x+pj.x)*0.5)/dx_)));
+        const int my = std::max(0, std::min(ny_-1, (int)std::llround(((pi.y+pj.y)*0.5)/dy_)));
+        const int mid = (mx + my*nx_ < (int)mask_.size()) ? mask_[my*nx_+mx] : -1;
+        const double nu = evalNu(0.0, mid);
+        const double c = nu * (re.alpha / re.beta) * len / 6.0;
+        trips.push_back(Eigen::Triplet<double>(re.i, re.i, 2.0*c));
+        trips.push_back(Eigen::Triplet<double>(re.j, re.j, 2.0*c));
+        trips.push_back(Eigen::Triplet<double>(re.i, re.j, c));
+        trips.push_back(Eigen::Triplet<double>(re.j, re.i, c));
+        const double f = nu * (re.gamma / re.beta) * len * 0.5;
+        rhs_[re.i] += f;
+        rhs_[re.j] += f;
+    }
+
+    if (std::getenv("OMFDM_PROFILE")) {
+        std::fprintf(stderr, "FEM_PROFILE jz_area_by_material:");
+        for (const auto& kv : _jzAreaAccum)
+            std::fprintf(stderr, " mid%d=%.6g", kv.first, kv.second);
+        std::fprintf(stderr, " (total triangles=%zu)\n", mesh_.triangles.size());
+    }
+    K_.setFromTriplets(trips.begin(), trips.end());
+
+    nodeMu_.assign(N, mu0());
+    for (int vi = 0; vi < N; ++vi) {
+        double sum = 0.0;
+        int count = 0;
+        for (int ti : vertexTriangles_[vi]) {
+            if (ti >= 0 && ti < (int)elemMu_.size()) { sum += elemMu_[ti]; ++count; }
+        }
+        if (count > 0) nodeMu_[vi] = sum / count;
+    }
+}
+
+Eigen::VectorXd FemEngine::residualMatrixFree() const {
+    Eigen::VectorXd r = -rhs_;
+    for (const auto& tri : mesh_.triangles) {
+        const int vi[3] = {tri.v[0], tri.v[1], tri.v[2]};
+        double g[3][2], area = 0.0, signedArea = 0.0;
+        triangleGradients(mesh_.vertices[vi[0]].p, mesh_.vertices[vi[1]].p, mesh_.vertices[vi[2]].p,
+                          g, area, signedArea);
+        if (area < 1e-30) continue;
+        double gx = 0.0, gy = 0.0; // grad A = (-By, Bx)
+        for (int a = 0; a < 3; ++a) { gx += A_[vi[a]] * g[a][0]; gy += A_[vi[a]] * g[a][1]; }
+        const double w = evalNu(std::hypot(gx, gy), tri.material) * area;
+        for (int a = 0; a < 3; ++a) r[vi[a]] += w * (g[a][0] * gx + g[a][1] * gy);
+    }
+    // Robin edges, as in assemble().
+    for (const auto& re : robinEdges_) {
+        const auto& pi = mesh_.vertices[re.i].p;
+        const auto& pj = mesh_.vertices[re.j].p;
+        const double len = std::hypot(pj.x-pi.x, pj.y-pi.y);
+        if (len < 1e-30 || std::fabs(re.beta) < 1e-30) continue;
+        const int mx = std::max(0, std::min(nx_-1, (int)std::llround(((pi.x+pj.x)*0.5)/dx_)));
+        const int my = std::max(0, std::min(ny_-1, (int)std::llround(((pi.y+pj.y)*0.5)/dy_)));
+        const int mid = (mx + my*nx_ < (int)mask_.size()) ? mask_[my*nx_+mx] : -1;
+        const double c = evalNu(0.0, mid) * (re.alpha / re.beta) * len / 6.0;
+        r[re.i] += c * (2.0 * A_[re.i] + A_[re.j]);
+        r[re.j] += c * (A_[re.i] + 2.0 * A_[re.j]);
+    }
+    return r;
+}
+
+double FemEngine::residualAgreement() {
+    assemble();
+    const Eigen::VectorXd assembled = K_ * A_ - rhs_;
+    const Eigen::VectorXd free = residualMatrixFree();
+    return (assembled - free).cwiseAbs().maxCoeff() / std::max(assembled.cwiseAbs().maxCoeff(), 1e-300);
+}
+
+bool FemEngine::solveLinear() {
+    const auto fixed = dirichletNodes();
+    std::vector<int> freeNodes, signs;
+    const std::vector<int> roots = periodicDofRoots(fixed, freeNodes, signs);
+    if (freeNodes.empty()) {
+        A_.setZero(K_.rows());
+        for (const auto& kv : fixed) A_[kv.first] = kv.second;
+        lastResidual_ = 0.0;
+        return true;
+    }
+    Eigen::SparseMatrix<double> Kff(freeNodes.size(), freeNodes.size());
+    std::vector<Eigen::Triplet<double>> trips;
+    for (int k = 0; k < K_.outerSize(); ++k) {
+        for (Eigen::SparseMatrix<double,Eigen::RowMajor>::InnerIterator it(K_, k); it; ++it) {
+            const int r = roots[it.row()], c = roots[it.col()];
+            if (r >= 0 && c >= 0)
+                trips.push_back(Eigen::Triplet<double>(r, c, it.value() * signs[it.row()] * signs[it.col()]));
+        }
+    }
+    Kff.setFromTriplets(trips.begin(), trips.end());
+    A_.setZero(K_.rows());
+    for (const auto& kv : fixed) A_[kv.first] = kv.second;
+    const Eigen::VectorXd r0 = K_*A_ - rhs_;
+    Eigen::VectorXd rf = Eigen::VectorXd::Zero(freeNodes.size());
+    for (int vi = 0; vi < (int)roots.size(); ++vi)
+        if (roots[vi] >= 0) rf[roots[vi]] -= signs[vi] * r0[vi];
+
+    Eigen::VectorXd af;
+    const size_t nFree = freeNodes.size();
+    if (nFree > 30000) {
+        // AMGCL smoothed-aggregation AMG + CG for large systems (E1).
+        typedef amgcl::make_solver<
+            amgcl::amg<
+                amgcl::backend::builtin<double>,
+                amgcl::coarsening::smoothed_aggregation,
+                amgcl::relaxation::spai0
+            >,
+            amgcl::solver::cg<amgcl::backend::builtin<double>>
+        > AMGSolver;
+        std::vector<double> rhs_vec(rf.data(), rf.data() + rf.size());
+        std::vector<double> x_vec(rf.size(), 0.0);
+        AMGSolver::params params;
+        params.solver.tol = 1e-10;
+        params.solver.maxiter = 5000;
+        bool ok = true;
+        try {
+            // AMGCL's Eigen adapter reads the outer index as the row.
+            const Eigen::SparseMatrix<double,Eigen::RowMajor> byRow(Kff);
+            AMGSolver amg(byRow, params);
+            amg(rhs_vec, x_vec);
+            // Accept only what the residual check below will accept too.
+            const Eigen::Map<const Eigen::VectorXd> x(x_vec.data(), x_vec.size());
+            ok = (Kff * x - rf).norm() <= 1e-9 * rf.norm();
+        } catch (...) { ok = false; }
+        if (!ok) {
+            std::cerr << "[WARNING] FEM: AMG did not converge; solving with SparseLU" << std::endl;
+            Eigen::SparseLU<Eigen::SparseMatrix<double>> fb;
+            fb.compute(Kff);
+            if (fb.info() != Eigen::Success) { A_.setZero(K_.rows()); return false; }
+            Eigen::VectorXd x = fb.solve(rf);
+            if (fb.info() != Eigen::Success) { A_.setZero(K_.rows()); return false; }
+            af = x;
+        } else {
+            af = Eigen::Map<Eigen::VectorXd>(x_vec.data(), x_vec.size());
+        }
+    } else if (!solveSymmetric(Kff, rf, af)) {
+        std::cerr << "FEM: factorization or solve failed" << std::endl;
+        A_.setZero(K_.rows());
+        return false;
+    }
+    A_.setZero(K_.rows());
+    for (const auto& kv : fixed) A_[kv.first] = kv.second;
+    for (int vi = 0; vi < (int)roots.size(); ++vi)
+        if (roots[vi] >= 0) A_[vi] = signs[vi] * af[roots[vi]];
+    const Eigen::VectorXd residual = K_*A_ - rhs_;
+    Eigen::VectorXd reducedResidual = Eigen::VectorXd::Zero(freeNodes.size());
+    Eigen::VectorXd reducedR0 = Eigen::VectorXd::Zero(freeNodes.size());
+    for (int vi = 0; vi < (int)roots.size(); ++vi) {
+        if (roots[vi] < 0) continue;
+        reducedResidual[roots[vi]] += signs[vi] * residual[vi];
+        reducedR0[roots[vi]] += signs[vi] * r0[vi];
+    }
+    lastResidual_ = reducedResidual.norm() / std::max(reducedR0.norm(), 1e-30);
+    return lastResidual_ < 1e-8;
+}
+
+void FemEngine::exportMeshArtifacts(const std::string& outDir, int missingSamples) const {
+    const fs::path meshDir = fs::path(outDir) / "Mesh";
+    fs::create_directories(meshDir);
+    const int nTri = (int)mesh_.triangles.size();
+    auto materialName = [&](int mid) {
+        return (mid >= 0 && mid < (int)matData_.size()) ? matData_[mid].name : std::string("air");
+    };
+    auto triAngles = [&](const MeshTriangle& t, double& minA, double& area) {
+        const Point2D* p[3] = {&mesh_.vertices[t.v[0]].p, &mesh_.vertices[t.v[1]].p, &mesh_.vertices[t.v[2]].p};
+        minA = 180.0;
+        for (int k = 0; k < 3; ++k) {
+            const Point2D& a = *p[k]; const Point2D& b = *p[(k+1)%3]; const Point2D& c = *p[(k+2)%3];
+            const double ux = b.x - a.x, uy = b.y - a.y, vx = c.x - a.x, vy = c.y - a.y;
+            const double lu = std::hypot(ux, uy), lv = std::hypot(vx, vy);
+            if (lu < 1e-300 || lv < 1e-300) { minA = 0.0; continue; }
+            const double cs = std::max(-1.0, std::min(1.0, (ux*vx + uy*vy) / (lu*lv)));
+            minA = std::min(minA, std::acos(cs) * 180.0 / M_PI);
+        }
+        area = 0.5 * std::fabs((p[1]->x - p[0]->x) * (p[2]->y - p[0]->y) - (p[2]->x - p[0]->x) * (p[1]->y - p[0]->y));
+    };
+    std::vector<double> triMinAngle(nTri, 0.0), triArea(nTri, 0.0);
+    for (int ti = 0; ti < nTri; ++ti) triAngles(mesh_.triangles[ti], triMinAngle[ti], triArea[ti]);
+
+    // Geometry: physical coordinates [m], y up (pixel (i, j) of the flipped
+    // image is the point (i*dx, j*dy)).
+    {
+        std::string buf = "x_m,y_m\n";
+        char tmp[64];
+        for (const auto& v : mesh_.vertices) {
+            std::snprintf(tmp, sizeof(tmp), "%.12e,%.12e\n", v.p.x, v.p.y);
+            buf += tmp;
+        }
+        std::ofstream nf(meshDir / "nodes.csv", std::ios::binary);
+        nf.write(buf.data(), (std::streamsize)buf.size());
+        closeChecked(nf, meshDir / "nodes.csv");
+    }
+    {
+        std::string buf = "v0,v1,v2,material,min_angle_deg,area_m2\n";
+        char tmp[160];
+        for (int ti = 0; ti < nTri; ++ti) {
+            const auto& t = mesh_.triangles[ti];
+            std::snprintf(tmp, sizeof(tmp), "%d,%d,%d,", t.v[0], t.v[1], t.v[2]);
+            buf += tmp;
+            buf += materialName(t.material);
+            std::snprintf(tmp, sizeof(tmp), ",%.6f,%.6e\n", triMinAngle[ti], triArea[ti]);
+            buf += tmp;
+        }
+        std::ofstream tf(meshDir / "triangles.csv", std::ios::binary);
+        tf.write(buf.data(), (std::streamsize)buf.size());
+        closeChecked(tf, meshDir / "triangles.csv");
+    }
+
+    // Interface edges: edges between triangles of different materials, and
+    // edges of one triangle only (the domain boundary).
+    std::vector<std::pair<uint64_t,int>> edges;
+    edges.reserve((size_t)nTri * 3);
+    for (int ti = 0; ti < nTri; ++ti)
+        for (int k = 0; k < 3; ++k) {
+            int a = mesh_.triangles[ti].v[k], b = mesh_.triangles[ti].v[(k+1)%3];
+            if (a > b) std::swap(a, b);
+            edges.push_back({((uint64_t)(uint32_t)a << 32) | (uint32_t)b, ti});
+        }
+    std::sort(edges.begin(), edges.end());
+    std::vector<std::pair<int,int>> interfaceEdges;
+    for (size_t i = 0; i < edges.size(); ) {
+        size_t j = i;
+        while (j < edges.size() && edges[j].first == edges[i].first) ++j;
+        bool differ = (j - i) == 1;
+        for (size_t k = i + 1; k < j; ++k)
+            if (mesh_.triangles[edges[k].second].material != mesh_.triangles[edges[i].second].material) differ = true;
+        if (differ) interfaceEdges.push_back({(int)(edges[i].first >> 32), (int)(uint32_t)edges[i].first});
+        i = j;
+    }
+
+    // Overlay image: the input image (lightened), every triangle edge in
+    // gray, interfaces and the domain boundary in red, and triangles below
+    // the minimum-angle gate filled orange.
+    const double flagAngle = meshOpts_.minAngleDeg; // triangles violating the quality gate
+    const int scale = std::max(1, std::min(8, (int)std::ceil(1600.0 / std::max(1, std::max(nx_, ny_)))));
+    if (!imageRaw_.empty() && nTri > 0) {
+        cv::Mat img;
+        cv::resize(imageRaw_, img, cv::Size(nx_ * scale, ny_ * scale), 0, 0, cv::INTER_NEAREST);
+        img.convertTo(img, -1, 0.45, 140.0);
+        constexpr int kShift = 3; // sub-pixel precision: 1/8 px
+        auto P = [&](const Point2D& p) {
+            const double X = (p.x / dx_ + 0.5) * scale, Y = ((ny_ - 0.5) - p.y / dy_) * scale;
+            return cv::Point((int)std::lround(X * (1 << kShift)), (int)std::lround(Y * (1 << kShift)));
+        };
+        cv::Mat flagged = img.clone();
+        bool anyFlagged = false;
+        for (int ti = 0; ti < nTri; ++ti) {
+            if (triMinAngle[ti] >= flagAngle) continue;
+            const auto& t = mesh_.triangles[ti];
+            const cv::Point pts[3] = {P(mesh_.vertices[t.v[0]].p), P(mesh_.vertices[t.v[1]].p), P(mesh_.vertices[t.v[2]].p)};
+            cv::fillConvexPoly(flagged, pts, 3, cv::Scalar(0, 140, 255), cv::LINE_AA, kShift);
+            anyFlagged = true;
+        }
+        if (anyFlagged) cv::addWeighted(flagged, 0.6, img, 0.4, 0.0, img);
+        for (const auto& e : edges) {
+            int a = (int)(e.first >> 32), b = (int)(uint32_t)e.first;
+            cv::line(img, P(mesh_.vertices[a].p), P(mesh_.vertices[b].p), cv::Scalar(90, 90, 90), 1, cv::LINE_AA, kShift);
+        }
+        for (const auto& e : interfaceEdges)
+            cv::line(img, P(mesh_.vertices[e.first].p), P(mesh_.vertices[e.second].p),
+                     cv::Scalar(0, 0, 220), scale >= 3 ? 2 : 1, cv::LINE_AA, kShift);
+        writeImageChecked((meshDir / "mesh.png").string(), img);
+    }
+
+    // Logical checks per material: mesh area against the pixel area (edge
+    // pixels of a nonperiodic side are half cells), and the current the
+    // solver applies (J_z times the conservation scale times the mesh area)
+    // against the pixel current.
+    std::vector<int> mask = mask_;
+    if (mask.empty() && !imageFlippedRgb_.empty()) mask = MeshBuilder::buildMask(imageFlippedRgb_, materials_);
+    const size_t nMat = matData_.size();
+    std::vector<double> pixelArea(nMat + 1, 0.0), meshArea(nMat + 1, 0.0);
+    std::vector<int> triCount(nMat + 1, 0);
+    auto slot = [&](int mid) { return (mid >= 0 && mid < (int)nMat) ? (size_t)mid : nMat; };
+    for (int y = 0; y < ny_; ++y)
+        for (int x = 0; x < nx_; ++x) {
+            const int m = (x + y * nx_ < (int)mask.size()) ? mask[y * nx_ + x] : -1;
+            const double inside = ((!meshOpts_.periodicX && (x == 0 || x == nx_ - 1)) ? 0.5 : 1.0) *
+                                  ((!meshOpts_.periodicY && (y == 0 || y == ny_ - 1)) ? 0.5 : 1.0);
+            pixelArea[slot(m)] += inside * dx_ * dy_;
+        }
+    for (int ti = 0; ti < nTri; ++ti) {
+        meshArea[slot(mesh_.triangles[ti].material)] += triArea[ti];
+        ++triCount[slot(mesh_.triangles[ti].material)];
+    }
+    std::vector<double> scales = jzScale_.size() == nMat ? jzScale_ : currentScales();
+    std::vector<std::string> issues;
+    std::ostringstream mats;
+    double netMeshCurrent = 0.0, netPixelCurrent = 0.0, grossPixelCurrent = 0.0;
+    for (size_t m = 0; m <= nMat; ++m) {
+        if (m == nMat && pixelArea[m] <= 0.0 && meshArea[m] <= 0.0) continue; // no implicit air
+        const std::string name = m < nMat ? matData_[m].name : "air (unregistered colours)";
+        const double jz = m < nMat ? matData_[m].jz : 0.0;
+        const double sc = m < nMat && m < scales.size() ? scales[m] : 1.0;
+        const double areaDiff = pixelArea[m] > 0.0 ? (meshArea[m] - pixelArea[m]) / pixelArea[m] : (meshArea[m] > 0.0 ? 1.0 : 0.0);
+        const double meshCurrent = jz * sc * meshArea[m], pixelCurrent = jz * pixelArea[m];
+        netMeshCurrent += meshCurrent; netPixelCurrent += pixelCurrent; grossPixelCurrent += std::fabs(pixelCurrent);
+        if (mats.tellp() > 0) mats << ",";
+        mats << "{\"name\":" << jsonString(name) << ",\"triangles\":" << triCount[m]
+             << ",\"mesh_area_m2\":" << jsonNumber(meshArea[m]) << ",\"pixel_area_m2\":" << jsonNumber(pixelArea[m])
+             << ",\"area_rel_diff\":" << jsonNumber(areaDiff);
+        if (jz != 0.0)
+            mats << ",\"jz_A_per_m2\":" << jsonNumber(jz) << ",\"current_scale\":" << jsonNumber(sc)
+                 << ",\"mesh_current_A\":" << jsonNumber(meshCurrent) << ",\"pixel_current_A\":" << jsonNumber(pixelCurrent);
+        mats << "}";
+        if (pixelArea[m] > 0.0 && meshArea[m] <= 0.0)
+            issues.push_back("material '" + name + "' has pixels but no mesh area");
+        else if (std::fabs(areaDiff) > 0.05 && pixelArea[m] > 4.0 * dx_ * dy_) {
+            std::ostringstream os; os.precision(3);
+            os << "material '" << name << "': mesh area differs from pixel area by " << 100.0 * areaDiff << " %";
+            issues.push_back(os.str());
+        }
+        if (jz != 0.0 && std::fabs(meshCurrent - pixelCurrent) > 0.01 * std::fabs(pixelCurrent)) {
+            std::ostringstream os; os.precision(3);
+            os << "material '" << name << "': applied current differs from pixel current by "
+               << 100.0 * (meshCurrent - pixelCurrent) / pixelCurrent << " %";
+            issues.push_back(os.str());
+        }
+    }
+    // Minimum-angle histogram (degrees).
+    const double binEdges[] = {0, 5, 10, 15, 20, 25, 30, 40, 50, 60.0001};
+    int bins[9] = {0};
+    int flaggedCount = 0;
+    for (int ti = 0; ti < nTri; ++ti) {
+        for (int b = 0; b < 9; ++b)
+            if (triMinAngle[ti] < binEdges[b + 1] || b == 8) { ++bins[b]; break; }
+        if (triMinAngle[ti] < flagAngle) ++flaggedCount;
+    }
+    if (!mesh_.quality.passed) issues.insert(issues.begin(), "mesh quality gate failed: " + mesh_.quality.failureReason);
+    if (missingSamples > 0) issues.push_back(std::to_string(missingSamples) + " output pixels are outside every triangle");
+
+    std::ofstream mf(meshDir / "mesh.json");
+    mf.precision(12);
+    mf << "{\"nodes\":" << mesh_.vertices.size()
+       << ",\"triangles\":" << nTri
+       << ",\"hash\":\"" << mesh_.hash() << "\""
+       << ",\"bounds\":{\"xmin\":" << domain().x0 << ",\"xmax\":" << domain().x1
+       << ",\"ymin\":" << domain().y0 << ",\"ymax\":" << domain().y1 << "}"
+       << ",\"coordinates\":\"pixel-point-y-up\""
+       << ",\"grid\":{\"nx\":" << nx_ << ",\"ny\":" << ny_ << ",\"dx\":" << dx_ << ",\"dy\":" << dy_ << "}"
+       << ",\"missing_samples\":" << missingSamples
+       << ",\"quality\":{\"passed\":" << (mesh_.quality.passed ? "true" : "false")
+       << ",\"failure_reason\":" << jsonString(mesh_.quality.failureReason)
+       << ",\"min_angle_deg\":" << jsonNumber(mesh_.quality.minAngleDeg)
+       << ",\"max_angle_deg\":" << jsonNumber(mesh_.quality.maxAngleDeg)
+       << ",\"min_angle_gate_deg\":" << meshOpts_.minAngleDeg
+       << ",\"inverted\":" << mesh_.quality.invertedCount
+       << ",\"nonconforming_edges\":" << mesh_.quality.nonConformingCount
+       << ",\"coverage_error\":" << jsonNumber(mesh_.quality.coverageError) << "}"
+       << ",\"checks\":{\"materials\":[" << mats.str() << "]"
+       << ",\"net_current_A\":{\"mesh\":" << jsonNumber(netMeshCurrent) << ",\"pixels\":" << jsonNumber(netPixelCurrent)
+       << ",\"pixels_gross\":" << jsonNumber(grossPixelCurrent) << "}"
+       << ",\"current_return_path\":" << (hasCurrentReturn() ? "true" : "false")
+       << ",\"min_angle_histogram\":{\"edges_deg\":[0,5,10,15,20,25,30,40,50,60],\"counts\":[";
+    for (int b = 0; b < 9; ++b) mf << (b ? "," : "") << bins[b];
+    mf << "]},\"flag_angle_deg\":" << flagAngle << ",\"flagged_triangles\":" << flaggedCount
+       << ",\"interface_edges\":" << interfaceEdges.size()
+       << ",\"periodic\":{\"x\":" << (meshOpts_.periodicX ? "true" : "false")
+       << ",\"y\":" << (meshOpts_.periodicY ? "true" : "false")
+       << ",\"node_pairs\":" << periodicPairs_.size() << "}}"
+       << ",\"issues\":[";
+    for (size_t i = 0; i < issues.size(); ++i) mf << (i ? "," : "") << jsonString(issues[i]);
+    mf << "],\"files\":{\"nodes\":\"Mesh/nodes.csv\",\"triangles\":\"Mesh/triangles.csv\""
+       << (!imageRaw_.empty() && nTri > 0 ? ",\"image\":\"Mesh/mesh.png\"" : "") << "}"
+       << ",\"image\":{\"scale_px_per_pixel\":" << scale
+       << ",\"extent_m\":{\"xmin\":" << -0.5 * dx_ << ",\"xmax\":" << (nx_ - 0.5) * dx_
+       << ",\"ymin\":" << -0.5 * dy_ << ",\"ymax\":" << (ny_ - 0.5) * dy_ << "}"
+       << ",\"legend\":{\"gray\":\"triangle edges\",\"red\":\"material interfaces and domain boundary\","
+       << "\"orange\":\"triangles with minimum angle below flag_angle_deg\"}}}";
+    closeChecked(mf, meshDir / "mesh.json");
+}
+
+void FemEngine::writeReport(const std::string& outDir, const std::string& status,
+                            const std::string& error, int exitCode) const {
+    std::error_code ec;
+    fs::create_directories(outDir, ec);
+    std::ofstream rf(fs::path(outDir) / "fem_report.json");
+    rf.precision(12);
+    rf << "{\"engine\":\"fem\",\"status\":" << jsonString(status) << ",\"exit_code\":" << exitCode
+       << ",\"error\":" << jsonString(error);
+    if (!mesh_.triangles.empty())
+        rf << ",\"mesh\":{\"nodes\":" << mesh_.vertices.size() << ",\"triangles\":" << mesh_.triangles.size()
+           << ",\"quality_passed\":" << (mesh_.quality.passed ? "true" : "false")
+           << ",\"min_angle_deg\":" << jsonNumber(mesh_.quality.minAngleDeg)
+           << ",\"details\":\"Mesh/mesh.json\"}";
+    if (status != "mesh_only" && status != "mesh_failed" && status != "config_error")
+        rf << ",\"solver\":{\"nonlinear\":" << (anyNonlinear() && nonlinearEnabled_ ? "true" : "false")
+           << ",\"converged\":" << (lastConverged_ ? "true" : "false")
+           << ",\"iterations\":" << lastIterations_
+           << ",\"residual\":" << jsonNumber(lastResidual_)
+           << ",\"fixed_point_steps\":" << lastFixedPointSteps_
+           << ",\"fixed_point_contraction\":" << jsonNumber(fixedPointContraction_)
+           << ",\"refinement\":" << (refinementEnabled_ ? "\"Mesh/refinement.json\"" : "null") << "}";
+    rf << "}";
+    rf.close();
+}
+
+void FemEngine::exportResults(const std::string& outDir) {
+    const bool profile = std::getenv("OMFDM_PROFILE") != nullptr;
+    auto clk = std::chrono::steady_clock::now();
+    auto mark = [&](const char* phase) {
+        if (!profile) return;
+        const auto now = std::chrono::steady_clock::now();
+        std::fprintf(stderr, "FEM_PROFILE export_%s %.3f s\n", phase,
+                     std::chrono::duration<double>(now - clk).count());
+        clk = now;
+    };
+    fs::create_directories(outDir);
+    // create subdirs
+    for (const char* d : {"Az","Mu","H","Jz","EnergyDensity","Forces","FluxLinkage","BoundaryImg","InputImg","Mesh"}) {
+        fs::create_directories(fs::path(outDir) / d);
+    }
+    int nx = nx_, ny = ny_;
+    Eigen::MatrixXd Az(nx, ny), Mu(nx, ny), Hmag(nx, ny), Jz(nx, ny), Ed(nx, ny);
+    Az.setZero(); Mu.setZero(); Hmag.setZero(); Jz.setZero(); Ed.setZero();
+    int missingSamples = 0;
+    const double missing = std::numeric_limits<double>::quiet_NaN();
+
+    // FDM/WebUI point lattice: pixel (i,j) is the physical point (i*dx,j*dy).
+    // Rows are independent (read-only mesh lookups), so they run in parallel.
+    #pragma omp parallel for schedule(dynamic, 8) reduction(+:missingSamples)
+    for (int iy = 0; iy < ny; ++iy) {
+        for (int ix = 0; ix < nx; ++ix) {
+            const double x = ix * dx_, y = iy * dy_;
+            const int ti = findTriangle(x, y);
+            if (ti < 0) {
+                Az(ix, iy) = Mu(ix, iy) = Hmag(ix, iy) = Jz(ix, iy) = Ed(ix, iy) = missing;
+                ++missingSamples;
+                continue;
+            }
+            double l0,l1,l2;
+            pointInTri(x,y,mesh_,ti,l0,l1,l2);
+            const auto& t = mesh_.triangles[ti];
+            Az(ix, iy) = l0*A_[t.v[0]] + l1*A_[t.v[1]] + l2*A_[t.v[2]];
+            const auto& p0 = mesh_.vertices[t.v[0]].p;
+            const auto& p1 = mesh_.vertices[t.v[1]].p;
+            const auto& p2 = mesh_.vertices[t.v[2]].p;
+            double g[3][2], area = 0.0, signedArea = 0.0;
+            triangleGradients(p0, p1, p2, g, area, signedArea);
+            double Bx = 0.0, By = 0.0;
+            for (int a = 0; a < 3; ++a) {
+                Bx += A_[t.v[a]] * g[a][1];
+                By += -A_[t.v[a]] * g[a][0];
+            }
+            const double Bmag = std::hypot(Bx, By);
+            const double mu = elemMu_[ti];
+            Hmag(ix, iy) = Bmag / mu;
+            Mu(ix, iy) = mu;
+            // The current density the system was assembled with.
+            const int mid = t.material;
+            Jz(ix, iy) = (mid >= 0 && mid < (int)matData_.size())
+                ? matData_[mid].jz * (mid < (int)jzScale_.size() ? jzScale_[mid] : 1.0) : 0.0;
+            Ed(ix, iy) = coEnergyDensity(Bmag, t.material);
+        }
+    }
+
+    // FDM writes row-major with rows=y, cols=x? Eigen matrix (rows,cols). writeMatrixCSV expects (rows,cols).
+    // FDM Az is ny rows x nx cols. Our Az is (nx,ny) currently (cols,rows). Transpose.
+    Eigen::MatrixXd AzT = Az.transpose();   // ny x nx
+    Eigen::MatrixXd MuT = Mu.transpose();
+    Eigen::MatrixXd Ht = Hmag.transpose();
+    Eigen::MatrixXd Jt = Jz.transpose();
+    Eigen::MatrixXd Et = Ed.transpose();
+    mark("sample_lattice");
+
+    MagneticFieldAnalyzer::ExportConfig opts;
+    bool writeCsv = false, writeTiff = true;
+    if (config_["export"]) {
+        const std::string fmt = config_["export"]["format"].as<std::string>("tiff");
+        // Anything but "csv" or "tiff" writes both, as in the FDM.
+        writeCsv = fmt != "tiff";
+        writeTiff = fmt != "csv";
+        if (fmt != "csv" && fmt != "tiff" && fmt != "both")
+            std::cerr << "[WARNING] unknown export.format '" << fmt << "'; writing csv and tiff" << std::endl;
+        const std::string prec = config_["export"]["precision"].as<std::string>("double");
+        opts.precision = (prec == "float") ? MagneticFieldAnalyzer::ExportConfig::Precision::F32
+                                           : MagneticFieldAnalyzer::ExportConfig::Precision::F64;
+    }
+    // Each field file is formatted and written independently, so the writes
+    // run concurrently; get() rethrows the first write error.
+    {
+        const std::pair<const Eigen::MatrixXd*, const char*> fields[] = {
+            {&AzT, "/Az/step_0001"}, {&MuT, "/Mu/step_0001"}, {&Ht, "/H/step_0001"},
+            {&Jt, "/Jz/step_0001"}, {&Et, "/EnergyDensity/step_0001"}};
+        std::vector<std::future<void>> writes;
+        for (const auto& fld : fields) {
+            const Eigen::MatrixXd* m = fld.first;
+            const std::string base = outDir + fld.second;
+            if (writeCsv)
+                writes.push_back(std::async(std::launch::async, [m, base]() {
+                    MagneticFieldAnalyzer::writeMatrixCSV(*m, base + ".csv"); }));
+            if (writeTiff)
+                writes.push_back(std::async(std::launch::async, [m, base, opts]() {
+                    MagneticFieldAnalyzer::writeMatrixTIFF(*m, base + ".tiff", opts); }));
+        }
+        for (auto& w : writes) w.wait();
+        for (auto& w : writes) w.get();
+    }
+
+    // copy input image
+    cv::Mat inp = cv::imread(imagePath_, cv::IMREAD_COLOR);
+    if (!inp.empty()) writeImageChecked(outDir + "/InputImg/step_0001.png", inp);
+    mark("write_fields");
+
+    exportMeshArtifacts(outDir, missingSamples);
+    mark("mesh_artifacts");
+
+    // Direct FemEngine users do not go through MagFDMsolver's conditions
+    // exporter. Create a minimal file only when it is absent; never overwrite
+    // the full FDM/WebUI metadata written by the CLI.
+    const fs::path conditionsPath = fs::path(outDir) / "conditions.json";
+    if (!fs::exists(conditionsPath)) {
+        std::ofstream cf(conditionsPath);
+        cf << "{\"solver\":{\"engine\":\"fem\"},\"coordinate_system\":\"cartesian\""
+           << ",\"image_width\":" << nx_ << ",\"image_height\":" << ny_
+           << ",\"dx\":" << dx_ << ",\"dy\":" << dy_
+           << ",\"mesh\":{\"nodes\":" << mesh_.vertices.size()
+           << ",\"triangles\":" << mesh_.triangles.size() << "}}";
+        closeChecked(cf, conditionsPath);
+    }
+
+    // Amperian forces per body (material), the FEM form of the FDM contract
+    // (AmperianForce.h): body X carries its free current J_X and its
+    // magnetization M_X = (nu0 - nu(|B|)) B + M_source (zero outside X), i.e.
+    // the equivalent currents J_X + curl M_X, and
+    //   F_X = integral (J_X + curl M_X) x (B - B_X),
+    // B_X the field of X's own currents. Everything comes from the current
+    // field state; nothing is differenced between steps or positions.
+    //
+    // Two discrete errors are removed by construction.
+    // 1. Self force. A rigid body exerts no net force on itself, but on an
+    //    unstructured mesh X's large self field does not cancel exactly (a
+    //    lone magnet got a force of first order in h). The field splits
+    //    exactly: with M_ind = (nu0 - nu) B per element, K(nu) A = f_src + f_bc
+    //    is identical to K0 A = f_src + f[M_ind] + f_bc, K0 = K(nu0), so
+    //    B = sum_Y B_Y + W, B_Y = K0^{-1} f_Y the field of body Y in open
+    //    space (below) and W the field of the walls and boundary data. The
+    //    discretization of B_X matches that of B, so its subtraction is exact.
+    // 2. Unbalanced mutual forces. F_{X<-Y} (X's currents in B_Y) and
+    //    F_{Y<-X} are equal and opposite in the continuum but not on the mesh:
+    //    for bodies in contact (a magnet in a rotor core) the induced currents
+    //    of the iron make the two differ by several percent of a contact force
+    //    that is large next to the net force or torque of the assembly. Each
+    //    pair therefore enters as (F_{X<-Y} - F_{Y<-X}) / 2:
+    //      F_X = F_X[W] + sum_{Y != X} (F_{X<-Y} - F_{Y<-X}) / 2.
+    //    Internal forces of an assembly cancel exactly; the force of the
+    //    walls (W, X's own images included) is kept.
+    //
+    // Discrete currents: J_X per element, and on each edge the sheet current
+    // K = M_X x n of the element(s) of X beside it, against the mean field of
+    // the two elements. Source-free materials (mu_r = 1, no current, no
+    // magnetization) and implicit air carry no current and get no force.
+    struct ForceAccum { double fx = 0.0, fy = 0.0, tq = 0.0; int count = 0; };
+    std::map<std::string, ForceAccum> frc;
+    const int nTri = (int)mesh_.triangles.size();
+    const int nVert = (int)mesh_.vertices.size();
+    const double nu0 = 1.0 / mu0();
+    auto isSourceMaterial = [&](int mid) {
+        if (mid < 0 || mid >= (int)matData_.size()) return false;
+        const auto& md = matData_[mid];
+        return md.jz != 0.0 || md.hasMagnetization || md.hasBH() || std::fabs(md.mu_r - 1.0) > 1e-12;
+    };
+    std::vector<double> triBx(nTri, 0.0), triBy(nTri, 0.0), triMx(nTri, 0.0), triMy(nTri, 0.0);
+    std::vector<double> triArea(nTri, 0.0);
+    std::vector<std::array<double,6>> triGrad(nTri);
+    for (int ti = 0; ti < nTri; ++ti) {
+        const auto& t = mesh_.triangles[ti];
+        double g[3][2], area = 0.0, signedArea = 0.0;
+        triangleGradients(mesh_.vertices[t.v[0]].p, mesh_.vertices[t.v[1]].p, mesh_.vertices[t.v[2]].p,
+                          g, area, signedArea);
+        triGrad[ti] = {g[0][0], g[0][1], g[1][0], g[1][1], g[2][0], g[2][1]};
+        if (area < 1e-30) continue;
+        triArea[ti] = area;
+        double bx = 0.0, by = 0.0;
+        for (int a = 0; a < 3; ++a) { bx += A_[t.v[a]]*g[a][1]; by += -A_[t.v[a]]*g[a][0]; }
+        triBx[ti] = bx; triBy[ti] = by;
+        const int mid = t.material;
+        if (mid < 0 || mid >= (int)matData_.size()) continue; // implicit air: M = 0
+        if (matData_[mid].calcForce) ++frc[matData_[mid].name].count;
+        const double chiTerm = nu0 - evalNu(std::hypot(bx, by), mid);
+        triMx[ti] = chiTerm * bx; triMy[ti] = chiTerm * by;
+        if (matData_[mid].hasMagnetization) {
+            triMx[ti] += (matData_[mid].Br/mu0()) * std::cos(matData_[mid].magAngle);
+            triMy[ti] += (matData_[mid].Br/mu0()) * std::sin(matData_[mid].magAngle);
+        }
+    }
+    // Edges keyed by periodic roots, so the two sides of a seam are one edge.
+    // Value: first triangle, second triangle (-1 on the domain boundary), the
+    // first one's own edge nodes.
+    std::vector<int> same, nodeSign;
+    periodicClasses(same, nodeSign);
+    std::map<std::pair<int,int>, std::array<int,4>> edgeTris;
+    for (int ti = 0; ti < nTri; ++ti) {
+        const auto& t = mesh_.triangles[ti];
+        for (int k = 0; k < 3; ++k) {
+            const int a = t.v[k], b = t.v[(k+1)%3];
+            const auto e = std::minmax(same[a], same[b]);
+            auto it = edgeTris.find({e.first, e.second});
+            if (it == edgeTris.end()) edgeTris[{e.first, e.second}] = {ti, -1, a, b};
+            else it->second[1] = ti;
+        }
+    }
+    // Outward unit normal of triangle ti on its edge (va, vb), and the length.
+    auto outwardNormal = [&](int ti, int va, int vb, double& nx, double& ny, double& len) {
+        const auto& t = mesh_.triangles[ti];
+        const auto& p0 = mesh_.vertices[t.v[0]].p;
+        const auto& p1 = mesh_.vertices[t.v[1]].p;
+        const auto& p2 = mesh_.vertices[t.v[2]].p;
+        const double signed2 = (p1.x-p0.x)*(p2.y-p0.y) - (p2.x-p0.x)*(p1.y-p0.y);
+        // Walk the edge in the triangle's own order so that, for a CCW
+        // triangle, the outward normal is on the right.
+        int a = va, b = vb;
+        for (int k = 0; k < 3; ++k)
+            if (t.v[k] == vb && t.v[(k+1)%3] == va) { a = vb; b = va; }
+        const auto& pa = mesh_.vertices[a].p;
+        const auto& pb = mesh_.vertices[b].p;
+        const double ex = pb.x - pa.x, ey = pb.y - pa.y;
+        len = std::hypot(ex, ey);
+        const double orient = signed2 > 0.0 ? 1.0 : -1.0;
+        nx = len > 0.0 ? orient * ey / len : 0.0;
+        ny = len > 0.0 ? -orient * ex / len : 0.0;
+    };
+    struct EdgeInfo { int t0, t1; double s1, nx, ny, len, mx, my; };
+    std::vector<EdgeInfo> edges;
+    edges.reserve(edgeTris.size());
+    for (const auto& kv : edgeTris) {
+        const int va = kv.second[2], vb = kv.second[3], t0 = kv.second[0], t1 = kv.second[1];
+        EdgeInfo e{t0, t1, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+        outwardNormal(t0, va, vb, e.nx, e.ny, e.len);
+        if (e.len < 1e-30) continue;
+        if (t1 >= 0) {
+            // Across an antiperiodic seam the neighbour is the negated image.
+            int partner = va; // t1's copy of va
+            for (int k = 0; k < 3; ++k)
+                if (same[mesh_.triangles[t1].v[k]] == same[va]) partner = mesh_.triangles[t1].v[k];
+            e.s1 = nodeSign[va] * nodeSign[partner];
+        }
+        const auto& pa = mesh_.vertices[va].p;
+        const auto& pb = mesh_.vertices[vb].p;
+        e.mx = 0.5*(pa.x + pb.x); e.my = 0.5*(pa.y + pb.y);
+        edges.push_back(e);
+    }
+
+    // B_Y in open space: the field solve repeated for Y's currents alone
+    // (nu0 everywhere), with every nonperiodic side a Dirichlet side holding
+    // the free-space potential of those currents (Biot-Savart, the periodic
+    // lattice kernel along a periodic direction; periodic seams merged as in
+    // the field solve). One factorization serves all bodies. A doubly
+    // periodic domain has no wall: there B_Y is the field solve itself
+    // (homogeneous data, gauge pin), and a net current is balanced by a
+    // uniform background (the backgrounds of all bodies cancel).
+    // Known limit: the torque of X's own periodic images on X is removed with
+    // B_X (their net force is zero, their torque is not).
+    const DomainRect dom = domain();
+    const bool perX = meshOpts_.periodicX, perY = meshOpts_.periodicY;
+    auto antiSide = [&](const char* side) {
+        const auto& bcs = config_["boundary_conditions"];
+        return bcs && bcs[side] && bcs[side]["value"] && bcs[side]["value"].as<double>() < 0.0;
+    };
+    const bool antiX = perX && (antiSide("left") || antiSide("right"));
+    const bool antiY = perY && (antiSide("bottom") || antiSide("top"));
+    std::map<int,double> openFixed; // nodes of the nonperiodic sides
+    {
+        const double tol = 1e-9 * std::max({std::fabs(dx_), std::fabs(dy_), 1e-12});
+        for (int vi = 0; vi < nVert; ++vi) {
+            const auto& p = mesh_.vertices[vi].p;
+            const bool onX = std::fabs(p.x - dom.x0) < tol || std::fabs(p.x - dom.x1) < tol;
+            const bool onY = std::fabs(p.y - dom.y0) < tol || std::fabs(p.y - dom.y1) < tol;
+            if ((onX && !perX) || (onY && !perY)) openFixed[vi] = 0.0;
+        }
+    }
+    const bool openSpace = !openFixed.empty();
+    // Free-space kernel A = integral J G: G = -(mu0/2pi) ln r, or its lattice
+    // sum along the periodic direction (period L, alternating signs when
+    // anti-periodic), written with cosh t - cos u = 2 sinh^2(t/2) + 2 sin^2(u/2).
+    const int kDir = perX ? 1 : (perY ? 2 : 0);
+    const double kL = perX ? dom.x1 - dom.x0 : (perY ? dom.y1 - dom.y0 : 0.0);
+    const bool kAnti = perX ? antiX : antiY;
+    const double PI = 3.14159265358979323846;
+    const double gc = mu0() / (4.0 * PI);
+    auto logSinh2 = [](double a, double s2) { // ln(2 sinh^2 a + 2 s2)
+        a = std::fabs(a);
+        if (a > 30.0) return 2.0 * a - std::log(2.0) + std::log1p(4.0 * s2 * std::exp(-2.0 * a));
+        const double sh = std::sinh(a);
+        return std::log(2.0 * sh * sh + 2.0 * s2);
+    };
+    auto kernel = [&](double rx, double ry) {
+        if (kDir == 0) return -gc * std::log(rx*rx + ry*ry);
+        const double u = kDir == 1 ? rx : ry, t = kDir == 1 ? ry : rx;
+        if (!kAnti) {
+            const double s = std::sin(PI * u / kL);
+            return -gc * logSinh2(PI * t / kL, s*s);
+        }
+        const double s = std::sin(0.5 * PI * u / kL), c = std::cos(0.5 * PI * u / kL);
+        return -gc * (logSinh2(0.5 * PI * t / kL, s*s) - logSinh2(0.5 * PI * t / kL, c*c));
+    };
+    // Nearest image of the displacement (rx, ry) and its sign.
+    auto nearestImage = [&](double& rx, double& ry) {
+        if (kDir == 0) return 1.0;
+        double& u = kDir == 1 ? rx : ry;
+        const double n = std::round(u / kL);
+        u -= n * kL;
+        return (kAnti && std::fmod(std::fabs(n), 2.0) == 1.0) ? -1.0 : 1.0;
+    };
+    // integral of -(mu0/2pi) ln|p - s| over the segment a-b, exact.
+    auto segmentLog = [&](double px, double py, double ax, double ay, double bx, double by) {
+        const double ex = bx - ax, ey = by - ay, len = std::hypot(ex, ey);
+        if (len <= 0.0) return 0.0;
+        const double tx = ex / len, ty = ey / len;
+        const double z1 = (ax - px) * tx + (ay - py) * ty, z2 = z1 + len;
+        const double h = std::fabs((ax - px) * ty - (ay - py) * tx);
+        auto F = [&](double z) {
+            const double r2 = z*z + h*h;
+            double v = (r2 > 0.0 ? 0.5 * z * std::log(r2) : 0.0) - z;
+            if (h > 0.0) v += h * std::atan(z / h);
+            return v;
+        };
+        return -2.0 * gc * (F(z2) - F(z1));
+    };
+    // Potential at (px, py) of a uniform sheet current k [A/m] on a-b: the
+    // nearest-image log part exactly, the smooth rest by 4-point Gauss.
+    auto sheetPotential = [&](double px, double py, double ax, double ay, double bx, double by, double k) {
+        const double cx = 0.5*(ax+bx), cy = 0.5*(ay+by);
+        double rx = px - cx, ry = py - cy;
+        const double sigma = nearestImage(rx, ry);
+        const double ox = (px - cx) - rx, oy = (py - cy) - ry; // image shift
+        double v = sigma * segmentLog(px - ox, py - oy, ax, ay, bx, by);
+        if (kDir != 0) {
+            static const double gx[4] = {-0.861136311594053, -0.339981043584856, 0.339981043584856, 0.861136311594053};
+            static const double gw[4] = {0.347854845137454, 0.652145154862546, 0.652145154862546, 0.347854845137454};
+            const double len = std::hypot(bx-ax, by-ay);
+            for (int q = 0; q < 4; ++q) {
+                const double sx = cx + 0.5*gx[q]*(bx-ax), sy = cy + 0.5*gx[q]*(by-ay);
+                const double dxs = px - sx, dys = py - sy;
+                v += 0.5 * len * gw[q] * (kernel(dxs, dys) + sigma * gc * std::log((dxs-ox)*(dxs-ox) + (dys-oy)*(dys-oy)));
+            }
+        }
+        return k * v;
+    };
+    // Potential at (px, py) of a uniform current density j on a triangle:
+    // degree-5 Dunavant rule, split near the point.
+    std::function<double(double,double,const double*,const double*,const double*,int)> triPotential =
+        [&](double px, double py, const double* a, const double* b, const double* c, int depth) {
+        const double cx = (a[0]+b[0]+c[0])/3.0, cy = (a[1]+b[1]+c[1])/3.0;
+        const double area = 0.5 * std::fabs((b[0]-a[0])*(c[1]-a[1]) - (c[0]-a[0])*(b[1]-a[1]));
+        const double diam = std::max({std::hypot(b[0]-a[0], b[1]-a[1]), std::hypot(c[0]-b[0], c[1]-b[1]),
+                                      std::hypot(a[0]-c[0], a[1]-c[1])});
+        double rx = px - cx, ry = py - cy;
+        nearestImage(rx, ry);
+        const double dist = std::hypot(rx, ry);
+        if (dist > 6.0 * diam) return area * kernel(px - cx, py - cy);
+        if (dist < 2.5 * diam && depth < 4) {
+            const double ab[2] = {0.5*(a[0]+b[0]), 0.5*(a[1]+b[1])};
+            const double bc[2] = {0.5*(b[0]+c[0]), 0.5*(b[1]+c[1])};
+            const double ca[2] = {0.5*(c[0]+a[0]), 0.5*(c[1]+a[1])};
+            return triPotential(px, py, a, ab, ca, depth+1) + triPotential(px, py, ab, b, bc, depth+1) +
+                   triPotential(px, py, ca, bc, c, depth+1) + triPotential(px, py, ab, bc, ca, depth+1);
+        }
+        static const double w[7] = {0.225, 0.132394152788506, 0.132394152788506, 0.132394152788506,
+                                    0.125939180544827, 0.125939180544827, 0.125939180544827};
+        static const double l[7][3] = {{1.0/3, 1.0/3, 1.0/3},
+            {0.059715871789770, 0.470142064105115, 0.470142064105115},
+            {0.470142064105115, 0.059715871789770, 0.470142064105115},
+            {0.470142064105115, 0.470142064105115, 0.059715871789770},
+            {0.797426985353087, 0.101286507323456, 0.101286507323456},
+            {0.101286507323456, 0.797426985353087, 0.101286507323456},
+            {0.101286507323456, 0.101286507323456, 0.797426985353087}};
+        double v = 0.0;
+        for (int q = 0; q < 7; ++q) {
+            const double qx = l[q][0]*a[0] + l[q][1]*b[0] + l[q][2]*c[0];
+            const double qy = l[q][0]*a[1] + l[q][1]*b[1] + l[q][2]*c[1];
+            v += w[q] * kernel(px - qx, py - qy);
+        }
+        return area * v;
+    };
+
+    // K0 = K(nu0) on the unknowns of the self solve, factorized once.
+    const auto fixedNodes = openSpace ? openFixed : dirichletNodes();
+    std::vector<int> freeNodes, dofSigns;
+    const std::vector<int> roots = periodicDofRoots(fixedNodes, freeNodes, dofSigns);
+    const int nFree = (int)freeNodes.size();
+    const bool returnPath = openSpace || hasCurrentReturn();
+    std::vector<int> forceBodies;
+    for (int mid = 0; mid < (int)matData_.size(); ++mid)
+        if (isSourceMaterial(mid) && matData_[mid].calcForce) forceBodies.push_back(mid);
+    SpMat K0ff;
+    Eigen::SimplicialLDLT<SpMat> k0ldlt;
+    // Couplings of unknowns to fixed nodes, for the Dirichlet lift.
+    std::vector<std::tuple<int,int,double>> lift;
+    if (!forceBodies.empty() && nFree > 0) {
+        std::vector<Eigen::Triplet<double>> trips;
+        trips.reserve((size_t)nTri * 9);
+        for (int ti = 0; ti < nTri; ++ti) {
+            if (triArea[ti] <= 0.0) continue;
+            const auto& t = mesh_.triangles[ti];
+            const auto& g = triGrad[ti];
+            for (int a = 0; a < 3; ++a) {
+                const int ra = roots[t.v[a]];
+                if (ra < 0) continue;
+                for (int b = 0; b < 3; ++b) {
+                    const double kab = nu0 * triArea[ti] * (g[2*a]*g[2*b] + g[2*a+1]*g[2*b+1]) * dofSigns[t.v[a]];
+                    const int rb = roots[t.v[b]];
+                    if (rb >= 0) trips.push_back({ra, rb, kab * dofSigns[t.v[b]]});
+                    else if (openSpace) lift.emplace_back(ra, t.v[b], kab);
+                }
+            }
+        }
+        if (!openSpace) {
+            std::vector<Eigen::Triplet<double>> robin;
+            appendRobinTriplets(robin);
+            for (const auto& r : robin) {
+                const int ra = roots[r.row()], rb = roots[r.col()];
+                if (ra >= 0 && rb >= 0) trips.push_back({ra, rb, r.value() * dofSigns[r.row()] * dofSigns[r.col()]});
+            }
+        }
+        K0ff.resize(nFree, nFree);
+        K0ff.setFromTriplets(trips.begin(), trips.end());
+        k0ldlt.compute(K0ff);
+    }
+    // Lumped area of each unknown, for the uniform balancing current.
+    Eigen::VectorXd lumped = Eigen::VectorXd::Zero(nFree);
+    if (!returnPath)
+        for (int ti = 0; ti < nTri; ++ti)
+            for (int a = 0; a < 3; ++a) {
+                const int r = roots[mesh_.triangles[ti].v[a]];
+                if (r >= 0) lumped[r] += triArea[ti] / 3.0;
+            }
+    // Sheet current of body X on edge e: K = M_X x n of X's side(s).
+    auto sheetCurrent = [&](const EdgeInfo& e, int body) {
+        const bool in0 = mesh_.triangles[e.t0].material == body;
+        const bool in1 = e.t1 >= 0 && mesh_.triangles[e.t1].material == body;
+        double k = 0.0;
+        if (in0) k += triMx[e.t0]*e.ny - triMy[e.t0]*e.nx;
+        if (in1) k -= e.s1 * (triMx[e.t1]*e.ny - triMy[e.t1]*e.nx); // n_1 = -n_0
+        return k;
+    };
+    // Field B_Y of the currents of body Y, per triangle (see above).
+    bool selfFieldOk = true;
+    auto jzOf = [&](int mid) { return matData_[mid].jz * (mid < (int)jzScale_.size() ? jzScale_[mid] : 1.0); };
+    auto bodyField = [&](int body, std::vector<double>& fx, std::vector<double>& fy) {
+        Eigen::VectorXd rf = Eigen::VectorXd::Zero(nFree);
+        const double jz = jzOf(body);
+        for (int ti = 0; ti < nTri; ++ti) {
+            const auto& t = mesh_.triangles[ti];
+            if (t.material != body || triArea[ti] <= 0.0) continue;
+            const auto& g = triGrad[ti];
+            for (int a = 0; a < 3; ++a) {
+                const int r = roots[t.v[a]];
+                if (r < 0) continue;
+                const double load = jz * triArea[ti] / 3.0 +
+                                    triArea[ti] * (triMx[ti] * g[2*a+1] - triMy[ti] * g[2*a]);
+                rf[r] += dofSigns[t.v[a]] * load;
+            }
+        }
+        if (!returnPath && lumped.sum() > 0.0) rf -= (rf.sum() / lumped.sum()) * lumped;
+        std::map<int,double> wall; // free-space potential of Y on the walls
+        if (openSpace) {
+            // Sources: sheet segments and current-carrying elements, binned
+            // in cells. A cell far from a wall node (free kernel) acts by its
+            // multipole expansion, exact to ~1e-7; near cells, and all cells
+            // under the periodic kernel, are summed directly.
+            struct Item { double ax, ay, bx, by, cx, cy, q; int tri; }; // tri < 0: sheet
+            std::vector<Item> items;
+            for (const auto& e : edges) {
+                const double k = sheetCurrent(e, body);
+                if (k == 0.0) continue;
+                const double hx = 0.5 * e.len * e.ny, hy = -0.5 * e.len * e.nx; // half tangent
+                items.push_back({e.mx - hx, e.my - hy, e.mx + hx, e.my + hy, 0.0, 0.0, k, -1});
+            }
+            if (jz != 0.0)
+                for (int ti = 0; ti < nTri; ++ti)
+                    if (mesh_.triangles[ti].material == body && triArea[ti] > 0.0)
+                        items.push_back({0.0, 0.0, 0.0, 0.0, 0.0, 0.0, jz, ti});
+            const int nc = 32;
+            const double cw = (dom.x1 - dom.x0) / nc, ch = (dom.y1 - dom.y0) / nc;
+            std::vector<std::vector<int>> cellItems((size_t)nc * nc);
+            for (int i = 0; i < (int)items.size(); ++i) {
+                auto& it = items[i];
+                if (it.tri >= 0) {
+                    const auto& t = mesh_.triangles[it.tri];
+                    it.cx = (mesh_.vertices[t.v[0]].p.x + mesh_.vertices[t.v[1]].p.x + mesh_.vertices[t.v[2]].p.x) / 3.0;
+                    it.cy = (mesh_.vertices[t.v[0]].p.y + mesh_.vertices[t.v[1]].p.y + mesh_.vertices[t.v[2]].p.y) / 3.0;
+                } else { it.cx = 0.5*(it.ax + it.bx); it.cy = 0.5*(it.ay + it.by); }
+                const int cx = std::max(0, std::min(nc-1, (int)std::floor((it.cx - dom.x0) / cw)));
+                const int cy = std::max(0, std::min(nc-1, (int)std::floor((it.cy - dom.y0) / ch)));
+                cellItems[(size_t)cy * nc + cx].push_back(i);
+            }
+            const int P = 16;
+            struct Cell { std::complex<double> zc; double radius = 0.0; std::array<std::complex<double>, P+1> Q{}; };
+            std::vector<Cell> cells;
+            std::vector<const std::vector<int>*> cellList;
+            static const double dw[7] = {0.225, 0.132394152788506, 0.132394152788506, 0.132394152788506,
+                                         0.125939180544827, 0.125939180544827, 0.125939180544827};
+            static const double dl[7][3] = {{1.0/3, 1.0/3, 1.0/3},
+                {0.059715871789770, 0.470142064105115, 0.470142064105115},
+                {0.470142064105115, 0.059715871789770, 0.470142064105115},
+                {0.470142064105115, 0.470142064105115, 0.059715871789770},
+                {0.797426985353087, 0.101286507323456, 0.101286507323456},
+                {0.101286507323456, 0.797426985353087, 0.101286507323456},
+                {0.101286507323456, 0.101286507323456, 0.797426985353087}};
+            for (int c = 0; c < nc * nc; ++c) {
+                if (cellItems[c].empty()) continue;
+                Cell cell;
+                cell.zc = {dom.x0 + (c % nc + 0.5) * cw, dom.y0 + (c / nc + 0.5) * ch};
+                for (int i : cellItems[c]) {
+                    const auto& it = items[i];
+                    if (it.tri < 0) {
+                        const std::complex<double> a(it.ax, it.ay), b(it.bx, it.by);
+                        cell.radius = std::max({cell.radius, std::abs(a - cell.zc), std::abs(b - cell.zc)});
+                        // integral over the segment of (z - zc)^k |dz|
+                        const std::complex<double> scale = std::abs(b - a) / (b - a);
+                        std::complex<double> pa = a - cell.zc, pb = b - cell.zc;
+                        for (int k = 0; k <= P; ++k) {
+                            cell.Q[k] += it.q * scale * (pb - pa) / double(k + 1);
+                            pa *= a - cell.zc; pb *= b - cell.zc;
+                        }
+                    } else {
+                        const auto& t = mesh_.triangles[it.tri];
+                        std::complex<double> v[3];
+                        for (int a = 0; a < 3; ++a) {
+                            v[a] = {mesh_.vertices[t.v[a]].p.x, mesh_.vertices[t.v[a]].p.y};
+                            cell.radius = std::max(cell.radius, std::abs(v[a] - cell.zc));
+                        }
+                        for (int q = 0; q < 7; ++q) {
+                            const std::complex<double> d = dl[q][0]*v[0] + dl[q][1]*v[1] + dl[q][2]*v[2] - cell.zc;
+                            std::complex<double> pw = 1.0;
+                            for (int k = 0; k <= P; ++k) { cell.Q[k] += it.q * triArea[it.tri] * dw[q] * pw; pw *= d; }
+                        }
+                    }
+                }
+                cells.push_back(cell);
+                cellList.push_back(&cellItems[c]);
+            }
+            std::vector<int> wallNodes;
+            for (const auto& kv : openFixed) wallNodes.push_back(kv.first);
+            std::vector<double> wallValue(wallNodes.size(), 0.0);
+            #pragma omp parallel for schedule(dynamic, 16)
+            for (int w = 0; w < (int)wallNodes.size(); ++w) {
+                const auto& p = mesh_.vertices[wallNodes[w]].p;
+                const std::complex<double> z(p.x, p.y);
+                double v = 0.0;
+                for (size_t c = 0; c < cells.size(); ++c) {
+                    const auto& cell = cells[c];
+                    const std::complex<double> d = z - cell.zc;
+                    if (kDir == 0 && std::abs(d) > 3.0 * cell.radius) {
+                        std::complex<double> s = cell.Q[0] * std::log(d), inv = 1.0 / d, pw = inv;
+                        for (int k = 1; k <= P; ++k) { s -= cell.Q[k] * pw / double(k); pw *= inv; }
+                        v += -2.0 * gc * s.real();
+                        continue;
+                    }
+                    for (int i : *cellList[c]) {
+                        const auto& it = items[i];
+                        if (it.tri < 0) { v += sheetPotential(p.x, p.y, it.ax, it.ay, it.bx, it.by, it.q); continue; }
+                        const auto& t = mesh_.triangles[it.tri];
+                        const auto& q0 = mesh_.vertices[t.v[0]].p;
+                        const auto& q1 = mesh_.vertices[t.v[1]].p;
+                        const auto& q2 = mesh_.vertices[t.v[2]].p;
+                        const double a[2] = {q0.x, q0.y}, b[2] = {q1.x, q1.y}, cc[2] = {q2.x, q2.y};
+                        v += it.q * triPotential(p.x, p.y, a, b, cc, 0);
+                    }
+                }
+                wallValue[w] = v;
+            }
+            for (size_t w = 0; w < wallNodes.size(); ++w) wall[wallNodes[w]] = wallValue[w];
+            for (const auto& l : lift) rf[std::get<0>(l)] -= std::get<2>(l) * wall[std::get<1>(l)];
+        }
+        Eigen::VectorXd af;
+        if (nFree > 0 && !(ldltSolveChecked(k0ldlt, K0ff, rf, af) || luSolve(K0ff, rf, af))) {
+            selfFieldOk = false;
+            af = Eigen::VectorXd::Zero(nFree);
+        }
+        fx.assign(nTri, 0.0); fy.assign(nTri, 0.0);
+        for (int ti = 0; ti < nTri; ++ti) {
+            const auto& t = mesh_.triangles[ti];
+            const auto& g = triGrad[ti];
+            for (int a = 0; a < 3; ++a) {
+                const int r = roots[t.v[a]];
+                double av = 0.0;
+                if (r >= 0) av = dofSigns[t.v[a]] * af[r];
+                else if (openSpace) av = wall[t.v[a]];
+                fx[ti] += av * g[2*a+1]; fy[ti] += -av * g[2*a];
+            }
+        }
+    };
+    // Force and torque of the currents of body Z in the field (fx, fy):
+    // J_Z x B at element centroids, and the sheet currents of Z against the
+    // mean field of the two elements of each edge.
+    auto forceIn = [&](int body, const std::vector<double>& fx, const std::vector<double>& fy) {
+        ForceAccum acc;
+        auto add = [&](double gx, double gy, double px, double py) {
+            acc.fx += gx; acc.fy += gy; acc.tq += px*gy - py*gx;
+        };
+        const double jz = jzOf(body);
+        if (jz != 0.0)
+            for (int ti = 0; ti < nTri; ++ti) {
+                const auto& t = mesh_.triangles[ti];
+                if (t.material != body || triArea[ti] <= 0.0) continue;
+                const auto& p0 = mesh_.vertices[t.v[0]].p;
+                const auto& p1 = mesh_.vertices[t.v[1]].p;
+                const auto& p2 = mesh_.vertices[t.v[2]].p;
+                const double I = jz * triArea[ti];
+                add(-I * fy[ti], I * fx[ti], (p0.x+p1.x+p2.x)/3.0, (p0.y+p1.y+p2.y)/3.0);
+            }
+        for (const auto& e : edges) {
+            const double k = sheetCurrent(e, body);
+            if (k == 0.0) continue;
+            double bx = fx[e.t0], by = fy[e.t0];
+            if (e.t1 >= 0) { bx = 0.5*(bx + e.s1*fx[e.t1]); by = 0.5*(by + e.s1*fy[e.t1]); }
+            add(-k * e.len * by, k * e.len * bx, e.mx, e.my);
+        }
+        return acc;
+    };
+    // Pair forces P[Z][Y] (Z in the field of Y) for every pair with a force
+    // body, and the wall field W = B - sum_Y B_Y.
+    std::vector<int> sources;
+    {
+        std::vector<char> present(matData_.size(), 0);
+        for (const auto& t : mesh_.triangles)
+            if (t.material >= 0 && t.material < (int)matData_.size()) present[t.material] = 1;
+        for (int mid = 0; mid < (int)matData_.size(); ++mid)
+            if (present[mid] && isSourceMaterial(mid)) sources.push_back(mid);
+    }
+    std::vector<char> isForce(matData_.size(), 0);
+    for (int mid : forceBodies) isForce[mid] = 1;
+    std::map<std::pair<int,int>, ForceAccum> pair;
+    std::vector<double> wallBx = triBx, wallBy = triBy, fx, fy;
+    if (!forceBodies.empty())
+        for (const int y : sources) {
+            bodyField(y, fx, fy);
+            for (int ti = 0; ti < nTri; ++ti) { wallBx[ti] -= fx[ti]; wallBy[ti] -= fy[ti]; }
+            for (const int z : sources)
+                if (z != y && (isForce[y] || isForce[z])) pair[{z, y}] = forceIn(z, fx, fy);
+        }
+    if (!selfFieldOk)
+        std::cerr << "[WARNING] FEM forces: a body-field solve failed; forces include its self term" << std::endl;
+    for (const int x : forceBodies) {
+        ForceAccum f = forceIn(x, wallBx, wallBy);
+        for (const int y : sources) {
+            if (y == x) continue;
+            const ForceAccum& a = pair[{x, y}];
+            const ForceAccum& b = pair[{y, x}];
+            f.fx += 0.5 * (a.fx - b.fx); f.fy += 0.5 * (a.fy - b.fy); f.tq += 0.5 * (a.tq - b.tq);
+        }
+        auto& acc = frc[matData_[x].name];
+        acc.fx += f.fx; acc.fy += f.fy; acc.tq += f.tq;
+    }
+    // Total co-energy, consistent with the nonlinear B-H constitutive law.
+    double E = 0.0;
+    for (const auto& t : mesh_.triangles) {
+        const auto& p0 = mesh_.vertices[t.v[0]].p;
+        const auto& p1 = mesh_.vertices[t.v[1]].p;
+        const auto& p2 = mesh_.vertices[t.v[2]].p;
+        double g[3][2], area = 0.0, signedArea = 0.0;
+        triangleGradients(p0, p1, p2, g, area, signedArea);
+        if (area < 1e-30) continue;
+        double Bx = 0.0, By = 0.0;
+        for (int a = 0; a < 3; ++a) { Bx += A_[t.v[a]]*g[a][1]; By += -A_[t.v[a]]*g[a][0]; }
+        E += coEnergyDensity(std::hypot(Bx, By), t.material) * area;
+    }
+    std::ofstream ef(outDir + "/Energy.txt");
+    ef << std::setprecision(15) << E << std::endl;
+    closeChecked(ef, outDir + "/Energy.txt");
+
+    // Keep the long-standing FDM/WebUI Forces CSV contract.
+    std::ofstream ff(outDir + "/Forces/step_0001.csv");
+    ff << "Material,RGB_R,RGB_G,RGB_B,Force_X[N/m],Force_Y[N/m],Force_Magnitude[N/m],Force_Radial[N/m],Torque_Origin[N*m/m],Torque_Center[N*m/m],Magnetic_Energy[J/m],Boundary_Pixels\n";
+    ff << "# Note: Forces and energies are per unit depth (2D analysis)\n";
+    ff << "# Torque_Origin: torque about coordinate origin; multiply by axial depth [m] for N*m\n";
+    ff << "# Torque_Center: Cartesian nodal-grid midpoint, or polar origin\n";
+    ff << "# _SYSTEM_TOTAL: Existing co-energy diagnostic; derivatives require fixed excitation and consistent PM energy\n";
+    ff << "# Boundary_Pixels: FEM: number of material triangles (legacy column name)\n";
+    ff << "# Force calculation method: Amperian, J = J_free + curl(M_source) + div((nu_body-nu0_body) grad(Az)), F = integral(J x B)\n";
+    ff << "# FEM: F_X = integral (J_X + curl M_X) x (B - B_X), B_X the open-space field of body X's own currents; mutual forces between bodies antisymmetrized (single field state)\n";
+    ff << "# Per-material Magnetic_Energy is not evaluated (legacy zero placeholder); use _SYSTEM_TOTAL only\n";
+    ff << "# Touching-material rows are an additive source decomposition, not contact tractions\n";
+    ff << std::scientific << std::setprecision(15);
+    std::map<std::string, const MatData*> materialByName;
+    for (const auto& md : matData_) materialByName[md.name] = &md;
+    const double centerX = 0.5*(nx_-1)*dx_, centerY = 0.5*(ny_-1)*dy_;
+    double tFx = 0.0, tFy = 0.0, tTq = 0.0;
+    for (const auto& kv : frc) {
+        const auto& r = kv.second;
+        int cr = 255, cg = 255, cb = 255;
+        auto it = materialByName.find(kv.first);
+        if (it != materialByName.end()) { cr = it->second->rgb[0]; cg = it->second->rgb[1]; cb = it->second->rgb[2]; }
+        const double fmag = std::hypot(r.fx, r.fy);
+        const double tqCenter = r.tq - (centerX*r.fy - centerY*r.fx);
+        ff << kv.first << "," << cr << "," << cg << "," << cb << ","
+           << r.fx << "," << r.fy << "," << fmag << ",0,"
+           << r.tq << "," << tqCenter << ",0," << r.count << "\n";
+        tFx += r.fx; tFy += r.fy; tTq += r.tq;
+    }
+    ff << "_SYSTEM_TOTAL,0,0,0,0,0,0,0,0,0," << E << ",0\n";
+    closeChecked(ff, outDir + "/Forces/step_0001.csv");
+    mark("forces");
+
+    // flux linkage (material-pair variant)
+    if (config_["flux_linkage"]) {
+        auto sampleAz = [&](double x, double y, double& value) {
+            const int ti = findTriangle(x, y);
+            if (ti < 0) return false;
+            double l0,l1,l2;
+            if (!pointInTri(x,y,mesh_,ti,l0,l1,l2)) return false;
+            const auto& t = mesh_.triangles[ti];
+            value = l0*A_[t.v[0]] + l1*A_[t.v[1]] + l2*A_[t.v[2]];
+            return true;
+        };
+        std::vector<std::string> names;
+        std::vector<double> values;
+        for (const auto& p : config_["flux_linkage"]) {
+            names.push_back(p["name"] ? p["name"].as<std::string>() : "path");
+            const bool hasA = (bool)p["material_a"], hasB = (bool)p["material_b"];
+            const bool useMat = hasA || hasB || (p["use_material"] && p["use_material"].as<bool>());
+            double phi = std::numeric_limits<double>::quiet_NaN();
+            if (useMat) {
+                const std::string ma = hasA ? p["material_a"].as<std::string>() : "";
+                const std::string mb = hasB ? p["material_b"].as<std::string>() : "";
+                double sa = 0.0, sb = 0.0;
+                int ca = 0, cb = 0;
+                for (int iy = 0; iy < ny_; ++iy) {
+                    for (int ix = 0; ix < nx_; ++ix) {
+                        const int midx = mask_[iy*nx_+ix];
+                        const std::string mname = (midx >= 0 && midx < (int)matData_.size()) ? matData_[midx].name : "air";
+                        if ((!hasA || mname != ma) && (!hasB || mname != mb)) continue;
+                        const double a = Az(ix, iy);
+                        if (!std::isfinite(a)) continue;
+                        if (hasA && mname == ma) { sa += a; ++ca; }
+                        if (hasB && mname == mb) { sb += a; ++cb; }
+                    }
+                }
+                if ((!hasA || ca > 0) && (!hasB || cb > 0))
+                    phi = (ca > 0 ? sa/ca : 0.0) - (cb > 0 ? sb/cb : 0.0);
+            } else if (p["start"] && p["end"]) {
+                const auto s = p["start"].as<std::vector<double>>();
+                const auto e = p["end"].as<std::vector<double>>();
+                double a0 = 0.0, a1 = 0.0;
+                if (s.size() >= 2 && e.size() >= 2 && sampleAz(s[0], s[1], a0) && sampleAz(e[0], e[1], a1))
+                    phi = a1 - a0;
+            }
+            values.push_back(phi);
+        }
+        std::ofstream fl(outDir + "/FluxLinkage/flux_linkage.csv");
+        fl << "step";
+        for (const auto& name : names) fl << "," << name;
+        fl << "\n0" << std::scientific << std::setprecision(10); // as the FDM
+        for (double value : values) fl << "," << value;
+        fl << "\n";
+        closeChecked(fl, outDir + "/FluxLinkage/flux_linkage.csv");
+
+        std::ofstream statusFile(outDir + "/FluxLinkage/flux_linkage_status.csv");
+        statusFile << "step,nonlinear,strict_converged,state_reusable,iterations,residual\n";
+        statusFile << "0," << ((anyNonlinear() && nonlinearEnabled_) ? 1 : 0) << ","
+           << (lastConverged_ ? 1 : 0) << "," << (lastConverged_ ? 1 : 0) << ","
+           << lastIterations_ << "," << std::scientific << std::setprecision(10) << lastResidual_ << "\n";
+        closeChecked(statusFile, outDir + "/FluxLinkage/flux_linkage_status.csv");
+    }
+    mark("postprocess");
+}
+
+// ---- Phase 2 helpers ----
+void FemEngine::parseNonlinearConfig() {
+    nonlinearEnabled_ = true; nonlinearMaxIter_ = 50; nonlinearTol_ = 5e-4; relaxation_ = 0.7;
+    jacobianMode_ = "tangent"; lineSearchC_ = 1e-4; lineSearchRho_ = 0.65; lineSearchMax_ = 50;
+    if (config_["nonlinear_solver"]) {
+        const auto& n = config_["nonlinear_solver"];
+        if (n["enabled"]) nonlinearEnabled_ = n["enabled"].as<bool>();
+        if (n["max_iterations"]) nonlinearMaxIter_ = n["max_iterations"].as<int>();
+        if (n["tolerance"]) nonlinearTol_ = n["tolerance"].as<double>();
+        if (n["relaxation"]) relaxation_ = n["relaxation"].as<double>();
+        if (n["line_search_c"]) lineSearchC_ = n["line_search_c"].as<double>();
+        if (n["line_search_rho"]) lineSearchRho_ = n["line_search_rho"].as<double>();
+        if (n["line_search_max_trials"]) lineSearchMax_ = n["line_search_max_trials"].as<int>();
+        if (n["jacobian"]) jacobianMode_ = n["jacobian"].as<std::string>();
+    }
+}
+
+bool FemEngine::parseRobinPeriodic(std::string& err) {
+    robinEdges_.clear(); periodicPairs_.clear(); periodicSigns_.clear();
+    if (!config_["boundary_conditions"]) return true;
+    const auto& bc = config_["boundary_conditions"];
+    const DomainRect d = domain();
+    std::map<std::pair<int,int>,int> edgeCount;
+    for (const auto& t : mesh_.triangles) {
+        int v[3]={t.v[0],t.v[1],t.v[2]};
+        for (int k=0;k<3;++k){int a=v[k],b=v[(k+1)%3]; if(a>b) std::swap(a,b); edgeCount[{a,b}]++;}
+    }
+    for (const auto& kv : edgeCount) {
+        if (kv.second != 1) continue;
+        int i=kv.first.first, j=kv.first.second;
+        const auto& pi = mesh_.vertices[i].p; const auto& pj = mesh_.vertices[j].p;
+        double mx=(pi.x+pj.x)/2, my=(pi.y+pj.y)/2;
+        std::string side;
+        if (std::fabs(my-d.y0) < 1e-9) side="bottom";
+        else if (std::fabs(my-d.y1) < 1e-9) side="top";
+        else if (std::fabs(mx-d.x0) < 1e-9) side="left";
+        else if (std::fabs(mx-d.x1) < 1e-9) side="right";
+        if (side.empty() || !bc[side]) continue;
+        std::string type = bc[side]["type"].as<std::string>("dirichlet");
+        if (type == "robin") {
+            double alpha = bc[side]["alpha"].as<double>(1.0);
+            double beta = bc[side]["beta"].as<double>(0.0);
+            double gamma = bc[side]["gamma"].as<double>(0.0);
+            if (std::fabs(beta) > 1e-30) robinEdges_.push_back({i,j,alpha,beta,gamma});
+        }
+    }
+    // periodic pairs
+    auto isPeriodic = [&](const std::string& side) {
+        if (!bc[side]) return false;
+        return bc[side]["type"].as<std::string>("") == "periodic";
+    };
+    // The mesher gives opposite periodic sides the same node positions; a
+    // mismatch would leave part of the condition unapplied, so it is an error.
+    const double tol = 1e-6 * std::min(dx_, dy_);
+    auto pairSides = [&](std::vector<int> a, std::vector<int> b, bool alongY, int sign) {
+        auto coord = [&](int vi) { return alongY ? mesh_.vertices[vi].p.y : mesh_.vertices[vi].p.x; };
+        std::sort(a.begin(), a.end(), [&](int x,int y){return coord(x)<coord(y);});
+        std::sort(b.begin(), b.end(), [&](int x,int y){return coord(x)<coord(y);});
+        if (a.size() != b.size()) return false;
+        for (size_t k = 0; k < a.size(); ++k) {
+            if (std::fabs(coord(a[k]) - coord(b[k])) > tol) return false;
+            periodicPairs_.push_back({a[k], b[k]});
+            periodicSigns_.push_back(sign);
+        }
+        return true;
+    };
+    // Anti-periodic for any negative value, as in the FDM.
+    auto negative = [&](const char* side) { return bc[side]["value"] && bc[side]["value"].as<double>() < 0.0; };
+    bool matched = true;
+    if (isPeriodic("left") && isPeriodic("right")) {
+        std::vector<int> ls, rs;
+        for (int vi=0; vi<(int)mesh_.vertices.size(); ++vi) {
+            if (std::fabs(mesh_.vertices[vi].p.x - d.x0) < 1e-9) ls.push_back(vi);
+            if (std::fabs(mesh_.vertices[vi].p.x - d.x1) < 1e-9) rs.push_back(vi);
+        }
+        matched = pairSides(ls, rs, true, negative("left") || negative("right") ? -1 : 1);
+    }
+    if (matched && isPeriodic("bottom") && isPeriodic("top")) {
+        std::vector<int> bs, ts;
+        for (int vi=0; vi<(int)mesh_.vertices.size(); ++vi) {
+            if (std::fabs(mesh_.vertices[vi].p.y - d.y0) < 1e-9) bs.push_back(vi);
+            if (std::fabs(mesh_.vertices[vi].p.y - d.y1) < 1e-9) ts.push_back(vi);
+        }
+        matched = pairSides(bs, ts, false, negative("bottom") || negative("top") ? -1 : 1);
+    }
+    if (!matched) err = "FEM_MESH_FAILED: periodic boundary nodes do not match";
+    return matched;
+}
+
+std::array<double,2> FemEngine::remanentMagnetization(int materialIndex) const {
+    if (materialIndex < 0 || materialIndex >= (int)matData_.size()) return {0.0, 0.0};
+    const auto& md = matData_[materialIndex];
+    if (!md.hasMagnetization) return {0.0, 0.0};
+    const double m = md.Br / mu0();
+    return {m * std::cos(md.magAngle), m * std::sin(md.magAngle)};
+}
+
+bool FemEngine::anyNonlinear() const {
+    for (const auto& md : matData_) if (md.hasBH()) return true;
+    return false;
+}
+
+double FemEngine::evalNu(double Bmag, int mid) const {
+    if (mid < 0 || mid >= (int)matData_.size()) return 1.0 / mu0();
+    const auto& md = matData_[mid];
+    if (!md.hasBH()) return 1.0 / (mu0() * (md.mu_r > 0 ? md.mu_r : 1.0));
+    const auto& H = md.bhH;
+    const auto& B = md.bhB;
+    const double b = std::max(0.0, Bmag);
+    const double eps = 1e-30;
+    if (b <= B.front()) {
+        const double slope = (H[1] - H[0]) / (B[1] - B[0]);
+        const double h = H[0] + slope * (b - B[0]);
+        return b > eps ? h / b : slope;
+    }
+    if (b >= B.back()) {
+        const double slope = 1.0 / mu0(); // saturating extension: M -> 0
+        return (H.back() + slope * (b - B.back())) / b;
+    }
+    const size_t i = (size_t)(std::upper_bound(B.begin(), B.end(), b) - B.begin() - 1);
+    const double t = (b - B[i]) / (B[i+1] - B[i]);
+    return (H[i] + t * (H[i+1] - H[i])) / b;
+}
+
+namespace {
+// Range [lo, hi] of the differential reluctivity of a normalized B-H table.
+// H(B) is piecewise linear with slope s_i on each table segment (the first
+// slope also below the table) and 1/mu0 above it. Since H(0) = 0, the secant
+// nu(B) = H/B is an average of these slopes, so both eigenvalues of dH/dB
+// (nu across B, s along B) lie in [lo, hi].
+void bhReluctivityRange(const std::vector<double>& H, const std::vector<double>& B,
+                        double nu0, double& lo, double& hi) {
+    lo = hi = nu0;
+    for (size_t i = 0; i + 1 < B.size(); ++i) {
+        const double s = (H[i+1] - H[i]) / (B[i+1] - B[i]);
+        lo = std::min(lo, s);
+        hi = std::max(hi, s);
+    }
+}
+} // namespace
+
+double FemEngine::fixedPointNu(int mid) const {
+    if (mid < 0 || mid >= (int)matData_.size() || !matData_[mid].hasBH()) return evalNu(0.0, mid);
+    double lo = 0.0, hi = 0.0;
+    bhReluctivityRange(matData_[mid].bhH, matData_[mid].bhB, 1.0 / mu0(), lo, hi);
+    // Mid-range choice minimizes the contraction factor max|1 - lambda/nu_FP|.
+    return 0.5 * (lo + hi);
+}
+
+double FemEngine::evalDnu(double Bmag, int mid) const {
+    if (mid < 0 || mid >= (int)matData_.size() || !matData_[mid].hasBH()) return 0.0;
+    const auto& md = matData_[mid];
+    const auto& H = md.bhH;
+    const auto& B = md.bhB;
+    const double b = std::max(0.0, Bmag);
+    if (b <= 1e-30) return 0.0;
+    size_t i = 0;
+    double slope = 0.0, h = 0.0;
+    if (b <= B.front()) {
+        i = 0;
+        slope = (H[1] - H[0]) / (B[1] - B[0]);
+        h = H[0] + slope * (b - B[0]);
+    } else if (b >= B.back()) {
+        i = B.size() - 2;
+        slope = 1.0 / mu0();
+        h = H.back() + slope * (b - B.back());
+    } else {
+        i = (size_t)(std::upper_bound(B.begin(), B.end(), b) - B.begin() - 1);
+        slope = (H[i+1] - H[i]) / (B[i+1] - B[i]);
+        h = H[i] + slope * (b - B[i]);
+    }
+    return (slope * b - h) / (b * b);
+}
+
+double FemEngine::coEnergyDensity(double Bmag, int mid) const {
+    const double b = std::max(0.0, Bmag);
+    if (mid < 0 || mid >= (int)matData_.size()) return b*b / (2.0*mu0());
+    const auto& md = matData_[mid];
+    if (!md.hasBH()) {
+        const double mu = mu0() * (md.mu_r > 0 ? md.mu_r : 1.0);
+        return b*b / (2.0*mu);
+    }
+    if (b <= 1e-30) return 0.0;
+    const auto& H = md.bhH;
+    const auto& B = md.bhB;
+    const double h = evalNu(b, mid) * b;
+    const double slope0 = (H[1] - H[0]) / (B[1] - B[0]);
+    const double slopeN = 1.0 / mu0();
+    double integral = 0.0; // integral_0^b H(db) dB
+    if (b <= B.front()) {
+        const double h0 = H[0] - slope0 * B[0];
+        integral = 0.5 * (h0 + h) * b;
+    } else {
+        double x = 0.0, hx = H[0] - slope0 * B[0];
+        if (B.front() > 0.0) {
+            integral += 0.5 * (hx + H[0]) * B.front();
+            x = B.front(); hx = H[0];
+        }
+        for (size_t i = 0; i + 1 < B.size() && x < b; ++i) {
+            const double xe = std::min(b, B[i+1]);
+            const double slope = (H[i+1] - H[i]) / (B[i+1] - B[i]);
+            const double he = H[i] + slope * (xe - B[i]);
+            integral += 0.5 * (hx + he) * (xe - x);
+            x = xe; hx = he;
+        }
+        if (x < b) {
+            const double he = hx + slopeN * (b - x);
+            integral += 0.5 * (hx + he) * (b - x);
+        }
+    }
+    return std::max(0.0, b*h - integral); // co-energy density: integral B dH
+}
+
+void FemEngine::assembleJacobian(Eigen::SparseMatrix<double,Eigen::RowMajor>& J) const {
+    const int N = (int)mesh_.vertices.size();
+    J.resize(N, N);
+    std::vector<Eigen::Triplet<double>> trips;
+    for (const auto& tri : mesh_.triangles) {
+        const int vi[3] = {tri.v[0], tri.v[1], tri.v[2]};
+        const auto& p0 = mesh_.vertices[vi[0]].p;
+        const auto& p1 = mesh_.vertices[vi[1]].p;
+        const auto& p2 = mesh_.vertices[vi[2]].p;
+        double g[3][2], area = 0.0, signedArea = 0.0;
+        triangleGradients(p0, p1, p2, g, area, signedArea);
+        if (area < 1e-30) continue;
+        double Bx = 0.0, By = 0.0;
+        for (int a = 0; a < 3; ++a) {
+            Bx += A_[vi[a]] * g[a][1];
+            By += -A_[vi[a]] * g[a][0];
+        }
+        const double Bmag = std::hypot(Bx, By);
+        const double nu = evalNu(Bmag, tri.material);
+        const double dnu = evalDnu(Bmag, tri.material);
+        for (int a = 0; a < 3; ++a) {
+            for (int c = 0; c < 3; ++c) {
+                double value = nu * area * (g[a][0]*g[c][0] + g[a][1]*g[c][1]);
+                if (Bmag > 1e-12 && dnu != 0.0) {
+                    // B . B_c = g_c . grad(A) = g_c.y*Bx - g_c.x*By.
+                    const double gcGradA = g[c][1]*Bx - g[c][0]*By;
+                    const double gaGradA = g[a][1]*Bx - g[a][0]*By;
+                    value += (dnu / Bmag) * area * gcGradA * gaGradA;
+                }
+                trips.push_back(Eigen::Triplet<double>(vi[a], vi[c], value));
+            }
+        }
+    }
+    appendRobinTriplets(trips);
+    J.setFromTriplets(trips.begin(), trips.end());
+}
+
+// Matrix part of the Robin terms, identical to assemble().
+void FemEngine::appendRobinTriplets(std::vector<Eigen::Triplet<double>>& trips) const {
+    for (const auto& re : robinEdges_) {
+        const auto& pi = mesh_.vertices[re.i].p;
+        const auto& pj = mesh_.vertices[re.j].p;
+        const double len = std::hypot(pj.x-pi.x, pj.y-pi.y);
+        if (len < 1e-30 || std::fabs(re.beta) < 1e-30) continue;
+        const int mx = std::max(0, std::min(nx_-1, (int)std::llround(((pi.x+pj.x)*0.5)/dx_)));
+        const int my = std::max(0, std::min(ny_-1, (int)std::llround(((pi.y+pj.y)*0.5)/dy_)));
+        const int mid = (mx + my*nx_ < (int)mask_.size()) ? mask_[my*nx_+mx] : -1;
+        const double nu = evalNu(0.0, mid);
+        const double c = nu * (re.alpha / re.beta) * len / 6.0;
+        trips.push_back(Eigen::Triplet<double>(re.i, re.i, 2.0*c));
+        trips.push_back(Eigen::Triplet<double>(re.j, re.j, 2.0*c));
+        trips.push_back(Eigen::Triplet<double>(re.i, re.j, c));
+        trips.push_back(Eigen::Triplet<double>(re.j, re.i, c));
+    }
+}
+
+void FemEngine::assembleFixedPointMatrix(Eigen::SparseMatrix<double,Eigen::RowMajor>& K) const {
+    const int N = (int)mesh_.vertices.size();
+    K.resize(N, N);
+    std::vector<double> nuFP(matData_.size() + 1, 1.0 / mu0()); // last slot: implicit air
+    for (int m = 0; m < (int)matData_.size(); ++m) nuFP[m] = fixedPointNu(m);
+    std::vector<Eigen::Triplet<double>> trips;
+    for (const auto& tri : mesh_.triangles) {
+        const int vi[3] = {tri.v[0], tri.v[1], tri.v[2]};
+        double g[3][2], area = 0.0, signedArea = 0.0;
+        triangleGradients(mesh_.vertices[vi[0]].p, mesh_.vertices[vi[1]].p, mesh_.vertices[vi[2]].p,
+                          g, area, signedArea);
+        if (area < 1e-30) continue;
+        const int mid = tri.material;
+        const double nu = (mid >= 0 && mid < (int)matData_.size()) ? nuFP[mid] : nuFP.back();
+        for (int a = 0; a < 3; ++a)
+            for (int c = 0; c < 3; ++c)
+                trips.push_back(Eigen::Triplet<double>(vi[a], vi[c],
+                    nu * area * (g[a][0]*g[c][0] + g[a][1]*g[c][1])));
+    }
+    appendRobinTriplets(trips);
+    K.setFromTriplets(trips.begin(), trips.end());
+}
+
+int FemEngine::solve() {
+    const int N = (int)mesh_.vertices.size();
+    // Keep a caller-provided initial guess (e.g. the solution interpolated
+    // from the previous adaptive mesh) as the Newton starting point; it only
+    // affects the nonlinear path, the linear path is a direct solve.
+    if (A_.size() != N || !A_.allFinite()) A_.setZero(N);
+    const auto fixed = dirichletNodes();
+    for (const auto& kv : fixed) A_[kv.first] = kv.second;
+    std::vector<int> freeNodes, signs;
+    const std::vector<int> roots = periodicDofRoots(fixed, freeNodes, signs);
+    // Newton steps are periodic; so must be the starting point.
+    for (int vi = 0; vi < N; ++vi)
+        if (roots[vi] >= 0) A_[vi] = signs[vi] * A_[freeNodes[roots[vi]]];
+
+    if (!anyNonlinear() || !nonlinearEnabled_) {
+        lastFixedPointSteps_ = 0;
+        assemble();
+        const bool ok = solveLinear();
+        lastIterations_ = 1;
+        lastConverged_ = ok;
+        return ok ? 0 : 1;
+    }
+
+    lastConverged_ = false;
+    lastIterations_ = 0;
+    lastResidual_ = 0.0;
+    lastFixedPointSteps_ = 0;
+    fixedPointContraction_ = 0.0;
+    for (const auto& md : matData_) {
+        if (!md.hasBH()) continue;
+        double lo = 0.0, hi = 0.0;
+        bhReluctivityRange(md.bhH, md.bhB, 1.0 / mu0(), lo, hi);
+        fixedPointContraction_ = std::max(fixedPointContraction_, (hi - lo) / (hi + lo));
+    }
+    double rhsNorm = 0.0;
+    // Full residual R(A_) = K(A_) A_ - rhs with fixed DOFs zeroed (assembles at A_).
+    auto fullResidual = [&]() {
+        assemble();
+        Eigen::VectorXd Rn = K_ * A_ - rhs_;
+        for (const auto& kv : fixed) Rn[kv.first] = 0.0;
+        return Rn;
+    };
+    auto reduceVector = [&](const Eigen::VectorXd& full) {
+        Eigen::VectorXd r = Eigen::VectorXd::Zero(freeNodes.size());
+        for (int vi = 0; vi < N; ++vi)
+            if (roots[vi] >= 0) r[roots[vi]] += signs[vi] * full[vi];
+        return r;
+    };
+    auto expandVector = [&](const Eigen::VectorXd& x) {
+        Eigen::VectorXd full = Eigen::VectorXd::Zero(N);
+        for (int vi = 0; vi < N; ++vi)
+            if (roots[vi] >= 0) full[vi] = signs[vi] * x[roots[vi]];
+        return full;
+    };
+    auto reduceMatrix = [&](const Eigen::SparseMatrix<double,Eigen::RowMajor>& matrix) {
+        Eigen::SparseMatrix<double> reduced(freeNodes.size(), freeNodes.size());
+        std::vector<Eigen::Triplet<double>> trips;
+        for (int k = 0; k < matrix.outerSize(); ++k) {
+            for (Eigen::SparseMatrix<double,Eigen::RowMajor>::InnerIterator it(matrix, k); it; ++it) {
+                const int r = roots[it.row()], c = roots[it.col()];
+                if (r >= 0 && c >= 0)
+                    trips.push_back(Eigen::Triplet<double>(r, c, it.value() * signs[it.row()] * signs[it.col()]));
+            }
+        }
+        reduced.setFromTriplets(trips.begin(), trips.end());
+        return reduced;
+    };
+    // Residual without assembling K (line search and fixed-point steps); the
+    // Newton iteration itself still assembles, so K_ and the exported
+    // element permeabilities always belong to the accepted state.
+    auto fastResidual = [&]() {
+        Eigen::VectorXd Rn = residualMatrixFree();
+        for (const auto& kv : fixed) Rn[kv.first] = 0.0;
+        return Rn;
+    };
+    // ||R(A_)|| over the free (periodic-reduced) DOFs.
+    auto reducedResidualNorm = [&]() { return reduceVector(fastResidual()).norm(); };
+
+    // Fixed-point (polarization) matrix K_FP: constant and SPD, so it is
+    // assembled and factorized once per solve() and only on the first
+    // line-search failure.
+    Eigen::SimplicialLDLT<SpMat> fpLDLT;
+    SpMat fpMatrix;
+    // The tangent keeps its sparsity pattern, so its symbolic analysis
+    // (fill-reducing ordering) is done once per solve().
+    Eigen::SimplicialLDLT<SpMat> tangentLDLT;
+    Eigen::Index tangentNnz = -1;
+    bool fpReady = false;
+    const int fpBudget = 20 * nonlinearMaxIter_;
+
+    // Convergence scale: the source norm. A problem driven only by Dirichlet
+    // values has none, so it uses their load K u_D with the reluctivity at B = 0.
+    // (Not the cold-start residual: the jump to u_D across one element
+    // saturates the material there and would loosen the test by far.)
+    assemble();
+    rhsNorm = reduceVector(rhs_).norm();
+    if (rhsNorm <= 1e-30) {
+        const Eigen::VectorXd initial = A_;
+        A_.setZero(N);
+        assemble();
+        for (const auto& kv : fixed) A_[kv.first] = kv.second;
+        rhsNorm = reduceVector(K_ * A_).norm();
+        A_ = initial;
+    }
+    const double scale = rhsNorm > 1e-30 ? rhsNorm : 1.0;
+
+    const bool profileIters = std::getenv("OMFDM_PROFILE") != nullptr;
+    using ProfClock = std::chrono::steady_clock;
+    auto since = [](ProfClock::time_point t) {
+        return std::chrono::duration<double>(ProfClock::now() - t).count();
+    };
+    for (int iter = 0; iter < nonlinearMaxIter_; ++iter) {
+        auto tPhase = ProfClock::now();
+        Eigen::VectorXd R = fullResidual();
+        const Eigen::VectorXd reducedR = reduceVector(R);
+        const double rrel = reducedR.norm() / scale;
+        const double residualSec = since(tPhase);
+        if (profileIters)
+            std::fprintf(stderr, "FEM_PROFILE newton iter=%d rrel=%.3e fixed_point_steps=%d residual_s=%.3f\n",
+                         iter, rrel, lastFixedPointSteps_, residualSec);
+        if (rrel < nonlinearTol_) {
+            lastIterations_ = iter + 1;
+            lastResidual_ = rrel;
+            lastConverged_ = true;
+            return 0;
+        }
+
+        tPhase = ProfClock::now();
+        Eigen::SparseMatrix<double,Eigen::RowMajor> J;
+        assembleJacobian(J);
+        const double jacobianSec = since(tPhase);
+        tPhase = ProfClock::now();
+        auto solveReduced = [&](const Eigen::SparseMatrix<double,Eigen::RowMajor>& matrix,
+                                const Eigen::VectorXd& fullRhs, Eigen::VectorXd& result, bool tangent) {
+            result.setZero(N);
+            if (freeNodes.empty()) return true;
+            const SpMat M = reduceMatrix(matrix);
+            const Eigen::VectorXd b = reduceVector(fullRhs);
+            Eigen::VectorXd x;
+            bool ok = false;
+            if (tangent) {
+                if (M.nonZeros() != tangentNnz) {
+                    tangentLDLT.analyzePattern(M);
+                    tangentNnz = M.nonZeros();
+                }
+                tangentLDLT.factorize(M);
+                ok = ldltSolveChecked(tangentLDLT, M, b, x) || luSolve(M, b, x);
+            } else {
+                ok = solveSymmetric(M, b, x);
+            }
+            if (!ok) return false;
+            result = expandVector(x);
+            return true;
+        };
+        Eigen::VectorXd dA;
+        if (!solveReduced(J, -R, dA, true) && !solveReduced(K_, -R, dA, false)) return 1;
+        const double linearSec = since(tPhase);
+        tPhase = ProfClock::now();
+
+        const Eigen::VectorXd A0 = A_;
+        const double R0 = reducedR.norm();
+        double alpha = 1.0;
+        bool accepted = false;
+        for (int ls = 0; ls < lineSearchMax_; ++ls) {
+            A_ = A0 + alpha * dA;
+            for (const auto& kv : fixed) A_[kv.first] = kv.second;
+            const double rn = reducedResidualNorm();
+            if (rn <= (1.0 - lineSearchC_ * alpha) * R0 || rn / scale < nonlinearTol_) {
+                accepted = true;
+                break;
+            }
+            alpha *= lineSearchRho_;
+        }
+        if (profileIters)
+            std::fprintf(stderr, "FEM_PROFILE newton_phases iter=%d jacobian_s=%.3f linear_s=%.3f line_search_s=%.3f alpha=%.3g\n",
+                         iter, jacobianSec, linearSec, since(tPhase), alpha);
+        if (!accepted) {
+            // On Newton line-search failure switch to the
+            // fixed-point (polarization) iteration, a stationary linear
+            // iteration with the constant SPD matrix K_FP:
+            //   A <- A - K_FP^{-1} R(A),
+            // which is A <- K_FP^{-1}(f + G(nu_FP B - H(B))). Element
+            // reluctivity nu_FP is the mid-range of the B-H slopes, so for a
+            // monotone B-H table the map is a contraction with factor
+            // q = (hi-lo)/(hi+lo) in the K_FP energy norm, and the residual
+            // in the K_FP^{-1} norm (= the step length) shrinks by at least q
+            // every step. No step length or relaxation is chosen. Steps
+            // continue until the Euclidean residual meets the Armijo decrease
+            // of the failed Newton point, then Newton resumes. If the
+            // fixed-point budget runs out first, the best state is kept and
+            // the solve exits 2 (non-converged).
+            A_ = A0;
+            if (!fpReady) {
+                if (freeNodes.empty()) return 1;
+                Eigen::SparseMatrix<double,Eigen::RowMajor> Kfp;
+                assembleFixedPointMatrix(Kfp);
+                fpMatrix = reduceMatrix(Kfp);
+                fpLDLT.compute(fpMatrix);
+                if (fpLDLT.info() != Eigen::Success) return 1;
+                fpReady = true;
+            }
+            Eigen::VectorXd bestA = A0;
+            double bestR = R0;
+            Eigen::VectorXd Rk = R; // residual at A0
+            bool resumed = false;
+            while (lastFixedPointSteps_ < fpBudget) {
+                const Eigen::VectorXd rk = reduceVector(Rk);
+                Eigen::VectorXd x;
+                if (!ldltSolveChecked(fpLDLT, fpMatrix, rk, x)) return 1;
+                if (std::getenv("OMFDM_PROFILE")) // ||R||_{K_FP^-1}: must decrease every step
+                    std::fprintf(stderr, "FEM_PROFILE fixed_point step=%d dual_residual=%.6e\n",
+                                 lastFixedPointSteps_, std::sqrt(std::max(0.0, rk.dot(x))));
+                A_ -= expandVector(x);
+                for (const auto& kv : fixed) A_[kv.first] = kv.second;
+                ++lastFixedPointSteps_;
+                Rk = fastResidual();
+                const double rn = reduceVector(Rk).norm();
+                if (rn < bestR) { bestR = rn; bestA = A_; }
+                if (rn / scale < nonlinearTol_ || rn <= (1.0 - lineSearchC_) * R0) { resumed = true; break; }
+            }
+            if (!resumed) {
+                A_ = bestA;
+                assemble();
+                lastIterations_ = iter + 1;
+                lastResidual_ = bestR / scale;
+                lastConverged_ = false;
+                return 2;
+            }
+        }
+    }
+
+    const Eigen::VectorXd reducedR = reduceVector(fullResidual());
+    lastIterations_ = nonlinearMaxIter_;
+    lastResidual_ = reducedR.norm() / scale;
+    lastConverged_ = lastResidual_ < nonlinearTol_;
+    return lastConverged_ ? 0 : 2;
+}
+
+int FemEngine::refine(const std::string& outDir, std::string& err) {
+    std::vector<Point2D> extra = extraInteriorPoints_;
+    std::ostringstream records;
+    records << "{\"rounds\":[";
+    bool firstRecord = true;
+    // refinement.status: rounds_exhausted | target_reached |
+    // no_new_points | solve_failed | remesh_failed | rollback_failed
+    std::string stopReason = "rounds_exhausted";
+    std::string stopMessage;
+    int rc = 0;
+    bool solved = false; // true when A_ is the solution on the current mesh_
+    auto writeRecords = [&]() {
+        std::string msg;
+        for (char ch : stopMessage) {
+            if (ch == '"' || ch == '\\') msg += '\\';
+            if (ch == '\n' || ch == '\r' || ch == '\t') { msg += ' '; continue; }
+            msg += ch;
+        }
+        records << "],\"status\":\"" << stopReason << "\"";
+        if (!msg.empty()) records << ",\"message\":\"" << msg << "\"";
+        records << "}";
+        if (stopReason == "rounds_exhausted")
+            std::cerr << "[WARNING] FEM refinement: max_rounds exhausted before target_relative_error" << std::endl;
+        fs::create_directories(fs::path(outDir) / "Mesh");
+        std::ofstream rf(fs::path(outDir) / "Mesh" / "refinement.json");
+        rf << records.str();
+        closeChecked(rf, fs::path(outDir) / "Mesh" / "refinement.json");
+    };
+    for (int round = 0; round < refinementMaxRounds_; ++round) {
+        rc = solve();
+        solved = true;
+        if (rc != 0) { stopReason = "solve_failed"; break; }
+        const int ne = (int)mesh_.triangles.size();
+        const int N = (int)mesh_.vertices.size();
+        std::vector<double> eta(ne, 0.0);
+        std::vector<double> gradX(ne,0.0), gradY(ne,0.0), elemArea(ne,0.0), elemNu(ne,0.0);
+
+        // ZZ recovery per (vertex, material). B_t jumps across a material
+        // interface (H_t is continuous), so recovering one gradient per vertex
+        // across materials turns the physical jump into an "error" that does
+        // not decrease with h. Each material's patch is recovered separately.
+        struct Rec { int material; double gx, gy, w; };
+        std::vector<std::vector<Rec>> rec(N);
+        auto recFor = [&](int vi, int mid) -> Rec& {
+            for (auto& r : rec[vi]) if (r.material == mid) return r;
+            rec[vi].push_back({mid, 0.0, 0.0, 0.0});
+            return rec[vi].back();
+        };
+        for (int ti = 0; ti < ne; ++ti) {
+            const auto& t = mesh_.triangles[ti];
+            double g[3][2], area = 0.0, signedArea = 0.0;
+            triangleGradients(mesh_.vertices[t.v[0]].p, mesh_.vertices[t.v[1]].p, mesh_.vertices[t.v[2]].p,
+                              g, area, signedArea);
+            if (area < 1e-30) continue;
+            double ax = 0.0, ay = 0.0;
+            for (int a = 0; a < 3; ++a) { ax += A_[t.v[a]]*g[a][0]; ay += A_[t.v[a]]*g[a][1]; }
+            gradX[ti] = ax; gradY[ti] = ay; elemArea[ti] = area;
+            elemNu[ti] = evalNu(std::hypot(ax, ay), t.material);
+            for (int a = 0; a < 3; ++a) {
+                Rec& r = recFor(t.v[a], t.material);
+                r.gx += ax*area; r.gy += ay*area; r.w += area;
+            }
+        }
+        for (auto& list : rec) for (auto& r : list) if (r.w > 0.0) { r.gx /= r.w; r.gy /= r.w; }
+
+        // Energy-norm indicator: eta_T^2 = integral_T nu |B_rec - B_h|^2
+        // (vertex quadrature of the linear recovered field), relative
+        // to the energy norm integral nu |B_h|^2 of the discrete solution.
+        double total = 0.0, energyNorm2 = 0.0;
+        for (int ti = 0; ti < ne; ++ti) {
+            if (elemArea[ti] <= 0.0) continue;
+            const auto& t = mesh_.triangles[ti];
+            double e = 0.0;
+            for (int a = 0; a < 3; ++a) {
+                const Rec& r = recFor(t.v[a], t.material);
+                const double dxg = gradX[ti] - r.gx;
+                const double dyg = gradY[ti] - r.gy;
+                e += dxg*dxg + dyg*dyg;
+            }
+            eta[ti] = elemNu[ti] * elemArea[ti] * e / 3.0;
+            total += eta[ti];
+            energyNorm2 += elemNu[ti] * elemArea[ti] * (gradX[ti]*gradX[ti] + gradY[ti]*gradY[ti]);
+        }
+        const double etaRel = std::sqrt(total / std::max(energyNorm2, 1e-300));
+        if (!firstRecord) records << ",";
+        firstRecord = false;
+        records << "{\"round\":" << round << ",\"nodes\":" << N << ",\"elements\":" << ne
+                << ",\"eta\":" << std::sqrt(total) << ",\"eta_rel\":" << etaRel << "}";
+        if (etaRel <= refinementTarget_ || total < 1e-300) { stopReason = "target_reached"; break; }
+
+        std::vector<int> order(ne);
+        std::iota(order.begin(), order.end(), 0);
+        std::sort(order.begin(), order.end(), [&](int a, int b) { return eta[a] > eta[b] || (eta[a] == eta[b] && a < b); });
+        double cumulative = 0.0;
+        const double target = refinementTheta_ * total;
+        std::vector<char> marked(ne, 0);
+        for (int ti : order) {
+            if (cumulative >= target) break;
+            marked[ti] = 1;
+            cumulative += eta[ti];
+        }
+
+        // Ruppert-consistent insertion. Constrained edges are the material
+        // interfaces and the domain boundary (exactly the CDT constraints).
+        // A marked triangle's circumcentre is inserted unless it encroaches a
+        // constrained edge of its Delaunay cavity (lies inside the edge's
+        // diametral circle) or lies beyond one; then the encroached edge is
+        // split at its midpoint instead. Inserting a circumcentre next to an
+        // interface, as before, created vertices the next Ruppert pass cannot
+        // remove and broke the min-angle gate.
+        const DomainRect d = domain();
+        const double minDist = 1e-6 * std::min(dx_, dy_);
+        std::map<std::pair<int,int>, std::array<int,2>> edgeTris;
+        for (int ti = 0; ti < ne; ++ti) {
+            const auto& t = mesh_.triangles[ti];
+            for (int k = 0; k < 3; ++k) {
+                const auto e = std::minmax(t.v[k], t.v[(k+1)%3]);
+                auto it = edgeTris.find({e.first, e.second});
+                if (it == edgeTris.end()) edgeTris[{e.first, e.second}] = {ti, -1};
+                else it->second[1] = ti;
+            }
+        }
+        auto isConstrained = [&](const std::array<int,2>& tt) {
+            return tt[1] < 0 || mesh_.triangles[tt[0]].material != mesh_.triangles[tt[1]].material;
+        };
+        std::vector<Point2D> newPts;
+        auto addPoint = [&](double px, double py) {
+            if (px < d.x0 || px > d.x1 || py < d.y0 || py > d.y1) return;
+            for (const auto& p : extra) if (std::hypot(p.x-px, p.y-py) < minDist) return;
+            for (const auto& p : newPts) if (std::hypot(p.x-px, p.y-py) < minDist) return;
+            newPts.push_back({px, py});
+        };
+        auto addBoundaryMidpoint = [&](double px, double py) {
+            addPoint(px, py);
+            // Keep periodic sides node-matched.
+            const bool atX0 = std::fabs(px - d.x0) < 1e-12, atY0 = std::fabs(py - d.y0) < 1e-12;
+            if (meshOpts_.periodicX && (atX0 || std::fabs(px - d.x1) < 1e-12)) addPoint(atX0 ? d.x1 : d.x0, py);
+            if (meshOpts_.periodicY && (atY0 || std::fabs(py - d.y1) < 1e-12)) addPoint(px, atY0 ? d.y1 : d.y0);
+        };
+        for (int ti = 0; ti < ne; ++ti) {
+            if (!marked[ti]) continue;
+            const auto& t = mesh_.triangles[ti];
+            const auto& p0 = mesh_.vertices[t.v[0]].p;
+            const auto& p1 = mesh_.vertices[t.v[1]].p;
+            const auto& p2 = mesh_.vertices[t.v[2]].p;
+            const double D = 2.0*(p0.x*(p1.y-p2.y)+p1.x*(p2.y-p0.y)+p2.x*(p0.y-p1.y));
+            if (std::fabs(D) < 1e-30) continue;
+            const double ux = ((p0.x*p0.x+p0.y*p0.y)*(p1.y-p2.y)+(p1.x*p1.x+p1.y*p1.y)*(p2.y-p0.y)+(p2.x*p2.x+p2.y*p2.y)*(p0.y-p1.y))/D;
+            const double uy = ((p0.x*p0.x+p0.y*p0.y)*(p2.x-p1.x)+(p1.x*p1.x+p1.y*p1.y)*(p0.x-p2.x)+(p2.x*p2.x+p2.y*p2.y)*(p1.x-p0.x))/D;
+            // Delaunay cavity of the circumcentre, walked from the marked
+            // triangle through unconstrained edges.
+            std::vector<int> stack = {ti};
+            std::set<int> cavity = {ti};
+            std::vector<std::pair<int,int>> encroached;
+            bool inside = false;
+            while (!stack.empty()) {
+                const int ci = stack.back(); stack.pop_back();
+                double l0, l1, l2;
+                if (pointInTri(ux, uy, mesh_, ci, l0, l1, l2)) inside = true;
+                const auto& ct = mesh_.triangles[ci];
+                for (int k = 0; k < 3; ++k) {
+                    const auto e = std::minmax(ct.v[k], ct.v[(k+1)%3]);
+                    const auto& tt = edgeTris.at({e.first, e.second});
+                    const auto& pa = mesh_.vertices[e.first].p;
+                    const auto& pb = mesh_.vertices[e.second].p;
+                    if (isConstrained(tt)) {
+                        // Encroached: the point sees the edge at an angle > 90 deg.
+                        if ((ux-pa.x)*(ux-pb.x) + (uy-pa.y)*(uy-pb.y) < 0.0)
+                            encroached.push_back({e.first, e.second});
+                        continue;
+                    }
+                    const int nb = tt[0] == ci ? tt[1] : tt[0];
+                    if (nb < 0 || cavity.count(nb)) continue;
+                    // Neighbour joins the cavity if its circumcircle holds the point.
+                    const auto& nt = mesh_.triangles[nb];
+                    const auto& q0 = mesh_.vertices[nt.v[0]].p;
+                    const auto& q1 = mesh_.vertices[nt.v[1]].p;
+                    const auto& q2 = mesh_.vertices[nt.v[2]].p;
+                    const double Dn = 2.0*(q0.x*(q1.y-q2.y)+q1.x*(q2.y-q0.y)+q2.x*(q0.y-q1.y));
+                    if (std::fabs(Dn) < 1e-30) continue;
+                    const double cx = ((q0.x*q0.x+q0.y*q0.y)*(q1.y-q2.y)+(q1.x*q1.x+q1.y*q1.y)*(q2.y-q0.y)+(q2.x*q2.x+q2.y*q2.y)*(q0.y-q1.y))/Dn;
+                    const double cy = ((q0.x*q0.x+q0.y*q0.y)*(q2.x-q1.x)+(q1.x*q1.x+q1.y*q1.y)*(q0.x-q2.x)+(q2.x*q2.x+q2.y*q2.y)*(q1.x-q0.x))/Dn;
+                    const double r2 = (q0.x-cx)*(q0.x-cx) + (q0.y-cy)*(q0.y-cy);
+                    if ((ux-cx)*(ux-cx) + (uy-cy)*(uy-cy) < r2 * (1.0 - 1e-12)) {
+                        cavity.insert(nb);
+                        stack.push_back(nb);
+                    }
+                }
+            }
+            if (!encroached.empty()) {
+                std::sort(encroached.begin(), encroached.end());
+                encroached.erase(std::unique(encroached.begin(), encroached.end()), encroached.end());
+                for (const auto& e : encroached) {
+                    const auto& pa = mesh_.vertices[e.first].p;
+                    const auto& pb = mesh_.vertices[e.second].p;
+                    addBoundaryMidpoint(0.5*(pa.x+pb.x), 0.5*(pa.y+pb.y));
+                }
+            } else if (inside) {
+                addPoint(ux, uy);
+            } else {
+                // Circumcentre beyond a constraint without encroaching a cavity
+                // edge (rare): fall back to the centroid, which is interior.
+                addPoint((p0.x+p1.x+p2.x)/3.0, (p0.y+p1.y+p2.y)/3.0);
+            }
+        }
+        if (newPts.empty()) { stopReason = "no_new_points"; break; }
+        const std::vector<Point2D> prevExtra = extraInteriorPoints_;
+        extra.insert(extra.end(), newPts.begin(), newPts.end());
+        extraInteriorPoints_ = extra;
+
+        // Snapshot the old mesh and its point-location grid for interpolation.
+        const FemMesh oldMesh = mesh_;
+        const Eigen::VectorXd oldA = A_;
+        const std::vector<std::vector<int>> oldGrid = triangleGrid_;
+        const double oldCell = triangleCell_;
+        const int oldGnx = gridNx_, oldGny = gridNy_;
+        std::string meshErr;
+        if (!buildMesh(meshErr)) {
+            // Roll back to the previous valid mesh. Rebuilding it from the
+            // previous point set is deterministic and restores every derived
+            // index (vertex incidence, triangle grid, Robin/periodic pairs)
+            // consistently, instead of patching them piecemeal.
+            std::cerr << "FEM refinement: remesh in round " << round << " failed (" << meshErr
+                      << "); keeping the previous mesh" << std::endl;
+            stopReason = "remesh_failed";
+            stopMessage = meshErr;
+            extraInteriorPoints_ = prevExtra;
+            extra = prevExtra;
+            std::string rebuildErr;
+            if (!buildMesh(rebuildErr)) {
+                err = "FEM_MESH_FAILED: refinement rollback could not rebuild the previous mesh: " + rebuildErr;
+                stopReason = "rollback_failed";
+                stopMessage = err;
+                writeRecords();
+                return 3;
+            }
+            if (!parseRobinPeriodic(err)) { stopReason = "rollback_failed"; stopMessage = err; writeRecords(); return 3; }
+            if ((int)oldMesh.vertices.size() != (int)mesh_.vertices.size() || oldMesh.hash() != mesh_.hash()) {
+                err = "FEM_MESH_FAILED: refinement rollback rebuilt a different mesh";
+                stopReason = "rollback_failed";
+                stopMessage = err;
+                writeRecords();
+                return 3;
+            }
+            A_ = oldA;
+            break; // `solved` stays true: A_ is the solution on this mesh
+        }
+        if (!parseRobinPeriodic(err)) { stopReason = "periodic_mismatch"; stopMessage = err; writeRecords(); return 3; }
+        auto locateOld = [&](double x, double y) -> int {
+            const int ix = std::max(0, std::min(oldGnx-1, (int)std::floor((x - d.x0) / oldCell)));
+            const int iy = std::max(0, std::min(oldGny-1, (int)std::floor((y - d.y0) / oldCell)));
+            for (int ti : oldGrid[(size_t)iy * oldGnx + ix]) {
+                double l0,l1,l2;
+                if (pointInTri(x,y,oldMesh,ti,l0,l1,l2)) return ti;
+            }
+            return -1;
+        };
+        Eigen::VectorXd warm = Eigen::VectorXd::Zero(mesh_.vertices.size());
+        for (int vi = 0; vi < (int)mesh_.vertices.size(); ++vi) {
+            const auto& p = mesh_.vertices[vi].p;
+            int ti = locateOld(p.x, p.y);
+            if (ti < 0) ti = findTri(oldMesh, p.x, p.y); // tolerance edge cases only
+            if (ti < 0) continue;
+            double l0,l1,l2;
+            if (!pointInTri(p.x,p.y,oldMesh,ti,l0,l1,l2)) continue;
+            const auto& t = oldMesh.triangles[ti];
+            warm[vi] = l0*oldA[t.v[0]] + l1*oldA[t.v[1]] + l2*oldA[t.v[2]];
+        }
+        A_ = warm; // initial guess for the next solve()
+        solved = false;
+    }
+    // The last remesh (max_rounds reached) has not been solved yet.
+    if (!solved) rc = solve();
+    writeRecords();
+    return rc;
+}
+
+// FDM contract (AmperianForce.h): a calc_force body with magnetization
+// (mu_r != 1, B-H or permanent) must not touch a nonperiodic domain side; the
+// force on it would need the field outside the domain. Rejected before the
+// solve, with a warning, like the FDM run fails. Bodies with free current only
+// are accepted (their J x B needs no exterior field).
+bool FemEngine::checkForceBodies(std::string& err) const {
+    const DomainRect d = domain();
+    const double tol = 1e-9 * std::min(dx_, dy_);
+    for (const auto& t : mesh_.triangles) {
+        const int mid = t.material;
+        if (mid < 0 || mid >= (int)matData_.size()) continue;
+        const auto& md = matData_[mid];
+        if (!md.calcForce) continue;
+        if (!(md.hasMagnetization || md.hasBH() || std::fabs(md.mu_r - 1.0) > 1e-12)) continue;
+        for (int a = 0; a < 3; ++a) {
+            const auto& p = mesh_.vertices[t.v[a]].p;
+            const bool onX = !meshOpts_.periodicX && (p.x < d.x0 + tol || p.x > d.x1 - tol);
+            const bool onY = !meshOpts_.periodicY && (p.y < d.y0 + tol || p.y > d.y1 - tol);
+            if (onX || onY) {
+                std::cerr << "[WARNING] FEM forces: calc_force material '" << md.name
+                          << "' is magnetized and touches a nonperiodic domain boundary" << std::endl;
+                err = "FEM_UNSUPPORTED: Amperian force requires the magnetized body '" + md.name +
+                      "' to be inside the physical domain; enlarge the domain or select an interior body";
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+int FemEngine::run(const std::string& outDir, FemEngineResult* info) {    FemEngineResult res;
+    std::string err;
+    const bool profile = std::getenv("OMFDM_PROFILE") != nullptr;
+    auto clk = std::chrono::steady_clock::now();
+    auto mark = [&](const char* phase) {
+        if (!profile) return;
+        const auto now = std::chrono::steady_clock::now();
+        std::fprintf(stderr, "FEM_PROFILE %s %.3f s\n", phase,
+                     std::chrono::duration<double>(now - clk).count());
+        clk = now;
+    };
+    bool parsed = false;
+    // yaml-cpp throws on a value of the wrong type.
+    try { parsed = parseConfig(err); }
+    catch (const std::exception& e) { err = std::string("FEM_UNSUPPORTED: invalid configuration value: ") + e.what(); }
+    // Every exit writes fem_report.json; once a mesh exists, its inspection
+    // artifacts are written too (also when it failed the quality gate).
+    auto failWith = [&](const char* status, bool withMesh) {
+        if (withMesh && !mesh_.triangles.empty()) {
+            try { exportMeshArtifacts(outDir, 0); }
+            catch (const std::exception& e) { std::cerr << "[WARNING] FEM: mesh artifacts not written: " << e.what() << std::endl; }
+        }
+        try { writeReport(outDir, status, err, 1); } catch (...) {}
+        res.exitCode = 1; res.error = err; if (info) *info = res;
+        std::cerr << err << std::endl;
+        return 1;
+    };
+    if (!parsed) return failWith("config_error", false);
+    mark("parse_config");
+    if (!loadImage(err)) return failWith("config_error", false);
+    mark("load_image");
+    if (!buildMesh(err)) return failWith("mesh_failed", true);
+    mark("build_mesh");
+    if (!parseRobinPeriodic(err)) return failWith("rejected", true);
+    if (!checkForceBodies(err)) return failWith("rejected", true);
+    if (!checkNetCurrent(err)) return failWith("rejected", true);
+    if (meshOnly_) {
+        res.nodes = (int)mesh_.vertices.size();
+        res.triangles = (int)mesh_.triangles.size();
+        try {
+            exportMeshArtifacts(outDir, 0);
+            fs::create_directories(fs::path(outDir) / "InputImg");
+            cv::Mat inp = cv::imread(imagePath_, cv::IMREAD_COLOR);
+            if (!inp.empty()) writeImageChecked(outDir + "/InputImg/step_0001.png", inp);
+            writeReport(outDir, "mesh_only", "", 0);
+        } catch (const std::exception& e) {
+            err = std::string("FEM_EXPORT_FAILED: ") + e.what();
+            return failWith("export_failed", false);
+        }
+        if (info) *info = res;
+        std::cout << "FEM mesh generated (mesh_only, no solve). nodes=" << res.nodes
+                  << " triangles=" << res.triangles << std::endl;
+        return 0;
+    }
+    int rc = 0;
+    if (refinementEnabled_) {
+        // refine() leaves A_ solved on the final mesh (no extra solve here).
+        try {
+            rc = refine(outDir, err);
+        } catch (const std::exception& e) {
+            err = std::string("FEM_REFINEMENT_FAILED: ") + e.what();
+            rc = 3;
+        }
+        mark("refine+solve");
+        if (rc == 3) return failWith("refinement_failed", false); // mesh state is not trustworthy: do not export
+    } else {
+        rc = solve();
+        mark("solve");
+    }
+    res.nodes = (int)mesh_.vertices.size();
+    res.triangles = (int)mesh_.triangles.size();
+    try {
+        exportResults(outDir);
+    } catch (const std::exception& e) {
+        err = std::string("FEM_EXPORT_FAILED: ") + e.what();
+        return failWith("export_failed", false);
+    }
+    mark("export");
+    res.exitCode = rc;
+    if (rc == 1) res.error = "FEM_SOLVE_FAILED: factorization or solve failure";
+    else if (rc == 2) res.error = "FEM_NONCONVERGED: nonlinear solver did not reach tolerance";
+    try {
+        writeReport(outDir, rc == 0 ? "completed" : rc == 2 ? "nonconverged" : "solve_failed", res.error, rc);
+    } catch (...) {}
+    if (info) *info = res;
+    if (rc == 0)
+        std::cout << "FEM analysis completed. nodes=" << res.nodes << " triangles=" << res.triangles << std::endl;
+    else
+        std::cerr << res.error << std::endl;
+    return rc;
+}
+
+} // namespace fem
+} // namespace omfdm

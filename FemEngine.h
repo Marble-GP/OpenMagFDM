@@ -1,0 +1,197 @@
+#pragma once
+// Phase 1: linear (and basic nonlinear-source) FEM engine for 2D magnetostatics.
+// Invoked from MagFDMsolver when solver.engine == "fem".
+#ifndef FEMENGINE_H
+#define FEMENGINE_H
+
+#include "FemMesh.h"
+
+#include <Eigen/Sparse>
+#include <opencv2/opencv.hpp>
+#include <yaml-cpp/yaml.h>
+#include <string>
+#include <vector>
+#include <map>
+
+namespace omfdm {
+namespace fem {
+
+// Validate and normalise a soft-magnetic B-H table in place (see FemEngine.cpp).
+// Returns false with an FEM_INVALID_BH / FEM_UNSUPPORTED message on rejection.
+bool normalizeBHTable(std::vector<double>& H, std::vector<double>& B,
+                      const std::string& name, std::string& err);
+
+struct FemEngineResult {
+    int exitCode = 0;
+    std::string error;
+    int nodes = 0;
+    int triangles = 0;
+    double solveTimeMs = 0;
+};
+
+class FemEngine {
+public:
+    FemEngine(const std::string& configPath, const std::string& imagePath);
+    // Run the full pipeline and write results under outDir. Returns exit code.
+    int run(const std::string& outDir, FemEngineResult* info = nullptr);
+
+    // Solve (linear or nonlinear depending on materials). Returns 0 on success.
+    int solve();
+
+    // Accessors for tests.
+    const FemMesh& mesh() const { return mesh_; }
+    const Eigen::VectorXd& solution() const { return A_; }
+    const std::vector<double>& nodeMu() const { return nodeMu_; }
+    const std::vector<double>& elementMu() const { return elemMu_; }
+    std::array<double,2> remanentMagnetization(int materialIndex) const;
+    double residual() const { return lastResidual_; }
+    bool converged() const { return lastConverged_; }
+    int iterations() const { return lastIterations_; }
+    // Fixed-point (polarization) steps taken after Newton line-search failures.
+    int fixedPointSteps() const { return lastFixedPointSteps_; }
+    // Largest guaranteed contraction factor q of the fixed-point map over the
+    // nonlinear materials (0 when no B-H material is present).
+    double fixedPointContraction() const { return fixedPointContraction_; }
+    // Fixed-point reluctivity nu_FP of a material (constant nu for linear ones).
+    double fixedPointNu(int mid) const;
+    // Test hook: largest |difference| between the matrix-free residual used by
+    // the line search and the assembled K(A)A - rhs at the current solution,
+    // relative to the largest assembled entry.
+    double residualAgreement();
+    // Test hook: override the source J_z(x,y) (used by MMS).
+    void setSourceFunction(std::function<double(double,double)> f) { sourceFn_ = f; }
+    double dx() const { return dx_; }
+    double dy() const { return dy_; }
+    int nx() const { return nx_; }
+    int ny() const { return ny_; }
+
+private:
+    std::string configPath_;
+    std::string imagePath_;
+    YAML::Node config_;
+
+    // mesh / grid
+    cv::Mat imageRaw_;
+    cv::Mat imageFlippedRgb_;
+    std::vector<MaterialDesc> materials_;
+    std::vector<int> mask_;
+    FemMesh mesh_;
+    int nx_ = 0, ny_ = 0;
+    double dx_ = 0, dy_ = 0;
+
+    // per-material data parsed from config
+    struct MatData {
+        std::string name;
+        std::array<uint8_t,3> rgb = {255,255,255};
+        double mu_r = 1.0;
+        double jz = 0.0;
+        bool hasMagnetization = false;
+        bool calcForce = false;  // calc_force: write a Forces row (FDM contract)
+        double Br = 0.0;
+        double magAngle = 0.0;
+        // B-H table (optional): pairs (H, B), monotone.
+        std::vector<double> bhH, bhB;
+        bool hasBH() const { return bhH.size() >= 2 && bhH.size() == bhB.size(); }
+    };
+    std::vector<MatData> matData_;
+    std::vector<double> nodeMu_;   // per-vertex mu (for export)
+    std::vector<double> jzScale_;  // per-material current-conservation scale for thin regions
+    std::vector<double> elemMu_;   // per-element secant mu
+    std::vector<std::vector<int>> vertexTriangles_; // vertex -> incident elements
+    std::vector<std::vector<int>> triangleGrid_;    // uniform point-location grid
+    double triangleCell_ = 0.0;
+    int gridNx_ = 0, gridNy_ = 0;
+
+    Eigen::VectorXd A_;            // solution (nodal A_z)
+    Eigen::VectorXd rhs_;
+    Eigen::SparseMatrix<double, Eigen::RowMajor> K_;
+    std::function<double(double,double)> sourceFn_; // optional MMS source
+
+    // parsed mesh params
+    std::string engine_ = "fem";
+    MeshBuildOptions meshOpts_;
+    // nonlinear config
+    bool nonlinearEnabled_ = true;
+    int nonlinearMaxIter_ = 50;
+    double nonlinearTol_ = 5e-4;
+    double relaxation_ = 0.7;               // parsed/validated for shared FDM configs; unused by FEM
+    std::string jacobianMode_ = "tangent"; // only "tangent"; "secant" warns and uses tangent
+    double lineSearchC_ = 1e-4;
+    double lineSearchRho_ = 0.65;
+    int lineSearchMax_ = 50;
+    // Robin BCs: list of (edge endpoints index pair, alpha,beta,gamma)
+    struct RobinEdge { int i, j; double alpha,beta,gamma; };
+    std::vector<RobinEdge> robinEdges_;
+    std::vector<std::pair<int,int>> periodicPairs_;
+    std::vector<int> periodicSigns_; // +1 periodic, -1 antiperiodic
+    // refinement config
+    bool refinementEnabled_ = false;
+    // solver.fem.mesh_only: build, check and export the mesh without solving.
+    bool meshOnly_ = false;
+    int refinementMaxRounds_ = 8;
+    double refinementTheta_ = 0.5;
+    double refinementTarget_ = 1e-3;
+    std::vector<Point2D> extraInteriorPoints_;
+    int lastIterations_ = 0;
+    int lastFixedPointSteps_ = 0;
+    double fixedPointContraction_ = 0.0;
+    double lastResidual_ = 0.0;
+    bool lastConverged_ = false;
+
+    // helpers
+    // Per-material current-conservation scale (see assemble()).
+    std::vector<double> currentScales() const;
+    // Mesh inspection artifacts under outDir/Mesh: nodes.csv, triangles.csv,
+    // mesh.png (overlay on the input image) and mesh.json with the quality
+    // gate and logical checks. Also written for a mesh that failed the gate.
+    void exportMeshArtifacts(const std::string& outDir, int missingSamples) const;
+    // outDir/fem_report.json: run status, mesh summary and solver statistics.
+    void writeReport(const std::string& outDir, const std::string& status,
+                     const std::string& error, int exitCode) const;
+    bool anyNonlinear() const;
+    void parseNonlinearConfig();
+    // Fails if opposite periodic sides do not have matching nodes.
+    bool parseRobinPeriodic(std::string& err);
+    double evalNu(double Bmag, int mid) const;
+    double evalDnu(double Bmag, int mid) const;
+    double coEnergyDensity(double Bmag, int mid) const;
+    DomainRect domain() const {
+        return domainRect(nx_, ny_, dx_, dy_, meshOpts_.periodicX, meshOpts_.periodicY);
+    }
+    // Periodic partners are one unknown: A_v = sign[v] * A_root[v].
+    void periodicClasses(std::vector<int>& root, std::vector<int>& sign) const;
+    // False if nothing fixes the level of A_z, so no net current can flow.
+    bool hasCurrentReturn() const;
+    bool checkNetCurrent(std::string& err) const;
+    std::map<int,double> dirichletNodes() const;
+    std::vector<int> periodicDofRoots(const std::map<int,double>& fixed,
+                                      std::vector<int>& freeNodes,
+                                      std::vector<int>& signs) const;
+    void assembleJacobian(Eigen::SparseMatrix<double,Eigen::RowMajor>& J) const;
+    // Constant fixed-point matrix: element stiffness with nu_FP, plus the same
+    // Robin terms as assemble().
+    void assembleFixedPointMatrix(Eigen::SparseMatrix<double,Eigen::RowMajor>& K) const;
+    void appendRobinTriplets(std::vector<Eigen::Triplet<double>>& trips) const;
+
+    bool parseConfig(std::string& err);
+    bool loadImage(std::string& err);
+    bool checkForceBodies(std::string& err) const;
+    bool buildMesh(std::string& err);
+    void buildTriangleIndex();
+    int findTriangle(double x, double y) const;
+    void assemble();
+    // K(A_) A_ - rhs_ without assembling K. rhs_ does not depend on A_ and
+    // must come from a previous assemble() on the same mesh.
+    Eigen::VectorXd residualMatrixFree() const;
+    bool solveLinear();
+    // Adaptive loop; leaves A_ solved on the final mesh. Returns the solve()
+    // code (0/1/2), or 3 with err set when the mesh state cannot be restored.
+    // A failed remesh rolls back to the previous valid mesh and stops.
+    int refine(const std::string& outDir, std::string& err);
+    void exportResults(const std::string& outDir);
+};
+
+} // namespace fem
+} // namespace omfdm
+
+#endif // FEMENGINE_H

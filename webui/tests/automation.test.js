@@ -437,3 +437,27 @@ test('private settings corruption fails loudly instead of resetting credentials'
     await fs.rm(filename);
     await assert.rejects(new Access(f.base,{directory}).init(),{code:'MCP_SETTINGS_MISSING'},'profiles without settings must not be silently reset');
 });
+test('result_summary reports FEM run reports and mesh checks without claiming convergence for mesh-only runs',async t=>{
+    const f=await fixture(t);
+    const report={engine:'fem',status:'mesh_only',exit_code:0,error:'',mesh:{nodes:10,triangles:12,quality_passed:true,min_angle_deg:26,details:'Mesh/mesh.json'}};
+    await f.wa.write('results/fem/fem_report.json',Buffer.from(JSON.stringify(report)),null);
+    await f.wa.write('results/fem/Mesh/mesh.json',Buffer.from(JSON.stringify({nodes:10,triangles:12,quality:{passed:true},issues:['2 output pixels are outside every triangle']})),null);
+    f.runtime.jobs.records.push({jobId:'j',user:'user_a',status:'completed',converged:true,resultId:'results/fem'});
+    const r=await execute('result_summary',{id:'results/fem',offset:0,limit:10},f.actor,f.runtime);
+    assert.equal(r.converged,null);assert.equal(r.totalSteps,0);
+    assert.equal(r.fem.report.status,'mesh_only');assert.equal(r.fem.mesh.nodes,10);
+    assert.ok(r.warnings.some(w=>/mesh-only run: no fields were solved/.test(w)));
+    assert.ok(r.warnings.includes('FEM mesh: 2 output pixels are outside every triangle'));
+    assert.ok(!r.warnings.some(w=>/not certified/.test(w)));
+    await f.wa.write('results/fem/fem_report.json',Buffer.from(JSON.stringify({...report,status:'mesh_failed',exit_code:1,error:'FEM_MESH_FAILED: min angle below configured gate'})),(await f.wa.describe('results/fem/fem_report.json')).revision);
+    const failed=await execute('result_summary',{id:'results/fem',offset:0,limit:10},f.actor,f.runtime);
+    assert.ok(failed.warnings.includes('FEM run status mesh_failed: FEM_MESH_FAILED: min angle below configured gate'));
+    await f.wa.write('results/fdm/conditions.json',Buffer.from('{}'),null);
+    const fdm=await execute('result_summary',{id:'results/fdm',offset:0,limit:10},f.actor,f.runtime);
+    assert.equal(fdm.fem,null);assert.equal(fdm.converged,null);
+    const {outputs}=require('../automation/tools');
+    for(const value of [r,failed,fdm])assert.equal(outputs.result_summary.safeParse(value).success,true);
+    const template=require('../automation/tools').template('fem');
+    const core=require('../public/workspace-core'),inspection=core.inspect(template,require('../public/yaml-schema.json'),require('js-yaml'));
+    assert.equal(inspection.valid,true);assert.deepEqual(inspection.diagnostics,[]);assert.equal(inspection.summary.engine,'fem');assert.equal(inspection.summary.femMesh.meshOnly,true);
+});

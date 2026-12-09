@@ -18,6 +18,10 @@ add_library(omfdm_core STATIC
     MagneticFieldAnalyzer.h
     AsyncWriter.cpp
     AsyncWriter.h
+    FemMesh.cpp
+    FemMesh.h
+    FemEngine.cpp
+    FemEngine.h
     tinyexpr/tinyexpr.cpp
     tinyexpr/tinyexpr.h
 )
@@ -96,7 +100,11 @@ target_link_libraries(omfdm_core PUBLIC
     ${TIFF_LIBRARIES}
     $<$<BOOL:${OpenMP_CXX_FOUND}>:OpenMP::OpenMP_CXX>
 )
-target_include_directories(omfdm_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR} PRIVATE ${TIFF_INCLUDE_DIRS})
+target_include_directories(omfdm_core PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/third_party/CDT/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/third_party/picosha2
+    PRIVATE ${TIFF_INCLUDE_DIRS})
 target_link_libraries(MagFDMsolver PRIVATE omfdm_core)
 
 if(BUILD_TESTING)
@@ -104,6 +112,23 @@ if(BUILD_TESTING)
     target_include_directories(input_snapshot_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
     target_link_libraries(input_snapshot_test PRIVATE yaml-cpp::yaml-cpp)
     add_test(NAME input_snapshot COMMAND input_snapshot_test "${CMAKE_CURRENT_BINARY_DIR}/snapshot-test-artifacts")
+endif()
+
+if(BUILD_TESTING)
+    find_package(Python3 COMPONENTS Interpreter)
+    set(OMFDM_PIL_STATUS 1)
+    if(Python3_Interpreter_FOUND)
+        execute_process(COMMAND ${Python3_EXECUTABLE} -c "import PIL"
+                        RESULT_VARIABLE OMFDM_PIL_STATUS OUTPUT_QUIET ERROR_QUIET)
+    endif()
+    if(OMFDM_PIL_STATUS EQUAL 0)
+        add_test(NAME fdm_checksum
+            COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/fdm_checksum.py
+                    $<TARGET_FILE:MagFDMsolver>
+                    ${CMAKE_CURRENT_BINARY_DIR}/fdm_checksum_artifacts)
+    else()
+        message(STATUS "fdm_checksum test not registered: it needs Python 3 with Pillow")
+    endif()
 endif()
 
 # v1.6 domain-decomposition wall-time benchmark (reuses the analyzer as patch solvers)
@@ -138,4 +163,46 @@ if(BUILD_TESTING)
         NAME polar_magnetization_curl
         COMMAND polar_magnetization_curl_test
     )
+endif()
+
+if(BUILD_TESTING)
+    add_executable(fem_mesh_pipeline_test tests/fem_mesh_pipeline_test.cpp)
+    target_include_directories(fem_mesh_pipeline_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    target_link_libraries(fem_mesh_pipeline_test PRIVATE omfdm_core)
+    add_test(NAME fem_mesh_pipeline COMMAND fem_mesh_pipeline_test)
+
+    add_executable(fem_linear_test tests/fem_linear_test.cpp)
+    target_include_directories(fem_linear_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    target_link_libraries(fem_linear_test PRIVATE omfdm_core)
+    add_test(NAME fem_linear COMMAND fem_linear_test)
+
+    add_executable(fem_regression_test tests/fem_regression_test.cpp)
+    target_include_directories(fem_regression_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    target_link_libraries(fem_regression_test PRIVATE omfdm_core)
+    add_test(NAME fem_regression COMMAND fem_regression_test)
+
+    add_executable(fem_analytic_test tests/fem_analytic_test.cpp)
+    target_include_directories(fem_analytic_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    target_link_libraries(fem_analytic_test PRIVATE omfdm_core)
+    add_test(NAME fem_analytic COMMAND fem_analytic_test)
+
+    add_executable(fem_nonlinear_test tests/fem_nonlinear_test.cpp)
+    target_include_directories(fem_nonlinear_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    target_link_libraries(fem_nonlinear_test PRIVATE omfdm_core)
+    add_test(NAME fem_nonlinear COMMAND fem_nonlinear_test)
+
+    add_executable(fem_adaptive_test tests/fem_adaptive_test.cpp)
+    target_include_directories(fem_adaptive_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    target_link_libraries(fem_adaptive_test PRIVATE omfdm_core)
+    add_test(NAME fem_adaptive COMMAND fem_adaptive_test)
+
+    add_executable(fem_export_compat_test tests/fem_export_compat_test.cpp)
+    target_include_directories(fem_export_compat_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    target_link_libraries(fem_export_compat_test PRIVATE omfdm_core)
+    add_test(NAME fem_export_compat COMMAND fem_export_compat_test)
+
+    add_executable(fem_review_fixes_test tests/fem_review_fixes_test.cpp)
+    target_include_directories(fem_review_fixes_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    target_link_libraries(fem_review_fixes_test PRIVATE omfdm_core)
+    add_test(NAME fem_review_fixes COMMAND fem_review_fixes_test)
 endif()

@@ -494,6 +494,83 @@ struct SolverNumericsTest {
         std::cout << "optimization comparisons=" << cases << " field_reuses=" << field_hits
                   << " krylov_reuses=" << krylov_hits << " ls_exhaustions=" << ls_failures << '\n';
     }
+    // A failed line search falls back to the fixed-point (polarization)
+    // iteration with the constant operator K_FP; Newton resumes once the
+    // residual meets the Armijo decrease. A single full-step trial with a
+    // strict Armijo constant (each step must cut the residual by 70 %)
+    // rejects the Newton steps far from the solution; the run must still
+    // reach the plain Newton solution. An exhausted budget must end
+    // non-converged with the best evaluated state.
+    static void fixedPointTests(MagneticFieldAnalyzer& a) {
+        const double mu0 = 4e-7 * M_PI;
+        {
+            MagneticFieldAnalyzer::MuValue s;
+            s.static_value = 37.0;
+            require(std::abs(a.fixedPointPermeability(s) - 37.0 * mu0) < 1e-15, "fixed-point mu of a static material");
+            nonlinearFixture(a, false, true);
+            const double mu_fp = a.fixedPointPermeability(a.material_mu["iron"]);
+            // Between the saturated slope (about mu0) and the initial 8000 mu0,
+            // and the mid-range of reluctivities lies within a factor 2 of mu0.
+            require(mu_fp > mu0 && mu_fp < 2.0 * mu0 + 1e-12, "fixed-point mu of the iron table out of range");
+        }
+        int cases = 0, steps = 0;
+        double worst = 0;
+        for (bool polar : {false, true}) for (bool horizontal : {false, true}) {
+            auto setup = [&]() {
+                nonlinearFixture(a, polar, horizontal);
+                a.bc_inner = a.bc_outer = a.bc_left = a.bc_right = a.bc_top = a.bc_bottom = bc("dirichlet");
+                a.bc_inner.value = a.bc_outer.value = a.bc_left.value = a.bc_right.value = a.bc_top.value = a.bc_bottom.value = 0;
+                a.bc_theta_min = a.bc_theta_max = bc("periodic");
+                a.bc_theta_min.value = a.bc_theta_max.value = horizontal ? -1 : 1;
+                a.has_nonlinear_materials = true;
+                a.dd_warm_start_ = false;
+                a.coarsening_enabled = false;
+                a.analysis_convergence_ok_ = true;
+                a.nonlinear_config = MagneticFieldAnalyzer::NonlinearSolverConfig();
+                a.nonlinear_config.max_iterations = 100;
+                a.nonlinear_config.tolerance = 1e-9;
+                a.nonlinear_config.jacobian_tangent = true;
+                a.nonlinear_config.anderson.enabled = false;
+                a.jz_map *= 30.0; a.Jz_mag_map *= 30.0;  // into saturation
+                a.Az = Eigen::MatrixXd::Zero(a.ny, a.nx);
+            };
+            setup();
+            { Capture capture; a.solveNonlinearNewtonKrylov(); }
+            require(a.last_nonlinear_converged_, "fixed-point baseline did not converge");
+            const Eigen::MatrixXd reference = a.Az;
+
+            setup();
+            a.nonlinear_config.line_search_adaptive = false;
+            a.nonlinear_config.line_search_alpha_init = 1.0;
+            a.nonlinear_config.line_search_max_trials = 1;
+            a.nonlinear_config.line_search_c = 0.7;
+            { Capture capture; a.solveNonlinearNewtonKrylov(); }
+            require(a.last_nonlinear_converged_, "Newton + fixed-point fallback did not converge");
+            const double diff = (a.Az - reference).cwiseAbs().maxCoeff()
+                              / std::max(reference.cwiseAbs().maxCoeff(), 1e-30);
+            require(diff < 1e-6, "fixed-point fallback reached a different solution");
+            worst = std::max(worst, diff);
+            steps += a.getLastFixedPointSteps();
+
+            // One outer iteration (fixed-point budget 20 steps): the run ends
+            // non-converged, at the iteration limit or with the budget spent.
+            setup();
+            a.nonlinear_config.max_iterations = 1;
+            a.nonlinear_config.tolerance = 1e-14;
+            a.nonlinear_config.line_search_adaptive = false;
+            a.nonlinear_config.line_search_alpha_init = 1e6;
+            a.nonlinear_config.line_search_max_trials = 1;
+            { Capture capture; a.solveNonlinearNewtonKrylov(); }
+            require(!a.last_nonlinear_converged_ && !a.analysis_convergence_ok_, "exhausted fixed-point budget reported converged");
+            require(a.Az.allFinite() && a.mu_map.allFinite() && std::isfinite(a.last_nonlinear_residual_),
+                    "exhausted fixed-point budget left a nonfinite state");
+            ++cases;
+        }
+        // Not every grid rejects a Newton step at this Armijo constant.
+        require(steps > 0, "fixed-point fallback never used");
+        std::cout << "fixed_point cases=" << cases << " steps=" << steps
+                  << " max_rel_diff_to_newton=" << worst << '\n';
+    }
     static void initializationTests(MagneticFieldAnalyzer& a) {
         environment("NK_PROF", "1");
         environment("OMFDM_TANGENT_OPTIMIZATIONS", "6");
@@ -752,6 +829,7 @@ int main(int argc, char** argv) {
         SolverNumericsTest::accelerationTests(a);
         SolverNumericsTest::innerSolverTests(a);
         SolverNumericsTest::optimizationTests(a);
+        SolverNumericsTest::fixedPointTests(a);
         SolverNumericsTest::initializationTests(a);
         SolverNumericsTest::predictionTests(a);
         return 0;

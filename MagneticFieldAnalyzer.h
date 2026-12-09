@@ -43,6 +43,7 @@
 #define SOLVER_TOLERANCE (1e-6)
 #define SOLVER_MAX_ITERATIONS (5000)
 namespace omfdm { struct TangentKrylovWorkspace; }
+namespace omfdm { namespace fem { class FemEngine; } }
 
 /**
  * @brief 2D Magnetic Field Analyzer using Finite Difference Method
@@ -52,6 +53,7 @@ namespace omfdm { struct TangentKrylovWorkspace; }
  */
 class MagneticFieldAnalyzer {
 public:
+    friend class omfdm::fem::FemEngine;
     /**
      * @brief Constructor
      * @param config_path Path to YAML configuration file
@@ -87,6 +89,8 @@ public:
     // The transient logger uses this for a concise per-step summary when
     // nonlinear_solver.verbose is false.
     int  getLastNonlinearIterations() const { return last_nonlinear_iterations_; }
+    // Fixed-point fallback steps taken by the most recent Newton-Krylov solve.
+    int  getLastFixedPointSteps() const { return last_fixed_point_steps_; }
     double getLastNonlinearResidual() const { return last_nonlinear_residual_; }
     bool lastNonlinearConverged() const { return last_nonlinear_converged_; }
     bool lastNonlinearWarmStartSafe() const { return last_nonlinear_warm_start_safe_; }
@@ -94,6 +98,7 @@ public:
     long total_linear_iters_ = 0;
     int  num_linear_solves_  = 0;
     int  last_nonlinear_iterations_ = 0;
+    int  last_fixed_point_steps_ = 0;
     double last_nonlinear_residual_ = 0.0;
     bool last_nonlinear_converged_ = true;
     bool last_nonlinear_warm_start_safe_ = false;
@@ -400,6 +405,15 @@ public:
      */
     double evaluateMuDerivative(const MuValue& mu_val, double H_magnitude);
 
+    /**
+     * @brief Constant permeability of the fixed-point (polarization) fallback.
+     *
+     * Samples B(H) of a material and returns 1/nu_FP [H/m], where nu_FP is
+     * the mid-range of the sampled differential and secant reluctivities
+     * [lo, hi]. A STATIC material returns its own permeability.
+     */
+    double fixedPointPermeability(const MuValue& mu_val);
+
 private:
     omfdm::LinearSolveCounters linear_profile_;
     std::vector<int> last_chunk_openmp_teams_;
@@ -537,21 +551,21 @@ private:
         double eisenstat_walker_alpha;    // EW α (default 2.0, Choice 2)
         double eisenstat_walker_eta_min;  // floor (default 1e-6, matches SOLVER_TOLERANCE)
         double eisenstat_walker_eta_max;  // initial / cap (default 0.1)
-        // Line-search merit function. "residual" (default) = classic Armijo on
+        // Line-search merit function. "residual" (default with secant) = classic Armijo on
         // ||A(μ(x))x − b||. "energy" = Armijo on the CONVEX energy functional
         // W(Az) (see computeEnergyObjective): since B(H) is monotone the
         // problem is convex minimization with ∇W = R, and ||R|| is NOT
         // monotone along descent paths of a non-quadratic convex function —
         // rejecting steps because ||R|| transiently rises is what pins α at
         // ~0.1 and produces the linear-rate crawl. Energy mode starts every
-        // iteration at α=1 (no ratchet).
+        // iteration at α=1 (no ratchet). Default with the tangent Jacobian.
         bool line_search_energy;
 
-        // Newton matrix: "secant" (default; the frozen-mu operator A plus the
-        // r-weighted diagonal correction — historical behavior) or "tangent"
-        // (consistent tangent: A plus per-cell rank-one (nu_d - nu)(g g^T)
-        // corrections capturing the B-H curve's differential reluctivity;
-        // combine with line_search_objective: energy — the Stage G gate
+        // Newton matrix: "tangent" (default; consistent tangent: A plus
+        // per-cell rank-one (nu_d - nu)(g g^T) corrections capturing the B-H
+        // curve's differential reluctivity) or "secant" (the frozen-mu
+        // operator A plus the r-weighted diagonal correction — the former
+        // default). The tangent defaults to line_search_objective: energy — the Stage G gate
         // measured 25 true-tolerance iterations with alpha=1 accepted for the
         // exact-Jacobian x energy-merit pairing, vs 48 plateau-stalled
         // iterations for secant x residual).
