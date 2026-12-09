@@ -6,7 +6,7 @@
       "example": "coordinate_system: polar"
     },
     "solver": {
-      "description": "Solver engine selection. 'fdm' (default) or 'fem' (image-based 2D FEM). FEM supports cartesian coordinates (static and transient analysis, no domain decomposition).",
+      "description": "Solver engine selection. 'fdm' (default) or 'fem' (image-based 2D FEM). FEM supports cartesian and polar coordinates (static and transient analysis; domain_decomposition is an FDM mode and is ignored).",
       "children": ["engine", "fem"],
       "example": "solver:\n  engine: fem\n  fem:\n    mesh:\n      min_spacing: 0.001"
     },
@@ -17,7 +17,7 @@
       "validParents": ["solver"]
     },
     "fem": {
-      "description": "Image-based 2D FEM options (cartesian coordinates).",
+      "description": "Image-based 2D FEM options (cartesian or polar coordinates; spacings in metres).",
       "children": ["mesh", "refinement", "mesh_only"],
       "example": "fem:\n  mesh:\n    min_spacing: 0.001\n  refinement:\n    enabled: true",
       "validParents": ["solver"]

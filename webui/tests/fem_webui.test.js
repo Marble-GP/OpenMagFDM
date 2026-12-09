@@ -23,8 +23,16 @@ test('mesh_only is a known boolean under solver.fem', () => {
 
 test('FEM refusals of the solver are reported in the editor', () => {
     const errors = text => check(text).filter(d => d.type === 'error').map(d => d.text);
-    assert.match(errors(fem + 'coordinate_system: polar\n')[0], /cartesian coordinates only/);
-    assert.match(errors(fem + 'domain_decomposition:\n  enabled: true\n')[0], /Domain decomposition/);
+    assert.deepEqual(errors(fem + 'coordinate_system: polar\n'), []);
+    assert.ok(errors(fem + 'coordinate_system: spherical\n').some(t => /cartesian and polar/.test(t)));
+    const anti = 'coordinate_system: polar\npolar_domain: {theta_range: 2*pi}\npolar_boundary_conditions:\n' +
+        '  theta_min: {type: periodic, value: -1}\n  theta_max: {type: periodic, value: -1}\n';
+    assert.match(errors(fem + anti)[0], /anti-periodic theta over the full turn/);
+    assert.deepEqual(errors(fem + anti.replace('2*pi', 'pi/2')), []);
+    const dd = check(fem + 'domain_decomposition:\n  enabled: true\n');
+    assert.equal(dd.length, 1);
+    assert.equal(dd[0].type, 'warning');
+    assert.match(dd[0].text, /FDM solution mode/);
     assert.match(errors(fem + '  fem:\n    mesh:\n      min_angle_deg: 33\n')[0], /0 to 30 degrees/);
     assert.deepEqual(errors(fem + '  fem:\n    mesh:\n      min_angle_deg: 30\n'), []);
     // Transient runs (parallel chunks included) and formula mu_r/jz are

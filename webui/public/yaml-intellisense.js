@@ -191,10 +191,17 @@
         if (map(doc.solver) && doc.solver.engine === 'fem') {
             // Mirrors the FEM engine's own refusals (FEM_UNSUPPORTED); the solver stays authoritative.
             const enabled = v => v === true || v === 'true';
-            if (own(doc, 'coordinate_system') && doc.coordinate_system !== 'cartesian')
-                report(['coordinate_system'], 'FEM supports cartesian coordinates only; the FEM run will be refused.', 'error');
+            if (own(doc, 'coordinate_system') && !['cartesian', 'polar'].includes(doc.coordinate_system))
+                report(['coordinate_system'], 'FEM supports cartesian and polar coordinates; the FEM run will be refused.', 'error');
+            const pbc = doc.polar_boundary_conditions;
+            const range = doc.polar_domain?.theta_range;
+            const fullTurn = range === undefined || /^\s*2\s*\*\s*pi\s*$/i.test(String(range)) || Math.abs(Number(range) - 2 * Math.PI) < 1e-6;
+            const anti = side => map(pbc?.[side]) && pbc[side].type === 'periodic' && number(pbc[side].value) !== null && number(pbc[side].value) < 0;
+            if (doc.coordinate_system === 'polar' && fullTurn && (anti('theta_min') || anti('theta_max')))
+                report(['polar_boundary_conditions', anti('theta_min') ? 'theta_min' : 'theta_max'],
+                    'FEM refuses an anti-periodic theta over the full turn (theta_range: 2*pi).', 'error');
             if (map(doc.domain_decomposition) && enabled(doc.domain_decomposition.enabled))
-                report(['domain_decomposition', 'enabled'], 'Domain decomposition is not available with engine: fem.', 'error');
+                report(['domain_decomposition', 'enabled'], 'Domain decomposition is an FDM solution mode; the FEM ignores it and solves the whole domain.');
             const gate = number(doc.solver.fem?.mesh?.min_angle_deg);
             if (gate !== null && !(gate >= 0 && gate <= 30))
                 report(['solver', 'fem', 'mesh', 'min_angle_deg'], 'Use 0 to 30 degrees; larger gates do not terminate and are refused.', 'error');
