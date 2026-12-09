@@ -1,5 +1,7 @@
 #include "FemMesh.h"
 #include <opencv2/opencv.hpp>
+#include <algorithm>
+#include <cmath>
 #include <iostream>
 #include <vector>
 #include <string>
@@ -104,6 +106,79 @@ int main() {
             int cnt = 0; for (int v : mask) if (v == 1) cnt++;
             if (cnt != 1) return fail("mask: expected 1 material pixel, got " + std::to_string(cnt));
             std::cout << "mask: OK" << std::endl;
+        }
+
+        // --- Test 5: polar lattice (full turn with a block across the seam,
+        // periodic sector, nonperiodic sector with r on the rows) ---
+        {
+            struct Case { const char* name; bool rOnColumns, fullTurn, periodicTheta; double theta; };
+            const Case cases[] = {
+                {"polar full turn", true, true, true, 2.0 * M_PI},
+                {"polar periodic sector", true, false, true, M_PI / 4.0},
+                {"polar sector (r on rows)", false, false, false, M_PI / 3.0},
+            };
+            for (const auto& c : cases) {
+                const int nr = 24, nth = c.fullTurn ? 48 : 16;
+                const int w = c.rOnColumns ? nr : nth, h = c.rOnColumns ? nth : nr;
+                cv::Mat img(h, w, CV_8UC3, cv::Scalar(255, 255, 255));
+                // Material at radial index 8..12 and angular index 0..3 and
+                // nth-4..nth-1 (both theta ends), plus 7..9.
+                auto set = [&](int a, int bb) {
+                    const int i = c.rOnColumns ? a : bb, j = c.rOnColumns ? bb : a; // j from the bottom
+                    img.at<cv::Vec3b>(h - 1 - j, i) = cv::Vec3b(0, 0, 255);
+                };
+                for (int a = 8; a <= 12; ++a) {
+                    for (int bb = 0; bb < 4; ++bb) { set(a, bb); set(a, nth - 1 - bb); }
+                    for (int bb = 7; bb <= 9; ++bb) set(a, bb);
+                }
+                MeshBuildOptions opts;
+                opts.minAngleDeg = 20.0;
+                opts.polar.enabled = true;
+                opts.polar.rOnColumns = c.rOnColumns;
+                opts.polar.rStart = 0.01;
+                opts.polar.dr = 0.001;
+                opts.polar.dtheta = c.theta / nth;
+                opts.polar.thetaOffset = 0.1;
+                opts.polar.fullTurn = c.fullTurn;
+                (c.rOnColumns ? opts.periodicY : opts.periodicX) = c.periodicTheta;
+                FemMesh m = MeshBuilder::build(img, mats, 1.0, 1.0, opts);
+                if (!m.quality.passed) return fail(std::string(c.name) + ": quality failed: " + m.quality.failureReason);
+                if (m.quality.minAngleDeg < 20.0 - 0.05) return fail(std::string(c.name) + ": min angle");
+                // Material area against the pixel cells (chords cut the arcs).
+                double matArea = 0.0, pixArea = 0.0;
+                for (const auto& t : m.triangles) {
+                    if (t.material != 1) continue;
+                    const auto& p0 = m.vertices[t.v[0]].p; const auto& p1 = m.vertices[t.v[1]].p; const auto& p2 = m.vertices[t.v[2]].p;
+                    matArea += 0.5 * std::fabs((p1.x-p0.x)*(p2.y-p0.y) - (p2.x-p0.x)*(p1.y-p0.y));
+                }
+                for (int a = 8; a <= 12; ++a) {
+                    for (int bb = 0; bb < nth; ++bb) {
+                        const bool in = bb < 4 || bb >= nth - 4 || (bb >= 7 && bb <= 9);
+                        if (!in) continue;
+                        const double bw = (!c.periodicTheta && (bb == 0 || bb == nth - 1)) ? 0.5 : 1.0;
+                        const int i = c.rOnColumns ? a : bb, j = c.rOnColumns ? bb : a;
+                        pixArea += bw * opts.polar.pixelArea(i, j, w, h);
+                    }
+                }
+                if (std::fabs(matArea - pixArea) > 0.01 * pixArea)
+                    return fail(std::string(c.name) + ": material area " + std::to_string(matArea) + " vs " + std::to_string(pixArea));
+                // Periodic sector: every theta-side node has its partner.
+                if (c.periodicTheta && !c.fullTurn) {
+                    std::vector<double> lo, hi;
+                    for (const auto& v : m.vertices) {
+                        const Point2D l = m.lattice(v.p);
+                        const double a = c.rOnColumns ? l.x : l.y, bb = c.rOnColumns ? l.y : l.x;
+                        if (std::fabs(bb + 0.5) < 1e-6) lo.push_back(a);
+                        if (std::fabs(bb - (nth - 0.5)) < 1e-6) hi.push_back(a);
+                    }
+                    std::sort(lo.begin(), lo.end()); std::sort(hi.begin(), hi.end());
+                    if (lo.size() != hi.size() || lo.size() < 2) return fail(std::string(c.name) + ": theta sides differ");
+                    for (size_t k = 0; k < lo.size(); ++k)
+                        if (std::fabs(lo[k] - hi[k]) > 1e-6) return fail(std::string(c.name) + ": theta side nodes differ");
+                }
+                std::cout << c.name << ": OK triangles=" << m.triangles.size() << " minAngle=" << m.quality.minAngleDeg
+                          << " area " << matArea << " vs " << pixArea << std::endl;
+            }
         }
 
         std::cout << "All fem_mesh_pipeline checks passed." << std::endl;

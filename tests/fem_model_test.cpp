@@ -395,6 +395,141 @@ static int testTransientAntiperiodic(const fs::path& root) {
     return 0;
 }
 
+// ---------- polar lattice (coordinate_system: polar) ----------
+
+static Eigen::MatrixXd readCsvMatrix(const fs::path& csv) {
+    std::vector<std::vector<double>> rows;
+    std::ifstream f(csv);
+    for (std::string line; std::getline(f, line);) {
+        if (line.empty()) continue;
+        std::vector<double> r;
+        std::stringstream ss(line);
+        for (std::string c; std::getline(ss, c, ',');) r.push_back(std::stod(c));
+        rows.push_back(r);
+    }
+    Eigen::MatrixXd m(rows.size(), rows.empty() ? 0 : rows[0].size());
+    for (size_t i = 0; i < rows.size(); ++i)
+        for (size_t j = 0; j < rows[i].size(); ++j) m(i, j) = rows[i][j];
+    return m;
+}
+
+// Runs a polar configuration; img is in lattice layout (row j from the
+// bottom), written top-down.
+static int runPolar(const fs::path& dir, const cv::Mat& lattice, const std::string& body, Eigen::MatrixXd& az,
+                    FemEngineResult& info) {
+    fs::create_directories(dir);
+    cv::Mat img;
+    cv::flip(lattice, img, 0);
+    cv::imwrite((dir / "model.png").string(), img);
+    {
+        std::ofstream c(dir / "config.yaml");
+        c << "coordinate_system: polar\n" << body;
+        c << "solver:\n  engine: fem\n";
+        c << "export: { format: csv, async: false }\n";
+    }
+    FemEngine eng((dir / "config.yaml").string(), (dir / "model.png").string());
+    if (eng.run((dir / "out").string(), &info) != 0) return fail("polar run failed in " + dir.string() + ": " + info.error);
+    az = readCsvMatrix(dir / "out" / "Az" / "step_0001.csv");
+    return 0;
+}
+
+// Coaxial ring conductor on a full turn (inner Neumann, outer A = 0): the
+// exported Az at the pixel radii against the analytic potential, for r on
+// the columns and on the rows (the transposed image gives the transposed
+// result).
+static int testPolarCoax(const fs::path& root) {
+    const int nr = 41, nth = 64;
+    const double r0 = 0.01, r1 = 0.05, dr = (r1 - r0) / (nr - 1), J = 1.0e6, mu0v = 4e-7 * M_PI;
+    const double a = r0 + 9.5 * dr, b = r0 + 19.5 * dr; // pixel edges of columns 10..19
+    auto analytic = [&](double r) {
+        const double I = J * M_PI * (b * b - a * a);
+        const double Ab = mu0v * I / (2.0 * M_PI) * std::log(r1 / b);
+        if (r >= b) return mu0v * I / (2.0 * M_PI) * std::log(r1 / r);
+        const double rr = std::max(r, a);
+        return Ab + 0.5 * mu0v * J * (0.5 * (b * b - rr * rr) - a * a * std::log(b / rr));
+    };
+    Eigen::MatrixXd az[2];
+    for (int vertical = 0; vertical < 2; ++vertical) {
+        cv::Mat lat(vertical ? nr : nth, vertical ? nth : nr, CV_8UC3, cv::Scalar(255, 255, 255));
+        for (int j = 0; j < lat.rows; ++j)
+            for (int i = 0; i < lat.cols; ++i) {
+                const int ir = vertical ? j : i;
+                if (ir >= 10 && ir < 20) lat.at<cv::Vec3b>(j, i) = cv::Vec3b(0, 0, 255);
+            }
+        std::ostringstream body;
+        body << "polar_domain: { r_start: " << r0 << ", r_end: " << r1 << ", r_orientation: "
+             << (vertical ? "vertical" : "horizontal") << ", theta_range: 2*pi }\n"
+             << "polar_boundary_conditions:\n  inner: { type: neumann }\n  outer: { type: dirichlet, value: 0 }\n"
+             << "  theta_min: { type: periodic, value: 1 }\n  theta_max: { type: periodic, value: 1 }\n"
+             << "materials:\n  conductor: { rgb: [255, 0, 0], mu_r: 1, jz: " << J << " }\n";
+        FemEngineResult info;
+        if (int r = runPolar(root / (vertical ? "polar_coax_v" : "polar_coax_h"), lat, body.str(), az[vertical], info)) return r;
+    }
+    if (az[0].rows() != nth || az[0].cols() != nr) return fail("polar coax: Az shape");
+    double worst = 0.0, scale = analytic(r0);
+    for (int j = 0; j < nth; ++j)
+        for (int i = 0; i < nr; ++i) {
+            const double v = az[0](j, i);
+            if (!std::isfinite(v)) return fail("polar coax: unsampled pixel");
+            worst = std::max(worst, std::fabs(v - analytic(r0 + i * dr)) / scale);
+        }
+    if (worst > 0.02) return fail("polar coax: Az differs from the analytic potential by " + std::to_string(worst));
+    const double transposed = (az[0] - az[1].transpose()).cwiseAbs().maxCoeff() / scale;
+    if (transposed > 1e-3) return fail("polar coax: r on the rows is not the transpose, " + std::to_string(transposed));
+    std::cout << "polar coax: OK max error " << worst << ", orientations agree to " << transposed << std::endl;
+    return 0;
+}
+
+// Anti-periodic quarter of a 4-pole rotor (radial_array magnets) in a
+// slotted stator against the full turn: the same rows of Az.
+static int testPolarSector(const fs::path& root) {
+    const int nr = 32, nth = 128;
+    auto lattice = [&](int rows) {
+        cv::Mat lat(rows, nr, CV_8UC3, cv::Scalar(255, 255, 255));
+        const char* slot = "+.-.-.+.";
+        for (int j = 0; j < rows; ++j)
+            for (int i = 0; i < nr; ++i) {
+                cv::Vec3b c(255, 255, 255);
+                if (i >= 2 && i < 10) c = cv::Vec3b(100, 100, 100);
+                else if (i >= 10 && i < 13) { if (j % 32 >= 2 && j % 32 < 30) c = cv::Vec3b(0, 0, 255); }
+                else if (i >= 15) {
+                    const int k = j / 8, q = j % 8;
+                    if (q >= 2 && q < 6 && i < 23) {
+                        if (slot[k % 8] == '+') c = cv::Vec3b(0, 200, 0);
+                        else if (slot[k % 8] == '-') c = cv::Vec3b(0, 100, 0);
+                    } else c = cv::Vec3b(255, 0, 0);
+                }
+                lat.at<cv::Vec3b>(j, i) = c;
+            }
+        return lat;
+    };
+    auto body = [&](const char* range, const char* value) {
+        std::ostringstream b;
+        b << "polar_domain: { r_start: 0.01, r_end: 0.042, r_orientation: horizontal, theta_range: " << range << " }\n"
+          << "polar_boundary_conditions:\n  inner: { type: dirichlet, value: 0 }\n  outer: { type: dirichlet, value: 0 }\n"
+          << "  theta_min: { type: periodic, value: " << value << " }\n  theta_max: { type: periodic, value: " << value << " }\n"
+          << "materials:\n"
+          << "  rotor: { rgb: [100, 100, 100], mu_r: 1000 }\n"
+          << "  magnet: { rgb: [255, 0, 0], mu_r: 1.05, magnetization: { Br: 1.2, pattern: radial_array, p: 4, cx: 0, cy: 0, direction: outward } }\n"
+          << "  stator: { rgb: [0, 0, 255], mu_r: 1000 }\n"
+          << "  coil_p: { rgb: [0, 200, 0], mu_r: 1, jz: 3.0e6 }\n"
+          << "  coil_m: { rgb: [0, 100, 0], mu_r: 1, jz: -3.0e6 }\n";
+        return b.str();
+    };
+    Eigen::MatrixXd full, quarter;
+    FemEngineResult info;
+    if (int r = runPolar(root / "polar_full", lattice(nth), body("2*pi", "1"), full, info)) return r;
+    if (int r = runPolar(root / "polar_quarter", lattice(nth / 4), body("pi/2", "-1"), quarter, info)) return r;
+    const double scale = full.cwiseAbs().maxCoeff();
+    const Eigen::MatrixXd d = (quarter - full.topRows(nth / 4)).cwiseAbs() / scale;
+    const Eigen::MatrixXd dAnti = (-quarter - full.middleRows(nth / 4, nth / 4)).cwiseAbs() / scale;
+    if (d.maxCoeff() > 0.05 || d.mean() > 0.005 || dAnti.maxCoeff() > 0.05)
+        return fail("polar sector: quarter differs from the full turn, max " + std::to_string(d.maxCoeff()) +
+                    " mean " + std::to_string(d.mean()) + " anti " + std::to_string(dAnti.maxCoeff()));
+    std::cout << "polar sector: OK max " << d.maxCoeff() << " mean " << d.mean() << std::endl;
+    return 0;
+}
+
 int main() {
     try {
         const fs::path root = fs::temp_directory_path() / "omfdm_fem_model";
@@ -407,6 +542,8 @@ int main() {
         if (int r = testPatterns(root)) return r;
         if (int r = testTransientPeriodic(root)) return r;
         if (int r = testTransientAntiperiodic(root)) return r;
+        if (int r = testPolarCoax(root)) return r;
+        if (int r = testPolarSector(root)) return r;
         std::cout << "All fem_model checks passed." << std::endl;
         return 0;
     } catch (const std::exception& e) {

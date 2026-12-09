@@ -433,6 +433,15 @@ public:
     const Eigen::MatrixXd& modelJz() const { return jz_map; }
     // Permeability [H/m] per pixel as set up (anti-aliased pixels included).
     const Eigen::MatrixXd& modelMuMap() const { return mu_map; }
+    // coordinate_system: polar lattice as set up: r_i = r_start + i*dr,
+    // theta_j = theta_offset + j*dtheta (dtheta = theta_range/ntheta).
+    bool modelPolar() const { return coordinate_system == "polar"; }
+    void modelPolarGeometry(double& rStart, double& rEnd, double& drOut, double& dthetaOut,
+                            double& thetaRange, double& thetaOffset, bool& rOnColumns) const {
+        rStart = r_start; rEnd = r_end; drOut = dr; dthetaOut = dtheta;
+        thetaRange = theta_range; thetaOffset = theta_offset;
+        rOnColumns = r_orientation == "horizontal";
+    }
     const Eigen::MatrixXd& modelMx() const { return Mx_map; }
     const Eigen::MatrixXd& modelMy() const { return My_map; }
     // Current density of a material at a step (before slide signs).

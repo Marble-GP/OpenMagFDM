@@ -235,8 +235,15 @@ int lostRegionPixel(const std::vector<int>& mask, const FemMesh& mesh) {
         const auto& a = mesh.vertices[t.v[0]].p;
         const auto& b = mesh.vertices[t.v[1]].p;
         const auto& c = mesh.vertices[t.v[2]].p;
-        const int i = std::min(nx - 1, std::max(0, (int)std::lround((a.x+b.x+c.x) / (3.0*mesh.dx))));
-        const int j = std::min(ny - 1, std::max(0, (int)std::lround((a.y+b.y+c.y) / (3.0*mesh.dy))));
+        int i, j;
+        if (mesh.polar.enabled) {
+            const Point2D l = mesh.lattice({(a.x+b.x+c.x) / 3.0, (a.y+b.y+c.y) / 3.0});
+            i = std::min(nx - 1, std::max(0, (int)std::lround(l.x)));
+            j = std::min(ny - 1, std::max(0, (int)std::lround(l.y)));
+        } else {
+            i = std::min(nx - 1, std::max(0, (int)std::lround((a.x+b.x+c.x) / (3.0*mesh.dx))));
+            j = std::min(ny - 1, std::max(0, (int)std::lround((a.y+b.y+c.y) / (3.0*mesh.dy))));
+        }
         if (mask[(size_t)j * nx + i] == t.material) found[region[(size_t)j * nx + i]] = 1;
     }
     for (size_t r = 0; r < found.size(); ++r) if (!found[r]) return first[r];
@@ -947,6 +954,555 @@ void mirrorUnmatched(const FemMesh& mesh, bool xSides, std::vector<Point2D>& for
 }
 } // anon
 
+// ---------- polar lattice ----------
+// The pixel lattice is meshed as in buildOnce, in lattice units (pixel
+// steps), and mapped to metres by opts.polar before the triangulation, which
+// runs in metres. Lattice lines along theta are arcs: every pixel step is a
+// vertex before the simplification, so a chord stays within the tolerance of
+// the arc. Triangles outside the annulus (sector) are dropped per region,
+// and the boundary vertices are put on the exact arcs and rays.
+namespace {
+struct PolarFrame {
+    PolarLattice P;
+    DomainRect L;          // lattice domain (pixel units)
+    double aMin, aMax, bMin, bMax;
+    bool fullTurn, apex;   // apex: rStart == 0, the inner side is the origin
+    double a(const Point2D& l) const { return P.rOnColumns ? l.x : l.y; }
+    double b(const Point2D& l) const { return P.rOnColumns ? l.y : l.x; }
+    Point2D lat(double av, double bv) const { return P.rOnColumns ? Point2D{av, bv} : Point2D{bv, av}; }
+    double radius(const Point2D& l) const { return P.rStart + a(l) * P.dr; }
+    bool inside(const Point2D& l, double tol) const {
+        if (a(l) < aMin - tol || a(l) > aMax + tol) return false;
+        return fullTurn || (b(l) >= bMin - tol && b(l) <= bMax + tol);
+    }
+};
+
+PolarFrame polarFrame(const MeshBuildOptions& opts, int nx, int ny) {
+    PolarFrame f;
+    f.P = opts.polar;
+    f.L = domainRect(nx, ny, 1.0, 1.0, opts.periodicX, opts.periodicY);
+    const bool c = f.P.rOnColumns;
+    f.aMin = c ? f.L.x0 : f.L.y0; f.aMax = c ? f.L.x1 : f.L.y1;
+    f.bMin = c ? f.L.y0 : f.L.x0; f.bMax = c ? f.L.y1 : f.L.x1;
+    f.fullTurn = f.P.fullTurn;
+    f.apex = f.P.rStart <= 0.0;
+    const double turn = 2.0 * M_PI / f.P.dtheta;
+    f.P.branchLow = f.fullTurn ? f.bMin : f.bMin - 0.5 * (turn - (f.bMax - f.bMin));
+    return f;
+}
+
+// Lattice points from a to b (straight in the lattice) with a vertex at
+// least every `step` metres and every 1/32 turn; a excluded, b included.
+void appendLatticeSegment(const PolarFrame& f, const Point2D& la, const Point2D& lb, double step,
+                          std::vector<Point2D>& outLattice) {
+    const double da = f.a(lb) - f.a(la), db = f.b(lb) - f.b(la);
+    const double rMax = std::max(f.radius(la), f.radius(lb));
+    const double len = std::hypot(da * f.P.dr, db * f.P.dtheta * rMax);
+    int n = std::max(1, (int)std::ceil(len / step - 1e-9));
+    n = std::max(n, (int)std::ceil(std::fabs(db) * f.P.dtheta / (2.0 * M_PI / 32.0) - 1e-9));
+    for (int k = 1; k < n; ++k) {
+        const double t = (double)k / n;
+        outLattice.push_back(f.lat(f.a(la) + t * da, f.b(la) + t * db));
+    }
+    outLattice.push_back(lb);
+}
+
+FemMesh buildPolarOnce(const cv::Mat& imageRgb,
+                       const std::vector<MaterialDesc>& materials,
+                       const MeshBuildOptions& opts,
+                       const std::vector<Point2D>& extraInterior,
+                       const std::vector<Point2D>& forcedLattice) {
+    FemMesh mesh;
+    mesh.dx = mesh.dy = 1.0;
+    cv::Mat rgb;
+    if (imageRgb.channels() == 3) cv::cvtColor(imageRgb, rgb, cv::COLOR_BGR2RGB);
+    else rgb = imageRgb.clone();
+    cv::Mat flipped;
+    cv::flip(rgb, flipped, 0);
+    mesh.nx = flipped.cols;
+    mesh.ny = flipped.rows;
+    const int nx = mesh.nx, ny = mesh.ny;
+    const PolarFrame F = polarFrame(opts, nx, ny);
+    mesh.polar = F.P;
+    // Full turn: the last theta side is the first one (the same metres, to
+    // the bit, so that the two ends of a chain across it are one vertex).
+    auto phys = [&](Point2D l) {
+        if (F.fullTurn && std::fabs(F.b(l) - F.bMax) < 1e-9) l = F.lat(F.a(l), F.bMin);
+        return F.P.toPhysical(l.x, l.y);
+    };
+
+    auto mask = MeshBuilder::buildMask(flipped, materials);
+    mesh.contours = MeshBuilder::extractContours(mask, nx, ny, 1.0, 1.0, opts.periodicX, opts.periodicY);
+    for (auto& c : mesh.contours) for (auto& p : c.points) p = phys(p);
+
+    const double rMaxAll = F.P.rStart + F.aMax * F.P.dr;
+    const double minS = opts.minSpacing > 0 ? opts.minSpacing : F.P.dr;
+    const double maxS = opts.maxSpacing > 0 ? opts.maxSpacing : 10.0 * F.P.dr;
+    // Interfaces are simplified in lattice units, as buildOnce does in pixels
+    // (a lattice line stays exact, a staircase is smoothed alike), then each
+    // lattice segment is mapped to metres with a vertex every minSpacing, so
+    // that the chords follow the arcs.
+    const double tolL = opts.boundaryTolerance > 0 ? opts.boundaryTolerance / F.P.dr : 0.5;
+    const double thinTolL = std::min(tolL, 0.499);
+    const double minSL = opts.minSpacing > 0 ? opts.minSpacing / F.P.dr : 1.0;
+    auto toMetres = [&](const std::vector<Point2D>& lat, bool closed) {
+        std::vector<Point2D> latDense;
+        latDense.push_back(lat[0]);
+        const size_t n = lat.size(), segs = closed ? n : n - 1;
+        for (size_t k = 0; k < segs; ++k) appendLatticeSegment(F, lat[k], lat[(k + 1) % n], minS, latDense);
+        if (closed) latDense.pop_back();
+        std::vector<Point2D> out;
+        for (const auto& l : latDense) out.push_back(phys(l));
+        return out;
+    };
+    std::vector<std::vector<Point2D>> polylines;
+    std::vector<char> polylineClosed;
+    std::vector<Point2D> stopsL = forcedLattice; // lattice points on the domain boundary
+    for (const auto& ch : interfaceChains(mask, nx, ny)) {
+        const auto corners = dropCollinear(ch.corners, ch.closed);
+        std::vector<Point2D> pts;
+        std::vector<double> ptTol;
+        for (const auto& q : corners) {
+            pts.push_back(cornerPosition(q.first, q.second, F.L, 1.0, 1.0));
+            bool thin = false;
+            for (int j = std::max(0, q.second - 1); j <= std::min(ny - 1, q.second); ++j)
+                for (int i = std::max(0, q.first - 1); i <= std::min(nx - 1, q.first); ++i)
+                    thin = thin || thinPixel(mask, nx, ny, i, j);
+            ptTol.push_back(thin ? thinTolL : tolL);
+        }
+        if (pts.size() < 2) continue;
+        std::vector<Point2D> simp;
+        if (ch.closed) {
+            size_t far = 0; double best = -1.0;
+            for (size_t k = 0; k < pts.size(); ++k) {
+                const double d = std::hypot(pts[k].x - pts[0].x, pts[k].y - pts[0].y);
+                if (d > best) { best = d; far = k; }
+            }
+            if (far == 0) continue;
+            std::vector<Point2D> h1(pts.begin(), pts.begin() + far + 1);
+            std::vector<Point2D> h2(pts.begin() + far, pts.end());
+            h2.push_back(pts[0]);
+            std::vector<double> t1(ptTol.begin(), ptTol.begin() + far + 1);
+            std::vector<double> t2(ptTol.begin() + far, ptTol.end());
+            t2.push_back(ptTol[0]);
+            auto s1 = resampleOpen(simplifyOpen(h1, t1), minSL);
+            auto s2 = resampleOpen(simplifyOpen(h2, t2), minSL);
+            simp = s1;
+            simp.insert(simp.end(), s2.begin() + 1, s2.end() - 1);
+        } else {
+            simp = resampleOpen(simplifyOpen(pts, ptTol), minSL);
+            stopsL.push_back(simp.front());
+            stopsL.push_back(simp.back());
+        }
+        simp = toMetres(simp, ch.closed);
+        polylines.push_back(simp);
+        polylineClosed.push_back(ch.closed ? 1 : 0);
+    }
+    // Full turn: the seam ray between the first and the last theta row is an
+    // interface wherever their pixels differ (interfaceChains sees the image
+    // edge there).
+    if (F.fullTurn) {
+        const int na = F.P.rOnColumns ? nx : ny, nb = F.P.rOnColumns ? ny : nx;
+        auto pix = [&](int a, int b) { return F.P.rOnColumns ? mask[(size_t)b * nx + a] : mask[(size_t)a * nx + b]; };
+        for (int k = 0; k < na; ) {
+            if (pix(k, 0) == pix(k, nb - 1)) { ++k; continue; }
+            int k1 = k;
+            while (k1 + 1 < na && pix(k1 + 1, 0) != pix(k1 + 1, nb - 1)) ++k1;
+            std::vector<Point2D> run;
+            for (int c = k; c <= k1 + 1; ++c) {
+                const double av = std::min(std::max(c - 0.5, F.aMin), F.aMax);
+                run.push_back(phys(F.lat(av, F.bMin)));
+            }
+            stopsL.push_back(F.lat(std::max(k - 0.5, F.aMin), F.bMin));
+            stopsL.push_back(F.lat(std::min(k1 + 0.5, F.aMax), F.bMin));
+            polylines.push_back(run);
+            polylineClosed.push_back(0);
+            k = k1 + 1;
+        }
+    }
+    // Domain boundary: two circles (full turn) or the lattice rectangle,
+    // split at every chain end on it and subdivided in metres.
+    const double eps = 1e-9;
+    std::vector<std::vector<Point2D>> ringsL; // closed lattice rings (for the area)
+    if (F.fullTurn) {
+        const double nTurn = F.bMax - F.bMin;
+        for (int side = 0; side < 2; ++side) {
+            if (side == 0 && F.apex) continue;
+            const double av = side == 0 ? F.aMin : F.aMax;
+            std::vector<double> bs;
+            for (const auto& l : stopsL)
+                if (std::fabs(F.a(l) - av) < eps) {
+                    double bv = F.b(l);
+                    bv -= nTurn * std::floor((bv - F.bMin) / nTurn);
+                    bs.push_back(bv);
+                }
+            if (bs.empty()) bs.push_back(F.bMin);
+            std::sort(bs.begin(), bs.end());
+            std::vector<double> ub;
+            for (double v : bs) if (ub.empty() || v - ub.back() > eps) ub.push_back(v);
+            if (ub.size() > 1 && ub.front() + nTurn - ub.back() < eps) ub.pop_back();
+            std::vector<Point2D> ringL;
+            for (size_t k = 0; k < ub.size(); ++k) {
+                const double b0 = ub[k], b1 = k + 1 < ub.size() ? ub[k + 1] : ub[0] + nTurn;
+                ringL.push_back(F.lat(av, b0));
+                appendLatticeSegment(F, F.lat(av, b0), F.lat(av, b1), minS, ringL);
+                ringL.pop_back(); // the next stop starts the next piece
+            }
+            ringsL.push_back(ringL);
+        }
+    } else {
+        const Point2D cornersL[4] = {{F.L.x0, F.L.y0}, {F.L.x1, F.L.y0}, {F.L.x1, F.L.y1}, {F.L.x0, F.L.y1}};
+        const double Lx = F.L.x1 - F.L.x0, Ly = F.L.y1 - F.L.y0;
+        auto perim = [&](const Point2D& p) -> double {
+            if (std::fabs(p.y - F.L.y0) < eps) return p.x - F.L.x0;
+            if (std::fabs(p.x - F.L.x1) < eps) return Lx + (p.y - F.L.y0);
+            if (std::fabs(p.y - F.L.y1) < eps) return Lx + Ly + (F.L.x1 - p.x);
+            if (std::fabs(p.x - F.L.x0) < eps) return 2.0 * Lx + Ly + (F.L.y1 - p.y);
+            return -1.0;
+        };
+        const size_t nStops = stopsL.size();
+        for (size_t k = 0; k < nStops; ++k) {
+            const Point2D p = stopsL[k];
+            if (opts.periodicX && std::fabs(p.x - F.L.x0) < eps) stopsL.push_back({F.L.x1, p.y});
+            if (opts.periodicX && std::fabs(p.x - F.L.x1) < eps) stopsL.push_back({F.L.x0, p.y});
+            if (opts.periodicY && std::fabs(p.y - F.L.y0) < eps) stopsL.push_back({p.x, F.L.y1});
+            if (opts.periodicY && std::fabs(p.y - F.L.y1) < eps) stopsL.push_back({p.x, F.L.y0});
+        }
+        std::vector<std::pair<double,Point2D>> stops;
+        for (const auto& c : cornersL) stops.push_back({perim(c), c});
+        for (const auto& p : stopsL) { const double s = perim(p); if (s >= 0.0) stops.push_back({s, p}); }
+        std::sort(stops.begin(), stops.end(), [](const auto& x, const auto& y) { return x.first < y.first; });
+        std::vector<Point2D> ring;
+        for (const auto& s : stops)
+            if (ring.empty() || std::hypot(s.second.x - ring.back().x, s.second.y - ring.back().y) > eps)
+                ring.push_back(s.second);
+        if (ring.size() > 1 && std::hypot(ring.front().x - ring.back().x, ring.front().y - ring.back().y) < eps)
+            ring.pop_back();
+        std::vector<Point2D> ringL;
+        for (size_t k = 0; k < ring.size(); ++k) {
+            ringL.push_back(ring[k]);
+            appendLatticeSegment(F, ring[k], ring[(k + 1) % ring.size()], minS, ringL);
+            ringL.pop_back();
+        }
+        ringsL.push_back(ringL);
+    }
+    for (const auto& ringL : ringsL) {
+        std::vector<Point2D> ringP;
+        for (const auto& l : ringL) {
+            const Point2D p = phys(l);
+            // The apex (rStart = 0) collapses the inner side to the origin.
+            if (!ringP.empty() && std::hypot(p.x - ringP.back().x, p.y - ringP.back().y) < 1e-12) continue;
+            ringP.push_back(p);
+        }
+        if (ringP.size() > 1 && std::hypot(ringP.front().x - ringP.back().x, ringP.front().y - ringP.back().y) < 1e-12)
+            ringP.pop_back();
+        polylines.push_back(ringP);
+        polylineClosed.push_back(1);
+    }
+
+    // Interior points: a grid at maxSpacing (metres) inside the domain, away
+    // from the constraints.
+    std::vector<Point2D> allPts;
+    for (const auto& pl : polylines) allPts.insert(allPts.end(), pl.begin(), pl.end());
+    double bx0 = 1e300, bx1 = -1e300, by0 = 1e300, by1 = -1e300;
+    for (const auto& p : allPts) { bx0 = std::min(bx0, p.x); bx1 = std::max(bx1, p.x); by0 = std::min(by0, p.y); by1 = std::max(by1, p.y); }
+    const double step = std::max(maxS, minS);
+    {
+        const double cell = step;
+        const int gx = std::max(1, (int)std::ceil((bx1 - bx0) / cell) + 1), gy = std::max(1, (int)std::ceil((by1 - by0) / cell) + 1);
+        std::vector<std::vector<std::pair<Point2D,Point2D>>> segGrid((size_t)gx * gy);
+        for (size_t pi = 0; pi < polylines.size(); ++pi) {
+            const auto& pl = polylines[pi];
+            const size_t n = pl.size();
+            const size_t segs = polylineClosed[pi] ? n : n - 1;
+            for (size_t i = 0; i < segs; ++i) {
+                const Point2D a = pl[i], b = pl[(i + 1) % n];
+                const int ix0 = std::max(0, (int)std::floor((std::min(a.x, b.x) - bx0) / cell) - 1);
+                const int ix1 = std::min(gx - 1, (int)std::floor((std::max(a.x, b.x) - bx0) / cell) + 1);
+                const int iy0 = std::max(0, (int)std::floor((std::min(a.y, b.y) - by0) / cell) - 1);
+                const int iy1 = std::min(gy - 1, (int)std::floor((std::max(a.y, b.y) - by0) / cell) + 1);
+                for (int cy = iy0; cy <= iy1; ++cy)
+                    for (int cx = ix0; cx <= ix1; ++cx) segGrid[(size_t)cy * gx + cx].push_back({a, b});
+            }
+        }
+        const double clearance = 0.5 * minS;
+        for (double y = by0 + step * 0.5; y <= by1 + 1e-12; y += step)
+            for (double x = bx0 + step * 0.5; x <= bx1 + 1e-12; x += step) {
+                if (!F.inside(mesh.lattice({x, y}), -0.5)) continue;
+                const int cx = std::min(gx - 1, (int)std::floor((x - bx0) / cell));
+                const int cy = std::min(gy - 1, (int)std::floor((y - by0) / cell));
+                bool nearConstraint = false;
+                for (const auto& s : segGrid[(size_t)cy * gx + cx])
+                    if (distToSegment({x, y}, s.first, s.second) < clearance) { nearConstraint = true; break; }
+                if (!nearConstraint) allPts.push_back({x, y});
+            }
+    }
+    for (const auto& p : extraInterior) allPts.push_back(p);
+
+    std::map<std::pair<long long,long long>, int> uniqMap;
+    std::vector<Point2D> uPts;
+    auto vkey = [](const Point2D& p) { return std::make_pair(std::llround(p.x * 1e9), std::llround(p.y * 1e9)); };
+    for (const auto& p : allPts)
+        if (uniqMap.emplace(vkey(p), (int)uPts.size()).second) uPts.push_back(p);
+    std::vector<CDT::V2d<double>> verts;
+    verts.reserve(uPts.size());
+    for (const auto& p : uPts) verts.push_back(CDT::V2d<double>(p.x, p.y));
+    std::vector<CDT::Edge> edges;
+    std::set<std::pair<int,int>> constraintSet;
+    for (size_t pi = 0; pi < polylines.size(); ++pi) {
+        const auto& pl = polylines[pi];
+        const size_t n = pl.size();
+        const size_t segs = polylineClosed[pi] ? n : n - 1;
+        for (size_t i = 0; i < segs; ++i) {
+            const int a = uniqMap.at(vkey(pl[i]));
+            const int b = uniqMap.at(vkey(pl[(i + 1) % n]));
+            if (a == b) continue;
+            const auto key = std::minmax(a, b);
+            if (!constraintSet.insert({key.first, key.second}).second) continue;
+            edges.push_back(CDT::Edge((CDT::VertInd)a, (CDT::VertInd)b));
+        }
+    }
+    const double smallest = std::min(F.P.dr, std::max(F.P.rStart, 0.5 * F.P.dr) * F.P.dtheta);
+    CDT::Triangulation<double> tri(CDT::VertexInsertionOrder::Auto,
+                                    CDT::IntersectingConstraintEdges::NotAllowed, 1e-6 * smallest);
+    tri.insertVertices(verts);
+    bool refinementFailed = false;
+    try {
+        tri.insertEdges(edges);
+        try {
+            tri.refineTriangles((CDT::VertInd)opts.maxNodes, CDT::RefinementCriterion::SmallestAngle,
+                                CDT::degToRad(refinementTargetDeg(opts.minAngleDeg)), nullptr, 1e-9,
+                                CDT::RefinementOrder::WorstFirst);
+        } catch (...) { refinementFailed = true; }
+    } catch (...) {
+        mesh.quality.passed = false;
+        mesh.quality.failureReason = "CDT constraint insertion failed";
+        return mesh;
+    }
+    // Vertices (deduplicated) and non-degenerate triangles.
+    std::vector<int> remap(tri.vertices.size(), -1);
+    std::vector<Point2D> vpos;
+    {
+        std::map<std::pair<long long,long long>, int> uniq;
+        for (size_t i = 0; i < tri.vertices.size(); ++i) {
+            const Point2D p{tri.vertices[i].x, tri.vertices[i].y};
+            auto it = uniq.find(vkey(p));
+            if (it == uniq.end()) { remap[i] = (int)vpos.size(); uniq[vkey(p)] = remap[i]; vpos.push_back(p); }
+            else remap[i] = it->second;
+        }
+    }
+    std::vector<std::array<int,3>> tris;
+    for (const auto& t : tri.triangles) {
+        std::array<int,3> v = {remap[t.vertices[0]], remap[t.vertices[1]], remap[t.vertices[2]]};
+        if (v[0] == v[1] || v[1] == v[2] || v[2] == v[0]) continue;
+        const auto& a = vpos[v[0]]; const auto& b = vpos[v[1]]; const auto& c = vpos[v[2]];
+        if (std::fabs((b.x-a.x)*(c.y-a.y) - (c.x-a.x)*(b.y-a.y)) < 1e-24) continue;
+        tris.push_back(v);
+    }
+    std::unordered_set<uint64_t> fixedSet;
+    for (const auto& e : tri.fixedEdges) {
+        const int a = remap[e.v1()], b = remap[e.v2()];
+        if (a >= 0 && b >= 0 && a != b) fixedSet.insert(edgeKey(a, b));
+    }
+    // Regions between constraints lie wholly inside or outside the domain:
+    // keep those whose area is mostly inside.
+    auto floodRegions = [&](const std::vector<std::array<int,3>>& ts, std::vector<int>& region) {
+        std::vector<std::pair<uint64_t,int>> et;
+        et.reserve(ts.size() * 3);
+        for (int ti = 0; ti < (int)ts.size(); ++ti)
+            for (int k = 0; k < 3; ++k) et.push_back({edgeKey(ts[ti][k], ts[ti][(k+1)%3]), ti});
+        std::sort(et.begin(), et.end());
+        region.assign(ts.size(), -1);
+        int regions = 0;
+        for (int seed = 0; seed < (int)ts.size(); ++seed) {
+            if (region[seed] >= 0) continue;
+            std::vector<int> stack = {seed};
+            region[seed] = regions;
+            while (!stack.empty()) {
+                const int ti = stack.back(); stack.pop_back();
+                for (int k = 0; k < 3; ++k) {
+                    const uint64_t e = edgeKey(ts[ti][k], ts[ti][(k+1)%3]);
+                    if (fixedSet.count(e)) continue;
+                    auto lo = std::lower_bound(et.begin(), et.end(), std::make_pair(e, INT_MIN));
+                    for (auto it = lo; it != et.end() && it->first == e; ++it)
+                        if (region[it->second] < 0) { region[it->second] = regions; stack.push_back(it->second); }
+                }
+            }
+            ++regions;
+        }
+        return regions;
+    };
+    auto triArea = [&](const std::array<int,3>& v) {
+        const auto& a = vpos[v[0]]; const auto& b = vpos[v[1]]; const auto& c = vpos[v[2]];
+        return 0.5 * std::fabs((b.x-a.x)*(c.y-a.y) - (c.x-a.x)*(b.y-a.y));
+    };
+    auto centroid = [&](const std::array<int,3>& v) {
+        return Point2D{(vpos[v[0]].x + vpos[v[1]].x + vpos[v[2]].x) / 3.0,
+                       (vpos[v[0]].y + vpos[v[1]].y + vpos[v[2]].y) / 3.0};
+    };
+    {
+        std::vector<int> region;
+        const int nr = floodRegions(tris, region);
+        std::vector<double> in(nr, 0.0), out(nr, 0.0);
+        for (size_t ti = 0; ti < tris.size(); ++ti) {
+            const double A = triArea(tris[ti]);
+            if (F.inside(mesh.lattice(centroid(tris[ti])), 0.0)) in[region[ti]] += A;
+            else out[region[ti]] += A;
+        }
+        std::vector<std::array<int,3>> kept;
+        for (size_t ti = 0; ti < tris.size(); ++ti) if (in[region[ti]] > out[region[ti]]) kept.push_back(tris[ti]);
+        tris.swap(kept);
+    }
+    // Small gaps left by the constrained refinement (as buildOnce).
+    {
+        std::unordered_map<uint64_t,int> edgeCount;
+        std::unordered_set<std::array<int,3>, TriKeyHash> existing;
+        auto addTriangle = [&](const std::array<int,3>& t) {
+            std::array<int,3> key = t;
+            std::sort(key.begin(), key.end());
+            existing.insert(key);
+            for (int k = 0; k < 3; ++k) ++edgeCount[edgeKey(t[k], t[(k+1)%3])];
+        };
+        for (const auto& t : tris) addTriangle(t);
+        bool added = true;
+        while (added) {
+            added = false;
+            std::vector<uint64_t> boundaryEdges;
+            for (const auto& kv : edgeCount) if (kv.second == 1) boundaryEdges.push_back(kv.first);
+            std::sort(boundaryEdges.begin(), boundaryEdges.end());
+            std::map<int,std::vector<int>> boundaryAdj;
+            for (uint64_t e : boundaryEdges) {
+                boundaryAdj[edgeFirst(e)].push_back(edgeSecond(e));
+                boundaryAdj[edgeSecond(e)].push_back(edgeFirst(e));
+            }
+            for (const auto& kv : boundaryAdj) {
+                const int v = kv.first;
+                const auto& adj = kv.second;
+                for (size_t i = 0; i < adj.size() && !added; ++i) for (size_t j = i + 1; j < adj.size(); ++j) {
+                    int a = adj[i], b = adj[j];
+                    auto it = edgeCount.find(edgeKey(a, b));
+                    if (it == edgeCount.end() || it->second != 1) continue;
+                    std::array<int,3> key = {v, a, b}; std::sort(key.begin(), key.end());
+                    if (existing.count(key)) continue;
+                    const auto& p0 = vpos[v]; const auto& p1 = vpos[a]; const auto& p2 = vpos[b];
+                    const double area2 = (p1.x-p0.x)*(p2.y-p0.y) - (p2.x-p0.x)*(p1.y-p0.y);
+                    if (std::fabs(area2) < 1e-24) continue;
+                    if (area2 < 0.0) std::swap(a, b);
+                    const Point2D c{(p0.x+p1.x+p2.x)/3.0, (p0.y+p1.y+p2.y)/3.0};
+                    if (!F.inside(mesh.lattice(c), 0.25)) continue;
+                    const std::array<int,3> t = {v, a, b};
+                    tris.push_back(t);
+                    addTriangle(t);
+                    added = true;
+                    break;
+                }
+                if (added) break;
+            }
+        }
+    }
+    // Compact the vertices; put the boundary vertices on the exact sides
+    // (Steiner points on a boundary chord lie inside the arc).
+    std::vector<int> compact(vpos.size(), -1);
+    for (const auto& t : tris) for (int k = 0; k < 3; ++k) compact[t[k]] = 0;
+    for (size_t i = 0, n = 0; i < vpos.size(); ++i) if (compact[i] == 0) compact[i] = (int)n++;
+    for (size_t i = 0; i < vpos.size(); ++i)
+        if (compact[i] >= 0) { MeshVertex mv; mv.p = vpos[i]; mesh.vertices.resize(std::max(mesh.vertices.size(), (size_t)compact[i] + 1)); mesh.vertices[compact[i]] = mv; }
+    for (const auto& t : tris) {
+        MeshTriangle mt;
+        for (int k = 0; k < 3; ++k) mt.v[k] = compact[t[k]];
+        mt.material = kImplicitAirMaterial;
+        mesh.triangles.push_back(mt);
+    }
+    {
+        std::unordered_map<uint64_t,int> edgeCount;
+        for (const auto& t : mesh.triangles) for (int k = 0; k < 3; ++k) ++edgeCount[edgeKey(t.v[k], t.v[(k+1)%3])];
+        std::vector<char> onBoundary(mesh.vertices.size(), 0);
+        for (const auto& kv : edgeCount) if (kv.second == 1) { onBoundary[edgeFirst(kv.first)] = 1; onBoundary[edgeSecond(kv.first)] = 1; }
+        for (size_t vi = 0; vi < mesh.vertices.size(); ++vi) {
+            if (!onBoundary[vi]) continue;
+            Point2D l = mesh.lattice(mesh.vertices[vi].p);
+            double av = F.a(l), bv = F.b(l);
+            if (std::hypot(mesh.vertices[vi].p.x, mesh.vertices[vi].p.y) < 1e-12) continue; // the apex
+            // A node on a theta ray (straight, so exact up to rounding)
+            // keeps its radius; any other boundary node lies on an arc or
+            // on one of its chords and moves radially onto the arc.
+            if (!F.fullTurn && std::fabs(bv - F.bMin) < 1e-6) bv = F.bMin;
+            else if (!F.fullTurn && std::fabs(bv - F.bMax) < 1e-6) bv = F.bMax;
+            else if (F.apex || std::fabs(av - F.aMax) < std::fabs(av - F.aMin)) av = F.aMax;
+            else av = F.aMin;
+            const Point2D s = F.lat(av, bv);
+            mesh.vertices[vi].p = phys(s);
+        }
+    }
+    // Material per region (as buildOnce), from the pixel under the centroid.
+    {
+        std::vector<std::array<int,3>> ts;
+        std::unordered_set<uint64_t> fixedCompact;
+        for (uint64_t e : fixedSet) {
+            const int a = compact[edgeFirst(e)], b = compact[edgeSecond(e)];
+            if (a >= 0 && b >= 0) fixedCompact.insert(edgeKey(a, b));
+        }
+        fixedSet.swap(fixedCompact);
+        for (const auto& t : mesh.triangles) ts.push_back({t.v[0], t.v[1], t.v[2]});
+        vpos.clear();
+        for (const auto& v : mesh.vertices) vpos.push_back(v.p);
+        std::vector<int> region;
+        const int nr = floodRegions(ts, region);
+        std::vector<std::map<int,double>> votes(nr);
+        for (size_t ti = 0; ti < ts.size(); ++ti) {
+            const Point2D l = mesh.lattice(centroid(ts[ti]));
+            const int ix = std::min(nx - 1, std::max(0, (int)std::lround(l.x)));
+            const int iy = std::min(ny - 1, std::max(0, (int)std::lround(l.y)));
+            votes[region[ti]][mask[(size_t)iy * nx + ix]] += triArea(ts[ti]);
+        }
+        std::vector<int> best(nr, kImplicitAirMaterial);
+        for (int r = 0; r < nr; ++r) {
+            double bestArea = -1.0;
+            for (const auto& kv : votes[r]) if (kv.second > bestArea) { bestArea = kv.second; best[r] = kv.first; }
+        }
+        for (size_t ti = 0; ti < ts.size(); ++ti) mesh.triangles[ti].material = best[region[ti]];
+    }
+    MeshBuilder::evaluateQuality(mesh, opts, refinementFailed);
+    if (mesh.quality.passed) {
+        const int lost = lostRegionPixel(mask, mesh);
+        if (lost >= 0) {
+            const int m = mask[lost];
+            const std::string name = m >= 0 && m < (int)materials.size() ? materials[m].name : "air";
+            mesh.quality.passed = false;
+            mesh.quality.failureReason = "a region of material '" + name + "' at image pixel (" +
+                std::to_string(lost % nx) + ", " + std::to_string(ny - 1 - lost / nx) +
+                ") has no area in the mesh; lower solver.fem.mesh.boundary_tolerance";
+        }
+    }
+    return mesh;
+}
+
+// Theta-periodic sector: mirror every theta-side node without a partner
+// (lattice coordinates).
+void mirrorPolarUnmatched(const FemMesh& mesh, const MeshBuildOptions& opts, std::vector<Point2D>& forcedLattice) {
+    const PolarFrame F = polarFrame(opts, mesh.nx, mesh.ny);
+    const double tol = 1e-6;
+    std::vector<double> lo, hi;
+    for (const auto& v : mesh.vertices) {
+        if (std::hypot(v.p.x, v.p.y) < 1e-12) continue;
+        const Point2D l = mesh.lattice(v.p);
+        if (std::fabs(F.b(l) - F.bMin) < tol) lo.push_back(F.a(l));
+        if (std::fabs(F.b(l) - F.bMax) < tol) hi.push_back(F.a(l));
+    }
+    std::sort(lo.begin(), lo.end());
+    std::sort(hi.begin(), hi.end());
+    auto mirror = [&](const std::vector<double>& from, const std::vector<double>& to, double side) {
+        for (double c : from) {
+            const auto it = std::lower_bound(to.begin(), to.end(), c - tol);
+            if (it != to.end() && *it <= c + tol) continue;
+            forcedLattice.push_back(F.lat(c, side));
+        }
+    };
+    mirror(lo, hi, F.bMax);
+    mirror(hi, lo, F.bMin);
+}
+} // anon
+
 FemMesh MeshBuilder::build(const cv::Mat& imageRgb,
                            const std::vector<MaterialDesc>& materials,
                            double dx, double dy,
@@ -957,6 +1513,23 @@ FemMesh MeshBuilder::build(const cv::Mat& imageRgb,
     // two sides agree.
     constexpr int kMaxPeriodicPasses = 10;
     std::vector<Point2D> forced;
+    if (opts.polar.enabled) {
+        // Theta-periodic sector: the theta sides are the lattice x (r on the
+        // rows) or y (r on the columns) sides.
+        const bool thetaPeriodic = opts.polar.rOnColumns ? opts.periodicY : opts.periodicX;
+        for (int pass = 0; ; ++pass) {
+            FemMesh mesh = buildPolarOnce(imageRgb, materials, opts, extraInterior, forced);
+            if (!mesh.quality.passed || !thetaPeriodic || opts.polar.fullTurn) return mesh;
+            const size_t before = forced.size();
+            mirrorPolarUnmatched(mesh, opts, forced);
+            if (forced.size() == before) return mesh;
+            if (pass == kMaxPeriodicPasses) {
+                mesh.quality.passed = false;
+                mesh.quality.failureReason = "periodic boundary nodes could not be matched";
+                return mesh;
+            }
+        }
+    }
     for (int pass = 0; ; ++pass) {
         FemMesh mesh = buildOnce(imageRgb, materials, dx, dy, opts, extraInterior, forced);
         if (!mesh.quality.passed) return mesh;
@@ -1009,11 +1582,43 @@ void MeshBuilder::evaluateQuality(FemMesh& mesh, const MeshBuildOptions& opts, b
     std::sort(edgeKeys.begin(), edgeKeys.end());
     const DomainRect d = domainRect(mesh.nx, mesh.ny, dx, dy, opts.periodicX, opts.periodicY);
     const double Lx = d.x1 - d.x0, Ly = d.y1 - d.y0, boundaryTol = 1e-9;
+    // Polar: the domain sides in lattice coordinates (a = radial, b = angular
+    // index); the apex (rStart = 0) is a boundary vertex on no arc.
+    const PolarLattice& P = mesh.polar;
+    const double aLo = P.rOnColumns ? d.x0 : d.y0, aHi = P.rOnColumns ? d.x1 : d.y1;
+    const double bLo = P.rOnColumns ? d.y0 : d.x0, bHi = P.rOnColumns ? d.y1 : d.x1;
+    const double latTol = 1e-6;
+    auto isApex = [&](int vi) { return P.enabled && std::hypot(mesh.vertices[vi].p.x, mesh.vertices[vi].p.y) < 1e-12; };
+    // Radial lattice index of a vertex on an arc side, or -1.
+    auto arcSide = [&](int vi) -> double {
+        if (isApex(vi)) return -1.0;
+        const Point2D l = mesh.lattice(mesh.vertices[vi].p);
+        const double a = P.rOnColumns ? l.x : l.y;
+        if (std::fabs(a - aLo) < latTol) return aLo;
+        if (std::fabs(a - aHi) < latTol) return aHi;
+        return -1.0;
+    };
     auto onDomainBoundary = [&](int vi) {
+        if (P.enabled) {
+            if (isApex(vi) || arcSide(vi) >= 0.0) return true;
+            if (P.fullTurn) return false;
+            const Point2D l = mesh.lattice(mesh.vertices[vi].p);
+            const double b = P.rOnColumns ? l.y : l.x;
+            return std::fabs(b - bLo) < latTol || std::fabs(b - bHi) < latTol;
+        }
         const auto& p = mesh.vertices[vi].p;
         return std::fabs(p.x-d.x0)<boundaryTol || std::fabs(p.x-d.x1)<boundaryTol ||
                std::fabs(p.y-d.y0)<boundaryTol || std::fabs(p.y-d.y1)<boundaryTol;
     };
+    // Polar: the exact area of the annulus (sector), less the circular
+    // segments that the boundary chords on the outer arc cut off, plus those
+    // on the inner arc.
+    double polarArea = 0.0;
+    if (P.enabled) {
+        const double r0 = P.rStart + aLo * P.dr, r1 = P.rStart + aHi * P.dr;
+        const double span = P.fullTurn ? 2.0 * M_PI : (bHi - bLo) * P.dtheta;
+        polarArea = 0.5 * (r1 * r1 - r0 * r0) * span;
+    }
     for (size_t i = 0; i < edgeKeys.size(); ) {
         size_t j = i;
         while (j < edgeKeys.size() && edgeKeys[j] == edgeKeys[i]) ++j;
@@ -1021,10 +1626,24 @@ void MeshBuilder::evaluateQuality(FemMesh& mesh, const MeshBuildOptions& opts, b
         const uint64_t e = edgeKeys[i];
         i = j;
         if (count == 2) continue;
-        if (count == 1 && onDomainBoundary(edgeFirst(e)) && onDomainBoundary(edgeSecond(e))) continue;
+        if (count == 1 && onDomainBoundary(edgeFirst(e)) && onDomainBoundary(edgeSecond(e))) {
+            if (P.enabled) {
+                const double s0 = arcSide(edgeFirst(e)), s1 = arcSide(edgeSecond(e));
+                if (s0 >= 0.0 && s0 == s1) {
+                    const auto& p0 = mesh.vertices[edgeFirst(e)].p;
+                    const auto& p1 = mesh.vertices[edgeSecond(e)].p;
+                    const double r = P.rStart + s0 * P.dr;
+                    const double chord = std::hypot(p1.x - p0.x, p1.y - p0.y);
+                    const double phi = 2.0 * std::asin(std::min(1.0, 0.5 * chord / r));
+                    const double segment = 0.5 * r * r * (phi - std::sin(phi));
+                    polarArea += s0 == aLo && aLo != aHi ? segment : -segment;
+                }
+            }
+            continue;
+        }
         ++nonconf;
     }
-    const double expectedArea = Lx * Ly;
+    const double expectedArea = P.enabled ? polarArea : Lx * Ly;
     // Relative signed coverage error: < 0 hole/deficit, > 0 overlap/excess.
     const double coverageError = expectedArea > 1e-30 ? (triangleArea - expectedArea) / expectedArea : 1.0;
     if (std::getenv("OMFDM_PROFILE")) {

@@ -192,6 +192,51 @@ private:
     DomainRect domain() const {
         return domainRect(nx_, ny_, dx_, dy_, meshOpts_.periodicX, meshOpts_.periodicY);
     }
+    // coordinate_system: polar. The image is a lattice in (r, theta) mapped
+    // to metres by meshOpts_.polar; dx_ = dy_ = dr, so that domain() is the
+    // lattice rectangle scaled by dr. Cartesian: the identity.
+    bool polar() const { return meshOpts_.polar.enabled; }
+    // Lattice coordinates (pixel units) of a point in metres.
+    Point2D latticeOf(const Point2D& p) const {
+        return polar() ? meshOpts_.polar.toLattice(p) : Point2D{p.x / dx_, p.y / dy_};
+    }
+    // Pixel point (i, j) (j from the bottom) in metres.
+    Point2D pixelPoint(double i, double j) const {
+        return polar() ? meshOpts_.polar.toPhysical(i, j) : Point2D{i * dx_, j * dy_};
+    }
+    // Position compared with the sides of domain(): the lattice position
+    // scaled by dr in polar.
+    Point2D sideCoord(const Point2D& p) const {
+        if (!polar()) return p;
+        const Point2D l = meshOpts_.polar.toLattice(p);
+        return {l.x * dx_, l.y * dy_};
+    }
+    // Nearest pixel (clamped) of a point in metres.
+    std::pair<int,int> pixelOf(const Point2D& p) const {
+        const Point2D l = latticeOf(p);
+        return {std::max(0, std::min(nx_ - 1, (int)std::llround(l.x))),
+                std::max(0, std::min(ny_ - 1, (int)std::llround(l.y)))};
+    }
+    // Area [m^2] of pixel (i, j) inside the domain (half cells on a
+    // nonperiodic side).
+    double pixelCellArea(int i, int j) const {
+        const double inside = ((!meshOpts_.periodicX && (i == 0 || i == nx_ - 1)) ? 0.5 : 1.0) *
+                              ((!meshOpts_.periodicY && (j == 0 || j == ny_ - 1)) ? 0.5 : 1.0);
+        if (!polar()) return inside * dx_ * dy_;
+        const bool rOnColumns = meshOpts_.polar.rOnColumns;
+        const bool thetaPeriodic = rOnColumns ? meshOpts_.periodicY : meshOpts_.periodicX;
+        const int b = rOnColumns ? j : i, nb = rOnColumns ? ny_ : nx_;
+        const double thetaPart = (!thetaPeriodic && (b == 0 || b == nb - 1)) ? 0.5 : 1.0;
+        return thetaPart * meshOpts_.polar.pixelArea(i, j, nx_, ny_);
+    }
+    // Bounding box of the domain in metres (the triangle index, force cells).
+    DomainRect physicalBox() const { return polar() ? polarBox_ : domain(); }
+    DomainRect polarBox_;
+    // theta_min/theta_max periodic over the full turn: one seam, no sides.
+    bool polarFullTurn() const { return polar() && meshOpts_.polar.fullTurn; }
+    // Synthesizes boundary_conditions (left/right/bottom/top of the lattice)
+    // from polar_domain and polar_boundary_conditions.
+    bool setupPolar(std::string& err);
     // Periodic partners are one unknown: A_v = sign[v] * A_root[v].
     void periodicClasses(std::vector<int>& root, std::vector<int>& sign) const;
     // False if nothing fixes the level of A_z, so no net current can flow.

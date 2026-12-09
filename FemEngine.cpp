@@ -279,10 +279,6 @@ bool FemEngine::modelPermeability(MatData& md, std::string& err) {
 bool FemEngine::parseConfig(std::string& err) {
     try { config_ = YAML::LoadFile(configPath_); }
     catch (const std::exception& e) { err = std::string("config load failed: ") + e.what(); return false; }
-    {
-        const std::string coord = config_["coordinate_system"] ? config_["coordinate_system"].as<std::string>() : "cartesian";
-        if (coord != "cartesian") { err = "FEM_UNSUPPORTED: polar coordinates not supported in FEM mode"; return false; }
-    }
     // The FDM model of the same configuration: user variables are expanded
     // in its copy of the configuration, and it evaluates jz formulas,
     // permeability laws, magnetization patterns and transient slides
@@ -438,6 +434,7 @@ bool FemEngine::parseConfig(std::string& err) {
 
     // mesh opts
     meshOpts_ = MeshBuildOptions();
+    if (!setupPolar(err)) return false;
     if (config_["solver"] && config_["solver"]["fem"] && config_["solver"]["fem"]["mesh"]) {
         const auto& mm = config_["solver"]["fem"]["mesh"];
         if (mm["boundary_tolerance"]) meshOpts_.boundaryTolerance = mm["boundary_tolerance"].as<double>();
@@ -481,7 +478,10 @@ bool FemEngine::parseConfig(std::string& err) {
     if (config_["domain_decomposition"] && config_["domain_decomposition"]["enabled"]) {
         bool en = false;
         try { en = config_["domain_decomposition"]["enabled"].as<bool>(); } catch (...) {}
-        if (en) { err = "FEM_UNSUPPORTED: domain decomposition not supported in FEM mode"; return false; }
+        // The FDM's domain decomposition is an accuracy mode of its grid;
+        // the FEM solves the whole domain on its own mesh.
+        if (en) std::cerr << "[WARNING] FEM: domain_decomposition is an FDM solution mode; the FEM solves "
+                             "the whole domain on its adaptive mesh and ignores it" << std::endl;
     }
     if (config_["boundary_conditions"]) {
         const auto& bc = config_["boundary_conditions"];
@@ -576,6 +576,57 @@ bool FemEngine::parseConfig(std::string& err) {
     return true;
 }
 
+bool FemEngine::setupPolar(std::string& err) {
+    meshOpts_.polar = PolarLattice();
+    const std::string coord = config_["coordinate_system"] ? config_["coordinate_system"].as<std::string>() : "cartesian";
+    if (coord == "cartesian") return true;
+    if (coord != "polar") { err = "FEM_UNSUPPORTED: coordinate_system '" + coord + "'"; return false; }
+    if (!model_ || !model_->modelPolar()) {
+        err = "FEM_UNSUPPORTED: polar coordinates need the configuration model, which could not be built";
+        return false;
+    }
+    double rStart = 0.0, rEnd = 0.0, dr = 0.0, dtheta = 0.0, range = 0.0, offset = 0.0;
+    bool rOnColumns = true;
+    model_->modelPolarGeometry(rStart, rEnd, dr, dtheta, range, offset, rOnColumns);
+    if (!(dr > 0.0) || !(dtheta > 0.0) || !std::isfinite(dr) || !std::isfinite(dtheta) || rStart < 0.0) {
+        err = "FEM_UNSUPPORTED: invalid polar_domain";
+        return false;
+    }
+    PolarLattice& P = meshOpts_.polar;
+    P.enabled = true;
+    P.rOnColumns = rOnColumns;
+    P.rStart = rStart;
+    P.dr = dr;
+    P.dtheta = dtheta;
+    P.thetaOffset = offset;
+    dx_ = dy_ = dr;
+    // The lattice sides take the polar conditions, as the FDM reads them.
+    const YAML::Node pbc = config_["polar_boundary_conditions"];
+    auto side = [&](const char* name) {
+        YAML::Node n = (pbc && pbc[name]) ? YAML::Clone(pbc[name]) : YAML::Node(YAML::NodeType::Map);
+        if (!n["type"]) n["type"] = "dirichlet";
+        return n;
+    };
+    YAML::Node inner = side("inner"), outer = side("outer"), tmin = side("theta_min"), tmax = side("theta_max");
+    const bool thetaPeriodic = tmin["type"].as<std::string>() == "periodic" && tmax["type"].as<std::string>() == "periodic";
+    auto negative = [](const YAML::Node& n) {
+        double v = 0.0;
+        return n["value"] && readFiniteDouble(n["value"], v) && v < 0.0;
+    };
+    P.fullTurn = thetaPeriodic && std::fabs(range - 2.0 * M_PI) < 1e-6;
+    if (P.fullTurn && (negative(tmin) || negative(tmax))) {
+        err = "FEM_UNSUPPORTED: anti-periodic theta over the full turn (theta_range = 2*pi)";
+        return false;
+    }
+    YAML::Node bc(YAML::NodeType::Map);
+    bc[rOnColumns ? "left" : "bottom"] = inner;
+    bc[rOnColumns ? "right" : "top"] = outer;
+    bc[rOnColumns ? "bottom" : "left"] = tmin;
+    bc[rOnColumns ? "top" : "right"] = tmax;
+    config_["boundary_conditions"] = bc;
+    return true;
+}
+
 bool FemEngine::loadImage(std::string& err) {
     imageRaw_ = cv::imread(imagePath_, cv::IMREAD_COLOR);
     if (imageRaw_.empty()) { err = "FEM_UNSUPPORTED: cannot load image"; return false; }
@@ -583,6 +634,38 @@ bool FemEngine::loadImage(std::string& err) {
     cv::flip(imageFlippedRgb_, imageFlippedRgb_, 0);
     nx_ = imageFlippedRgb_.cols;
     ny_ = imageFlippedRgb_.rows;
+    if (polar()) {
+        // Angular index range of toLattice (the outside of a sector split
+        // evenly, as the mesher), and the bounding box in metres.
+        PolarLattice& P = meshOpts_.polar;
+        const DomainRect L = domain();
+        const double aLo = (P.rOnColumns ? L.x0 : L.y0) / dx_, aHi = (P.rOnColumns ? L.x1 : L.y1) / dx_;
+        const double bLo = (P.rOnColumns ? L.y0 : L.x0) / dx_, bHi = (P.rOnColumns ? L.y1 : L.x1) / dx_;
+        const double turn = 2.0 * M_PI / P.dtheta;
+        P.branchLow = P.fullTurn ? bLo : bLo - 0.5 * (turn - (bHi - bLo));
+        DomainRect box{1e300, -1e300, 1e300, -1e300};
+        auto grow = [&](double a, double b) {
+            const Point2D q = P.rOnColumns ? P.toPhysical(a, b) : P.toPhysical(b, a);
+            box.x0 = std::min(box.x0, q.x); box.x1 = std::max(box.x1, q.x);
+            box.y0 = std::min(box.y0, q.y); box.y1 = std::max(box.y1, q.y);
+        };
+        const double b0 = P.fullTurn ? 0.0 : bLo, b1 = P.fullTurn ? turn : bHi;
+        const int samples = 4096;
+        for (int k = 0; k <= samples; ++k) {
+            const double b = b0 + (b1 - b0) * k / samples;
+            grow(aLo, b); grow(aHi, b);
+        }
+        for (int q = -8; q <= 8; ++q) { // the axis directions within the range
+            const double b = (q * 0.5 * M_PI - P.thetaOffset) / P.dtheta;
+            if (b >= b0 && b <= b1) { grow(aLo, b); grow(aHi, b); }
+        }
+        const double pad = 1e-9 * dx_;
+        polarBox_ = {box.x0 - pad, box.x1 + pad, box.y0 - pad, box.y1 + pad};
+        if (model_ && (model_->modelMuMap().rows() != ny_ || model_->modelMuMap().cols() != nx_)) {
+            err = "FEM_UNSUPPORTED: polar lattice does not match the image";
+            return false;
+        }
+    }
     // materials_ for MeshBuilder (MaterialDesc)
     materials_.clear();
     for (const auto& md : matData_) {
@@ -741,15 +824,16 @@ void FemEngine::computeElementMagnetization() {
         const auto& p1 = mesh_.vertices[t.v[1]].p;
         const auto& p2 = mesh_.vertices[t.v[2]].p;
         const double cx = (p0.x + p1.x + p2.x) / 3.0, cy = (p0.y + p1.y + p2.y) / 3.0;
-        const int i0 = std::max(0, std::min(nx_ - 1, (int)std::lround(cx / dx_)));
-        const int j0 = std::max(0, std::min(ny_ - 1, (int)std::lround(cy / dy_)));
+        const Point2D lc = latticeOf({cx, cy});
+        const int i0 = std::max(0, std::min(nx_ - 1, (int)std::lround(lc.x)));
+        const int j0 = std::max(0, std::min(ny_ - 1, (int)std::lround(lc.y)));
         int bi = -1, bj = -1;
         double best = std::numeric_limits<double>::infinity();
         for (int r = 0; r <= 3 && bi < 0; ++r)
             for (int j = std::max(0, j0 - r); j <= std::min(ny_ - 1, j0 + r); ++j)
                 for (int i = std::max(0, i0 - r); i <= std::min(nx_ - 1, i0 + r); ++i) {
                     if (mask_[(size_t)j * nx_ + i] != mid) continue;
-                    const double d = std::hypot(i * dx_ - cx, j * dy_ - cy);
+                    const double d = polar() ? std::hypot(i - lc.x, j - lc.y) : std::hypot(i * dx_ - cx, j * dy_ - cy);
                     if (d < best) { best = d; bi = i; bj = j; }
                 }
         if (bi < 0) { ++unmatched; bi = i0; bj = j0; }
@@ -762,7 +846,7 @@ void FemEngine::computeElementMagnetization() {
 }
 
 void FemEngine::buildTriangleIndex() {
-    const DomainRect d = domain();
+    const DomainRect d = physicalBox();
     const double Lx = d.x1 - d.x0, Ly = d.y1 - d.y0;
     triangleCell_ = std::max({meshOpts_.maxSpacing, dx_, dy_, 1e-30});
     gridNx_ = std::max(1, (int)std::ceil(Lx / triangleCell_) + 1);
@@ -787,7 +871,7 @@ void FemEngine::buildTriangleIndex() {
 }
 
 int FemEngine::findTriangle(double x, double y) const {
-    const DomainRect d = domain();
+    const DomainRect d = physicalBox();
     // User coordinates (flux linkage) can be huge or NaN; both must be rejected
     // before the cast to a grid index below.
     if (!(x >= d.x0 - dx_ && x <= d.x1 + dx_ && y >= d.y0 - dy_ && y <= d.y1 + dy_)) return -1;
@@ -855,17 +939,14 @@ bool FemEngine::checkNetCurrent(std::string& err) const {
         for (int x = 0; x < nx_; ++x) {
             const int m = mask_[(size_t)y * nx_ + x];
             if (m < 0 || m >= (int)matData_.size()) continue;
-            const double inside = ((!meshOpts_.periodicX && (x == 0 || x == nx_ - 1)) ? 0.5 : 1.0) *
-                                  ((!meshOpts_.periodicY && (y == 0 || y == ny_ - 1)) ? 0.5 : 1.0);
-            const double current = matData_[m].jz * inside * dx_ * dy_;
+            const double current = matData_[m].jz * pixelCellArea(x, y);
             net += current;
             gross += std::fabs(current);
         }
     for (const auto& re : robinEdges_) { // alpha = 0 here: gamma is a source
         const auto& pi = mesh_.vertices[re.i].p;
         const auto& pj = mesh_.vertices[re.j].p;
-        const int mx = std::max(0, std::min(nx_-1, (int)std::llround(((pi.x+pj.x)*0.5)/dx_)));
-        const int my = std::max(0, std::min(ny_-1, (int)std::llround(((pi.y+pj.y)*0.5)/dy_)));
+        const auto [mx, my] = pixelOf({(pi.x+pj.x)*0.5, (pi.y+pj.y)*0.5});
         const double flux = evalNu(0.0, mask_[(size_t)my * nx_ + mx]) * (re.gamma / re.beta) *
                             std::hypot(pj.x-pi.x, pj.y-pi.y);
         net += flux;
@@ -885,7 +966,7 @@ std::map<int,double> FemEngine::dirichletNodes() const {
     const DomainRect d = domain();
     const double tol = 1e-9 * std::max({std::fabs(dx_), std::fabs(dy_), 1e-12});
     auto onSide = [&](int vi, const std::string& side) {
-        const auto& p = mesh_.vertices[vi].p;
+        const Point2D p = sideCoord(mesh_.vertices[vi].p);
         if (side == "left")   return std::fabs(p.x - d.x0) < tol;
         if (side == "right")  return std::fabs(p.x - d.x1) < tol;
         if (side == "bottom") return std::fabs(p.y - d.y0) < tol;
@@ -955,9 +1036,7 @@ std::vector<double> FemEngine::currentScales() const {
             int m = (x + y * nx_ < (int)mask_.size()) ? mask_[y * nx_ + x] : -1;
             // Pixel area inside the domain: edge pixels of a nonperiodic
             // direction are half cells.
-            const double inside = ((!meshOpts_.periodicX && (x == 0 || x == nx_ - 1)) ? 0.5 : 1.0) *
-                                  ((!meshOpts_.periodicY && (y == 0 || y == ny_ - 1)) ? 0.5 : 1.0);
-            if (m >= 0 && m < (int)matData_.size() && matData_[m].jz != 0.0) truePx[m] += inside;
+            if (m >= 0 && m < (int)matData_.size() && matData_[m].jz != 0.0) truePx[m] += pixelCellArea(x, y) / (dx_ * dy_);
         }
     std::vector<double> meshPx(matData_.size(), 0.0);
     for (const auto& tri : mesh_.triangles) {
@@ -1061,8 +1140,7 @@ void FemEngine::assemble() {
         const auto& pj = mesh_.vertices[re.j].p;
         const double len = std::hypot(pj.x-pi.x, pj.y-pi.y);
         if (len < 1e-30 || std::fabs(re.beta) < 1e-30) continue;
-        const int mx = std::max(0, std::min(nx_-1, (int)std::llround(((pi.x+pj.x)*0.5)/dx_)));
-        const int my = std::max(0, std::min(ny_-1, (int)std::llround(((pi.y+pj.y)*0.5)/dy_)));
+        const auto [mx, my] = pixelOf({(pi.x+pj.x)*0.5, (pi.y+pj.y)*0.5});
         const int mid = (mx + my*nx_ < (int)mask_.size()) ? mask_[my*nx_+mx] : -1;
         const double nu = evalNu(0.0, mid);
         const double c = nu * (re.alpha / re.beta) * len / 6.0;
@@ -1113,8 +1191,7 @@ Eigen::VectorXd FemEngine::residualMatrixFree() const {
         const auto& pj = mesh_.vertices[re.j].p;
         const double len = std::hypot(pj.x-pi.x, pj.y-pi.y);
         if (len < 1e-30 || std::fabs(re.beta) < 1e-30) continue;
-        const int mx = std::max(0, std::min(nx_-1, (int)std::llround(((pi.x+pj.x)*0.5)/dx_)));
-        const int my = std::max(0, std::min(ny_-1, (int)std::llround(((pi.y+pj.y)*0.5)/dy_)));
+        const auto [mx, my] = pixelOf({(pi.x+pj.x)*0.5, (pi.y+pj.y)*0.5});
         const int mid = (mx + my*nx_ < (int)mask_.size()) ? mask_[my*nx_+mx] : -1;
         const double c = evalNu(0.0, mid) * (re.alpha / re.beta) * len / 6.0;
         r[re.i] += c * (2.0 * A_[re.i] + A_[re.j]);
@@ -1295,15 +1372,35 @@ void FemEngine::exportMeshArtifacts(const std::string& outDir, int missingSample
     // the minimum-angle gate filled orange.
     const double flagAngle = meshOpts_.minAngleDeg; // triangles violating the quality gate
     const int scale = std::max(1, std::min(8, (int)std::ceil(1600.0 / std::max(1, std::max(nx_, ny_)))));
+    // Polar: drawn in metres over the bounding box, triangles filled with
+    // their material colour (the input image is the (r, theta) lattice).
+    const DomainRect box = physicalBox();
+    const double polarPxPerM = polar() ? 1600.0 / std::max(box.x1 - box.x0, box.y1 - box.y0) : 0.0;
     if (!imageRaw_.empty() && nTri > 0) {
         cv::Mat img;
-        cv::resize(imageRaw_, img, cv::Size(nx_ * scale, ny_ * scale), 0, 0, cv::INTER_NEAREST);
-        img.convertTo(img, -1, 0.45, 140.0);
         constexpr int kShift = 3; // sub-pixel precision: 1/8 px
-        auto P = [&](const Point2D& p) {
+        std::function<cv::Point(const Point2D&)> P = [&](const Point2D& p) {
             const double X = (p.x / dx_ + 0.5) * scale, Y = ((ny_ - 0.5) - p.y / dy_) * scale;
             return cv::Point((int)std::lround(X * (1 << kShift)), (int)std::lround(Y * (1 << kShift)));
         };
+        if (polar()) {
+            P = [&](const Point2D& p) {
+                const double X = (p.x - box.x0) * polarPxPerM, Y = (box.y1 - p.y) * polarPxPerM;
+                return cv::Point((int)std::lround(X * (1 << kShift)), (int)std::lround(Y * (1 << kShift)));
+            };
+            img = cv::Mat(std::max(1, (int)std::ceil((box.y1 - box.y0) * polarPxPerM)),
+                          std::max(1, (int)std::ceil((box.x1 - box.x0) * polarPxPerM)), CV_8UC3, cv::Scalar(255, 255, 255));
+            for (int ti = 0; ti < nTri; ++ti) {
+                const auto& t = mesh_.triangles[ti];
+                const int mid = t.material;
+                const auto rgb = (mid >= 0 && mid < (int)materials_.size()) ? materials_[mid].rgb : std::array<uint8_t,3>{255, 255, 255};
+                const cv::Point pts[3] = {P(mesh_.vertices[t.v[0]].p), P(mesh_.vertices[t.v[1]].p), P(mesh_.vertices[t.v[2]].p)};
+                cv::fillConvexPoly(img, pts, 3, cv::Scalar(rgb[2], rgb[1], rgb[0]), cv::LINE_8, kShift);
+            }
+        } else {
+            cv::resize(imageRaw_, img, cv::Size(nx_ * scale, ny_ * scale), 0, 0, cv::INTER_NEAREST);
+        }
+        img.convertTo(img, -1, 0.45, 140.0);
         cv::Mat flagged = img.clone();
         bool anyFlagged = false;
         for (int ti = 0; ti < nTri; ++ti) {
@@ -1337,9 +1434,7 @@ void FemEngine::exportMeshArtifacts(const std::string& outDir, int missingSample
     for (int y = 0; y < ny_; ++y)
         for (int x = 0; x < nx_; ++x) {
             const int m = (x + y * nx_ < (int)mask.size()) ? mask[y * nx_ + x] : -1;
-            const double inside = ((!meshOpts_.periodicX && (x == 0 || x == nx_ - 1)) ? 0.5 : 1.0) *
-                                  ((!meshOpts_.periodicY && (y == 0 || y == ny_ - 1)) ? 0.5 : 1.0);
-            pixelArea[slot(m)] += inside * dx_ * dy_;
+            pixelArea[slot(m)] += pixelCellArea(x, y);
         }
     for (int ti = 0; ti < nTri; ++ti) {
         meshArea[slot(mesh_.triangles[ti].material)] += triArea[ti];
@@ -1367,7 +1462,7 @@ void FemEngine::exportMeshArtifacts(const std::string& outDir, int missingSample
         mats << "}";
         if (pixelArea[m] > 0.0 && meshArea[m] <= 0.0)
             issues.push_back("material '" + name + "' has pixels but no mesh area");
-        else if (std::fabs(areaDiff) > 0.05 && pixelArea[m] > 4.0 * dx_ * dy_) {
+        else if (std::fabs(areaDiff) > 0.05 && pixelArea[m] > 4.0 * pixelCellArea(nx_ / 2, ny_ / 2)) {
             std::ostringstream os; os.precision(3);
             os << "material '" << name << "': mesh area differs from pixel area by " << 100.0 * areaDiff << " %";
             issues.push_back(os.str());
@@ -1396,9 +1491,16 @@ void FemEngine::exportMeshArtifacts(const std::string& outDir, int missingSample
     mf << "{\"nodes\":" << mesh_.vertices.size()
        << ",\"triangles\":" << nTri
        << ",\"hash\":\"" << mesh_.hash() << "\""
-       << ",\"bounds\":{\"xmin\":" << domain().x0 << ",\"xmax\":" << domain().x1
-       << ",\"ymin\":" << domain().y0 << ",\"ymax\":" << domain().y1 << "}"
-       << ",\"coordinates\":\"pixel-point-y-up\""
+       << ",\"bounds\":{\"xmin\":" << physicalBox().x0 << ",\"xmax\":" << physicalBox().x1
+       << ",\"ymin\":" << physicalBox().y0 << ",\"ymax\":" << physicalBox().y1 << "}"
+       << ",\"coordinates\":\"" << (polar() ? "polar-lattice-metres" : "pixel-point-y-up") << "\"";
+    if (polar()) {
+        const auto& Pl = meshOpts_.polar;
+        mf << ",\"polar\":{\"r_start\":" << Pl.rStart << ",\"dr\":" << Pl.dr << ",\"dtheta\":" << Pl.dtheta
+           << ",\"theta_offset\":" << Pl.thetaOffset << ",\"r_orientation\":\""
+           << (Pl.rOnColumns ? "horizontal" : "vertical") << "\",\"full_turn\":" << (Pl.fullTurn ? "true" : "false") << "}";
+    }
+    mf
        << ",\"grid\":{\"nx\":" << nx_ << ",\"ny\":" << ny_ << ",\"dx\":" << dx_ << ",\"dy\":" << dy_ << "}"
        << ",\"missing_samples\":" << missingSamples
        << ",\"quality\":{\"passed\":" << (mesh_.quality.passed ? "true" : "false")
@@ -1425,8 +1527,10 @@ void FemEngine::exportMeshArtifacts(const std::string& outDir, int missingSample
     mf << "],\"files\":{\"nodes\":\"Mesh/nodes.csv\",\"triangles\":\"Mesh/triangles.csv\""
        << (!imageRaw_.empty() && nTri > 0 ? ",\"image\":\"Mesh/mesh.png\"" : "") << "}"
        << ",\"image\":{\"scale_px_per_pixel\":" << scale
-       << ",\"extent_m\":{\"xmin\":" << -0.5 * dx_ << ",\"xmax\":" << (nx_ - 0.5) * dx_
-       << ",\"ymin\":" << -0.5 * dy_ << ",\"ymax\":" << (ny_ - 0.5) * dy_ << "}"
+       << ",\"extent_m\":{\"xmin\":" << (polar() ? box.x0 : -0.5 * dx_)
+       << ",\"xmax\":" << (polar() ? box.x0 + std::ceil((box.x1 - box.x0) * polarPxPerM) / polarPxPerM : (nx_ - 0.5) * dx_)
+       << ",\"ymin\":" << (polar() ? box.y1 - std::ceil((box.y1 - box.y0) * polarPxPerM) / polarPxPerM : -0.5 * dy_)
+       << ",\"ymax\":" << (polar() ? box.y1 : (ny_ - 0.5) * dy_) << "}"
        << ",\"legend\":{\"gray\":\"triangle edges\",\"red\":\"material interfaces and domain boundary\","
        << "\"orange\":\"triangles with minimum angle below flag_angle_deg\"}}}";
     closeChecked(mf, meshDir / "mesh.json");
@@ -1497,8 +1601,26 @@ void FemEngine::exportResults(const std::string& outDir) {
     #pragma omp parallel for schedule(dynamic, 8) reduction(+:missingSamples)
     for (int iy = 0; iy < ny; ++iy) {
         for (int ix = 0; ix < nx; ++ix) {
-            const double x = ix * dx_, y = iy * dy_;
-            const int ti = findTriangle(x, y);
+            const Point2D pp = pixelPoint(ix, iy);
+            const double x = pp.x, y = pp.y;
+            int ti = findTriangle(x, y);
+            if (ti < 0 && polar()) {
+                // A pixel point on the outer arc lies beyond the boundary
+                // chord by its sagitta: the nearest triangle, extrapolated.
+                const DomainRect d = physicalBox();
+                const int cx = std::max(0, std::min(gridNx_-1, (int)std::floor((x - d.x0) / triangleCell_)));
+                const int cy = std::max(0, std::min(gridNy_-1, (int)std::floor((y - d.y0) / triangleCell_)));
+                double best = -std::numeric_limits<double>::infinity();
+                for (int gy = std::max(0, cy - 1); gy <= std::min(gridNy_-1, cy + 1); ++gy)
+                    for (int gx = std::max(0, cx - 1); gx <= std::min(gridNx_-1, cx + 1); ++gx)
+                        for (int cand : triangleGrid_[(size_t)gy * gridNx_ + gx]) {
+                            double m0, m1, m2;
+                            pointInTri(x, y, mesh_, cand, m0, m1, m2);
+                            const double worst = std::min({m0, m1, m2});
+                            if (worst > best) { best = worst; ti = cand; }
+                        }
+                if (best < -0.5) ti = -1; // not next to the boundary
+            }
             if (ti < 0) {
                 Az(ix, iy) = Mu(ix, iy) = Hmag(ix, iy) = Jz(ix, iy) = Ed(ix, iy) = missing;
                 ++missingSamples;
@@ -1590,7 +1712,7 @@ void FemEngine::exportResults(const std::string& outDir) {
     const fs::path conditionsPath = fs::path(outDir) / "conditions.json";
     if (!chunkWorker_ && !fs::exists(conditionsPath)) {
         std::ofstream cf(conditionsPath);
-        cf << "{\"solver\":{\"engine\":\"fem\"},\"coordinate_system\":\"cartesian\""
+        cf << "{\"solver\":{\"engine\":\"fem\"},\"coordinate_system\":\"" << (polar() ? "polar" : "cartesian") << "\""
            << ",\"image_width\":" << nx_ << ",\"image_height\":" << ny_
            << ",\"dx\":" << dx_ << ",\"dy\":" << dy_
            << ",\"mesh\":{\"nodes\":" << mesh_.vertices.size()
@@ -1697,7 +1819,9 @@ void FemEngine::exportResults(const std::string& outDir) {
         nx = len > 0.0 ? orient * ey / len : 0.0;
         ny = len > 0.0 ? -orient * ex / len : 0.0;
     };
-    struct EdgeInfo { int t0, t1; double s1, nx, ny, len, mx, my; };
+    // rc, rs: rotation taking t1's vectors to t0's side of a polar seam
+    // (a theta-periodic sector repeats by rotation); identity otherwise.
+    struct EdgeInfo { int t0, t1; double s1, nx, ny, len, mx, my, rc = 1.0, rs = 0.0; };
     std::vector<EdgeInfo> edges;
     edges.reserve(edgeTris.size());
     for (const auto& kv : edgeTris) {
@@ -1707,10 +1831,21 @@ void FemEngine::exportResults(const std::string& outDir) {
         if (e.len < 1e-30) continue;
         if (t1 >= 0) {
             // Across an antiperiodic seam the neighbour is the negated image.
-            int partner = va; // t1's copy of va
-            for (int k = 0; k < 3; ++k)
+            int partner = va, partnerB = vb; // t1's copies of va, vb
+            for (int k = 0; k < 3; ++k) {
                 if (same[mesh_.triangles[t1].v[k]] == same[va]) partner = mesh_.triangles[t1].v[k];
+                if (same[mesh_.triangles[t1].v[k]] == same[vb]) partnerB = mesh_.triangles[t1].v[k];
+            }
             e.s1 = nodeSign[va] * nodeSign[partner];
+            if (polar() && (partner != va || partnerB != vb)) {
+                const auto& qa = mesh_.vertices[partner].p;
+                const auto& qb = mesh_.vertices[partnerB].p;
+                const auto& pa0 = mesh_.vertices[va].p;
+                const auto& pb0 = mesh_.vertices[vb].p;
+                double phi = std::atan2(pa0.y + pb0.y, pa0.x + pb0.x) - std::atan2(qa.y + qb.y, qa.x + qb.x);
+                phi -= 2.0 * M_PI * std::round(phi / (2.0 * M_PI));
+                e.rc = std::cos(phi); e.rs = std::sin(phi);
+            }
         }
         const auto& pa = mesh_.vertices[va].p;
         const auto& pb = mesh_.vertices[vb].p;
@@ -1740,7 +1875,7 @@ void FemEngine::exportResults(const std::string& outDir) {
     {
         const double tol = 1e-9 * std::max({std::fabs(dx_), std::fabs(dy_), 1e-12});
         for (int vi = 0; vi < nVert; ++vi) {
-            const auto& p = mesh_.vertices[vi].p;
+            const Point2D p = sideCoord(mesh_.vertices[vi].p);
             const bool onX = std::fabs(p.x - dom.x0) < tol || std::fabs(p.x - dom.x1) < tol;
             const bool onY = std::fabs(p.y - dom.y0) < tol || std::fabs(p.y - dom.y1) < tol;
             if ((onX && !perX) || (onY && !perY)) openFixed[vi] = 0.0;
@@ -1750,9 +1885,31 @@ void FemEngine::exportResults(const std::string& outDir) {
     // Free-space kernel A = integral J G: G = -(mu0/2pi) ln r, or its lattice
     // sum along the periodic direction (period L, alternating signs when
     // anti-periodic), written with cosh t - cos u = 2 sinh^2(t/2) + 2 sin^2(u/2).
-    const int kDir = perX ? 1 : (perY ? 2 : 0);
+    // Polar: the theta seam of a full turn is no boundary (free kernel); a
+    // periodic sector of 2 pi/N repeats by rotation (kDir 3, N copies, or
+    // N/2 with alternating signs when anti-periodic).
+    const bool thetaPer = polar() && (meshOpts_.polar.rOnColumns ? perY : perX);
+    int kDir = perX ? 1 : (perY ? 2 : 0);
     const double kL = perX ? dom.x1 - dom.x0 : (perY ? dom.y1 - dom.y0 : 0.0);
     const bool kAnti = perX ? antiX : antiY;
+    double rotTheta = 0.0; // sector angle
+    int rotN = 0;          // copies over the turn (of the doubled sector when anti-periodic)
+    if (polar()) {
+        kDir = 0;
+        if (thetaPer && !polarFullTurn()) {
+            rotTheta = (meshOpts_.polar.rOnColumns ? dom.y1 - dom.y0 : dom.x1 - dom.x0) / dx_ * meshOpts_.polar.dtheta;
+            const double copies = 2.0 * M_PI / (kAnti ? 2.0 * rotTheta : rotTheta);
+            if (std::fabs(copies - std::round(copies)) < 1e-6 && std::round(copies) >= 1.0) {
+                kDir = 3;
+                rotN = (int)std::round(copies);
+            } else {
+                std::cerr << "[WARNING] FEM forces: the periodic sector is not 2*pi/N"
+                          << (kAnti ? " (anti-periodic: 2*pi/(2N))" : "")
+                          << "; the open-space field of a body uses its nearest copy only" << std::endl;
+            }
+        }
+    }
+    const double rotR = polar() ? meshOpts_.polar.rStart + ((meshOpts_.polar.rOnColumns ? nx_ : ny_) - 1) * meshOpts_.polar.dr : 1.0;
     const double PI = 3.14159265358979323846;
     const double gc = mu0() / (4.0 * PI);
     auto logSinh2 = [](double a, double s2) { // ln(2 sinh^2 a + 2 s2)
@@ -1761,7 +1918,22 @@ void FemEngine::exportResults(const std::string& outDir) {
         const double sh = std::sinh(a);
         return std::log(2.0 * sh * sh + 2.0 * s2);
     };
-    auto kernel = [&](double rx, double ry) {
+    // ln|z^n - s z0^n|^2 - 2n ln rotR (s = +-1), stable for large n.
+    auto logPow = [&](double px, double py, double sx, double sy, int n, double sgn) {
+        double rp = std::hypot(px, py) / rotR, rs = std::hypot(sx, sy) / rotR;
+        double psi = n * (std::atan2(sy, sx) - std::atan2(py, px)) + (sgn < 0.0 ? M_PI : 0.0);
+        if (rp < rs) std::swap(rp, rs); // ln|z^n - w^n| is symmetric
+        const double big = 2.0 * n * std::log(rp);
+        const double rho = rp > 0.0 ? std::exp(n * (std::log(rs) - std::log(rp))) : 0.0;
+        const double sh = std::sin(0.5 * psi);
+        return big + std::log((1.0 - rho) * (1.0 - rho) + 4.0 * rho * sh * sh);
+    };
+    auto kernel = [&](double px, double py, double sx, double sy) {
+        const double rx = px - sx, ry = py - sy;
+        if (kDir == 3) {
+            if (!kAnti) return -gc * logPow(px, py, sx, sy, rotN, 1.0);
+            return -gc * (logPow(px, py, sx, sy, rotN, 1.0) - logPow(px, py, sx, sy, rotN, -1.0));
+        }
         if (kDir == 0) return -gc * std::log(rx*rx + ry*ry);
         const double u = kDir == 1 ? rx : ry, t = kDir == 1 ? ry : rx;
         if (!kAnti) {
@@ -1771,8 +1943,19 @@ void FemEngine::exportResults(const std::string& outDir) {
         const double s = std::sin(0.5 * PI * u / kL), c = std::cos(0.5 * PI * u / kL);
         return -gc * (logSinh2(0.5 * PI * t / kL, s*s) - logSinh2(0.5 * PI * t / kL, c*c));
     };
-    // Nearest image of the displacement (rx, ry) and its sign.
-    auto nearestImage = [&](double& rx, double& ry) {
+    // Displacement (rx, ry) of (px, py) from the nearest image of the
+    // source point (cx, cy), and the image's sign.
+    auto nearestImage = [&](double px, double py, double cx, double cy, double& rx, double& ry) {
+        rx = px - cx; ry = py - cy;
+        if (kDir == 3) {
+            // Rotate p back by k sector angles to the copy nearest to c.
+            double dphi = std::atan2(py, px) - std::atan2(cy, cx);
+            dphi -= 2.0 * M_PI * std::round(dphi / (2.0 * M_PI));
+            const double k = std::round(dphi / rotTheta);
+            const double c = std::cos(-k * rotTheta), s = std::sin(-k * rotTheta);
+            rx = c * px - s * py - cx; ry = s * px + c * py - cy;
+            return (kAnti && std::fmod(std::fabs(k), 2.0) == 1.0) ? -1.0 : 1.0;
+        }
         if (kDir == 0) return 1.0;
         double& u = kDir == 1 ? rx : ry;
         const double n = std::round(u / kL);
@@ -1798,8 +1981,8 @@ void FemEngine::exportResults(const std::string& outDir) {
     // nearest-image log part exactly, the smooth rest by 4-point Gauss.
     auto sheetPotential = [&](double px, double py, double ax, double ay, double bx, double by, double k) {
         const double cx = 0.5*(ax+bx), cy = 0.5*(ay+by);
-        double rx = px - cx, ry = py - cy;
-        const double sigma = nearestImage(rx, ry);
+        double rx, ry;
+        const double sigma = nearestImage(px, py, cx, cy, rx, ry);
         const double ox = (px - cx) - rx, oy = (py - cy) - ry; // image shift
         double v = sigma * segmentLog(px - ox, py - oy, ax, ay, bx, by);
         if (kDir != 0) {
@@ -1809,7 +1992,7 @@ void FemEngine::exportResults(const std::string& outDir) {
             for (int q = 0; q < 4; ++q) {
                 const double sx = cx + 0.5*gx[q]*(bx-ax), sy = cy + 0.5*gx[q]*(by-ay);
                 const double dxs = px - sx, dys = py - sy;
-                v += 0.5 * len * gw[q] * (kernel(dxs, dys) + sigma * gc * std::log((dxs-ox)*(dxs-ox) + (dys-oy)*(dys-oy)));
+                v += 0.5 * len * gw[q] * (kernel(px, py, sx, sy) + sigma * gc * std::log((dxs-ox)*(dxs-ox) + (dys-oy)*(dys-oy)));
             }
         }
         return k * v;
@@ -1822,10 +2005,10 @@ void FemEngine::exportResults(const std::string& outDir) {
         const double area = 0.5 * std::fabs((b[0]-a[0])*(c[1]-a[1]) - (c[0]-a[0])*(b[1]-a[1]));
         const double diam = std::max({std::hypot(b[0]-a[0], b[1]-a[1]), std::hypot(c[0]-b[0], c[1]-b[1]),
                                       std::hypot(a[0]-c[0], a[1]-c[1])});
-        double rx = px - cx, ry = py - cy;
-        nearestImage(rx, ry);
+        double rx, ry;
+        nearestImage(px, py, cx, cy, rx, ry);
         const double dist = std::hypot(rx, ry);
-        if (dist > 6.0 * diam) return area * kernel(px - cx, py - cy);
+        if (dist > 6.0 * diam) return area * kernel(px, py, cx, cy);
         if (dist < 2.5 * diam && depth < 4) {
             const double ab[2] = {0.5*(a[0]+b[0]), 0.5*(a[1]+b[1])};
             const double bc[2] = {0.5*(b[0]+c[0]), 0.5*(b[1]+c[1])};
@@ -1846,7 +2029,7 @@ void FemEngine::exportResults(const std::string& outDir) {
         for (int q = 0; q < 7; ++q) {
             const double qx = l[q][0]*a[0] + l[q][1]*b[0] + l[q][2]*c[0];
             const double qy = l[q][0]*a[1] + l[q][1]*b[1] + l[q][2]*c[1];
-            v += w[q] * kernel(px - qx, py - qy);
+            v += w[q] * kernel(px, py, qx, qy);
         }
         return area * v;
     };
@@ -1908,7 +2091,13 @@ void FemEngine::exportResults(const std::string& outDir) {
         const bool in1 = e.t1 >= 0 && mesh_.triangles[e.t1].material == body;
         double k = 0.0;
         if (in0) k += triMx[e.t0]*e.ny - triMy[e.t0]*e.nx;
-        if (in1) k -= e.s1 * (triMx[e.t1]*e.ny - triMy[e.t1]*e.nx); // n_1 = -n_0
+        if (in1) {
+            if (polar()) { // t1's magnetization turned to t0's side
+                const double mx1 = e.rc * triMx[e.t1] - e.rs * triMy[e.t1];
+                const double my1 = e.rs * triMx[e.t1] + e.rc * triMy[e.t1];
+                k -= e.s1 * (mx1*e.ny - my1*e.nx);
+            } else k -= e.s1 * (triMx[e.t1]*e.ny - triMy[e.t1]*e.nx); // n_1 = -n_0
+        }
         return k;
     };
     // Field B_Y of the currents of body Y, per triangle (see above).
@@ -1949,7 +2138,8 @@ void FemEngine::exportResults(const std::string& outDir) {
                     if (mesh_.triangles[ti].material == body && triArea[ti] > 0.0)
                         items.push_back({0.0, 0.0, 0.0, 0.0, 0.0, 0.0, jz, ti});
             const int nc = 32;
-            const double cw = (dom.x1 - dom.x0) / nc, ch = (dom.y1 - dom.y0) / nc;
+            const DomainRect cbox = physicalBox();
+            const double cw = (cbox.x1 - cbox.x0) / nc, ch = (cbox.y1 - cbox.y0) / nc;
             std::vector<std::vector<int>> cellItems((size_t)nc * nc);
             for (int i = 0; i < (int)items.size(); ++i) {
                 auto& it = items[i];
@@ -1958,8 +2148,8 @@ void FemEngine::exportResults(const std::string& outDir) {
                     it.cx = (mesh_.vertices[t.v[0]].p.x + mesh_.vertices[t.v[1]].p.x + mesh_.vertices[t.v[2]].p.x) / 3.0;
                     it.cy = (mesh_.vertices[t.v[0]].p.y + mesh_.vertices[t.v[1]].p.y + mesh_.vertices[t.v[2]].p.y) / 3.0;
                 } else { it.cx = 0.5*(it.ax + it.bx); it.cy = 0.5*(it.ay + it.by); }
-                const int cx = std::max(0, std::min(nc-1, (int)std::floor((it.cx - dom.x0) / cw)));
-                const int cy = std::max(0, std::min(nc-1, (int)std::floor((it.cy - dom.y0) / ch)));
+                const int cx = std::max(0, std::min(nc-1, (int)std::floor((it.cx - cbox.x0) / cw)));
+                const int cy = std::max(0, std::min(nc-1, (int)std::floor((it.cy - cbox.y0) / ch)));
                 cellItems[(size_t)cy * nc + cx].push_back(i);
             }
             const int P = 16;
@@ -1978,7 +2168,7 @@ void FemEngine::exportResults(const std::string& outDir) {
             for (int c = 0; c < nc * nc; ++c) {
                 if (cellItems[c].empty()) continue;
                 Cell cell;
-                cell.zc = {dom.x0 + (c % nc + 0.5) * cw, dom.y0 + (c / nc + 0.5) * ch};
+                cell.zc = {cbox.x0 + (c % nc + 0.5) * cw, cbox.y0 + (c / nc + 0.5) * ch};
                 for (int i : cellItems[c]) {
                     const auto& it = items[i];
                     if (it.tri < 0) {
@@ -2082,7 +2272,11 @@ void FemEngine::exportResults(const std::string& outDir) {
             const double k = sheetCurrent(e, body);
             if (k == 0.0) continue;
             double bx = fx[e.t0], by = fy[e.t0];
-            if (e.t1 >= 0) { bx = 0.5*(bx + e.s1*fx[e.t1]); by = 0.5*(by + e.s1*fy[e.t1]); }
+            if (e.t1 >= 0) {
+                const double fx1 = polar() ? e.rc * fx[e.t1] - e.rs * fy[e.t1] : fx[e.t1];
+                const double fy1 = polar() ? e.rs * fx[e.t1] + e.rc * fy[e.t1] : fy[e.t1];
+                bx = 0.5*(bx + e.s1*fx1); by = 0.5*(by + e.s1*fy1);
+            }
             add(-k * e.len * by, k * e.len * bx, e.mx, e.my);
         }
         return acc;
@@ -2156,7 +2350,8 @@ void FemEngine::exportResults(const std::string& outDir) {
     ff << std::scientific << std::setprecision(15);
     std::map<std::string, const MatData*> materialByName;
     for (const auto& md : matData_) materialByName.emplace(md.name, &md); // not a sign twin's colour
-    const double centerX = 0.5*(nx_-1)*dx_, centerY = 0.5*(ny_-1)*dy_;
+    // Polar: about the origin, as the FDM.
+    const double centerX = polar() ? 0.0 : 0.5*(nx_-1)*dx_, centerY = polar() ? 0.0 : 0.5*(ny_-1)*dy_;
     double tFx = 0.0, tFy = 0.0, tTq = 0.0;
     for (const auto& kv : frc) {
         const auto& r = kv.second;
@@ -2195,7 +2390,7 @@ void FemEngine::exportResults(const std::string& outDir) {
             if (useMat) {
                 const std::string ma = hasA ? p["material_a"].as<std::string>() : "";
                 const std::string mb = hasB ? p["material_b"].as<std::string>() : "";
-                double sa = 0.0, sb = 0.0;
+                double sa = 0.0, sb = 0.0, wa = 0.0, wb = 0.0;
                 int ca = 0, cb = 0;
                 for (int iy = 0; iy < ny_; ++iy) {
                     for (int ix = 0; ix < nx_; ++ix) {
@@ -2204,12 +2399,15 @@ void FemEngine::exportResults(const std::string& outDir) {
                         if ((!hasA || mname != ma) && (!hasB || mname != mb)) continue;
                         const double a = Az(ix, iy);
                         if (!std::isfinite(a)) continue;
-                        if (hasA && mname == ma) { sa += a; ++ca; }
-                        if (hasB && mname == mb) { sb += a; ++cb; }
+                        // Polar: weight r (the cell Jacobian), as the FDM.
+                        const double w = polar() ? meshOpts_.polar.rStart +
+                            (meshOpts_.polar.rOnColumns ? ix : iy) * meshOpts_.polar.dr : 1.0;
+                        if (hasA && mname == ma) { sa += w * a; wa += w; ++ca; }
+                        if (hasB && mname == mb) { sb += w * a; wb += w; ++cb; }
                     }
                 }
                 if ((!hasA || ca > 0) && (!hasB || cb > 0))
-                    phi = (ca > 0 ? sa/ca : 0.0) - (cb > 0 ? sb/cb : 0.0);
+                    phi = (wa > 0.0 ? sa/wa : 0.0) - (wb > 0.0 ? sb/wb : 0.0);
             } else if (p["start"] && p["end"]) {
                 const auto s = p["start"].as<std::vector<double>>();
                 const auto e = p["end"].as<std::vector<double>>();
@@ -2287,13 +2485,24 @@ bool FemEngine::parseRobinPeriodic(std::string& err) {
     for (const auto& kv : edgeCount) {
         if (kv.second != 1) continue;
         int i=kv.first.first, j=kv.first.second;
+        std::string side;
+        if (polar()) {
+            // Both ends on the side (the midpoint of a chord is off the arc).
+            const Point2D pi = sideCoord(mesh_.vertices[i].p), pj = sideCoord(mesh_.vertices[j].p);
+            const double t = 1e-9 * dx_;
+            auto both = [&](double a, double b, double v) { return std::fabs(a - v) < t && std::fabs(b - v) < t; };
+            if (both(pi.y, pj.y, d.y0)) side = "bottom";
+            else if (both(pi.y, pj.y, d.y1)) side = "top";
+            else if (both(pi.x, pj.x, d.x0)) side = "left";
+            else if (both(pi.x, pj.x, d.x1)) side = "right";
+        } else {
         const auto& pi = mesh_.vertices[i].p; const auto& pj = mesh_.vertices[j].p;
         double mx=(pi.x+pj.x)/2, my=(pi.y+pj.y)/2;
-        std::string side;
         if (std::fabs(my-d.y0) < 1e-9) side="bottom";
         else if (std::fabs(my-d.y1) < 1e-9) side="top";
         else if (std::fabs(mx-d.x0) < 1e-9) side="left";
         else if (std::fabs(mx-d.x1) < 1e-9) side="right";
+        }
         if (side.empty() || !bc[side]) continue;
         std::string type = bc[side]["type"].as<std::string>("dirichlet");
         if (type == "robin") {
@@ -2312,7 +2521,7 @@ bool FemEngine::parseRobinPeriodic(std::string& err) {
     // mismatch would leave part of the condition unapplied, so it is an error.
     const double tol = 1e-6 * std::min(dx_, dy_);
     auto pairSides = [&](std::vector<int> a, std::vector<int> b, bool alongY, int sign) {
-        auto coord = [&](int vi) { return alongY ? mesh_.vertices[vi].p.y : mesh_.vertices[vi].p.x; };
+        auto coord = [&](int vi) { const Point2D q = sideCoord(mesh_.vertices[vi].p); return alongY ? q.y : q.x; };
         std::sort(a.begin(), a.end(), [&](int x,int y){return coord(x)<coord(y);});
         std::sort(b.begin(), b.end(), [&](int x,int y){return coord(x)<coord(y);});
         if (a.size() != b.size()) return false;
@@ -2326,19 +2535,25 @@ bool FemEngine::parseRobinPeriodic(std::string& err) {
     // Anti-periodic for any negative value, as in the FDM.
     auto negative = [&](const char* side) { return bc[side]["value"] && bc[side]["value"].as<double>() < 0.0; };
     bool matched = true;
-    if (isPeriodic("left") && isPeriodic("right")) {
+    // A full polar turn has no theta sides: the mesh shares the seam nodes.
+    const bool seamX = polarFullTurn() && !meshOpts_.polar.rOnColumns;
+    const bool seamY = polarFullTurn() && meshOpts_.polar.rOnColumns;
+    const double sideTol = polar() ? 1e-9 * dx_ : 1e-9;
+    if (!seamX && isPeriodic("left") && isPeriodic("right")) {
         std::vector<int> ls, rs;
         for (int vi=0; vi<(int)mesh_.vertices.size(); ++vi) {
-            if (std::fabs(mesh_.vertices[vi].p.x - d.x0) < 1e-9) ls.push_back(vi);
-            if (std::fabs(mesh_.vertices[vi].p.x - d.x1) < 1e-9) rs.push_back(vi);
+            const Point2D q = sideCoord(mesh_.vertices[vi].p);
+            if (std::fabs(q.x - d.x0) < sideTol) ls.push_back(vi);
+            if (std::fabs(q.x - d.x1) < sideTol) rs.push_back(vi);
         }
         matched = pairSides(ls, rs, true, negative("left") || negative("right") ? -1 : 1);
     }
-    if (matched && isPeriodic("bottom") && isPeriodic("top")) {
+    if (matched && !seamY && isPeriodic("bottom") && isPeriodic("top")) {
         std::vector<int> bs, ts;
         for (int vi=0; vi<(int)mesh_.vertices.size(); ++vi) {
-            if (std::fabs(mesh_.vertices[vi].p.y - d.y0) < 1e-9) bs.push_back(vi);
-            if (std::fabs(mesh_.vertices[vi].p.y - d.y1) < 1e-9) ts.push_back(vi);
+            const Point2D q = sideCoord(mesh_.vertices[vi].p);
+            if (std::fabs(q.y - d.y0) < sideTol) bs.push_back(vi);
+            if (std::fabs(q.y - d.y1) < sideTol) ts.push_back(vi);
         }
         matched = pairSides(bs, ts, false, negative("bottom") || negative("top") ? -1 : 1);
     }
@@ -2514,8 +2729,7 @@ void FemEngine::appendRobinTriplets(std::vector<Eigen::Triplet<double>>& trips) 
         const auto& pj = mesh_.vertices[re.j].p;
         const double len = std::hypot(pj.x-pi.x, pj.y-pi.y);
         if (len < 1e-30 || std::fabs(re.beta) < 1e-30) continue;
-        const int mx = std::max(0, std::min(nx_-1, (int)std::llround(((pi.x+pj.x)*0.5)/dx_)));
-        const int my = std::max(0, std::min(ny_-1, (int)std::llround(((pi.y+pj.y)*0.5)/dy_)));
+        const auto [mx, my] = pixelOf({(pi.x+pj.x)*0.5, (pi.y+pj.y)*0.5});
         const int mid = (mx + my*nx_ < (int)mask_.size()) ? mask_[my*nx_+mx] : -1;
         const double nu = evalNu(0.0, mid);
         const double c = nu * (re.alpha / re.beta) * len / 6.0;
@@ -2914,13 +3128,24 @@ int FemEngine::refine(const std::string& outDir, std::string& err) {
         };
         std::vector<Point2D> newPts;
         auto addPoint = [&](double px, double py) {
-            if (px < d.x0 || px > d.x1 || py < d.y0 || py > d.y1) return;
+            if (polar()) {
+                // Within a quarter pixel of the lattice domain (chord
+                // midpoints of the inner arc lie just outside it).
+                const Point2D q = sideCoord({px, py});
+                const double t = 0.25 * dx_;
+                const bool aIn = meshOpts_.polar.rOnColumns ? (q.x >= d.x0 - t && q.x <= d.x1 + t) : (q.y >= d.y0 - t && q.y <= d.y1 + t);
+                const bool bIn = polarFullTurn() ||
+                    (meshOpts_.polar.rOnColumns ? (q.y >= d.y0 - 1e-9 * dx_ && q.y <= d.y1 + 1e-9 * dx_)
+                                                : (q.x >= d.x0 - 1e-9 * dx_ && q.x <= d.x1 + 1e-9 * dx_));
+                if (!aIn || !bIn) return;
+            } else if (px < d.x0 || px > d.x1 || py < d.y0 || py > d.y1) return;
             for (const auto& p : extra) if (std::hypot(p.x-px, p.y-py) < minDist) return;
             for (const auto& p : newPts) if (std::hypot(p.x-px, p.y-py) < minDist) return;
             newPts.push_back({px, py});
         };
         auto addBoundaryMidpoint = [&](double px, double py) {
             addPoint(px, py);
+            if (polar()) return; // the mesher mirrors theta-side nodes itself
             // Keep periodic sides node-matched.
             const bool atX0 = std::fabs(px - d.x0) < 1e-12, atY0 = std::fabs(py - d.y0) < 1e-12;
             if (meshOpts_.periodicX && (atX0 || std::fabs(px - d.x1) < 1e-12)) addPoint(atX0 ? d.x1 : d.x0, py);
@@ -3035,9 +3260,10 @@ int FemEngine::refine(const std::string& outDir, std::string& err) {
             break; // `solved` stays true: A_ is the solution on this mesh
         }
         if (!parseRobinPeriodic(err)) { stopReason = "periodic_mismatch"; stopMessage = err; writeRecords(); return 3; }
+        const DomainRect oldBox = physicalBox();
         auto locateOld = [&](double x, double y) -> int {
-            const int ix = std::max(0, std::min(oldGnx-1, (int)std::floor((x - d.x0) / oldCell)));
-            const int iy = std::max(0, std::min(oldGny-1, (int)std::floor((y - d.y0) / oldCell)));
+            const int ix = std::max(0, std::min(oldGnx-1, (int)std::floor((x - oldBox.x0) / oldCell)));
+            const int iy = std::max(0, std::min(oldGny-1, (int)std::floor((y - oldBox.y0) / oldCell)));
             for (int ti : oldGrid[(size_t)iy * oldGnx + ix]) {
                 double l0,l1,l2;
                 if (pointInTri(x,y,oldMesh,ti,l0,l1,l2)) return ti;
@@ -3079,7 +3305,8 @@ bool FemEngine::checkForceBodies(std::string& err) const {
         if (!md.calcForce) continue;
         if (!(md.hasMagnetization || md.hasBH() || std::fabs(md.mu_r - 1.0) > 1e-12)) continue;
         for (int a = 0; a < 3; ++a) {
-            const auto& p = mesh_.vertices[t.v[a]].p;
+            const Point2D p = sideCoord(mesh_.vertices[t.v[a]].p);
+            if (polar() && std::hypot(mesh_.vertices[t.v[a]].p.x, mesh_.vertices[t.v[a]].p.y) < 1e-12) continue; // the axis
             const bool onX = !meshOpts_.periodicX && (p.x < d.x0 + tol || p.x > d.x1 - tol);
             const bool onY = !meshOpts_.periodicY && (p.y < d.y0 + tol || p.y > d.y1 - tol);
             if (onX || onY) {
@@ -3220,8 +3447,9 @@ int FemEngine::run(const std::string& outDir, FemEngineResult* info) {    FemEng
         if (step > 0 && prevAz_.rows() == nx_ && prevAz_.cols() == ny_) {
             A_.resize((int)mesh_.vertices.size());
             for (int v = 0; v < (int)mesh_.vertices.size(); ++v) {
-                const double fx = std::max(0.0, std::min(nx_ - 1.0, mesh_.vertices[v].p.x / dx_));
-                const double fy = std::max(0.0, std::min(ny_ - 1.0, mesh_.vertices[v].p.y / dy_));
+                const Point2D lv = latticeOf(mesh_.vertices[v].p);
+                const double fx = std::max(0.0, std::min(nx_ - 1.0, lv.x));
+                const double fy = std::max(0.0, std::min(ny_ - 1.0, lv.y));
                 const int i0 = std::min(nx_ - 2, (int)fx), j0 = std::min(ny_ - 2, (int)fy);
                 const double tx = fx - i0, ty = fy - j0;
                 const double a = (1-tx)*(1-ty)*prevAz_(i0, j0) + tx*(1-ty)*prevAz_(i0+1, j0) +
