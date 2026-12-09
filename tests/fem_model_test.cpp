@@ -179,14 +179,15 @@ static std::vector<std::vector<double>> readFlux(const fs::path& csv) {
 
 // Runs a transient configuration body (materials, boundaries, transient and
 // flux linkage) and returns the output directory.
-static int runTransient(const fs::path& dir, const cv::Mat& img, const std::string& body, FemEngineResult& info) {
+static int runTransient(const fs::path& dir, const cv::Mat& img, const std::string& body, FemEngineResult& info,
+                        const std::string& femOptions = "") {
     fs::create_directories(dir);
     cv::imwrite((dir / "model.png").string(), img);
     {
         std::ofstream c(dir / "config.yaml");
         c << "coordinate_system: cartesian\n";
         c << "mesh: { dx: " << kDx << ", dy: " << kDx << " }\n" << body;
-        c << "solver:\n  engine: fem\n";
+        c << "solver:\n  engine: fem\n" << femOptions;
         c << "export: { format: csv, async: false }\n";
     }
     FemEngine eng((dir / "config.yaml").string(), (dir / "model.png").string());
@@ -273,6 +274,17 @@ static int testTransientAntiperiodic(const fs::path& root) {
         return fail("transient: flux after a full anti-periodic shift is not negated: " + std::to_string(a) + " vs " + std::to_string(c));
     if (std::fabs(b - a) < 1e-3 * std::fabs(a)) return fail("transient: half-period shift did not change the flux");
     std::cout << "transient anti-periodic: OK probe flux " << a << " -> " << c << std::endl;
+    // With adaptive refinement each step refines its own mesh: step 3 has the
+    // geometry of step 1, so it gets the same mesh and the negated flux (the
+    // refinement points of step 2 must not carry over).
+    if (runTransient(root / "tr_anti_ref", img, body, info,
+                     "  fem:\n    refinement: { enabled: true, max_rounds: 2 }\n") != 0)
+        return fail("transient: refined anti-periodic run failed: " + info.error);
+    const auto fr = readFlux(root / "tr_anti_ref" / "out" / "FluxLinkage" / "flux_linkage.csv");
+    if (fr.size() != 3 || fr[0].empty()) return fail("transient: refined anti-periodic flux rows missing");
+    if (!(std::fabs(fr[0][0]) > 0.0) || std::fabs(fr[0][0] + fr[2][0]) > 1e-6 * std::fabs(fr[0][0]))
+        return fail("transient: refined step 3 does not negate step 1: " + std::to_string(fr[0][0]) + " vs " + std::to_string(fr[2][0]));
+    std::cout << "transient anti-periodic with refinement: OK probe flux " << fr[0][0] << " -> " << fr[2][0] << std::endl;
     return 0;
 }
 

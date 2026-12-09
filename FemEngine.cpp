@@ -3099,6 +3099,9 @@ int FemEngine::run(const std::string& outDir, FemEngineResult* info) {    FemEng
             std::cout << "\n--- Step " << step + 1 << " / " << steps << " ---" << std::endl;
             if (step > 0 && model_->modelSliding()) model_->modelAdvanceSlide();
             if (!prepareStep(step, err)) return failWith("config_error", step > 0);
+            // Refinement points belong to the previous step's geometry: each
+            // step refines its own mesh from the image again.
+            extraInteriorPoints_.clear();
         }
         if (!buildMesh(err)) return failWith("mesh_failed", true);
         mark("build_mesh");
