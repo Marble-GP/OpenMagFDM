@@ -110,6 +110,19 @@ private:
     // built, in which case only constant properties are supported.
     std::unique_ptr<MagneticFieldAnalyzer> model_;
     int step_ = 0; // 0-based analysis step
+    // Transient analysis (transient.enabled, through the model).
+    bool transient_ = false;
+    int totalSteps_ = 1;
+    std::vector<std::string> exportFields_; // empty: all
+    size_t baseMaterials_ = 0; // matData_ beyond this are sign twins
+    cv::Mat inputImageBgr_;    // the image of the current step, as given
+    Eigen::MatrixXd prevAz_;   // last exported Az lattice (nx, ny): next step's initial guess
+    // Flux linkage rows of all steps (rewritten after every step).
+    std::vector<std::string> fluxNames_;
+    std::vector<std::vector<double>> fluxRows_;
+    struct StepStatus { int step; bool nonlinear, converged; int iterations; double residual;
+                        int nodes, triangles; };
+    std::vector<StepStatus> stepStatus_;
     std::vector<std::vector<int>> vertexTriangles_; // vertex -> incident elements
     std::vector<std::vector<int>> triangleGrid_;    // uniform point-location grid
     double triangleCell_ = 0.0;
@@ -208,6 +221,12 @@ private:
     // A failed remesh rolls back to the previous valid mesh and stops.
     int refine(const std::string& outDir, std::string& err);
     void exportResults(const std::string& outDir);
+    // Model image, sources and sign twins of a transient step: pixels of a
+    // source material that crossed an antiperiodic seam an odd number of
+    // times become a twin material (same name and law, negated sources) with
+    // an unused colour, so that the mesh follows the sign change.
+    bool prepareStep(int step, std::string& err);
+    bool exportEnabled(const char* field) const;
 };
 
 } // namespace fem

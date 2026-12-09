@@ -161,6 +161,121 @@ static int testPatterns(const fs::path& root) {
     return 0;
 }
 
+static std::vector<std::vector<double>> readFlux(const fs::path& csv) {
+    std::vector<std::vector<double>> rows;
+    std::ifstream f(csv);
+    std::string line;
+    std::getline(f, line);
+    while (std::getline(f, line)) {
+        std::vector<double> r;
+        std::stringstream ss(line);
+        std::string c;
+        std::getline(ss, c, ','); // step
+        while (std::getline(ss, c, ',')) r.push_back(std::stod(c));
+        rows.push_back(r);
+    }
+    return rows;
+}
+
+// Runs a transient configuration body (materials, boundaries, transient and
+// flux linkage) and returns the output directory.
+static int runTransient(const fs::path& dir, const cv::Mat& img, const std::string& body, FemEngineResult& info) {
+    fs::create_directories(dir);
+    cv::imwrite((dir / "model.png").string(), img);
+    {
+        std::ofstream c(dir / "config.yaml");
+        c << "coordinate_system: cartesian\n";
+        c << "mesh: { dx: " << kDx << ", dy: " << kDx << " }\n" << body;
+        c << "solver:\n  engine: fem\n";
+        c << "export: { format: csv, async: false }\n";
+    }
+    FemEngine eng((dir / "config.yaml").string(), (dir / "model.png").string());
+    return eng.run((dir / "out").string(), &info);
+}
+
+// Periodic band slide: every step is written, the band moves by
+// pixels_per_step with wrap-around, a $step current follows the step, and
+// step 1 equals the static run.
+static int testTransientPeriodic(const fs::path& root) {
+    cv::Mat img(kN, kN, CV_8UC3, cv::Scalar(255,255,255));
+    fillRect(img, 0, kN, 4, 12, cv::Vec3b(255,0,0));      // stator iron
+    fillRect(img, 10, 22, 20, 28, cv::Vec3b(0,200,0));    // magnet in the band
+    fillRect(img, 30, 40, 14, 18, cv::Vec3b(0,0,255));    // coil, fixed
+    fillRect(img, 0, kN, 30, 36, cv::Vec3b(200,0,0));     // mover iron
+    const std::string mats =
+        "materials:\n  air: { rgb: [255,255,255], mu_r: 1 }\n"
+        "  iron: { rgb: [0,0,255], mu_r: 1000 }\n"
+        "  mover: { rgb: [0,0,200], mu_r: 1000, calc_force: true }\n"
+        "  pm: { rgb: [0,200,0], mu_r: 1.05, calc_force: true, magnetization: { Br: 1.2, angle: 90 } }\n"
+        "  coil: { rgb: [255,0,0], jz: \"2e6*(1 + $step)\", calc_force: true }\n"
+        "boundary_conditions:\n  left: { type: periodic }\n  right: { type: periodic }\n"
+        "  top: { type: dirichlet, value: 0 }\n  bottom: { type: dirichlet, value: 0 }\n"
+        "flux_linkage:\n  - { name: coil, material_a: coil }\n";
+    FemEngineResult info;
+    if (runTransient(root / "tr_static", img, mats, info) != 0) return fail("transient: static run failed: " + info.error);
+    const std::string tr = mats + "transient:\n  enabled: true\n  total_steps: 3\n  slides:\n"
+                                  "    - { direction: horizontal, region_start: 18, region_end: 40, pixels_per_step: 5 }\n";
+    if (runTransient(root / "tr_periodic", img, tr, info) != 0) return fail("transient: periodic run failed: " + info.error);
+    const fs::path out = root / "tr_periodic" / "out";
+    for (int k = 1; k <= 3; ++k) {
+        char name[32]; std::snprintf(name, sizeof name, "step_%04d", k);
+        for (const char* f : {"Forces", "Az", "InputImg"}) {
+            const fs::path p = out / f / (std::string(name) + (std::string(f) == "InputImg" ? ".png" : ".csv"));
+            if (!fs::exists(p)) return fail("transient: missing " + p.string());
+        }
+    }
+    const cv::Mat s1 = cv::imread((out / "InputImg" / "step_0001.png").string());
+    const cv::Mat s2 = cv::imread((out / "InputImg" / "step_0002.png").string());
+    for (int y = 18; y < 40; ++y)
+        for (int x = 0; x < kN; ++x)
+            if (s2.at<cv::Vec3b>(y, (x + 5) % kN) != s1.at<cv::Vec3b>(y, x)) return fail("transient: band not shifted by 5 pixels");
+    const auto st = readForces(root / "tr_static" / "out" / "Forces" / "step_0001.csv");
+    const auto f1 = readForces(out / "Forces" / "step_0001.csv");
+    for (const char* k : {"pm", "coil", "mover"})
+        if (!close(st.at(k), f1.at(k), 1e-9)) return fail(std::string("transient: step 1 differs from the static run: ") + k);
+    const auto flux = readFlux(out / "FluxLinkage" / "flux_linkage.csv");
+    if (flux.size() != 3) return fail("transient: flux_linkage.csv does not hold 3 steps");
+    const auto f3 = readForces(out / "Forces" / "step_0003.csv");
+    if (close(f1.at("coil"), f3.at("coil"), 0.05)) return fail("transient: the $step current did not change the coil force");
+    std::cout << "transient periodic: OK coil step1 " << show(f1.at("coil")) << " step3 " << show(f3.at("coil")) << std::endl;
+    return 0;
+}
+
+// Anti-periodic band slide: after a shift of the full period every source
+// in the band has crossed the seam once and is negated, so the flux through
+// a fixed probe changes sign.
+static int testTransientAntiperiodic(const fs::path& root) {
+    cv::Mat img(kN, kN, CV_8UC3, cv::Scalar(255,255,255));
+    fillRect(img, 0, kN, 4, 12, cv::Vec3b(255,0,0));      // stator iron
+    fillRect(img, 20, 26, 14, 18, cv::Vec3b(0,0,255));    // probe a (no source)
+    fillRect(img, 44, 50, 14, 18, cv::Vec3b(0,0,128));    // probe b
+    fillRect(img, 6, 30, 24, 30, cv::Vec3b(0,200,0));     // magnet in the band
+    fillRect(img, 36, 44, 24, 30, cv::Vec3b(0,128,255));  // coil in the band
+    fillRect(img, 0, kN, 34, 40, cv::Vec3b(200,0,0));     // mover iron
+    const std::string body =
+        "materials:\n  air: { rgb: [255,255,255], mu_r: 1 }\n"
+        "  iron: { rgb: [0,0,255], mu_r: 1000 }\n"
+        "  probe_a: { rgb: [255,0,0], mu_r: 1 }\n  probe_b: { rgb: [128,0,0], mu_r: 1 }\n"
+        "  mover: { rgb: [0,0,200], mu_r: 1000, calc_force: true }\n"
+        "  pm: { rgb: [0,200,0], mu_r: 1.05, calc_force: true, magnetization: { Br: 1.2, angle: 60 } }\n"
+        "  coil: { rgb: [255,128,0], jz: 3e6, calc_force: true }\n"
+        "boundary_conditions:\n  left: { type: periodic, value: -1 }\n  right: { type: periodic, value: -1 }\n"
+        "  top: { type: dirichlet, value: 0 }\n  bottom: { type: dirichlet, value: 0 }\n"
+        "flux_linkage:\n  - { name: probe, material_a: probe_a, material_b: probe_b }\n"
+        "transient:\n  enabled: true\n  total_steps: 3\n  slides:\n"
+        "    - { direction: horizontal, region_start: 20, region_end: 46, pixels_per_step: 32 }\n";
+    FemEngineResult info;
+    if (runTransient(root / "tr_anti", img, body, info) != 0) return fail("transient: anti-periodic run failed: " + info.error);
+    const auto flux = readFlux(root / "tr_anti" / "out" / "FluxLinkage" / "flux_linkage.csv");
+    if (flux.size() != 3 || flux[0].empty()) return fail("transient: anti-periodic flux rows missing");
+    const double a = flux[0][0], b = flux[1][0], c = flux[2][0];
+    if (!(std::fabs(a) > 0.0) || std::fabs(a + c) > 1e-6 * std::fabs(a))
+        return fail("transient: flux after a full anti-periodic shift is not negated: " + std::to_string(a) + " vs " + std::to_string(c));
+    if (std::fabs(b - a) < 1e-3 * std::fabs(a)) return fail("transient: half-period shift did not change the flux");
+    std::cout << "transient anti-periodic: OK probe flux " << a << " -> " << c << std::endl;
+    return 0;
+}
+
 int main() {
     try {
         const fs::path root = fs::temp_directory_path() / "omfdm_fem_model";
@@ -169,6 +284,8 @@ int main() {
         if (int r = testJzFormula(root)) return r;
         if (int r = testPermeabilityAndMagnets(root)) return r;
         if (int r = testPatterns(root)) return r;
+        if (int r = testTransientPeriodic(root)) return r;
+        if (int r = testTransientAntiperiodic(root)) return r;
         std::cout << "All fem_model checks passed." << std::endl;
         return 0;
     } catch (const std::exception& e) {

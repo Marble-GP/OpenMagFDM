@@ -382,9 +382,11 @@ bool FemEngine::parseConfig(std::string& err) {
                 }
                 if (!normalizeBHTable(md.bhH, md.bhB, md.name, err)) return false;
             }
-            if (model_ && !md.hasBH()) {
-                if (!modelPermeability(md, err)) return false;
-            }
+            // Formula and table mu_r and B-H formulas follow the model's curve.
+            // A B-H table keeps its straight segments (the FDM interpolates it
+            // with PCHIP; on a 12-step saturating motor, following PCHIP moved
+            // the FEM-FDM flux linkage difference only from 3.9 % to 4.0 %).
+            if (model_ && !md.hasBH() && !modelPermeability(md, err)) return false;
             if (props["magnetization"] || modelMagnet) {
                 const YAML::Node mg = props["magnetization"] ? props["magnetization"] : YAML::Node(YAML::NodeType::Map);
                 const std::string pattern = mg["pattern"] ? mg["pattern"].as<std::string>() : "parallel";
@@ -450,12 +452,27 @@ bool FemEngine::parseConfig(std::string& err) {
     if (meshOpts_.maxSpacing <= 0) meshOpts_.maxSpacing = 10.0 * dx_;
     if (meshOpts_.boundaryTolerance <= 0) meshOpts_.boundaryTolerance = 0.5 * std::min(dx_, dy_);
 
-    // transient rejection
+    // Transient analysis: the model slides the image and evaluates the
+    // sources of every step.
+    transient_ = false;
+    totalSteps_ = 1;
     if (config_["transient"] && config_["transient"]["enabled"]) {
         bool en = false;
         try { en = config_["transient"]["enabled"].as<bool>(); } catch (...) {}
-        if (en) { err = "FEM_UNSUPPORTED: transient analysis not supported in FEM mode"; return false; }
+        if (en && !model_) {
+            err = "FEM_UNSUPPORTED: transient analysis needs the configuration model, which could not be built";
+            return false;
+        }
+        if (en) {
+            transient_ = model_->modelTransient();
+            totalSteps_ = std::max(1, model_->modelTotalSteps());
+            if (model_->modelParallelChunks() > 1)
+                std::cerr << "[WARNING] FEM: transient.parallel_chunks is ignored; the steps run in sequence" << std::endl;
+        }
     }
+    exportFields_.clear();
+    if (model_) exportFields_ = model_->modelExportFields();
+    baseMaterials_ = matData_.size();
     if (config_["domain_decomposition"] && config_["domain_decomposition"]["enabled"]) {
         bool en = false;
         try { en = config_["domain_decomposition"]["enabled"].as<bool>(); } catch (...) {}
@@ -595,6 +612,75 @@ bool FemEngine::buildMesh(std::string& err) {
     }
     buildTriangleIndex();
     computeElementMagnetization();
+    return true;
+}
+
+bool FemEngine::exportEnabled(const char* field) const {
+    if (exportFields_.empty()) return true;
+    return std::find(exportFields_.begin(), exportFields_.end(), field) != exportFields_.end();
+}
+
+bool FemEngine::prepareStep(int step, std::string& err) {
+    step_ = step;
+    model_->modelPrepareStep(step);
+    cv::Mat bgr;
+    cv::cvtColor(model_->modelImage(), bgr, cv::COLOR_RGB2BGR);
+    inputImageBgr_ = bgr.clone();
+    matData_.resize(baseMaterials_);
+    materials_.resize(std::min(materials_.size(), baseMaterials_));
+    for (auto& md : matData_) {
+        if (!md.jzOfStep) continue;
+        md.jz = model_->modelMaterialJz(md.name, step);
+        if (!std::isfinite(md.jz)) {
+            std::ostringstream os;
+            os << "FEM_UNSUPPORTED: jz of material '" << md.name << "' is not finite at step " << step + 1;
+            err = os.str();
+            return false;
+        }
+    }
+    const cv::Mat& sign = model_->modelSlideSign();
+    if (!sign.empty() && sign.rows == bgr.rows && sign.cols == bgr.cols) {
+        auto key = [](int r, int g, int b) { return (r << 16) | (g << 8) | b; };
+        std::map<int,int> byColour; // rgb -> base material
+        for (size_t m = 0; m < baseMaterials_; ++m)
+            byColour[key(matData_[m].rgb[0], matData_[m].rgb[1], matData_[m].rgb[2])] = (int)m;
+        std::set<int> used;
+        for (int y = 0; y < bgr.rows; ++y)
+            for (int x = 0; x < bgr.cols; ++x) {
+                const cv::Vec3b p = bgr.at<cv::Vec3b>(y, x);
+                used.insert(key(p[2], p[1], p[0]));
+            }
+        for (const auto& kv : byColour) used.insert(kv.first);
+        int next = 1;
+        std::map<int,int> twinOf; // base material -> twin
+        for (int y = 0; y < bgr.rows; ++y)
+            for (int x = 0; x < bgr.cols; ++x) {
+                if (sign.at<schar>(y, x) >= 0) continue;
+                cv::Vec3b& p = bgr.at<cv::Vec3b>(y, x);
+                const auto it = byColour.find(key(p[2], p[1], p[0]));
+                if (it == byColour.end()) continue;
+                const MatData& base = matData_[it->second];
+                if (base.jz == 0.0 && !base.hasMagnetization) continue; // the sign changes nothing
+                auto tw = twinOf.find(it->second);
+                if (tw == twinOf.end()) {
+                    while (used.count(next)) ++next;
+                    if (next > 0xFFFFFF) { err = "FEM_UNSUPPORTED: no free colour for a sign-flipped material"; return false; }
+                    used.insert(next);
+                    MatData twin = base;
+                    twin.jz = -base.jz; // the magnetization grid carries its own sign
+                    twin.rgb = {(uint8_t)(next >> 16), (uint8_t)((next >> 8) & 0xFF), (uint8_t)(next & 0xFF)};
+                    matData_.push_back(twin);
+                    MaterialDesc d; d.name = twin.name; d.rgb = twin.rgb; d.antiAliasing = false;
+                    materials_.push_back(d);
+                    tw = twinOf.emplace(it->second, (int)matData_.size() - 1).first;
+                }
+                const auto& rgb = matData_[tw->second].rgb;
+                p = cv::Vec3b(rgb[2], rgb[1], rgb[0]);
+            }
+    }
+    imageRaw_ = bgr;
+    cv::cvtColor(imageRaw_, imageFlippedRgb_, cv::COLOR_BGR2RGB);
+    cv::flip(imageFlippedRgb_, imageFlippedRgb_, 0);
     return true;
 }
 
@@ -1333,6 +1419,17 @@ void FemEngine::writeReport(const std::string& outDir, const std::string& status
            << ",\"fixed_point_steps\":" << lastFixedPointSteps_
            << ",\"fixed_point_contraction\":" << jsonNumber(fixedPointContraction_)
            << ",\"refinement\":" << (refinementEnabled_ ? "\"Mesh/refinement.json\"" : "null") << "}";
+    if (transient_) {
+        rf << ",\"transient\":{\"total_steps\":" << totalSteps_ << ",\"steps\":[";
+        for (size_t k = 0; k < stepStatus_.size(); ++k) {
+            const auto& st = stepStatus_[k];
+            rf << (k ? "," : "") << "{\"step\":" << st.step + 1
+               << ",\"converged\":" << (st.converged ? "true" : "false")
+               << ",\"iterations\":" << st.iterations << ",\"residual\":" << jsonNumber(st.residual)
+               << ",\"nodes\":" << st.nodes << ",\"triangles\":" << st.triangles << "}";
+        }
+        rf << "]}";
+    }
     rf << "}";
     rf.close();
 }
@@ -1352,6 +1449,9 @@ void FemEngine::exportResults(const std::string& outDir) {
     for (const char* d : {"Az","Mu","H","Jz","EnergyDensity","Forces","FluxLinkage","BoundaryImg","InputImg","Mesh"}) {
         fs::create_directories(fs::path(outDir) / d);
     }
+    char stepBuf[32];
+    std::snprintf(stepBuf, sizeof stepBuf, "step_%04d", step_ + 1);
+    const std::string stepName = stepBuf;
     int nx = nx_, ny = ny_;
     Eigen::MatrixXd Az(nx, ny), Mu(nx, ny), Hmag(nx, ny), Jz(nx, ny), Ed(nx, ny);
     Az.setZero(); Mu.setZero(); Hmag.setZero(); Jz.setZero(); Ed.setZero();
@@ -1422,12 +1522,12 @@ void FemEngine::exportResults(const std::string& outDir) {
     // run concurrently; get() rethrows the first write error.
     {
         const std::pair<const Eigen::MatrixXd*, const char*> fields[] = {
-            {&AzT, "/Az/step_0001"}, {&MuT, "/Mu/step_0001"}, {&Ht, "/H/step_0001"},
-            {&Jt, "/Jz/step_0001"}, {&Et, "/EnergyDensity/step_0001"}};
+            {&AzT, "Az"}, {&MuT, "Mu"}, {&Ht, "H"}, {&Jt, "Jz"}, {&Et, "EnergyDensity"}};
         std::vector<std::future<void>> writes;
         for (const auto& fld : fields) {
+            if (!exportEnabled(fld.second)) continue;
             const Eigen::MatrixXd* m = fld.first;
-            const std::string base = outDir + fld.second;
+            const std::string base = outDir + "/" + fld.second + "/" + stepName;
             if (writeCsv)
                 writes.push_back(std::async(std::launch::async, [m, base]() {
                     MagneticFieldAnalyzer::writeMatrixCSV(*m, base + ".csv"); }));
@@ -1439,12 +1539,15 @@ void FemEngine::exportResults(const std::string& outDir) {
         for (auto& w : writes) w.get();
     }
 
-    // copy input image
-    cv::Mat inp = cv::imread(imagePath_, cv::IMREAD_COLOR);
-    if (!inp.empty()) writeImageChecked(outDir + "/InputImg/step_0001.png", inp);
+    prevAz_ = Az; // initial guess of the next step
+    // the input image of this step (slid in a transient analysis)
+    if (exportEnabled("InputImg")) {
+        cv::Mat inp = inputImageBgr_.empty() ? cv::imread(imagePath_, cv::IMREAD_COLOR) : inputImageBgr_;
+        if (!inp.empty()) writeImageChecked(outDir + "/InputImg/" + stepName + ".png", inp);
+    }
     mark("write_fields");
 
-    exportMeshArtifacts(outDir, missingSamples);
+    if (step_ == 0) exportMeshArtifacts(outDir, missingSamples);
     mark("mesh_artifacts");
 
     // Direct FemEngine users do not go through MagFDMsolver's conditions
@@ -1997,12 +2100,13 @@ void FemEngine::exportResults(const std::string& outDir) {
         for (int a = 0; a < 3; ++a) { Bx += A_[t.v[a]]*g[a][1]; By += -A_[t.v[a]]*g[a][0]; }
         E += coEnergyDensity(std::hypot(Bx, By), t.material) * area;
     }
-    std::ofstream ef(outDir + "/Energy.txt");
+    std::ofstream ef(outDir + "/Energy.txt"); // the last step's
     ef << std::setprecision(15) << E << std::endl;
     closeChecked(ef, outDir + "/Energy.txt");
 
     // Keep the long-standing FDM/WebUI Forces CSV contract.
-    std::ofstream ff(outDir + "/Forces/step_0001.csv");
+    const std::string forcesPath = outDir + "/Forces/" + stepName + ".csv";
+    std::ofstream ff(forcesPath);
     ff << "Material,RGB_R,RGB_G,RGB_B,Force_X[N/m],Force_Y[N/m],Force_Magnitude[N/m],Force_Radial[N/m],Torque_Origin[N*m/m],Torque_Center[N*m/m],Magnetic_Energy[J/m],Boundary_Pixels\n";
     ff << "# Note: Forces and energies are per unit depth (2D analysis)\n";
     ff << "# Torque_Origin: torque about coordinate origin; multiply by axial depth [m] for N*m\n";
@@ -2015,7 +2119,7 @@ void FemEngine::exportResults(const std::string& outDir) {
     ff << "# Touching-material rows are an additive source decomposition, not contact tractions\n";
     ff << std::scientific << std::setprecision(15);
     std::map<std::string, const MatData*> materialByName;
-    for (const auto& md : matData_) materialByName[md.name] = &md;
+    for (const auto& md : matData_) materialByName.emplace(md.name, &md); // not a sign twin's colour
     const double centerX = 0.5*(nx_-1)*dx_, centerY = 0.5*(ny_-1)*dy_;
     double tFx = 0.0, tFy = 0.0, tTq = 0.0;
     for (const auto& kv : frc) {
@@ -2031,7 +2135,7 @@ void FemEngine::exportResults(const std::string& outDir) {
         tFx += r.fx; tFy += r.fy; tTq += r.tq;
     }
     ff << "_SYSTEM_TOTAL,0,0,0,0,0,0,0,0,0," << E << ",0\n";
-    closeChecked(ff, outDir + "/Forces/step_0001.csv");
+    closeChecked(ff, forcesPath);
     mark("forces");
 
     // flux linkage (material-pair variant)
@@ -2079,19 +2183,35 @@ void FemEngine::exportResults(const std::string& outDir) {
             }
             values.push_back(phi);
         }
+        // All steps so far, rewritten after every step (as the FDM).
+        if (step_ == 0) fluxRows_.clear();
+        fluxNames_ = names;
+        fluxRows_.resize(step_ + 1);
+        fluxRows_[step_] = values;
         std::ofstream fl(outDir + "/FluxLinkage/flux_linkage.csv");
         fl << "step";
         for (const auto& name : names) fl << "," << name;
-        fl << "\n0" << std::scientific << std::setprecision(10); // as the FDM
-        for (double value : values) fl << "," << value;
         fl << "\n";
+        for (size_t k = 0; k < fluxRows_.size(); ++k) {
+            fl << k << std::scientific << std::setprecision(10); // 0-based, as the FDM
+            for (double value : fluxRows_[k]) fl << "," << value;
+            fl << std::defaultfloat << "\n";
+        }
         closeChecked(fl, outDir + "/FluxLinkage/flux_linkage.csv");
 
         std::ofstream statusFile(outDir + "/FluxLinkage/flux_linkage_status.csv");
         statusFile << "step,nonlinear,strict_converged,state_reusable,iterations,residual\n";
-        statusFile << "0," << ((anyNonlinear() && nonlinearEnabled_) ? 1 : 0) << ","
-           << (lastConverged_ ? 1 : 0) << "," << (lastConverged_ ? 1 : 0) << ","
-           << lastIterations_ << "," << std::scientific << std::setprecision(10) << lastResidual_ << "\n";
+        const bool nonlinear = anyNonlinear() && nonlinearEnabled_;
+        StepStatus current{step_, nonlinear, lastConverged_, lastIterations_, lastResidual_, 0, 0};
+        std::vector<StepStatus> rows(stepStatus_.begin(), stepStatus_.end());
+        if (rows.empty() || rows.back().step != step_) rows.push_back(current);
+        for (const auto& st : rows) {
+            statusFile << st.step << "," << (nonlinear ? 1 : 0) << ","
+               << (st.converged ? 1 : 0) << "," << (st.converged ? 1 : 0) << ","
+               << st.iterations << ",";
+            if (nonlinear) statusFile << std::scientific << std::setprecision(10) << st.residual << std::defaultfloat;
+            statusFile << "\n";
+        }
         closeChecked(statusFile, outDir + "/FluxLinkage/flux_linkage_status.csv");
     }
     mark("postprocess");
@@ -2965,56 +3085,93 @@ int FemEngine::run(const std::string& outDir, FemEngineResult* info) {    FemEng
     mark("parse_config");
     if (!loadImage(err)) return failWith("config_error", false);
     mark("load_image");
-    if (!buildMesh(err)) return failWith("mesh_failed", true);
-    mark("build_mesh");
-    if (!parseRobinPeriodic(err)) return failWith("rejected", true);
-    if (!checkForceBodies(err)) return failWith("rejected", true);
-    if (!checkNetCurrent(err)) return failWith("rejected", true);
-    if (meshOnly_) {
+    // One step, or every step of a transient analysis: the model slides the
+    // image (after each step, as the FDM), the mesh is rebuilt for the new
+    // image and the previous step's field is the initial guess.
+    const int steps = transient_ ? totalSteps_ : 1;
+    stepStatus_.clear();
+    bool nonconverged = false;
+    int rc = 0;
+    for (int step = 0; step < steps; ++step) {
+        step_ = step;
+        if (transient_) {
+            if (step > 0 && model_->modelSliding()) model_->modelAdvanceSlide();
+            if (!prepareStep(step, err)) return failWith("config_error", step > 0);
+        }
+        if (!buildMesh(err)) return failWith("mesh_failed", true);
+        mark("build_mesh");
+        if (!parseRobinPeriodic(err)) return failWith("rejected", true);
+        if (!checkForceBodies(err)) return failWith("rejected", true);
+        if (!checkNetCurrent(err)) return failWith("rejected", true);
+        if (meshOnly_) {
+            res.nodes = (int)mesh_.vertices.size();
+            res.triangles = (int)mesh_.triangles.size();
+            try {
+                exportMeshArtifacts(outDir, 0);
+                fs::create_directories(fs::path(outDir) / "InputImg");
+                cv::Mat inp = inputImageBgr_.empty() ? cv::imread(imagePath_, cv::IMREAD_COLOR) : inputImageBgr_;
+                if (!inp.empty()) writeImageChecked(outDir + "/InputImg/step_0001.png", inp);
+                writeReport(outDir, "mesh_only", "", 0);
+            } catch (const std::exception& e) {
+                err = std::string("FEM_EXPORT_FAILED: ") + e.what();
+                return failWith("export_failed", false);
+            }
+            if (info) *info = res;
+            std::cout << "FEM mesh generated (mesh_only, no solve). nodes=" << res.nodes
+                      << " triangles=" << res.triangles << std::endl;
+            return 0;
+        }
+        // Initial guess: the previous step's Az lattice at the new nodes.
+        A_.resize(0);
+        if (step > 0 && prevAz_.rows() == nx_ && prevAz_.cols() == ny_) {
+            A_.resize((int)mesh_.vertices.size());
+            for (int v = 0; v < (int)mesh_.vertices.size(); ++v) {
+                const double fx = std::max(0.0, std::min(nx_ - 1.0, mesh_.vertices[v].p.x / dx_));
+                const double fy = std::max(0.0, std::min(ny_ - 1.0, mesh_.vertices[v].p.y / dy_));
+                const int i0 = std::min(nx_ - 2, (int)fx), j0 = std::min(ny_ - 2, (int)fy);
+                const double tx = fx - i0, ty = fy - j0;
+                const double a = (1-tx)*(1-ty)*prevAz_(i0, j0) + tx*(1-ty)*prevAz_(i0+1, j0) +
+                                 (1-tx)*ty*prevAz_(i0, j0+1) + tx*ty*prevAz_(i0+1, j0+1);
+                A_[v] = std::isfinite(a) ? a : 0.0;
+            }
+        }
+        int src = 0;
+        if (refinementEnabled_) {
+            // refine() leaves A_ solved on the final mesh (no extra solve here).
+            try {
+                src = refine(outDir, err);
+            } catch (const std::exception& e) {
+                err = std::string("FEM_REFINEMENT_FAILED: ") + e.what();
+                src = 3;
+            }
+            mark("refine+solve");
+            if (src == 3) return failWith("refinement_failed", false); // mesh state is not trustworthy: do not export
+        } else {
+            src = solve();
+            mark("solve");
+        }
         res.nodes = (int)mesh_.vertices.size();
         res.triangles = (int)mesh_.triangles.size();
+        stepStatus_.push_back({step, anyNonlinear() && nonlinearEnabled_, src == 0, lastIterations_,
+                               lastResidual_, res.nodes, res.triangles});
+        if (src == 2) nonconverged = true;
         try {
-            exportMeshArtifacts(outDir, 0);
-            fs::create_directories(fs::path(outDir) / "InputImg");
-            cv::Mat inp = cv::imread(imagePath_, cv::IMREAD_COLOR);
-            if (!inp.empty()) writeImageChecked(outDir + "/InputImg/step_0001.png", inp);
-            writeReport(outDir, "mesh_only", "", 0);
+            exportResults(outDir);
         } catch (const std::exception& e) {
             err = std::string("FEM_EXPORT_FAILED: ") + e.what();
             return failWith("export_failed", false);
         }
-        if (info) *info = res;
-        std::cout << "FEM mesh generated (mesh_only, no solve). nodes=" << res.nodes
-                  << " triangles=" << res.triangles << std::endl;
-        return 0;
+        mark("export");
+        if (transient_)
+            std::cout << "FEM step " << step + 1 << "/" << steps << ": nodes=" << res.nodes
+                      << (src == 0 ? " converged" : src == 2 ? " NOT converged" : " solve failed") << std::endl;
+        if (src == 1) { rc = 1; break; } // a failed solve leaves no state to continue from
     }
-    int rc = 0;
-    if (refinementEnabled_) {
-        // refine() leaves A_ solved on the final mesh (no extra solve here).
-        try {
-            rc = refine(outDir, err);
-        } catch (const std::exception& e) {
-            err = std::string("FEM_REFINEMENT_FAILED: ") + e.what();
-            rc = 3;
-        }
-        mark("refine+solve");
-        if (rc == 3) return failWith("refinement_failed", false); // mesh state is not trustworthy: do not export
-    } else {
-        rc = solve();
-        mark("solve");
-    }
-    res.nodes = (int)mesh_.vertices.size();
-    res.triangles = (int)mesh_.triangles.size();
-    try {
-        exportResults(outDir);
-    } catch (const std::exception& e) {
-        err = std::string("FEM_EXPORT_FAILED: ") + e.what();
-        return failWith("export_failed", false);
-    }
-    mark("export");
+    if (rc == 0 && nonconverged) rc = 2;
     res.exitCode = rc;
     if (rc == 1) res.error = "FEM_SOLVE_FAILED: factorization or solve failure";
-    else if (rc == 2) res.error = "FEM_NONCONVERGED: nonlinear solver did not reach tolerance";
+    else if (rc == 2) res.error = transient_ ? "FEM_NONCONVERGED: the nonlinear solver did not reach tolerance in at least one step"
+                                             : "FEM_NONCONVERGED: nonlinear solver did not reach tolerance";
     try {
         writeReport(outDir, rc == 0 ? "completed" : rc == 2 ? "nonconverged" : "solve_failed", res.error, rc);
     } catch (...) {}
