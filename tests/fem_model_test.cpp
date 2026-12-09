@@ -195,6 +195,35 @@ static int testBHTableCurve(const fs::path& root) {
     return 0;
 }
 
+// anti_aliasing: a pixel colour between two anti-aliased materials has the
+// harmonic mean of their permeabilities (FDM), the same as an explicit
+// material of that permeability.
+static int testAntialias(const fs::path& root) {
+    cv::Mat img(kN, kN, CV_8UC3, cv::Scalar(255,255,255));
+    fillRect(img, 30, 40, 16, 48, cv::Vec3b(255,0,0));   // iron (rgb 0,0,255)
+    fillRect(img, 28, 30, 16, 48, cv::Vec3b(255,128,128)); // gradient pixels (rgb 128,128,255)
+    fillRect(img, 6, 14, 20, 44, cv::Vec3b(0,0,255));     // coil
+    const std::string coil = "  coil: { rgb: [255,0,0], jz: 5e6 }\n";
+    std::map<std::string, ForceRow> a, b;
+    if (int rc = runCase(root / "aa", img,
+            "  air: { rgb: [255,255,255], mu_r: 1, anti_aliasing: true }\n"
+            "  iron: { rgb: [0,0,255], mu_r: 1000, calc_force: true, anti_aliasing: true }\n" + coil, "", a)) return rc;
+    const double r = 128.0 / 255.0;                      // projection of (128,128,255) from iron to air
+    std::ostringstream m;
+    m.precision(17);
+    m << "  air: { rgb: [255,255,255], mu_r: 1 }\n"
+      << "  iron: { rgb: [0,0,255], mu_r: 1000, calc_force: true }\n"
+      << "  edge: { rgb: [128,128,255], mu_r: " << 1.0 / ((1.0 - r) / 1000.0 + r / 1.0) << " }\n" << coil;
+    if (int rc = runCase(root / "aa_explicit", img, m.str(), "", b)) return rc;
+    if (!close(a["iron"], b["iron"], 1e-9)) return fail("anti_aliasing: " + show(a["iron"]) + " vs explicit " + show(b["iron"]));
+    std::map<std::string, ForceRow> c;
+    if (int rc = runCase(root / "aa_off", img,
+            "  air: { rgb: [255,255,255], mu_r: 1 }\n  iron: { rgb: [0,0,255], mu_r: 1000, calc_force: true }\n" + coil, "", c)) return rc;
+    if (close(a["iron"], c["iron"], 1e-3)) return fail("anti_aliasing: the gradient pixels changed nothing");
+    std::cout << "anti_aliasing: OK iron " << show(a["iron"]) << " (without: " << show(c["iron"]) << ")" << std::endl;
+    return 0;
+}
+
 // A radial magnet about the origin and the same magnetization as a custom
 // pattern (theta of the custom pattern is about the origin).
 static int testPatterns(const fs::path& root) {
@@ -351,6 +380,7 @@ int main() {
         if (int r = testJzFormula(root)) return r;
         if (int r = testPermeabilityAndMagnets(root)) return r;
         if (int r = testBHTableCurve(root)) return r;
+        if (int r = testAntialias(root)) return r;
         if (int r = testPatterns(root)) return r;
         if (int r = testTransientPeriodic(root)) return r;
         if (int r = testTransientAntiperiodic(root)) return r;

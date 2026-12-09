@@ -228,6 +228,9 @@ private:
     // times become a twin material (same name and law, negated sources) with
     // an unused colour, so that the mesh follows the sign change.
     bool prepareStep(int step, std::string& err);
+    // Pixels of no configured colour that the model gave a permeability
+    // (anti_aliasing) become constant-mu materials of their colour.
+    void addAntialiasMaterials(const cv::Mat& bgr);
     bool exportEnabled(const char* field) const;
 };
 

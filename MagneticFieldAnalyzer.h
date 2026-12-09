@@ -431,6 +431,8 @@ public:
     void modelPrepareStep(int step) { setupMaterialPropertiesForStep(step); }
     void modelAdvanceSlide() { slideImageRegion(); }
     const Eigen::MatrixXd& modelJz() const { return jz_map; }
+    // Permeability [H/m] per pixel as set up (anti-aliased pixels included).
+    const Eigen::MatrixXd& modelMuMap() const { return mu_map; }
     const Eigen::MatrixXd& modelMx() const { return Mx_map; }
     const Eigen::MatrixXd& modelMy() const { return My_map; }
     // Current density of a material at a step (before slide signs).

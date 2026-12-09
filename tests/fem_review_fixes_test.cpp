@@ -1079,7 +1079,8 @@ static int testThirdReview(const fs::path& root) {
         std::string yaml = yamlCase(smooth, zero, zero, zero, 3 * kDx);
         yaml.replace(yaml.find("min_angle_deg: 10"), 17, "min_angle_deg: 10, max_growth_ratio: 1.4");
         if (runCase(dir / "ignored", blank(32), yaml, &log) != 0) return fail("ignored settings rejected: " + log);
-        if (log.find("anti_aliasing") == std::string::npos || log.find("max_growth_ratio has no effect") == std::string::npos)
+        // anti_aliasing is applied as in the FDM (fem_model_test), not ignored.
+        if (log.find("anti_aliasing") != std::string::npos || log.find("max_growth_ratio has no effect") == std::string::npos)
             return fail("ignored settings not reported: " + log);
         yaml.replace(yaml.find("max_growth_ratio: 1.4"), 21, "max_nodes: many");
         if (runCase(dir / "type", blank(32), yaml, &log) != 1 || log.find("invalid configuration value") == std::string::npos)

@@ -358,7 +358,7 @@ bool FemEngine::parseConfig(std::string& err) {
                 }
             }
             if (md.mu_r <= 0.0) md.mu_r = 1.0;
-            if (props["anti_aliasing"].as<bool>(false) || props["antialias"].as<bool>(false))
+            if (!model_ && (props["anti_aliasing"].as<bool>(false) || props["antialias"].as<bool>(false)))
                 std::cerr << "[WARNING] FEM: anti_aliasing of material '" << md.name
                           << "' is ignored; pixels are classified by exact RGB" << std::endl;
             if (props["calc_force"]) md.calcForce = props["calc_force"].as<bool>(false);
@@ -588,7 +588,35 @@ bool FemEngine::loadImage(std::string& err) {
         materials_.push_back(m);
     }
     if (materials_.empty()) { MaterialDesc m; m.name = "air"; m.rgb = {255,255,255}; materials_.push_back(m); }
+    addAntialiasMaterials(imageRaw_);
     return true;
+}
+
+void FemEngine::addAntialiasMaterials(const cv::Mat& bgr) {
+    if (!model_) return;
+    const Eigen::MatrixXd& mu = model_->modelMuMap();
+    if (mu.rows() != bgr.rows || mu.cols() != bgr.cols) return;
+    auto key = [](int r, int g, int b) { return (r << 16) | (g << 8) | b; };
+    std::set<int> known;
+    for (const auto& m : materials_) known.insert(key(m.rgb[0], m.rgb[1], m.rgb[2]));
+    std::set<int> added;
+    for (int y = 0; y < bgr.rows; ++y)
+        for (int x = 0; x < bgr.cols; ++x) {
+            const cv::Vec3b p = bgr.at<cv::Vec3b>(y, x);
+            const int k = key(p[2], p[1], p[0]);
+            if (known.count(k) || added.count(k)) continue;
+            const double muR = mu(bgr.rows - 1 - y, x) / mu0(); // mu_map rows run bottom-up
+            if (!(std::fabs(muR - 1.0) > 1e-12) || !std::isfinite(muR)) continue;
+            added.insert(k);
+            MatData md;
+            md.name = "anti-aliased (" + std::to_string(p[2]) + "," + std::to_string(p[1]) + "," +
+                      std::to_string(p[0]) + ")";
+            md.rgb = {p[2], p[1], p[0]};
+            md.mu_r = muR;
+            matData_.push_back(md);
+            MaterialDesc d; d.name = md.name; d.rgb = md.rgb; d.antiAliasing = false;
+            materials_.push_back(d);
+        }
 }
 
 bool FemEngine::buildMesh(std::string& err) {
@@ -681,6 +709,7 @@ bool FemEngine::prepareStep(int step, std::string& err) {
                 p = cv::Vec3b(rgb[2], rgb[1], rgb[0]);
             }
     }
+    addAntialiasMaterials(bgr);
     imageRaw_ = bgr;
     cv::cvtColor(imageRaw_, imageFlippedRgb_, cv::COLOR_BGR2RGB);
     cv::flip(imageFlippedRgb_, imageFlippedRgb_, 0);
