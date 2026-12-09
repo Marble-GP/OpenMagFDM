@@ -443,6 +443,12 @@ public:
         auto it = material_mu.find(name);
         return it == material_mu.end() ? nullptr : &it->second;
     }
+    // |H|(|B|) table the FDM interpolates linearly for a nonlinear material
+    // (PCHIP B(H) of the mu_r law sampled densely); nullptr for linear ones.
+    const BHTable* modelBHTable(const std::string& name) const {
+        auto it = material_bh_tables.find(name);
+        return it == material_bh_tables.end() || !it->second.is_valid ? nullptr : &it->second;
+    }
     bool modelMagnetized(const std::string& name) const {
         auto it = material_magnetization.find(name);
         return it != material_magnetization.end() && it->second.enabled;

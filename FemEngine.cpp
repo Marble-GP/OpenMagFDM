@@ -262,6 +262,12 @@ bool FemEngine::modelPermeability(MatData& md, std::string& err) {
         B.push_back(mu0() * mr * h);
     }
     if (muMax - muMin <= 1e-12 * muMax) { md.mu_r = muMax; return true; } // H-independent
+    // The FDM's own |H|(|B|) table: the same points and straight segments
+    // as the FDM's interpolation (PCHIP B(H) of a mu_r or B-H table).
+    if (const MFA::BHTable* t = model_->modelBHTable(md.name)) {
+        md.bhH = t->H_values; md.bhB = t->B_values;
+        return normalizeBHTable(md.bhH, md.bhB, md.name, err);
+    }
     md.bhH = H; md.bhB = B;
     return normalizeBHTable(md.bhH, md.bhB, md.name, err);
 }
@@ -359,8 +365,8 @@ bool FemEngine::parseConfig(std::string& err) {
             // A B-H curve with remanence is a magnet in the model: its
             // recoil permeability and magnetization come from there.
             const bool modelMagnet = model_ && model_->modelMagnetized(md.name);
-            const bool bhFormula = props["B-H"] && props["B-H"].IsScalar() && model_;
-            if (props["B-H"] && !modelMagnet && !bhFormula) {
+            // With the model every B-H curve comes from there (below).
+            if (props["B-H"] && !model_) {
                 const YAML::Node& bh = props["B-H"];
                 if (!bh.IsSequence() || bh.size() != 2 || !bh[0].IsSequence() || !bh[1].IsSequence()) {
                     err = "FEM_INVALID_BH: material '" + md.name + "' must use [[H,...],[B,...]]";
@@ -382,11 +388,8 @@ bool FemEngine::parseConfig(std::string& err) {
                 }
                 if (!normalizeBHTable(md.bhH, md.bhB, md.name, err)) return false;
             }
-            // Formula and table mu_r and B-H formulas follow the model's curve.
-            // A B-H table keeps its straight segments (the FDM interpolates it
-            // with PCHIP; on a 12-step saturating motor, following PCHIP moved
-            // the FEM-FDM flux linkage difference only from 3.9 % to 4.0 %).
-            if (model_ && !md.hasBH() && !modelPermeability(md, err)) return false;
+            // mu_r and B-H laws (constant, formula or table) follow the model.
+            if (model_ && !modelPermeability(md, err)) return false;
             if (props["magnetization"] || modelMagnet) {
                 const YAML::Node mg = props["magnetization"] ? props["magnetization"] : YAML::Node(YAML::NodeType::Map);
                 const std::string pattern = mg["pattern"] ? mg["pattern"].as<std::string>() : "parallel";

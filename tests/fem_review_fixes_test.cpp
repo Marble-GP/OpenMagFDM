@@ -292,16 +292,19 @@ static int testNonlinearOptions(const fs::path& root) {
     {
         // nu_FP is the mid-range of the B-H slopes [lo, hi]; contraction
         // q = (hi-lo)/(hi+lo) < 1 for a strictly increasing table.
+        // The table is the FDM's PCHIP curve: hi is the slope above it
+        // (1/mu0); lo, its steepest part, lies below the first secant.
         const double mu0 = 4e-7 * M_PI;
-        const double lo = 100.0 / 0.6, hi = 1.0 / mu0; // first slope, slope above the table
-        const double expectNu = 0.5 * (lo + hi), expectQ = (hi - lo) / (hi + lo);
+        const double hi = 1.0 / mu0, secant = 100.0 / 0.6;
         const int ironId = 1; // materials keep YAML order: air = 0, iron = 1
         if (std::fabs(eng.fixedPointNu(0) - 1.0 / mu0) > 1e-9 / mu0)
             return fail("nonlinear: nu_FP of linear air is not its reluctivity");
-        if (std::fabs(eng.fixedPointNu(ironId) - expectNu) > 1e-9 * expectNu)
-            return fail("nonlinear: nu_FP " + std::to_string(eng.fixedPointNu(ironId)) + " != " + std::to_string(expectNu));
-        if (std::fabs(eng.fixedPointContraction() - expectQ) > 1e-12 || !(eng.fixedPointContraction() < 1.0))
-            return fail("nonlinear: fixed-point contraction factor wrong: " + std::to_string(eng.fixedPointContraction()));
+        const double nu = eng.fixedPointNu(ironId), q = eng.fixedPointContraction();
+        const double lo = 2.0 * nu - hi;
+        if (!(lo > 0.0 && lo <= secant * (1 + 1e-9)))
+            return fail("nonlinear: nu_FP " + std::to_string(nu) + " is not the mid-range of the B-H slopes");
+        if (std::fabs(q - (hi - lo) / (hi + lo)) > 1e-12 || !(q < 1.0))
+            return fail("nonlinear: fixed-point contraction factor wrong: " + std::to_string(q));
     }
     writeConfig(dir / "fixed_point.yaml", dx, mats, "",
         "nonlinear_solver: { enabled: true, tolerance: 1.0e-8, max_iterations: 200, line_search_max_trials: 1 }\n");
@@ -932,12 +935,13 @@ static int testSecondReview(const fs::path& root) {
     }
     // B-H material with no source, driven by a Dirichlet value small enough
     // that the unsolved residual is below the tolerance as an absolute number.
-    // 1.0e-1 is deep in saturation (B about 3 T).
+    // 1.0e-1 is deep in saturation (B about 3 T). The curve is the FDM's PCHIP
+    // curve, nonlinear at every B, so the tolerance bounds the field error.
     for (const char* value : {"1.0e-1", "1.0e-2", "1.0e-12", "1.0e-14"}) {
         const std::string iron = "  air: { rgb: [255,255,255], B-H: [[100,1000,10000],[0.5,1.2,1.6]] }\n";
         if (runCase(dir / "bh_dirichlet", small,
                     yamlCase(iron, zero, std::string("{ type: dirichlet, value: ") + value + " }", neumann, 3 * kDx,
-                             "nonlinear_solver: { enabled: true }\n"), &log) != 0)
+                             "nonlinear_solver: { enabled: true, tolerance: 1.0e-8 }\n"), &log) != 0)
             return fail(std::string("dirichlet-driven B-H failed at ") + value + ": " + log);
         const double e = linearFieldError(readGrid(dir / "bh_dirichlet" / "out" / "Az" / "step_0001.csv"),
                                           std::stod(value));

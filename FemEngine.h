@@ -58,6 +58,8 @@ public:
     double fixedPointContraction() const { return fixedPointContraction_; }
     // Fixed-point reluctivity nu_FP of a material (constant nu for linear ones).
     double fixedPointNu(int mid) const;
+    // Reluctivity |H|/|B| of a material at |B| (test hook for the B-H curve).
+    double reluctivity(int mid, double B) const { return evalNu(B, mid); }
     // Test hook: largest |difference| between the matrix-free residual used by
     // the line search and the assembled K(A)A - rhs at the current solution,
     // relative to the largest assembled entry.

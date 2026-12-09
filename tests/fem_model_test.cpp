@@ -140,6 +140,61 @@ static int testPermeabilityAndMagnets(const fs::path& root) {
     return 0;
 }
 
+// PCHIP (Fritsch-Carlson) value of y(x) through the points, as the FDM
+// interpolates B(H) of a B-H table.
+static double pchip(const std::vector<double>& x, const std::vector<double>& y, double xq) {
+    const size_t n = x.size();
+    std::vector<double> h(n - 1), del(n - 1), d(n);
+    for (size_t i = 0; i + 1 < n; ++i) { h[i] = x[i+1] - x[i]; del[i] = (y[i+1] - y[i]) / h[i]; }
+    d[0] = del[0]; d[n-1] = del[n-2];
+    for (size_t i = 1; i + 1 < n; ++i) {
+        if (del[i-1] * del[i] <= 0) { d[i] = 0; continue; }
+        const double w1 = 2*h[i] + h[i-1], w2 = h[i] + 2*h[i-1];
+        d[i] = (w1 + w2) / (w1 / del[i-1] + w2 / del[i]);
+    }
+    size_t k = 0;
+    while (k + 2 < n && xq > x[k+1]) ++k;
+    const double t = (xq - x[k]) / h[k];
+    return (1 + 2*t)*(1 - t)*(1 - t)*y[k] + t*(1 - t)*(1 - t)*h[k]*d[k]
+         + t*t*(3 - 2*t)*y[k+1] + t*t*(t - 1)*h[k]*d[k+1];
+}
+
+// A B-H table follows the FDM's PCHIP curve B(H), not straight segments.
+static int testBHTableCurve(const fs::path& root) {
+    const fs::path dir = root / "bh_curve";
+    fs::create_directories(dir);
+    cv::Mat img(kN, kN, CV_8UC3, cv::Scalar(255,255,255));
+    fillRect(img, 20, 44, 20, 44, cv::Vec3b(255,0,0));
+    cv::imwrite((dir / "model.png").string(), img);
+    {
+        std::ofstream c(dir / "config.yaml");
+        c << "coordinate_system: cartesian\nmesh: { dx: " << kDx << ", dy: " << kDx << " }\n"
+          << "materials:\n  air: { rgb: [255,255,255], mu_r: 1 }\n"
+          << "  iron: { rgb: [0,0,255], jz: 1e6, B-H: [[0,100,300,1000,5000,20000],[0,0.6,1.1,1.4,1.7,1.9]] }\n"
+          << "boundary_conditions:\n  left: { type: dirichlet, value: 0 }\n  right: { type: dirichlet, value: 0 }\n"
+          << "  bottom: { type: dirichlet, value: 0 }\n  top: { type: dirichlet, value: 0 }\n"
+          << "solver:\n  engine: fem\nnonlinear_solver: { enabled: true }\nexport: { format: csv, async: false }\n";
+    }
+    FemEngine eng((dir / "config.yaml").string(), (dir / "model.png").string());
+    FemEngineResult info;
+    if (eng.run((dir / "out").string(), &info) != 0) return fail("B-H curve: run failed: " + info.error);
+    const std::vector<double> H = {0, 100, 300, 1000, 5000, 20000}, B = {0, 0.6, 1.1, 1.4, 1.7, 1.9};
+    double worst = 0.0;
+    for (double h : {20.0, 50.0, 150.0, 600.0, 3000.0, 12000.0}) {
+        const double b = pchip(H, B, h);
+        const double hFem = eng.reluctivity(1, b) * b;
+        worst = std::max(worst, std::fabs(hFem - h) / h);
+    }
+    // Straight segments would give H = 50 at B(50) / 0.006 ... ; the FDM's
+    // dense H(B) table is within sampling error of the curve.
+    const double b50 = pchip(H, B, 50.0);
+    const double chordH = b50 / 0.006;
+    if (std::fabs(chordH - 50.0) < 0.02 * 50.0) return fail("B-H curve: fixture does not separate PCHIP from straight segments");
+    if (worst > 2e-3) return fail("B-H curve: FEM H(B) is not the FDM's PCHIP curve (rel err " + std::to_string(worst) + ")");
+    std::cout << "B-H table follows PCHIP: OK max rel err " << worst << " (straight segment at H=50: " << chordH << ")" << std::endl;
+    return 0;
+}
+
 // A radial magnet about the origin and the same magnetization as a custom
 // pattern (theta of the custom pattern is about the origin).
 static int testPatterns(const fs::path& root) {
@@ -295,6 +350,7 @@ int main() {
         fs::create_directories(root);
         if (int r = testJzFormula(root)) return r;
         if (int r = testPermeabilityAndMagnets(root)) return r;
+        if (int r = testBHTableCurve(root)) return r;
         if (int r = testPatterns(root)) return r;
         if (int r = testTransientPeriodic(root)) return r;
         if (int r = testTransientAntiperiodic(root)) return r;
