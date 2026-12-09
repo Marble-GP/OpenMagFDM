@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <future>
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
@@ -59,6 +60,30 @@ static bool pointInTri(double px, double py, const FemMesh& m, int ti, double& l
     l1 = ((c.y - a.y)*(px - c.x) + (a.x - c.x)*(py - c.y)) / denom;
     l2 = 1.0 - l0 - l1;
     return l0 >= -1e-12 && l1 >= -1e-12 && l2 >= -1e-12;
+}
+
+// The FEM matrices (K, the Newton tangent for a monotone B-H table, K_FP)
+// are symmetric, so a sparse LDL^T replaces SparseLU. The solution is
+// accepted only if its residual is small; otherwise (an indefinite tangent
+// of a non-monotone table) SparseLU solves the system.
+using SpMat = Eigen::SparseMatrix<double>;
+static bool ldltSolveChecked(Eigen::SimplicialLDLT<SpMat>& ldlt, const SpMat& M,
+                             const Eigen::VectorXd& b, Eigen::VectorXd& x) {
+    if (ldlt.info() != Eigen::Success) return false;
+    x = ldlt.solve(b);
+    return ldlt.info() == Eigen::Success && x.allFinite() &&
+           (M * x - b).norm() <= 1e-9 * std::max(b.norm(), 1e-300);
+}
+static bool luSolve(const SpMat& M, const Eigen::VectorXd& b, Eigen::VectorXd& x) {
+    Eigen::SparseLU<SpMat> lu;
+    lu.compute(M);
+    if (lu.info() != Eigen::Success) return false;
+    x = lu.solve(b);
+    return lu.info() == Eigen::Success && x.allFinite();
+}
+static bool solveSymmetric(const SpMat& M, const Eigen::VectorXd& b, Eigen::VectorXd& x) {
+    Eigen::SimplicialLDLT<SpMat> ldlt(M);
+    return ldltSolveChecked(ldlt, M, b, x) || luSolve(M, b, x);
 }
 
 } // namespace
@@ -800,6 +825,42 @@ void FemEngine::assemble() {
     }
 }
 
+Eigen::VectorXd FemEngine::residualMatrixFree() const {
+    Eigen::VectorXd r = -rhs_;
+    for (const auto& tri : mesh_.triangles) {
+        const int vi[3] = {tri.v[0], tri.v[1], tri.v[2]};
+        double g[3][2], area = 0.0, signedArea = 0.0;
+        triangleGradients(mesh_.vertices[vi[0]].p, mesh_.vertices[vi[1]].p, mesh_.vertices[vi[2]].p,
+                          g, area, signedArea);
+        if (area < 1e-30) continue;
+        double gx = 0.0, gy = 0.0; // grad A = (-By, Bx)
+        for (int a = 0; a < 3; ++a) { gx += A_[vi[a]] * g[a][0]; gy += A_[vi[a]] * g[a][1]; }
+        const double w = evalNu(std::hypot(gx, gy), tri.material) * area;
+        for (int a = 0; a < 3; ++a) r[vi[a]] += w * (g[a][0] * gx + g[a][1] * gy);
+    }
+    // Robin edges, as in assemble().
+    for (const auto& re : robinEdges_) {
+        const auto& pi = mesh_.vertices[re.i].p;
+        const auto& pj = mesh_.vertices[re.j].p;
+        const double len = std::hypot(pj.x-pi.x, pj.y-pi.y);
+        if (len < 1e-30 || std::fabs(re.beta) < 1e-30) continue;
+        const int mx = std::max(0, std::min(nx_-1, (int)std::llround(((pi.x+pj.x)*0.5)/dx_)));
+        const int my = std::max(0, std::min(ny_-1, (int)std::llround(((pi.y+pj.y)*0.5)/dy_)));
+        const int mid = (mx + my*nx_ < (int)mask_.size()) ? mask_[my*nx_+mx] : -1;
+        const double c = evalNu(0.0, mid) * (re.alpha / re.beta) * len / 6.0;
+        r[re.i] += c * (2.0 * A_[re.i] + A_[re.j]);
+        r[re.j] += c * (A_[re.i] + 2.0 * A_[re.j]);
+    }
+    return r;
+}
+
+double FemEngine::residualAgreement() {
+    assemble();
+    const Eigen::VectorXd assembled = K_ * A_ - rhs_;
+    const Eigen::VectorXd free = residualMatrixFree();
+    return (assembled - free).cwiseAbs().maxCoeff() / std::max(assembled.cwiseAbs().maxCoeff(), 1e-300);
+}
+
 bool FemEngine::solveLinear() {
     const auto fixed = dirichletNodes();
     std::vector<int> freeNodes, signs;
@@ -865,20 +926,10 @@ bool FemEngine::solveLinear() {
         } else {
             af = Eigen::Map<Eigen::VectorXd>(x_vec.data(), x_vec.size());
         }
-    } else {
-        Eigen::SparseLU<Eigen::SparseMatrix<double>> solver;
-        solver.compute(Kff);
-        if (solver.info() != Eigen::Success) {
-            std::cerr << "FEM: factorization failed" << std::endl;
-            A_.setZero(K_.rows());
-            return false;
-        }
-        af = solver.solve(rf);
-        if (solver.info() != Eigen::Success) {
-            std::cerr << "FEM: solve failed" << std::endl;
-            A_.setZero(K_.rows());
-            return false;
-        }
+    } else if (!solveSymmetric(Kff, rf, af)) {
+        std::cerr << "FEM: factorization or solve failed" << std::endl;
+        A_.setZero(K_.rows());
+        return false;
     }
     A_.setZero(K_.rows());
     for (const auto& kv : fixed) A_[kv.first] = kv.second;
@@ -918,6 +969,8 @@ void FemEngine::exportResults(const std::string& outDir) {
     const double missing = std::numeric_limits<double>::quiet_NaN();
 
     // FDM/WebUI point lattice: pixel (i,j) is the physical point (i*dx,j*dy).
+    // Rows are independent (read-only mesh lookups), so they run in parallel.
+    #pragma omp parallel for schedule(dynamic, 8) reduction(+:missingSamples)
     for (int iy = 0; iy < ny; ++iy) {
         for (int ix = 0; ix < nx; ++ix) {
             const double x = ix * dx_, y = iy * dy_;
@@ -975,19 +1028,25 @@ void FemEngine::exportResults(const std::string& outDir) {
         opts.precision = (prec == "float") ? MagneticFieldAnalyzer::ExportConfig::Precision::F32
                                            : MagneticFieldAnalyzer::ExportConfig::Precision::F64;
     }
-    if (writeCsv) {
-        MagneticFieldAnalyzer::writeMatrixCSV(AzT, outDir + "/Az/step_0001.csv");
-        MagneticFieldAnalyzer::writeMatrixCSV(MuT, outDir + "/Mu/step_0001.csv");
-        MagneticFieldAnalyzer::writeMatrixCSV(Ht, outDir + "/H/step_0001.csv");
-        MagneticFieldAnalyzer::writeMatrixCSV(Jt, outDir + "/Jz/step_0001.csv");
-        MagneticFieldAnalyzer::writeMatrixCSV(Et, outDir + "/EnergyDensity/step_0001.csv");
-    }
-    if (writeTiff) {
-        MagneticFieldAnalyzer::writeMatrixTIFF(AzT, outDir + "/Az/step_0001.tiff", opts);
-        MagneticFieldAnalyzer::writeMatrixTIFF(MuT, outDir + "/Mu/step_0001.tiff", opts);
-        MagneticFieldAnalyzer::writeMatrixTIFF(Ht, outDir + "/H/step_0001.tiff", opts);
-        MagneticFieldAnalyzer::writeMatrixTIFF(Jt, outDir + "/Jz/step_0001.tiff", opts);
-        MagneticFieldAnalyzer::writeMatrixTIFF(Et, outDir + "/EnergyDensity/step_0001.tiff", opts);
+    // Each field file is formatted and written independently, so the writes
+    // run concurrently; get() rethrows the first write error.
+    {
+        const std::pair<const Eigen::MatrixXd*, const char*> fields[] = {
+            {&AzT, "/Az/step_0001"}, {&MuT, "/Mu/step_0001"}, {&Ht, "/H/step_0001"},
+            {&Jt, "/Jz/step_0001"}, {&Et, "/EnergyDensity/step_0001"}};
+        std::vector<std::future<void>> writes;
+        for (const auto& fld : fields) {
+            const Eigen::MatrixXd* m = fld.first;
+            const std::string base = outDir + fld.second;
+            if (writeCsv)
+                writes.push_back(std::async(std::launch::async, [m, base]() {
+                    MagneticFieldAnalyzer::writeMatrixCSV(*m, base + ".csv"); }));
+            if (writeTiff)
+                writes.push_back(std::async(std::launch::async, [m, base, opts]() {
+                    MagneticFieldAnalyzer::writeMatrixTIFF(*m, base + ".tiff", opts); }));
+        }
+        for (auto& w : writes) w.wait();
+        for (auto& w : writes) w.get();
     }
 
     // copy input image
@@ -1748,12 +1807,26 @@ int FemEngine::solve() {
         reduced.setFromTriplets(trips.begin(), trips.end());
         return reduced;
     };
+    // Residual without assembling K (line search and fixed-point steps); the
+    // Newton iteration itself still assembles, so K_ and the exported
+    // element permeabilities always belong to the accepted state.
+    auto fastResidual = [&]() {
+        Eigen::VectorXd Rn = residualMatrixFree();
+        for (const auto& kv : fixed) Rn[kv.first] = 0.0;
+        return Rn;
+    };
     // ||R(A_)|| over the free (periodic-reduced) DOFs.
-    auto reducedResidualNorm = [&]() { return reduceVector(fullResidual()).norm(); };
+    auto reducedResidualNorm = [&]() { return reduceVector(fastResidual()).norm(); };
 
-    // Fixed-point (polarization) matrix K_FP: constant, so it is assembled and
-    // factorized once per solve() and only on the first line-search failure.
-    Eigen::SparseLU<Eigen::SparseMatrix<double>> fpLU;
+    // Fixed-point (polarization) matrix K_FP: constant and SPD, so it is
+    // assembled and factorized once per solve() and only on the first
+    // line-search failure.
+    Eigen::SimplicialLDLT<SpMat> fpLDLT;
+    SpMat fpMatrix;
+    // The tangent keeps its sparsity pattern, so its symbolic analysis
+    // (fill-reducing ordering) is done once per solve().
+    Eigen::SimplicialLDLT<SpMat> tangentLDLT;
+    Eigen::Index tangentNnz = -1;
     bool fpReady = false;
     const int fpBudget = 20 * nonlinearMaxIter_;
 
@@ -1773,13 +1846,20 @@ int FemEngine::solve() {
     }
     const double scale = rhsNorm > 1e-30 ? rhsNorm : 1.0;
 
+    const bool profileIters = std::getenv("OMFDM_PROFILE") != nullptr;
+    using ProfClock = std::chrono::steady_clock;
+    auto since = [](ProfClock::time_point t) {
+        return std::chrono::duration<double>(ProfClock::now() - t).count();
+    };
     for (int iter = 0; iter < nonlinearMaxIter_; ++iter) {
+        auto tPhase = ProfClock::now();
         Eigen::VectorXd R = fullResidual();
         const Eigen::VectorXd reducedR = reduceVector(R);
         const double rrel = reducedR.norm() / scale;
-        if (std::getenv("OMFDM_PROFILE"))
-            std::fprintf(stderr, "FEM_PROFILE newton iter=%d rrel=%.3e fixed_point_steps=%d\n",
-                         iter, rrel, lastFixedPointSteps_);
+        const double residualSec = since(tPhase);
+        if (profileIters)
+            std::fprintf(stderr, "FEM_PROFILE newton iter=%d rrel=%.3e fixed_point_steps=%d residual_s=%.3f\n",
+                         iter, rrel, lastFixedPointSteps_, residualSec);
         if (rrel < nonlinearTol_) {
             lastIterations_ = iter + 1;
             lastResidual_ = rrel;
@@ -1787,22 +1867,37 @@ int FemEngine::solve() {
             return 0;
         }
 
+        tPhase = ProfClock::now();
         Eigen::SparseMatrix<double,Eigen::RowMajor> J;
         assembleJacobian(J);
+        const double jacobianSec = since(tPhase);
+        tPhase = ProfClock::now();
         auto solveReduced = [&](const Eigen::SparseMatrix<double,Eigen::RowMajor>& matrix,
-                                const Eigen::VectorXd& fullRhs, Eigen::VectorXd& result) {
+                                const Eigen::VectorXd& fullRhs, Eigen::VectorXd& result, bool tangent) {
             result.setZero(N);
             if (freeNodes.empty()) return true;
-            Eigen::SparseLU<Eigen::SparseMatrix<double>> solver;
-            solver.compute(reduceMatrix(matrix));
-            if (solver.info() != Eigen::Success) return false;
-            const Eigen::VectorXd x = solver.solve(reduceVector(fullRhs));
-            if (solver.info() != Eigen::Success) return false;
+            const SpMat M = reduceMatrix(matrix);
+            const Eigen::VectorXd b = reduceVector(fullRhs);
+            Eigen::VectorXd x;
+            bool ok = false;
+            if (tangent) {
+                if (M.nonZeros() != tangentNnz) {
+                    tangentLDLT.analyzePattern(M);
+                    tangentNnz = M.nonZeros();
+                }
+                tangentLDLT.factorize(M);
+                ok = ldltSolveChecked(tangentLDLT, M, b, x) || luSolve(M, b, x);
+            } else {
+                ok = solveSymmetric(M, b, x);
+            }
+            if (!ok) return false;
             result = expandVector(x);
             return true;
         };
         Eigen::VectorXd dA;
-        if (!solveReduced(J, -R, dA) && !solveReduced(K_, -R, dA)) return 1;
+        if (!solveReduced(J, -R, dA, true) && !solveReduced(K_, -R, dA, false)) return 1;
+        const double linearSec = since(tPhase);
+        tPhase = ProfClock::now();
 
         const Eigen::VectorXd A0 = A_;
         const double R0 = reducedR.norm();
@@ -1818,6 +1913,9 @@ int FemEngine::solve() {
             }
             alpha *= lineSearchRho_;
         }
+        if (profileIters)
+            std::fprintf(stderr, "FEM_PROFILE newton_phases iter=%d jacobian_s=%.3f linear_s=%.3f line_search_s=%.3f alpha=%.3g\n",
+                         iter, jacobianSec, linearSec, since(tPhase), alpha);
         if (!accepted) {
             // On Newton line-search failure switch to the
             // fixed-point (polarization) iteration, a stationary linear
@@ -1838,8 +1936,9 @@ int FemEngine::solve() {
                 if (freeNodes.empty()) return 1;
                 Eigen::SparseMatrix<double,Eigen::RowMajor> Kfp;
                 assembleFixedPointMatrix(Kfp);
-                fpLU.compute(reduceMatrix(Kfp));
-                if (fpLU.info() != Eigen::Success) return 1;
+                fpMatrix = reduceMatrix(Kfp);
+                fpLDLT.compute(fpMatrix);
+                if (fpLDLT.info() != Eigen::Success) return 1;
                 fpReady = true;
             }
             Eigen::VectorXd bestA = A0;
@@ -1848,15 +1947,15 @@ int FemEngine::solve() {
             bool resumed = false;
             while (lastFixedPointSteps_ < fpBudget) {
                 const Eigen::VectorXd rk = reduceVector(Rk);
-                const Eigen::VectorXd x = fpLU.solve(rk);
-                if (fpLU.info() != Eigen::Success || !x.allFinite()) return 1;
+                Eigen::VectorXd x;
+                if (!ldltSolveChecked(fpLDLT, fpMatrix, rk, x)) return 1;
                 if (std::getenv("OMFDM_PROFILE")) // ||R||_{K_FP^-1}: must decrease every step
                     std::fprintf(stderr, "FEM_PROFILE fixed_point step=%d dual_residual=%.6e\n",
                                  lastFixedPointSteps_, std::sqrt(std::max(0.0, rk.dot(x))));
                 A_ -= expandVector(x);
                 for (const auto& kv : fixed) A_[kv.first] = kv.second;
                 ++lastFixedPointSteps_;
-                Rk = fullResidual();
+                Rk = fastResidual();
                 const double rn = reduceVector(Rk).norm();
                 if (rn < bestR) { bestR = rn; bestA = A_; }
                 if (rn / scale < nonlinearTol_ || rn <= (1.0 - lineSearchC_) * R0) { resumed = true; break; }

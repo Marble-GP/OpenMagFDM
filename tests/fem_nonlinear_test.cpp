@@ -45,6 +45,10 @@ int main() {
         for (const auto& t : eng.mesh().triangles) if (t.material == 1) { hasIron = true; break; }
         if (!hasIron) return fail("nonlinear: fixture has no iron triangles (colour mismatch)");
         if (eng.iterations() < 2) return fail("nonlinear: fixture did not exercise Newton iterations");
+        // The line search uses a residual computed without assembling K; it
+        // must equal the assembled K(A)A - rhs (here at a saturated state).
+        const double agreement = eng.residualAgreement();
+        if (!(agreement < 1e-12)) return fail("nonlinear: matrix-free residual differs from assembled, rel " + std::to_string(agreement));
         std::cout << "All fem_nonlinear checks passed. residual=" << eng.residual() << std::endl;
         return 0;
     } catch (const std::exception& e) {

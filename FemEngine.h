@@ -54,6 +54,10 @@ public:
     double fixedPointContraction() const { return fixedPointContraction_; }
     // Fixed-point reluctivity nu_FP of a material (constant nu for linear ones).
     double fixedPointNu(int mid) const;
+    // Test hook: largest |difference| between the matrix-free residual used by
+    // the line search and the assembled K(A)A - rhs at the current solution,
+    // relative to the largest assembled entry.
+    double residualAgreement();
     // Test hook: override the source J_z(x,y) (used by MMS).
     void setSourceFunction(std::function<double(double,double)> f) { sourceFn_ = f; }
     double dx() const { return dx_; }
@@ -165,6 +169,9 @@ private:
     void buildTriangleIndex();
     int findTriangle(double x, double y) const;
     void assemble();
+    // K(A_) A_ - rhs_ without assembling K. rhs_ does not depend on A_ and
+    // must come from a previous assemble() on the same mesh.
+    Eigen::VectorXd residualMatrixFree() const;
     bool solveLinear();
     // Adaptive loop; leaves A_ solved on the final mesh. Returns the solve()
     // code (0/1/2), or 3 with err set when the mesh state cannot be restored.

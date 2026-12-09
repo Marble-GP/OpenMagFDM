@@ -5,10 +5,15 @@
 #include <CDT.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <climits>
+#include <cstdlib>
 #include <map>
 #include <set>
+#include <unordered_map>
+#include <unordered_set>
 #include <sstream>
 
 namespace omfdm {
@@ -17,6 +22,22 @@ namespace fem {
 namespace {
 
 // Convert a 3-channel RGB value to a key.
+// Undirected edge (a, b) as one 64-bit key, smaller vertex first; sorting
+// the keys orders edges exactly as std::pair<int,int>(min, max) would.
+static uint64_t edgeKey(int a, int b) {
+    if (a > b) std::swap(a, b);
+    return ((uint64_t)(uint32_t)a << 32) | (uint32_t)b;
+}
+static int edgeFirst(uint64_t k) { return (int)(uint32_t)(k >> 32); }
+static int edgeSecond(uint64_t k) { return (int)(uint32_t)k; }
+struct TriKeyHash {
+    size_t operator()(const std::array<int,3>& k) const {
+        uint64_t h = 1469598103934665603ull;
+        for (int v : k) { h ^= (uint32_t)v; h *= 1099511628211ull; }
+        return (size_t)h;
+    }
+};
+
 static uint32_t rgbKey(const cv::Vec3b& p) {
     return (uint32_t(p[0]) << 16) | (uint32_t(p[1]) << 8) | uint32_t(p[2]);
 }
@@ -479,6 +500,15 @@ FemMesh buildOnce(const cv::Mat& imageRgb,
     mesh.nx = flipped.cols;
     mesh.ny = flipped.rows;
     const int nx = mesh.nx, ny = mesh.ny;
+    const bool profile = std::getenv("OMFDM_PROFILE") != nullptr;
+    auto clk = std::chrono::steady_clock::now();
+    auto mark = [&](const char* phase) {
+        if (!profile) return;
+        const auto now = std::chrono::steady_clock::now();
+        std::fprintf(stderr, "FEM_PROFILE mesh_%s %.3f s\n", phase,
+                     std::chrono::duration<double>(now - clk).count());
+        clk = now;
+    };
     const DomainRect domain = domainRect(nx, ny, dx, dy, opts.periodicX, opts.periodicY);
     const double x0 = domain.x0, x1 = domain.x1, y0 = domain.y0, y1 = domain.y1;
     const double Lx = x1 - x0, Ly = y1 - y0;
@@ -617,6 +647,7 @@ FemMesh buildOnce(const cv::Mat& imageRgb,
     // Extra interior points (from adaptive refinement).
     for (const auto& p : extraInterior) allPts.push_back(p);
 
+    mark("contours_and_points");
     // Deduplicate vertices by coordinate (CDT requires unique vertices).
     std::map<std::pair<long long,long long>, int> uniqMap;
     std::vector<Point2D> uPts;
@@ -653,10 +684,13 @@ FemMesh buildOnce(const cv::Mat& imageRgb,
     CDT::Triangulation<double> tri(CDT::VertexInsertionOrder::Auto,
                                     CDT::IntersectingConstraintEdges::NotAllowed,
                                     minDistToConstraint);
+    mark("prepare_cdt");
     tri.insertVertices(verts);
+    mark("cdt_vertices");
     bool refinementFailed = false;
     try {
         tri.insertEdges(edges);
+        mark("cdt_edges");
         // Ruppert-style refinement to remove small angles from staircased boundaries.
         const double refineTargetDeg = refinementTargetDeg(opts.minAngleDeg);
         try {
@@ -671,6 +705,7 @@ FemMesh buildOnce(const cv::Mat& imageRgb,
         mesh.quality.failureReason = "CDT constraint insertion failed";
         return mesh;
     }
+    mark("cdt_refine");
     // Constrained (interface + domain boundary) edges after refinement, in
     // CDT vertex indices; remapped below with the vertices.
     std::vector<std::pair<int,int>> fixedCdt;
@@ -722,6 +757,7 @@ FemMesh buildOnce(const cv::Mat& imageRgb,
         tri.triangles = newTris;
     }
 
+    mark("dedupe");
     // Build FemMesh.
     mesh.vertices.reserve(tri.vertices.size());
     for (size_t i = 0; i < tri.vertices.size(); ++i) {
@@ -744,38 +780,43 @@ FemMesh buildOnce(const cv::Mat& imageRgb,
         mesh.triangles.push_back(mt);
     }
 
+    mark("copy");
     // Repair small triangular gaps left by constrained refinement. A gap whose
     // three boundary edges are all unmatched is filled deterministically; larger
     // holes remain visible to the coverage/non-conformance quality gates.
     {
-        auto ekey = [](int a, int b) { return std::minmax(a,b); };
-        std::map<std::pair<int,int>,int> edgeCount;
-        std::set<std::array<int,3>> existing;
-        auto rebuild = [&]() {
-            edgeCount.clear(); existing.clear();
-            for (const auto& t : mesh.triangles) {
-                std::array<int,3> key = {t.v[0],t.v[1],t.v[2]};
-                std::sort(key.begin(), key.end());
-                existing.insert(key);
-                for (int k=0;k<3;++k) { auto e=ekey(t.v[k],t.v[(k+1)%3]); ++edgeCount[{e.first,e.second}]; }
-            }
+        // Hashed edge counts, updated incrementally as triangles are added
+        // (the former full rebuild per added triangle was quadratic). The
+        // boundary edges are visited in sorted order, as before, so the
+        // repaired mesh is unchanged.
+        std::unordered_map<uint64_t,int> edgeCount;
+        std::unordered_set<std::array<int,3>, TriKeyHash> existing;
+        edgeCount.reserve(mesh.triangles.size() * 2);
+        existing.reserve(mesh.triangles.size() * 2);
+        auto addTriangle = [&](const MeshTriangle& t) {
+            std::array<int,3> key = {t.v[0],t.v[1],t.v[2]};
+            std::sort(key.begin(), key.end());
+            existing.insert(key);
+            for (int k=0;k<3;++k) ++edgeCount[edgeKey(t.v[k],t.v[(k+1)%3])];
         };
-        rebuild();
+        for (const auto& t : mesh.triangles) addTriangle(t);
         bool added = true;
         while (added) {
             added = false;
+            std::vector<uint64_t> boundaryEdges;
+            for (const auto& kv : edgeCount) if (kv.second == 1) boundaryEdges.push_back(kv.first);
+            std::sort(boundaryEdges.begin(), boundaryEdges.end());
             std::map<int,std::vector<int>> boundaryAdj;
-            for (const auto& kv : edgeCount) if (kv.second == 1) {
-                boundaryAdj[kv.first.first].push_back(kv.first.second);
-                boundaryAdj[kv.first.second].push_back(kv.first.first);
+            for (uint64_t e : boundaryEdges) {
+                boundaryAdj[edgeFirst(e)].push_back(edgeSecond(e));
+                boundaryAdj[edgeSecond(e)].push_back(edgeFirst(e));
             }
             for (const auto& kv : boundaryAdj) {
                 const int v = kv.first;
                 const auto& adj = kv.second;
                 for (size_t i=0;i<adj.size();++i) for (size_t j=i+1;j<adj.size();++j) {
                     int a=adj[i], b=adj[j];
-                    auto ab=ekey(a,b);
-                    auto it=edgeCount.find({ab.first,ab.second});
+                    auto it=edgeCount.find(edgeKey(a,b));
                     if (it==edgeCount.end() || it->second!=1) continue;
                     std::array<int,3> key={v,a,b}; std::sort(key.begin(),key.end());
                     if (existing.count(key)) continue;
@@ -787,8 +828,8 @@ FemMesh buildOnce(const cv::Mat& imageRgb,
                     if (cx<x0 || cx>x1 || cy<y0 || cy>y1) continue;
                     MeshTriangle mt; mt.v[0]=v;mt.v[1]=a;mt.v[2]=b;mt.material=kImplicitAirMaterial;
                     mesh.triangles.push_back(mt);
+                    addTriangle(mt);
                     added=true;
-                    rebuild();
                     break;
                 }
                 if (added) break;
@@ -796,6 +837,7 @@ FemMesh buildOnce(const cv::Mat& imageRgb,
         }
     }
 
+    mark("gap_repair");
     // Material per region. Constrained edges partition the mesh into regions
     // that each lie on one side of every interface, so one material per region
     // is exact. It is the area-weighted majority of the pixel under each
@@ -803,17 +845,27 @@ FemMesh buildOnce(const cv::Mat& imageRgb,
     // diagonal may sample the neighbouring pixel, but never the majority.
     // Per-triangle lookup made the material layout depend on the mesh.
     {
-        std::set<std::pair<int,int>> fixedSet;
+        std::unordered_set<uint64_t> fixedSet;
         for (const auto& e : fixedCdt) {
             const int a = finalIndex[e.first], b = finalIndex[e.second];
-            if (a >= 0 && b >= 0 && a != b) fixedSet.insert(std::minmax(a, b));
+            if (a >= 0 && b >= 0 && a != b) fixedSet.insert(edgeKey(a, b));
         }
-        std::map<std::pair<int,int>, std::vector<int>> edgeTris;
+        // Triangles of each edge in ascending triangle order (as the former
+        // map of vectors), from one sort of (edge, triangle) pairs.
+        std::vector<std::pair<uint64_t,int>> edgeTriPairs;
+        edgeTriPairs.reserve(mesh.triangles.size() * 3);
         for (int ti = 0; ti < (int)mesh.triangles.size(); ++ti)
             for (int k = 0; k < 3; ++k) {
                 const auto& t = mesh.triangles[ti];
-                edgeTris[std::minmax(t.v[k], t.v[(k+1)%3])].push_back(ti);
+                edgeTriPairs.push_back({edgeKey(t.v[k], t.v[(k+1)%3]), ti});
             }
+        std::sort(edgeTriPairs.begin(), edgeTriPairs.end());
+        auto edgeTris = [&](uint64_t e) {
+            auto lo = std::lower_bound(edgeTriPairs.begin(), edgeTriPairs.end(), std::make_pair(e, INT_MIN));
+            auto hi = lo;
+            while (hi != edgeTriPairs.end() && hi->first == e) ++hi;
+            return std::make_pair(lo, hi);
+        };
         std::vector<int> region(mesh.triangles.size(), -1);
         int regions = 0;
         for (int seed = 0; seed < (int)mesh.triangles.size(); ++seed) {
@@ -833,10 +885,13 @@ FemMesh buildOnce(const cv::Mat& imageRgb,
                 const int iy = std::min(ny - 1, std::max(0, (int)std::lround((a.y+b.y+c.y) / (3.0*dy))));
                 votes[mask[(size_t)iy * nx + ix]] += area;
                 for (int k = 0; k < 3; ++k) {
-                    const auto e = std::minmax(t.v[k], t.v[(k+1)%3]);
+                    const uint64_t e = edgeKey(t.v[k], t.v[(k+1)%3]);
                     if (fixedSet.count(e)) continue;
-                    for (int nb : edgeTris[e])
+                    const auto range = edgeTris(e);
+                    for (auto it = range.first; it != range.second; ++it) {
+                        const int nb = it->second;
                         if (region[nb] < 0) { region[nb] = regions; stack.push_back(nb); }
+                    }
                 }
             }
             int best = kImplicitAirMaterial; double bestArea = -1.0;
@@ -846,7 +901,9 @@ FemMesh buildOnce(const cv::Mat& imageRgb,
         }
     }
 
+    mark("regions");
     MeshBuilder::evaluateQuality(mesh, opts, refinementFailed);
+    mark("quality");
     if (mesh.quality.passed) {
         // A region that disappeared would silently drop its current or gap.
         const int lost = lostRegionPixel(mask, mesh);
@@ -859,6 +916,7 @@ FemMesh buildOnce(const cv::Mat& imageRgb,
                 ") has no area in the mesh; lower solver.fem.mesh.boundary_tolerance";
         }
     }
+    mark("lost_region_check");
     return mesh;
 }
 
@@ -944,13 +1002,11 @@ void MeshBuilder::evaluateQuality(FemMesh& mesh, const MeshBuildOptions& opts, b
         triangleArea += 0.5 * std::fabs(area); // |cross| is twice the triangle area
         if (area <= 0) inv++;
     }
-    std::map<std::pair<int,int>,int> edgeCount;
-    for (const auto& t : mesh.triangles) {
-        for (int k=0;k<3;++k) {
-            auto e = std::minmax(t.v[k], t.v[(k+1)%3]);
-            ++edgeCount[{e.first,e.second}];
-        }
-    }
+    std::vector<uint64_t> edgeKeys;
+    edgeKeys.reserve(mesh.triangles.size() * 3);
+    for (const auto& t : mesh.triangles)
+        for (int k=0;k<3;++k) edgeKeys.push_back(edgeKey(t.v[k], t.v[(k+1)%3]));
+    std::sort(edgeKeys.begin(), edgeKeys.end());
     const DomainRect d = domainRect(mesh.nx, mesh.ny, dx, dy, opts.periodicX, opts.periodicY);
     const double Lx = d.x1 - d.x0, Ly = d.y1 - d.y0, boundaryTol = 1e-9;
     auto onDomainBoundary = [&](int vi) {
@@ -958,9 +1014,14 @@ void MeshBuilder::evaluateQuality(FemMesh& mesh, const MeshBuildOptions& opts, b
         return std::fabs(p.x-d.x0)<boundaryTol || std::fabs(p.x-d.x1)<boundaryTol ||
                std::fabs(p.y-d.y0)<boundaryTol || std::fabs(p.y-d.y1)<boundaryTol;
     };
-    for (const auto& kv : edgeCount) {
-        if (kv.second == 2) continue;
-        if (kv.second == 1 && onDomainBoundary(kv.first.first) && onDomainBoundary(kv.first.second)) continue;
+    for (size_t i = 0; i < edgeKeys.size(); ) {
+        size_t j = i;
+        while (j < edgeKeys.size() && edgeKeys[j] == edgeKeys[i]) ++j;
+        const size_t count = j - i;
+        const uint64_t e = edgeKeys[i];
+        i = j;
+        if (count == 2) continue;
+        if (count == 1 && onDomainBoundary(edgeFirst(e)) && onDomainBoundary(edgeSecond(e))) continue;
         ++nonconf;
     }
     const double expectedArea = Lx * Ly;
