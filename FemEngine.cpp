@@ -19,6 +19,7 @@
 #include <chrono>
 #include <future>
 #include <cmath>
+#include <complex>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
@@ -31,6 +32,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <vector>
 
 AMGCL_USE_EIGEN_VECTORS_WITH_BUILTIN_BACKEND();
@@ -1336,37 +1338,36 @@ void FemEngine::exportResults(const std::string& outDir) {
     }
 
     // Amperian forces per body (material), the FEM form of the FDM contract
-    // (AmperianForce.h): each body carries its own free current and its own
-    // magnetization M = (1/mu0 - nu(|B|)) B + M_source, zero outside it, so
-    // its equivalent current is J_free + curl(M_body) and F = integral J x B
-    // with B of the whole solved system.
+    // (AmperianForce.h): body X carries its free current J_X and its
+    // magnetization M_X = (nu0 - nu(|B|)) B + M_source (zero outside X), i.e.
+    // the equivalent currents J_X + curl M_X, and
+    //   F_X = integral (J_X + curl M_X) x (B - B_X),
+    // B_X the field of X's own currents. Everything comes from the current
+    // field state; nothing is differenced between steps or positions.
     //
-    // Discrete form (Coulomb virtual work with the vacuum stress tensor):
-    // T0 = nu0 (B B - |B|^2 I / 2) is element-constant, and the field's own
-    // current density curl(B/mu0) lives on the element edges, where
-    // (n x [[B]]/mu0) x mean(B) equals the jump [[T0]] n exactly (B.n is
-    // continuous for P1). The Galerkin equations make the P1 moments of that
-    // edge current equal the moments of the sources (free current and
-    // integral M.curl(phi_i)) at every free node, i.e. the solved field
-    // carries the sources only in this weak sense. Weighting it with a P1
-    // function phi_X that is 1 on the nodes of body X, falls linearly to 0 at
-    // the third ring of source-free nodes around it and is 0 on the nodes of other
-    // bodies (an eggshell in the air around X),
-    //   F_X = integral phi_X div T0 = -sum_T area_T T0_T grad(phi_X)_T
-    //         + boundary term of the domain,
-    // uses the field's own current around X. Evaluating M x n against the
-    // mean B of the two adjacent elements instead used the strong-form
-    // sources with a field that only matches them weakly: a magnet on iron
-    // kept a 4 % action-reaction imbalance and a spurious transverse force
-    // that did not shrink with h. With this form both fall at first order
-    // (magnet on iron at 128/256/512 px: imbalance 1.7/0.4/0.3 %, transverse
-    // force 4.2/0.9/0.2 % of the attraction).
-    // Nodes shared by k touching bodies get phi = 1/k; on the interface edges
-    // of two touching bodies the share is then corrected to each body's own
-    // sheet current (K_X - K_Y)/2 x mean(B), K = M_T x n_T, which keeps the
-    // sum unchanged and gives the additive source decomposition of the FDM.
-    // Implicit air and source-free materials (mu_r = 1, no current, no
-    // magnetization) carry no current and get no force.
+    // Two discrete errors are removed by construction.
+    // 1. Self force. A rigid body exerts no net force on itself, but on an
+    //    unstructured mesh X's large self field does not cancel exactly (a
+    //    lone magnet got a force of first order in h). The field splits
+    //    exactly: with M_ind = (nu0 - nu) B per element, K(nu) A = f_src + f_bc
+    //    is identical to K0 A = f_src + f[M_ind] + f_bc, K0 = K(nu0), so
+    //    B = sum_Y B_Y + W, B_Y = K0^{-1} f_Y the field of body Y in open
+    //    space (below) and W the field of the walls and boundary data. The
+    //    discretization of B_X matches that of B, so its subtraction is exact.
+    // 2. Unbalanced mutual forces. F_{X<-Y} (X's currents in B_Y) and
+    //    F_{Y<-X} are equal and opposite in the continuum but not on the mesh:
+    //    for bodies in contact (a magnet in a rotor core) the induced currents
+    //    of the iron make the two differ by several percent of a contact force
+    //    that is large next to the net force or torque of the assembly. Each
+    //    pair therefore enters as (F_{X<-Y} - F_{Y<-X}) / 2:
+    //      F_X = F_X[W] + sum_{Y != X} (F_{X<-Y} - F_{Y<-X}) / 2.
+    //    Internal forces of an assembly cancel exactly; the force of the
+    //    walls (W, X's own images included) is kept.
+    //
+    // Discrete currents: J_X per element, and on each edge the sheet current
+    // K = M_X x n of the element(s) of X beside it, against the mean field of
+    // the two elements. Source-free materials (mu_r = 1, no current, no
+    // magnetization) and implicit air carry no current and get no force.
     struct ForceAccum { double fx = 0.0, fy = 0.0, tq = 0.0; int count = 0; };
     std::map<std::string, ForceAccum> frc;
     const int nTri = (int)mesh_.triangles.size();
@@ -1378,12 +1379,16 @@ void FemEngine::exportResults(const std::string& outDir) {
         return md.jz != 0.0 || md.hasMagnetization || md.hasBH() || std::fabs(md.mu_r - 1.0) > 1e-12;
     };
     std::vector<double> triBx(nTri, 0.0), triBy(nTri, 0.0), triMx(nTri, 0.0), triMy(nTri, 0.0);
+    std::vector<double> triArea(nTri, 0.0);
+    std::vector<std::array<double,6>> triGrad(nTri);
     for (int ti = 0; ti < nTri; ++ti) {
         const auto& t = mesh_.triangles[ti];
         double g[3][2], area = 0.0, signedArea = 0.0;
         triangleGradients(mesh_.vertices[t.v[0]].p, mesh_.vertices[t.v[1]].p, mesh_.vertices[t.v[2]].p,
                           g, area, signedArea);
+        triGrad[ti] = {g[0][0], g[0][1], g[1][0], g[1][1], g[2][0], g[2][1]};
         if (area < 1e-30) continue;
+        triArea[ti] = area;
         double bx = 0.0, by = 0.0;
         for (int a = 0; a < 3; ++a) { bx += A_[t.v[a]]*g[a][1]; by += -A_[t.v[a]]*g[a][0]; }
         triBx[ti] = bx; triBy[ti] = by;
@@ -1397,114 +1402,11 @@ void FemEngine::exportResults(const std::string& outDir) {
             triMy[ti] += (matData_[mid].Br/mu0()) * std::sin(matData_[mid].magAngle);
         }
     }
-    // Periodic partners are one node of the force weights: the seam is interior.
+    // Edges keyed by periodic roots, so the two sides of a seam are one edge.
+    // Value: first triangle, second triangle (-1 on the domain boundary), the
+    // first one's own edge nodes.
     std::vector<int> same, nodeSign;
     periodicClasses(same, nodeSign);
-    // Source bodies at each node; phi_X(i) = 1/k for each of the k bodies.
-    std::vector<std::vector<int>> nodeBodies(nVert);
-    for (const auto& t : mesh_.triangles) {
-        if (!isSourceMaterial(t.material)) continue;
-        for (int a = 0; a < 3; ++a) {
-            auto& nb = nodeBodies[same[t.v[a]]];
-            if (std::find(nb.begin(), nb.end(), t.material) == nb.end()) nb.push_back(t.material);
-        }
-    }
-    // phi_X at each node: 1/k on the nodes of X shared by k bodies; on the
-    // d-th ring of source-free nodes around the bodies (d <= eggshellLayers)
-    // (1 - d/(eggshellLayers+1)) times the mean share of the ring-(d-1)
-    // neighbours. The shares sum to one at every node, so the weights of
-    // touching bodies add up to those of their union (a body split into two
-    // identical materials keeps its total), and between nearby bodies each
-    // air node is shared, not counted twice.
-    // Two rings: with one (phi = 0 on the first air ring) the result follows
-    // the discretisation currents of the boundary elements; force benchmarks
-    // vs FDM at 512 px: iron 1.1 % -> 0.2 %, magnet on iron 0.9 % -> 0.1 %.
-    constexpr int eggshellLayers = 2;
-    std::vector<std::vector<std::pair<int,double>>> nodeW(nVert);
-    {
-        std::vector<int> depth(nVert, -1), front;
-        for (int i = 0; i < nVert; ++i) {
-            if (nodeBodies[i].empty()) continue;
-            for (int mid : nodeBodies[i]) nodeW[i].push_back({mid, 1.0 / (double)nodeBodies[i].size()});
-            depth[i] = 0; front.push_back(i);
-        }
-        std::vector<std::vector<int>> adj(nVert);
-        for (const auto& t : mesh_.triangles)
-            for (int k = 0; k < 3; ++k) {
-                const int u = same[t.v[k]], w = same[t.v[(k+1)%3]];
-                adj[u].push_back(w); adj[w].push_back(u);
-            }
-        std::vector<std::vector<std::pair<int,double>>> share(nVert);
-        for (int i : front) share[i] = nodeW[i];
-        for (int d = 1; d <= eggshellLayers && !front.empty(); ++d) {
-            std::vector<int> next;
-            for (int i : front)
-                for (int j : adj[i])
-                    if (depth[j] < 0) { depth[j] = d; next.push_back(j); }
-            for (int j : next) {
-                int parents = 0;
-                for (int i : adj[j]) {
-                    if (depth[i] != d - 1) continue;
-                    ++parents;
-                    for (const auto& w : share[i]) {
-                        auto it = std::find_if(share[j].begin(), share[j].end(),
-                                               [&](const std::pair<int,double>& s) { return s.first == w.first; });
-                        if (it == share[j].end()) share[j].push_back(w); else it->second += w.second;
-                    }
-                }
-                const double fall = 1.0 - (double)d / (eggshellLayers + 1);
-                for (auto& w : share[j]) {
-                    w.second /= (double)parents;
-                    nodeW[j].push_back({w.first, fall * w.second});
-                }
-            }
-            front.swap(next);
-        }
-    }
-    auto phiOf = [&](int node, int mid) {
-        for (const auto& w : nodeW[same[node]]) if (w.first == mid) return w.second;
-        return 0.0;
-    };
-    std::vector<ForceAccum> byMid(matData_.size());
-    auto addForce = [&](int mid, double fx, double fy, double px, double py) {
-        auto& acc = byMid[mid];
-        acc.fx += fx; acc.fy += fy; acc.tq += px*fy - py*fx;
-    };
-    // Volume part: F_X = -sum_T area T0 grad(phi_X); the torque uses the
-    // element centroid because T0 grad(phi_X) is constant in T and T0 is
-    // symmetric (tau = -integral r x (T0 grad phi)).
-    std::vector<int> bodies; // reused per triangle
-    for (int ti = 0; ti < nTri; ++ti) {
-        const auto& t = mesh_.triangles[ti];
-        bodies.clear();
-        for (int a = 0; a < 3; ++a)
-            for (const auto& w : nodeW[same[t.v[a]]])
-                if (std::find(bodies.begin(), bodies.end(), w.first) == bodies.end()) bodies.push_back(w.first);
-        if (bodies.empty()) continue;
-        const auto& p0 = mesh_.vertices[t.v[0]].p;
-        const auto& p1 = mesh_.vertices[t.v[1]].p;
-        const auto& p2 = mesh_.vertices[t.v[2]].p;
-        double g[3][2], area = 0.0, signedArea = 0.0;
-        triangleGradients(p0, p1, p2, g, area, signedArea);
-        if (area < 1e-30) continue;
-        const double bx = triBx[ti], by = triBy[ti], b2h = 0.5*(bx*bx + by*by);
-        const double cx = (p0.x+p1.x+p2.x)/3.0, cy = (p0.y+p1.y+p2.y)/3.0;
-        for (const int body : bodies) {
-            double gx = 0.0, gy = 0.0;
-            for (int a = 0; a < 3; ++a) {
-                const double phi = phiOf(t.v[a], body);
-                gx += phi * g[a][0]; gy += phi * g[a][1];
-            }
-            if (gx == 0.0 && gy == 0.0) continue;
-            const double tx = nu0 * ((bx*bx - b2h)*gx + bx*by*gy);
-            const double ty = nu0 * (bx*by*gx + (by*by - b2h)*gy);
-            addForce(body, -area*tx, -area*ty, cx, cy);
-        }
-    }
-    // Edges: the domain-boundary term integral phi_X T0 n, and the
-    // touching-body correction.
-    // Keyed by partner roots, so the two sides of a periodic seam are one edge.
-    // Value: first triangle, second triangle, the first one's own edge nodes.
     std::map<std::pair<int,int>, std::array<int,4>> edgeTris;
     for (int ti = 0; ti < nTri; ++ti) {
         const auto& t = mesh_.triangles[ti];
@@ -1536,55 +1438,429 @@ void FemEngine::exportResults(const std::string& outDir) {
         nx = len > 0.0 ? orient * ey / len : 0.0;
         ny = len > 0.0 ? -orient * ex / len : 0.0;
     };
-    // On the domain boundary the term integral phi_X T0 n keeps F_X equal to
-    // integral phi_X div T0 over the domain (the force on the sources inside
-    // it). Only free-current bodies get here: magnetized calc_force bodies on a
-    // nonperiodic side are rejected in run().
+    struct EdgeInfo { int t0, t1; double s1, nx, ny, len, mx, my; };
+    std::vector<EdgeInfo> edges;
+    edges.reserve(edgeTris.size());
     for (const auto& kv : edgeTris) {
-        const int va = kv.second[2], vb = kv.second[3];
-        const int t0 = kv.second[0], t1 = kv.second[1];
+        const int va = kv.second[2], vb = kv.second[3], t0 = kv.second[0], t1 = kv.second[1];
+        EdgeInfo e{t0, t1, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+        outwardNormal(t0, va, vb, e.nx, e.ny, e.len);
+        if (e.len < 1e-30) continue;
+        if (t1 >= 0) {
+            // Across an antiperiodic seam the neighbour is the negated image.
+            int partner = va; // t1's copy of va
+            for (int k = 0; k < 3; ++k)
+                if (same[mesh_.triangles[t1].v[k]] == same[va]) partner = mesh_.triangles[t1].v[k];
+            e.s1 = nodeSign[va] * nodeSign[partner];
+        }
         const auto& pa = mesh_.vertices[va].p;
         const auto& pb = mesh_.vertices[vb].p;
-        const double mx = 0.5*(pa.x + pb.x), my = 0.5*(pa.y + pb.y);
-        if (t1 < 0) {
-            if (nodeW[same[va]].empty() && nodeW[same[vb]].empty()) continue;
-            double nx, ny, len;
-            outwardNormal(t0, va, vb, nx, ny, len);
-            if (len < 1e-30) continue;
-            const double bx = triBx[t0], by = triBy[t0], b2h = 0.5*(bx*bx + by*by);
-            const double tnx = nu0 * ((bx*bx - b2h)*nx + bx*by*ny);
-            const double tny = nu0 * (bx*by*nx + (by*by - b2h)*ny);
-            std::vector<int> bodies;
-            for (const auto& w : nodeW[same[va]]) bodies.push_back(w.first);
-            for (const auto& w : nodeW[same[vb]])
-                if (std::find(bodies.begin(), bodies.end(), w.first) == bodies.end()) bodies.push_back(w.first);
-            for (int mid : bodies) {
-                const double w = 0.5*(phiOf(va, mid) + phiOf(vb, mid)) * len;
-                addForce(mid, w*tnx, w*tny, mx, my);
-            }
-            continue;
-        }
-        const int m0 = mesh_.triangles[t0].material, m1 = mesh_.triangles[t1].material;
-        if (m0 == m1 || !isSourceMaterial(m0) || !isSourceMaterial(m1)) continue;
-        double nx, ny, len;
-        outwardNormal(t0, va, vb, nx, ny, len);
-        if (len < 1e-30) continue;
-        // Across an antiperiodic seam the neighbour is the negated image.
-        int partner = va; // t1's copy of va
-        for (int k = 0; k < 3; ++k)
-            if (same[mesh_.triangles[t1].v[k]] == same[va]) partner = mesh_.triangles[t1].v[k];
-        const double s1 = nodeSign[va] * nodeSign[partner];
-        const double k0 = triMx[t0]*ny - triMy[t0]*nx;         // (M_0 x n_0)_z
-        const double k1 = -s1 * (triMx[t1]*ny - triMy[t1]*nx); // n_1 = -n_0
-        const double bx = 0.5*(triBx[t0] + s1*triBx[t1]), by = 0.5*(triBy[t0] + s1*triBy[t1]);
-        const double d = 0.5*(k0 - k1) * len;
-        addForce(m0, -d*by, d*bx, mx, my);
-        addForce(m1, d*by, -d*bx, mx, my);
+        e.mx = 0.5*(pa.x + pb.x); e.my = 0.5*(pa.y + pb.y);
+        edges.push_back(e);
     }
-    for (int mid = 0; mid < (int)matData_.size(); ++mid) {
-        if (!isSourceMaterial(mid) || !matData_[mid].calcForce) continue;
-        auto& acc = frc[matData_[mid].name];
-        acc.fx += byMid[mid].fx; acc.fy += byMid[mid].fy; acc.tq += byMid[mid].tq;
+
+    // B_Y in open space: the field solve repeated for Y's currents alone
+    // (nu0 everywhere), with every nonperiodic side a Dirichlet side holding
+    // the free-space potential of those currents (Biot-Savart, the periodic
+    // lattice kernel along a periodic direction; periodic seams merged as in
+    // the field solve). One factorization serves all bodies. A doubly
+    // periodic domain has no wall: there B_Y is the field solve itself
+    // (homogeneous data, gauge pin), and a net current is balanced by a
+    // uniform background (the backgrounds of all bodies cancel).
+    // Known limit: the torque of X's own periodic images on X is removed with
+    // B_X (their net force is zero, their torque is not).
+    const DomainRect dom = domain();
+    const bool perX = meshOpts_.periodicX, perY = meshOpts_.periodicY;
+    auto antiSide = [&](const char* side) {
+        const auto& bcs = config_["boundary_conditions"];
+        return bcs && bcs[side] && bcs[side]["value"] && bcs[side]["value"].as<double>() < 0.0;
+    };
+    const bool antiX = perX && (antiSide("left") || antiSide("right"));
+    const bool antiY = perY && (antiSide("bottom") || antiSide("top"));
+    std::map<int,double> openFixed; // nodes of the nonperiodic sides
+    {
+        const double tol = 1e-9 * std::max({std::fabs(dx_), std::fabs(dy_), 1e-12});
+        for (int vi = 0; vi < nVert; ++vi) {
+            const auto& p = mesh_.vertices[vi].p;
+            const bool onX = std::fabs(p.x - dom.x0) < tol || std::fabs(p.x - dom.x1) < tol;
+            const bool onY = std::fabs(p.y - dom.y0) < tol || std::fabs(p.y - dom.y1) < tol;
+            if ((onX && !perX) || (onY && !perY)) openFixed[vi] = 0.0;
+        }
+    }
+    const bool openSpace = !openFixed.empty();
+    // Free-space kernel A = integral J G: G = -(mu0/2pi) ln r, or its lattice
+    // sum along the periodic direction (period L, alternating signs when
+    // anti-periodic), written with cosh t - cos u = 2 sinh^2(t/2) + 2 sin^2(u/2).
+    const int kDir = perX ? 1 : (perY ? 2 : 0);
+    const double kL = perX ? dom.x1 - dom.x0 : (perY ? dom.y1 - dom.y0 : 0.0);
+    const bool kAnti = perX ? antiX : antiY;
+    const double PI = 3.14159265358979323846;
+    const double gc = mu0() / (4.0 * PI);
+    auto logSinh2 = [](double a, double s2) { // ln(2 sinh^2 a + 2 s2)
+        a = std::fabs(a);
+        if (a > 30.0) return 2.0 * a - std::log(2.0) + std::log1p(4.0 * s2 * std::exp(-2.0 * a));
+        const double sh = std::sinh(a);
+        return std::log(2.0 * sh * sh + 2.0 * s2);
+    };
+    auto kernel = [&](double rx, double ry) {
+        if (kDir == 0) return -gc * std::log(rx*rx + ry*ry);
+        const double u = kDir == 1 ? rx : ry, t = kDir == 1 ? ry : rx;
+        if (!kAnti) {
+            const double s = std::sin(PI * u / kL);
+            return -gc * logSinh2(PI * t / kL, s*s);
+        }
+        const double s = std::sin(0.5 * PI * u / kL), c = std::cos(0.5 * PI * u / kL);
+        return -gc * (logSinh2(0.5 * PI * t / kL, s*s) - logSinh2(0.5 * PI * t / kL, c*c));
+    };
+    // Nearest image of the displacement (rx, ry) and its sign.
+    auto nearestImage = [&](double& rx, double& ry) {
+        if (kDir == 0) return 1.0;
+        double& u = kDir == 1 ? rx : ry;
+        const double n = std::round(u / kL);
+        u -= n * kL;
+        return (kAnti && std::fmod(std::fabs(n), 2.0) == 1.0) ? -1.0 : 1.0;
+    };
+    // integral of -(mu0/2pi) ln|p - s| over the segment a-b, exact.
+    auto segmentLog = [&](double px, double py, double ax, double ay, double bx, double by) {
+        const double ex = bx - ax, ey = by - ay, len = std::hypot(ex, ey);
+        if (len <= 0.0) return 0.0;
+        const double tx = ex / len, ty = ey / len;
+        const double z1 = (ax - px) * tx + (ay - py) * ty, z2 = z1 + len;
+        const double h = std::fabs((ax - px) * ty - (ay - py) * tx);
+        auto F = [&](double z) {
+            const double r2 = z*z + h*h;
+            double v = (r2 > 0.0 ? 0.5 * z * std::log(r2) : 0.0) - z;
+            if (h > 0.0) v += h * std::atan(z / h);
+            return v;
+        };
+        return -2.0 * gc * (F(z2) - F(z1));
+    };
+    // Potential at (px, py) of a uniform sheet current k [A/m] on a-b: the
+    // nearest-image log part exactly, the smooth rest by 4-point Gauss.
+    auto sheetPotential = [&](double px, double py, double ax, double ay, double bx, double by, double k) {
+        const double cx = 0.5*(ax+bx), cy = 0.5*(ay+by);
+        double rx = px - cx, ry = py - cy;
+        const double sigma = nearestImage(rx, ry);
+        const double ox = (px - cx) - rx, oy = (py - cy) - ry; // image shift
+        double v = sigma * segmentLog(px - ox, py - oy, ax, ay, bx, by);
+        if (kDir != 0) {
+            static const double gx[4] = {-0.861136311594053, -0.339981043584856, 0.339981043584856, 0.861136311594053};
+            static const double gw[4] = {0.347854845137454, 0.652145154862546, 0.652145154862546, 0.347854845137454};
+            const double len = std::hypot(bx-ax, by-ay);
+            for (int q = 0; q < 4; ++q) {
+                const double sx = cx + 0.5*gx[q]*(bx-ax), sy = cy + 0.5*gx[q]*(by-ay);
+                const double dxs = px - sx, dys = py - sy;
+                v += 0.5 * len * gw[q] * (kernel(dxs, dys) + sigma * gc * std::log((dxs-ox)*(dxs-ox) + (dys-oy)*(dys-oy)));
+            }
+        }
+        return k * v;
+    };
+    // Potential at (px, py) of a uniform current density j on a triangle:
+    // degree-5 Dunavant rule, split near the point.
+    std::function<double(double,double,const double*,const double*,const double*,int)> triPotential =
+        [&](double px, double py, const double* a, const double* b, const double* c, int depth) {
+        const double cx = (a[0]+b[0]+c[0])/3.0, cy = (a[1]+b[1]+c[1])/3.0;
+        const double area = 0.5 * std::fabs((b[0]-a[0])*(c[1]-a[1]) - (c[0]-a[0])*(b[1]-a[1]));
+        const double diam = std::max({std::hypot(b[0]-a[0], b[1]-a[1]), std::hypot(c[0]-b[0], c[1]-b[1]),
+                                      std::hypot(a[0]-c[0], a[1]-c[1])});
+        double rx = px - cx, ry = py - cy;
+        nearestImage(rx, ry);
+        const double dist = std::hypot(rx, ry);
+        if (dist > 6.0 * diam) return area * kernel(px - cx, py - cy);
+        if (dist < 2.5 * diam && depth < 4) {
+            const double ab[2] = {0.5*(a[0]+b[0]), 0.5*(a[1]+b[1])};
+            const double bc[2] = {0.5*(b[0]+c[0]), 0.5*(b[1]+c[1])};
+            const double ca[2] = {0.5*(c[0]+a[0]), 0.5*(c[1]+a[1])};
+            return triPotential(px, py, a, ab, ca, depth+1) + triPotential(px, py, ab, b, bc, depth+1) +
+                   triPotential(px, py, ca, bc, c, depth+1) + triPotential(px, py, ab, bc, ca, depth+1);
+        }
+        static const double w[7] = {0.225, 0.132394152788506, 0.132394152788506, 0.132394152788506,
+                                    0.125939180544827, 0.125939180544827, 0.125939180544827};
+        static const double l[7][3] = {{1.0/3, 1.0/3, 1.0/3},
+            {0.059715871789770, 0.470142064105115, 0.470142064105115},
+            {0.470142064105115, 0.059715871789770, 0.470142064105115},
+            {0.470142064105115, 0.470142064105115, 0.059715871789770},
+            {0.797426985353087, 0.101286507323456, 0.101286507323456},
+            {0.101286507323456, 0.797426985353087, 0.101286507323456},
+            {0.101286507323456, 0.101286507323456, 0.797426985353087}};
+        double v = 0.0;
+        for (int q = 0; q < 7; ++q) {
+            const double qx = l[q][0]*a[0] + l[q][1]*b[0] + l[q][2]*c[0];
+            const double qy = l[q][0]*a[1] + l[q][1]*b[1] + l[q][2]*c[1];
+            v += w[q] * kernel(px - qx, py - qy);
+        }
+        return area * v;
+    };
+
+    // K0 = K(nu0) on the unknowns of the self solve, factorized once.
+    const auto fixedNodes = openSpace ? openFixed : dirichletNodes();
+    std::vector<int> freeNodes, dofSigns;
+    const std::vector<int> roots = periodicDofRoots(fixedNodes, freeNodes, dofSigns);
+    const int nFree = (int)freeNodes.size();
+    const bool returnPath = openSpace || hasCurrentReturn();
+    std::vector<int> forceBodies;
+    for (int mid = 0; mid < (int)matData_.size(); ++mid)
+        if (isSourceMaterial(mid) && matData_[mid].calcForce) forceBodies.push_back(mid);
+    SpMat K0ff;
+    Eigen::SimplicialLDLT<SpMat> k0ldlt;
+    // Couplings of unknowns to fixed nodes, for the Dirichlet lift.
+    std::vector<std::tuple<int,int,double>> lift;
+    if (!forceBodies.empty() && nFree > 0) {
+        std::vector<Eigen::Triplet<double>> trips;
+        trips.reserve((size_t)nTri * 9);
+        for (int ti = 0; ti < nTri; ++ti) {
+            if (triArea[ti] <= 0.0) continue;
+            const auto& t = mesh_.triangles[ti];
+            const auto& g = triGrad[ti];
+            for (int a = 0; a < 3; ++a) {
+                const int ra = roots[t.v[a]];
+                if (ra < 0) continue;
+                for (int b = 0; b < 3; ++b) {
+                    const double kab = nu0 * triArea[ti] * (g[2*a]*g[2*b] + g[2*a+1]*g[2*b+1]) * dofSigns[t.v[a]];
+                    const int rb = roots[t.v[b]];
+                    if (rb >= 0) trips.push_back({ra, rb, kab * dofSigns[t.v[b]]});
+                    else if (openSpace) lift.emplace_back(ra, t.v[b], kab);
+                }
+            }
+        }
+        if (!openSpace) {
+            std::vector<Eigen::Triplet<double>> robin;
+            appendRobinTriplets(robin);
+            for (const auto& r : robin) {
+                const int ra = roots[r.row()], rb = roots[r.col()];
+                if (ra >= 0 && rb >= 0) trips.push_back({ra, rb, r.value() * dofSigns[r.row()] * dofSigns[r.col()]});
+            }
+        }
+        K0ff.resize(nFree, nFree);
+        K0ff.setFromTriplets(trips.begin(), trips.end());
+        k0ldlt.compute(K0ff);
+    }
+    // Lumped area of each unknown, for the uniform balancing current.
+    Eigen::VectorXd lumped = Eigen::VectorXd::Zero(nFree);
+    if (!returnPath)
+        for (int ti = 0; ti < nTri; ++ti)
+            for (int a = 0; a < 3; ++a) {
+                const int r = roots[mesh_.triangles[ti].v[a]];
+                if (r >= 0) lumped[r] += triArea[ti] / 3.0;
+            }
+    // Sheet current of body X on edge e: K = M_X x n of X's side(s).
+    auto sheetCurrent = [&](const EdgeInfo& e, int body) {
+        const bool in0 = mesh_.triangles[e.t0].material == body;
+        const bool in1 = e.t1 >= 0 && mesh_.triangles[e.t1].material == body;
+        double k = 0.0;
+        if (in0) k += triMx[e.t0]*e.ny - triMy[e.t0]*e.nx;
+        if (in1) k -= e.s1 * (triMx[e.t1]*e.ny - triMy[e.t1]*e.nx); // n_1 = -n_0
+        return k;
+    };
+    // Field B_Y of the currents of body Y, per triangle (see above).
+    bool selfFieldOk = true;
+    auto jzOf = [&](int mid) { return matData_[mid].jz * (mid < (int)jzScale_.size() ? jzScale_[mid] : 1.0); };
+    auto bodyField = [&](int body, std::vector<double>& fx, std::vector<double>& fy) {
+        Eigen::VectorXd rf = Eigen::VectorXd::Zero(nFree);
+        const double jz = jzOf(body);
+        for (int ti = 0; ti < nTri; ++ti) {
+            const auto& t = mesh_.triangles[ti];
+            if (t.material != body || triArea[ti] <= 0.0) continue;
+            const auto& g = triGrad[ti];
+            for (int a = 0; a < 3; ++a) {
+                const int r = roots[t.v[a]];
+                if (r < 0) continue;
+                const double load = jz * triArea[ti] / 3.0 +
+                                    triArea[ti] * (triMx[ti] * g[2*a+1] - triMy[ti] * g[2*a]);
+                rf[r] += dofSigns[t.v[a]] * load;
+            }
+        }
+        if (!returnPath && lumped.sum() > 0.0) rf -= (rf.sum() / lumped.sum()) * lumped;
+        std::map<int,double> wall; // free-space potential of Y on the walls
+        if (openSpace) {
+            // Sources: sheet segments and current-carrying elements, binned
+            // in cells. A cell far from a wall node (free kernel) acts by its
+            // multipole expansion, exact to ~1e-7; near cells, and all cells
+            // under the periodic kernel, are summed directly.
+            struct Item { double ax, ay, bx, by, cx, cy, q; int tri; }; // tri < 0: sheet
+            std::vector<Item> items;
+            for (const auto& e : edges) {
+                const double k = sheetCurrent(e, body);
+                if (k == 0.0) continue;
+                const double hx = 0.5 * e.len * e.ny, hy = -0.5 * e.len * e.nx; // half tangent
+                items.push_back({e.mx - hx, e.my - hy, e.mx + hx, e.my + hy, 0.0, 0.0, k, -1});
+            }
+            if (jz != 0.0)
+                for (int ti = 0; ti < nTri; ++ti)
+                    if (mesh_.triangles[ti].material == body && triArea[ti] > 0.0)
+                        items.push_back({0.0, 0.0, 0.0, 0.0, 0.0, 0.0, jz, ti});
+            const int nc = 32;
+            const double cw = (dom.x1 - dom.x0) / nc, ch = (dom.y1 - dom.y0) / nc;
+            std::vector<std::vector<int>> cellItems((size_t)nc * nc);
+            for (int i = 0; i < (int)items.size(); ++i) {
+                auto& it = items[i];
+                if (it.tri >= 0) {
+                    const auto& t = mesh_.triangles[it.tri];
+                    it.cx = (mesh_.vertices[t.v[0]].p.x + mesh_.vertices[t.v[1]].p.x + mesh_.vertices[t.v[2]].p.x) / 3.0;
+                    it.cy = (mesh_.vertices[t.v[0]].p.y + mesh_.vertices[t.v[1]].p.y + mesh_.vertices[t.v[2]].p.y) / 3.0;
+                } else { it.cx = 0.5*(it.ax + it.bx); it.cy = 0.5*(it.ay + it.by); }
+                const int cx = std::max(0, std::min(nc-1, (int)std::floor((it.cx - dom.x0) / cw)));
+                const int cy = std::max(0, std::min(nc-1, (int)std::floor((it.cy - dom.y0) / ch)));
+                cellItems[(size_t)cy * nc + cx].push_back(i);
+            }
+            const int P = 16;
+            struct Cell { std::complex<double> zc; double radius = 0.0; std::array<std::complex<double>, P+1> Q{}; };
+            std::vector<Cell> cells;
+            std::vector<const std::vector<int>*> cellList;
+            static const double dw[7] = {0.225, 0.132394152788506, 0.132394152788506, 0.132394152788506,
+                                         0.125939180544827, 0.125939180544827, 0.125939180544827};
+            static const double dl[7][3] = {{1.0/3, 1.0/3, 1.0/3},
+                {0.059715871789770, 0.470142064105115, 0.470142064105115},
+                {0.470142064105115, 0.059715871789770, 0.470142064105115},
+                {0.470142064105115, 0.470142064105115, 0.059715871789770},
+                {0.797426985353087, 0.101286507323456, 0.101286507323456},
+                {0.101286507323456, 0.797426985353087, 0.101286507323456},
+                {0.101286507323456, 0.101286507323456, 0.797426985353087}};
+            for (int c = 0; c < nc * nc; ++c) {
+                if (cellItems[c].empty()) continue;
+                Cell cell;
+                cell.zc = {dom.x0 + (c % nc + 0.5) * cw, dom.y0 + (c / nc + 0.5) * ch};
+                for (int i : cellItems[c]) {
+                    const auto& it = items[i];
+                    if (it.tri < 0) {
+                        const std::complex<double> a(it.ax, it.ay), b(it.bx, it.by);
+                        cell.radius = std::max({cell.radius, std::abs(a - cell.zc), std::abs(b - cell.zc)});
+                        // integral over the segment of (z - zc)^k |dz|
+                        const std::complex<double> scale = std::abs(b - a) / (b - a);
+                        std::complex<double> pa = a - cell.zc, pb = b - cell.zc;
+                        for (int k = 0; k <= P; ++k) {
+                            cell.Q[k] += it.q * scale * (pb - pa) / double(k + 1);
+                            pa *= a - cell.zc; pb *= b - cell.zc;
+                        }
+                    } else {
+                        const auto& t = mesh_.triangles[it.tri];
+                        std::complex<double> v[3];
+                        for (int a = 0; a < 3; ++a) {
+                            v[a] = {mesh_.vertices[t.v[a]].p.x, mesh_.vertices[t.v[a]].p.y};
+                            cell.radius = std::max(cell.radius, std::abs(v[a] - cell.zc));
+                        }
+                        for (int q = 0; q < 7; ++q) {
+                            const std::complex<double> d = dl[q][0]*v[0] + dl[q][1]*v[1] + dl[q][2]*v[2] - cell.zc;
+                            std::complex<double> pw = 1.0;
+                            for (int k = 0; k <= P; ++k) { cell.Q[k] += it.q * triArea[it.tri] * dw[q] * pw; pw *= d; }
+                        }
+                    }
+                }
+                cells.push_back(cell);
+                cellList.push_back(&cellItems[c]);
+            }
+            std::vector<int> wallNodes;
+            for (const auto& kv : openFixed) wallNodes.push_back(kv.first);
+            std::vector<double> wallValue(wallNodes.size(), 0.0);
+            #pragma omp parallel for schedule(dynamic, 16)
+            for (int w = 0; w < (int)wallNodes.size(); ++w) {
+                const auto& p = mesh_.vertices[wallNodes[w]].p;
+                const std::complex<double> z(p.x, p.y);
+                double v = 0.0;
+                for (size_t c = 0; c < cells.size(); ++c) {
+                    const auto& cell = cells[c];
+                    const std::complex<double> d = z - cell.zc;
+                    if (kDir == 0 && std::abs(d) > 3.0 * cell.radius) {
+                        std::complex<double> s = cell.Q[0] * std::log(d), inv = 1.0 / d, pw = inv;
+                        for (int k = 1; k <= P; ++k) { s -= cell.Q[k] * pw / double(k); pw *= inv; }
+                        v += -2.0 * gc * s.real();
+                        continue;
+                    }
+                    for (int i : *cellList[c]) {
+                        const auto& it = items[i];
+                        if (it.tri < 0) { v += sheetPotential(p.x, p.y, it.ax, it.ay, it.bx, it.by, it.q); continue; }
+                        const auto& t = mesh_.triangles[it.tri];
+                        const auto& q0 = mesh_.vertices[t.v[0]].p;
+                        const auto& q1 = mesh_.vertices[t.v[1]].p;
+                        const auto& q2 = mesh_.vertices[t.v[2]].p;
+                        const double a[2] = {q0.x, q0.y}, b[2] = {q1.x, q1.y}, cc[2] = {q2.x, q2.y};
+                        v += it.q * triPotential(p.x, p.y, a, b, cc, 0);
+                    }
+                }
+                wallValue[w] = v;
+            }
+            for (size_t w = 0; w < wallNodes.size(); ++w) wall[wallNodes[w]] = wallValue[w];
+            for (const auto& l : lift) rf[std::get<0>(l)] -= std::get<2>(l) * wall[std::get<1>(l)];
+        }
+        Eigen::VectorXd af;
+        if (nFree > 0 && !(ldltSolveChecked(k0ldlt, K0ff, rf, af) || luSolve(K0ff, rf, af))) {
+            selfFieldOk = false;
+            af = Eigen::VectorXd::Zero(nFree);
+        }
+        fx.assign(nTri, 0.0); fy.assign(nTri, 0.0);
+        for (int ti = 0; ti < nTri; ++ti) {
+            const auto& t = mesh_.triangles[ti];
+            const auto& g = triGrad[ti];
+            for (int a = 0; a < 3; ++a) {
+                const int r = roots[t.v[a]];
+                double av = 0.0;
+                if (r >= 0) av = dofSigns[t.v[a]] * af[r];
+                else if (openSpace) av = wall[t.v[a]];
+                fx[ti] += av * g[2*a+1]; fy[ti] += -av * g[2*a];
+            }
+        }
+    };
+    // Force and torque of the currents of body Z in the field (fx, fy):
+    // J_Z x B at element centroids, and the sheet currents of Z against the
+    // mean field of the two elements of each edge.
+    auto forceIn = [&](int body, const std::vector<double>& fx, const std::vector<double>& fy) {
+        ForceAccum acc;
+        auto add = [&](double gx, double gy, double px, double py) {
+            acc.fx += gx; acc.fy += gy; acc.tq += px*gy - py*gx;
+        };
+        const double jz = jzOf(body);
+        if (jz != 0.0)
+            for (int ti = 0; ti < nTri; ++ti) {
+                const auto& t = mesh_.triangles[ti];
+                if (t.material != body || triArea[ti] <= 0.0) continue;
+                const auto& p0 = mesh_.vertices[t.v[0]].p;
+                const auto& p1 = mesh_.vertices[t.v[1]].p;
+                const auto& p2 = mesh_.vertices[t.v[2]].p;
+                const double I = jz * triArea[ti];
+                add(-I * fy[ti], I * fx[ti], (p0.x+p1.x+p2.x)/3.0, (p0.y+p1.y+p2.y)/3.0);
+            }
+        for (const auto& e : edges) {
+            const double k = sheetCurrent(e, body);
+            if (k == 0.0) continue;
+            double bx = fx[e.t0], by = fy[e.t0];
+            if (e.t1 >= 0) { bx = 0.5*(bx + e.s1*fx[e.t1]); by = 0.5*(by + e.s1*fy[e.t1]); }
+            add(-k * e.len * by, k * e.len * bx, e.mx, e.my);
+        }
+        return acc;
+    };
+    // Pair forces P[Z][Y] (Z in the field of Y) for every pair with a force
+    // body, and the wall field W = B - sum_Y B_Y.
+    std::vector<int> sources;
+    {
+        std::vector<char> present(matData_.size(), 0);
+        for (const auto& t : mesh_.triangles)
+            if (t.material >= 0 && t.material < (int)matData_.size()) present[t.material] = 1;
+        for (int mid = 0; mid < (int)matData_.size(); ++mid)
+            if (present[mid] && isSourceMaterial(mid)) sources.push_back(mid);
+    }
+    std::vector<char> isForce(matData_.size(), 0);
+    for (int mid : forceBodies) isForce[mid] = 1;
+    std::map<std::pair<int,int>, ForceAccum> pair;
+    std::vector<double> wallBx = triBx, wallBy = triBy, fx, fy;
+    if (!forceBodies.empty())
+        for (const int y : sources) {
+            bodyField(y, fx, fy);
+            for (int ti = 0; ti < nTri; ++ti) { wallBx[ti] -= fx[ti]; wallBy[ti] -= fy[ti]; }
+            for (const int z : sources)
+                if (z != y && (isForce[y] || isForce[z])) pair[{z, y}] = forceIn(z, fx, fy);
+        }
+    if (!selfFieldOk)
+        std::cerr << "[WARNING] FEM forces: a body-field solve failed; forces include its self term" << std::endl;
+    for (const int x : forceBodies) {
+        ForceAccum f = forceIn(x, wallBx, wallBy);
+        for (const int y : sources) {
+            if (y == x) continue;
+            const ForceAccum& a = pair[{x, y}];
+            const ForceAccum& b = pair[{y, x}];
+            f.fx += 0.5 * (a.fx - b.fx); f.fy += 0.5 * (a.fy - b.fy); f.tq += 0.5 * (a.tq - b.tq);
+        }
+        auto& acc = frc[matData_[x].name];
+        acc.fx += f.fx; acc.fy += f.fy; acc.tq += f.tq;
     }
     // Total co-energy, consistent with the nonlinear B-H constitutive law.
     double E = 0.0;
@@ -1612,7 +1888,7 @@ void FemEngine::exportResults(const std::string& outDir) {
     ff << "# _SYSTEM_TOTAL: Existing co-energy diagnostic; derivatives require fixed excitation and consistent PM energy\n";
     ff << "# Boundary_Pixels: FEM: number of material triangles (legacy column name)\n";
     ff << "# Force calculation method: Amperian, J = J_free + curl(M_source) + div((nu_body-nu0_body) grad(Az)), F = integral(J x B)\n";
-    ff << "# FEM: Coulomb form F_X = -integral T0 grad(phi_X), T0 vacuum stress, phi_X the P1 indicator of body X; touching bodies split by their own M x n\n";
+    ff << "# FEM: F_X = integral (J_X + curl M_X) x (B - B_X), B_X the open-space field of body X's own currents; mutual forces between bodies antisymmetrized (single field state)\n";
     ff << "# Per-material Magnetic_Energy is not evaluated (legacy zero placeholder); use _SYSTEM_TOTAL only\n";
     ff << "# Touching-material rows are an additive source decomposition, not contact tractions\n";
     ff << std::scientific << std::setprecision(15);

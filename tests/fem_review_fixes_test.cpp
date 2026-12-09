@@ -521,10 +521,12 @@ static int runForceCase(const fs::path& dir, const cv::Mat& img, double dx, cons
     return 0;
 }
 
-// Amperian forces per body (Coulomb form): parallel wires against the
-// analytic force, action-reaction for a magnet on iron (both bodies sum to
-// the force on the pair, which is zero), a source-free material gets no
-// force, and splitting one body into two identical materials keeps the sum
+// Amperian forces per body (own open-space field removed, mutual forces
+// antisymmetrized): parallel wires against the analytic force,
+// action-reaction for a magnet on iron (both bodies sum to the force on the
+// pair, which is zero but for the small pull of the walls), a lone magnet
+// gets no force from itself, a source-free material gets no force, and
+// splitting one body into two identical materials keeps the sum
 // (up to the mesh change the split causes).
 static int testForces(const fs::path& root) {
     const int n = 128;
@@ -554,6 +556,7 @@ static int testForces(const fs::path& root) {
         std::cout << "forces wires: OK err " << errA << ", " << errB << std::endl;
     }
     // Magnet on iron: the two rows balance, the transverse force vanishes.
+    double pmIronForce = 0.0;
     {
         cv::Mat img(n, n, CV_8UC3, cv::Scalar(255,255,255));
         fillRect(img, 60, 70, 54, 74, cyan);
@@ -563,15 +566,28 @@ static int testForces(const fs::path& root) {
             "  iron: { rgb: [0,128,0], mu_r: 1000.0, jz: 0.0, calc_force: true }\n";
         if (int rc = runForceCase(root / "force_pm_iron", img, dx, m, f)) return rc;
         const double scale = std::fabs(f["pm"].fx);
+        pmIronForce = scale;
         const double imbalance = std::hypot(f["pm"].fx + f["iron"].fx, f["pm"].fy + f["iron"].fy) / scale;
         const double transverse = std::fabs(f["pm"].fy) / scale;
         if (!(f["pm"].fx > 0.0 && f["iron"].fx < 0.0)) return fail("forces: magnet and iron do not attract");
-        if (imbalance > 0.03 || transverse > 0.03)
+        if (imbalance > 0.005 || transverse > 0.03)
             return fail("forces: magnet on iron imbalance " + std::to_string(imbalance) +
                         " transverse " + std::to_string(transverse));
         if (f["air"].fx != 0.0 || f["air"].fy != 0.0) return fail("forces: source-free material got a force (pm)");
         std::cout << "forces magnet on iron: OK pm " << f["pm"].fx << " iron " << f["iron"].fx
                   << " imbalance " << imbalance << " transverse " << transverse << std::endl;
+    }
+    // The same magnet alone, magnetized obliquely: no force from its own
+    // field (the former evaluation gave 0.0024 here, first order in h).
+    {
+        cv::Mat img(n, n, CV_8UC3, cv::Scalar(255,255,255));
+        fillRect(img, 60, 70, 54, 74, cyan);
+        const std::string m = air +
+            "  pm: { rgb: [0,200,200], mu_r: 1.05, jz: 0.0, calc_force: true, magnetization: { Br: 1.0, pattern: parallel, angle: 30 } }\n";
+        if (int rc = runForceCase(root / "force_pm_alone", img, dx, m, f)) return rc;
+        const double rel = std::hypot(f["pm"].fx, f["pm"].fy) / pmIronForce;
+        if (!(rel < 0.001)) return fail("forces: lone magnet force " + std::to_string(rel) + " of the magnet-on-iron force");
+        std::cout << "forces lone magnet: OK |F| " << rel << " of the magnet-on-iron force" << std::endl;
     }
     // One iron block next to a conductor, whole and split into two
     // identical materials.
