@@ -198,9 +198,6 @@
             const gate = number(doc.solver.fem?.mesh?.min_angle_deg);
             if (gate !== null && !(gate >= 0 && gate <= 30))
                 report(['solver', 'fem', 'mesh', 'min_angle_deg'], 'Use 0 to 30 degrees; larger gates do not terminate and are refused.', 'error');
-            const chunks = number(doc.transient?.parallel_chunks);
-            if (map(doc.transient) && enabled(doc.transient.enabled) && chunks !== null && chunks > 1)
-                report(['transient', 'parallel_chunks'], 'The FEM engine ignores parallel_chunks and runs the steps in sequence.');
         }
         const materials = materialNames(doc);
         if (Array.isArray(doc.flux_linkage)) doc.flux_linkage.forEach((coil, i) => {

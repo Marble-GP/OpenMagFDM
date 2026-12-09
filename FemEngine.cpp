@@ -32,7 +32,11 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <tuple>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 #include <vector>
 
 AMGCL_USE_EIGEN_VECTORS_WITH_BUILTIN_BACKEND();
@@ -469,8 +473,6 @@ bool FemEngine::parseConfig(std::string& err) {
         if (en) {
             transient_ = model_->modelTransient();
             totalSteps_ = std::max(1, model_->modelTotalSteps());
-            if (model_->modelParallelChunks() > 1)
-                std::cerr << "[WARNING] FEM: transient.parallel_chunks is ignored; the steps run in sequence" << std::endl;
         }
     }
     exportFields_.clear();
@@ -1586,7 +1588,7 @@ void FemEngine::exportResults(const std::string& outDir) {
     // exporter. Create a minimal file only when it is absent; never overwrite
     // the full FDM/WebUI metadata written by the CLI.
     const fs::path conditionsPath = fs::path(outDir) / "conditions.json";
-    if (!fs::exists(conditionsPath)) {
+    if (!chunkWorker_ && !fs::exists(conditionsPath)) {
         std::ofstream cf(conditionsPath);
         cf << "{\"solver\":{\"engine\":\"fem\"},\"coordinate_system\":\"cartesian\""
            << ",\"image_width\":" << nx_ << ",\"image_height\":" << ny_
@@ -2132,9 +2134,11 @@ void FemEngine::exportResults(const std::string& outDir) {
         for (int a = 0; a < 3; ++a) { Bx += A_[t.v[a]]*g[a][1]; By += -A_[t.v[a]]*g[a][0]; }
         E += coEnergyDensity(std::hypot(Bx, By), t.material) * area;
     }
-    std::ofstream ef(outDir + "/Energy.txt"); // the last step's
-    ef << std::setprecision(15) << E << std::endl;
-    closeChecked(ef, outDir + "/Energy.txt");
+    if (!chunked_ || step_ == totalSteps_ - 1) { // the last step's
+        std::ofstream ef(outDir + "/Energy.txt");
+        ef << std::setprecision(15) << E << std::endl;
+        closeChecked(ef, outDir + "/Energy.txt");
+    }
 
     // Keep the long-standing FDM/WebUI Forces CSV contract.
     const std::string forcesPath = outDir + "/Forces/" + stepName + ".csv";
@@ -2218,35 +2222,39 @@ void FemEngine::exportResults(const std::string& outDir) {
         // All steps so far, rewritten after every step (as the FDM).
         if (step_ == 0) fluxRows_.clear();
         fluxNames_ = names;
-        fluxRows_.resize(step_ + 1);
+        if ((int)fluxRows_.size() < step_ + 1) fluxRows_.resize(step_ + 1);
         fluxRows_[step_] = values;
-        std::ofstream fl(outDir + "/FluxLinkage/flux_linkage.csv");
-        fl << "step";
-        for (const auto& name : names) fl << "," << name;
-        fl << "\n";
-        for (size_t k = 0; k < fluxRows_.size(); ++k) {
-            fl << k << std::scientific << std::setprecision(10); // 0-based, as the FDM
-            for (double value : fluxRows_[k]) fl << "," << value;
-            fl << std::defaultfloat << "\n";
-        }
-        closeChecked(fl, outDir + "/FluxLinkage/flux_linkage.csv");
-
-        std::ofstream statusFile(outDir + "/FluxLinkage/flux_linkage_status.csv");
-        statusFile << "step,nonlinear,strict_converged,state_reusable,iterations,residual\n";
-        const bool nonlinear = anyNonlinear() && nonlinearEnabled_;
-        StepStatus current{step_, nonlinear, lastConverged_, lastIterations_, lastResidual_, 0, 0};
-        std::vector<StepStatus> rows(stepStatus_.begin(), stepStatus_.end());
-        if (rows.empty() || rows.back().step != step_) rows.push_back(current);
-        for (const auto& st : rows) {
-            statusFile << st.step << "," << (nonlinear ? 1 : 0) << ","
-               << (st.converged ? 1 : 0) << "," << (st.converged ? 1 : 0) << ","
-               << st.iterations << ",";
-            if (nonlinear) statusFile << std::scientific << std::setprecision(10) << st.residual << std::defaultfloat;
-            statusFile << "\n";
-        }
-        closeChecked(statusFile, outDir + "/FluxLinkage/flux_linkage_status.csv");
+        // Chunks of a parallel sweep leave the shared files to the merge (run()).
+        if (!chunked_) writeFluxFiles(outDir);
     }
     mark("postprocess");
+}
+
+void FemEngine::writeFluxFiles(const std::string& outDir) const {
+    if (fluxNames_.empty()) return;
+    fs::create_directories(fs::path(outDir) / "FluxLinkage");
+    std::ofstream fl(outDir + "/FluxLinkage/flux_linkage.csv");
+    fl << "step";
+    for (const auto& name : fluxNames_) fl << "," << name;
+    fl << "\n";
+    for (size_t k = 0; k < fluxRows_.size(); ++k) {
+        fl << k << std::scientific << std::setprecision(10); // 0-based, as the FDM
+        for (double value : fluxRows_[k]) fl << "," << value;
+        fl << std::defaultfloat << "\n";
+    }
+    closeChecked(fl, outDir + "/FluxLinkage/flux_linkage.csv");
+
+    std::ofstream statusFile(outDir + "/FluxLinkage/flux_linkage_status.csv");
+    statusFile << "step,nonlinear,strict_converged,state_reusable,iterations,residual\n";
+    const bool nonlinear = anyNonlinear() && nonlinearEnabled_;
+    for (const auto& st : stepStatus_) {
+        statusFile << st.step << "," << (nonlinear ? 1 : 0) << ","
+           << (st.converged ? 1 : 0) << "," << (st.converged ? 1 : 0) << ","
+           << st.iterations << ",";
+        if (nonlinear) statusFile << std::scientific << std::setprecision(10) << st.residual << std::defaultfloat;
+        statusFile << "\n";
+    }
+    closeChecked(statusFile, outDir + "/FluxLinkage/flux_linkage_status.csv");
 }
 
 // ---- Phase 2 helpers ----
@@ -3108,7 +3116,7 @@ int FemEngine::run(const std::string& outDir, FemEngineResult* info) {    FemEng
             try { exportMeshArtifacts(outDir, 0); }
             catch (const std::exception& e) { std::cerr << "[WARNING] FEM: mesh artifacts not written: " << e.what() << std::endl; }
         }
-        try { writeReport(outDir, status, err, 1); } catch (...) {}
+        if (!chunkWorker_) try { writeReport(outDir, status, err, 1); } catch (...) {}
         res.exitCode = 1; res.error = err; if (info) *info = res;
         std::cerr << err << std::endl;
         return 1;
@@ -3124,7 +3132,56 @@ int FemEngine::run(const std::string& outDir, FemEngineResult* info) {    FemEng
     stepStatus_.clear();
     bool nonconverged = false;
     int rc = 0;
-    for (int step = 0; step < steps; ++step) {
+    // transient.parallel_chunks = K > 1, as the FDM: K contiguous chunks of
+    // the sweep run concurrently on independent engines (each with its own
+    // model); this engine runs the first one. Each chunk's first step starts
+    // from zero instead of the previous step's field.
+    std::vector<std::unique_ptr<FemEngine>> workers;
+    std::vector<FemEngineResult> workerInfo;
+    std::vector<int> workerRc;
+    std::vector<std::thread> threads;
+    int ompThreadsBefore = 0;
+    struct JoinChunks {
+        std::vector<std::thread>& threads;
+        ~JoinChunks() { for (auto& t : threads) if (t.joinable()) t.join(); }
+    } joinChunks{threads};
+    if (transient_ && !meshOnly_ && !chunked_ && model_ && std::min(model_->modelParallelChunks(), steps) > 1) {
+        const int K = std::min(model_->modelParallelChunks(), steps);
+        std::vector<int> bounds(K + 1);
+        for (int k = 0; k <= K; ++k) bounds[k] = (int)((long long)steps * k / K);
+        std::cout << "FEM transient sweep: " << K << " parallel chunk(s) over " << steps << " steps" << std::endl;
+        for (int k = 1; k < K; ++k) {
+            auto w = std::make_unique<FemEngine>(configPath_, imagePath_);
+            w->chunked_ = w->chunkWorker_ = true;
+            w->chunkBegin_ = bounds[k]; w->chunkEnd_ = bounds[k + 1];
+            workers.push_back(std::move(w));
+        }
+        chunked_ = true; chunkBegin_ = 0; chunkEnd_ = bounds[1];
+        workerInfo.resize(workers.size());
+        workerRc.assign(workers.size(), 0);
+#ifdef _OPENMP
+        const int chunkThreads = std::max(1, omp_get_max_threads() / K);
+        ompThreadsBefore = omp_get_max_threads();
+        omp_set_num_threads(chunkThreads);
+#else
+        const int chunkThreads = 1;
+#endif
+        for (size_t i = 0; i < workers.size(); ++i)
+            threads.emplace_back([&, i, chunkThreads]() {
+#ifdef _OPENMP
+                omp_set_num_threads(chunkThreads);
+#endif
+                (void)chunkThreads;
+                try { workerRc[i] = workers[i]->run(outDir, &workerInfo[i]); }
+                catch (const std::exception& e) { workerRc[i] = 1; workerInfo[i].error = e.what(); }
+            });
+    }
+    const int firstStep = chunked_ ? chunkBegin_ : 0;
+    const int endStep = chunked_ ? std::min(chunkEnd_, steps) : steps;
+    // A chunk starts mid-sweep: slide to its first step (the loop applies the last slide).
+    if (transient_ && model_->modelSliding())
+        for (int s = 1; s < firstStep; ++s) model_->modelAdvanceSlide();
+    for (int step = firstStep; step < endStep; ++step) {
         step_ = step;
         if (transient_) {
             // Same header as the FDM: the WebUI reads it for progress.
@@ -3204,12 +3261,36 @@ int FemEngine::run(const std::string& outDir, FemEngineResult* info) {    FemEng
                       << (src == 0 ? " converged" : src == 2 ? " NOT converged" : " solve failed") << std::endl;
         if (src == 1) { rc = 1; break; } // a failed solve leaves no state to continue from
     }
+    if (!workers.empty()) {
+        for (auto& t : threads) t.join();
+#ifdef _OPENMP
+        if (ompThreadsBefore > 0) omp_set_num_threads(ompThreadsBefore);
+#endif
+        bool workerFailed = false;
+        for (size_t i = 0; i < workers.size(); ++i) {
+            const FemEngine& w = *workers[i];
+            if (workerRc[i] == 1 && rc != 1 && !workerFailed) { workerFailed = true; err = workerInfo[i].error; }
+            if (workerRc[i] == 2) nonconverged = true;
+            stepStatus_.insert(stepStatus_.end(), w.stepStatus_.begin(), w.stepStatus_.end());
+            if (fluxNames_.empty()) fluxNames_ = w.fluxNames_;
+            if (fluxRows_.size() < w.fluxRows_.size()) fluxRows_.resize(w.fluxRows_.size());
+            for (size_t k = (size_t)w.chunkBegin_; k < w.fluxRows_.size(); ++k) fluxRows_[k] = w.fluxRows_[k];
+        }
+        std::sort(stepStatus_.begin(), stepStatus_.end(),
+                  [](const StepStatus& a, const StepStatus& b) { return a.step < b.step; });
+        try { writeFluxFiles(outDir); }
+        catch (const std::exception& e) {
+            err = std::string("FEM_EXPORT_FAILED: ") + e.what();
+            return failWith("export_failed", false);
+        }
+        if (workerFailed) return failWith("solve_failed", false);
+    }
     if (rc == 0 && nonconverged) rc = 2;
     res.exitCode = rc;
     if (rc == 1) res.error = "FEM_SOLVE_FAILED: factorization or solve failure";
     else if (rc == 2) res.error = transient_ ? "FEM_NONCONVERGED: the nonlinear solver did not reach tolerance in at least one step"
                                              : "FEM_NONCONVERGED: nonlinear solver did not reach tolerance";
-    try {
+    if (!chunkWorker_) try {
         writeReport(outDir, rc == 0 ? "completed" : rc == 2 ? "nonconverged" : "solve_failed", res.error, rc);
     } catch (...) {}
     if (info) *info = res;

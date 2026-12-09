@@ -323,6 +323,29 @@ static int testTransientPeriodic(const fs::path& root) {
     const auto f3 = readForces(out / "Forces" / "step_0003.csv");
     if (close(f1.at("coil"), f3.at("coil"), 0.05)) return fail("transient: the $step current did not change the coil force");
     std::cout << "transient periodic: OK coil step1 " << show(f1.at("coil")) << " step3 " << show(f3.at("coil")) << std::endl;
+
+    // parallel_chunks: 2 chunks (steps 1 and 2-3) on concurrent engines give
+    // the same steps and one merged flux linkage / status history.
+    if (runTransient(root / "tr_chunks", img, tr + "  parallel_chunks: 2\n", info) != 0)
+        return fail("transient: chunked run failed: " + info.error);
+    const fs::path oc = root / "tr_chunks" / "out";
+    const auto fc = readFlux(oc / "FluxLinkage" / "flux_linkage.csv");
+    if (fc.size() != 3) return fail("transient: chunked flux_linkage.csv does not hold 3 steps");
+    for (int k = 0; k < 3; ++k) {
+        if (std::fabs(fc[k][0] - flux[k][0]) > 1e-8 * std::fabs(flux[k][0]))
+            return fail("transient: chunked flux differs at step " + std::to_string(k + 1));
+        char name[32]; std::snprintf(name, sizeof name, "step_%04d.csv", k + 1);
+        const auto a = readForces(out / "Forces" / name), b = readForces(oc / "Forces" / name);
+        for (const char* m : {"pm", "coil", "mover"})
+            if (!close(a.at(m), b.at(m), 1e-8)) return fail(std::string("transient: chunked force differs: ") + m);
+    }
+    std::ifstream status(oc / "FluxLinkage" / "flux_linkage_status.csv");
+    int lines = 0;
+    for (std::string line; std::getline(status, line);) ++lines;
+    if (lines != 4) return fail("transient: chunked status history has " + std::to_string(lines - 1) + " steps");
+    if (!fs::exists(oc / "Energy.txt") || !fs::exists(oc / "fem_report.json"))
+        return fail("transient: chunked run lacks Energy.txt or fem_report.json");
+    std::cout << "transient parallel_chunks: OK (2 chunks equal the sequential sweep)" << std::endl;
     return 0;
 }
 

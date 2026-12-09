@@ -125,6 +125,12 @@ private:
     struct StepStatus { int step; bool nonlinear, converged; int iterations; double residual;
                         int nodes, triangles; };
     std::vector<StepStatus> stepStatus_;
+    // transient.parallel_chunks: this engine solves steps [chunkBegin_,
+    // chunkEnd_) of the sweep; workers leave the shared files (flux linkage,
+    // status, report) to the engine that runs the first chunk.
+    bool chunked_ = false, chunkWorker_ = false;
+    int chunkBegin_ = 0, chunkEnd_ = -1;
+    void writeFluxFiles(const std::string& outDir) const;
     std::vector<std::vector<int>> vertexTriangles_; // vertex -> incident elements
     std::vector<std::vector<int>> triangleGrid_;    // uniform point-location grid
     double triangleCell_ = 0.0;

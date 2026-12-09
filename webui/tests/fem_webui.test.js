@@ -27,14 +27,10 @@ test('FEM refusals of the solver are reported in the editor', () => {
     assert.match(errors(fem + 'domain_decomposition:\n  enabled: true\n')[0], /Domain decomposition/);
     assert.match(errors(fem + '  fem:\n    mesh:\n      min_angle_deg: 33\n')[0], /0 to 30 degrees/);
     assert.deepEqual(errors(fem + '  fem:\n    mesh:\n      min_angle_deg: 30\n'), []);
-    // Transient runs and formula mu_r/jz are evaluated through the FDM model.
-    assert.deepEqual(check(fem + 'transient:\n  enabled: true\n  total_steps: 4\n'), []);
+    // Transient runs (parallel chunks included) and formula mu_r/jz are
+    // evaluated through the FDM model.
+    assert.deepEqual(check(fem + 'transient:\n  enabled: true\n  total_steps: 4\n  parallel_chunks: 2\n'), []);
     assert.deepEqual(check(fem + 'materials:\n  coil:\n    rgb: [255, 0, 0]\n    jz: "$I/area"\n    mu_r: "1e3"\n'), []);
-    const chunks = check(fem + 'transient:\n  enabled: true\n  parallel_chunks: 4\n');
-    assert.equal(chunks.length, 1);
-    assert.equal(chunks[0].type, 'warning');
-    assert.match(chunks[0].text, /in sequence/);
-    assert.deepEqual(check('transient:\n  enabled: true\n  parallel_chunks: 4\n'), []);
     // The same settings are valid for the FDM engine.
     assert.deepEqual(errors('coordinate_system: polar\ntransient:\n  enabled: true\nmaterials:\n  c: {rgb: [1,2,3], jz: "$I"}\n'), []);
 });
