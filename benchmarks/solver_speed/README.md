@@ -47,7 +47,9 @@ For phase 2, use optimized secant as baseline and a separate YAML with only
 `nonlinear_solver.jacobian: tangent` changed as `--trial-config <yaml>`.
 Compare candidates sequentially with `--trial-preconditioner secant-amg`,
 `tangent-amg`, then `tangent-ilut`, each in a new output directory. No broad
-parameter search is intended. The default solver remains secant.
+parameter search is intended. Since then the default has become
+`jacobian: tangent` (with `line_search_objective: energy`); set
+`jacobian: secant` explicitly for a secant baseline.
 
 Before committing to long sweeps, `run_tangent_screen.py` runs a sequential
 one-step cold-start diagnostic with the same executable: secant, then A/B/C.

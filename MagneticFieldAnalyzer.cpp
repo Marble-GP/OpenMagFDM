@@ -240,13 +240,15 @@ MagneticFieldAnalyzer::MagneticFieldAnalyzer(const std::string& config_path,
         nonlinear_config.line_search_max_trials = nl_config["line_search_max_trials"].as<int>(50);
         nonlinear_config.line_search_adaptive = nl_config["line_search_adaptive"].as<bool>(true);
         {
-            const std::string lso =
-                nl_config["line_search_objective"].as<std::string>("residual");
-            nonlinear_config.line_search_energy = (lso == "energy");
-        }
-        {
-            const std::string jac = nl_config["jacobian"].as<std::string>("secant");
+            // Consistent tangent by default: on the Cartesian convergence
+            // suite it took 4-13 Newton steps where secant took 23-75 (or
+            // did not converge). Paired by default with the energy merit,
+            // the only combination that also converged in deep saturation.
+            const std::string jac = nl_config["jacobian"].as<std::string>("tangent");
             nonlinear_config.jacobian_tangent = (jac == "tangent");
+            const std::string lso = nl_config["line_search_objective"].as<std::string>(
+                nonlinear_config.jacobian_tangent ? "energy" : "residual");
+            nonlinear_config.line_search_energy = (lso == "energy");
         }
 
         // Phase 4: Galerkin coarsening option (for coarsened Newton-Krylov)

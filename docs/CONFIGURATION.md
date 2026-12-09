@@ -115,9 +115,17 @@ Eisenstat-Walker reduces the work of early inner AMGCL solves; it does not relax
 the outer `tolerance`. With `eta_max: 0.1`, difficult B-H curves can need more
 than 60 outer iterations. Increase `max_iterations`, choose a tolerance justified
 by the model, or disable Eisenstat-Walker for a slower comparison run. Do not
-compare fields from two runs unless both report convergence. The assembled
-tangent Jacobian remains an opt-in research path; it did not reduce wall time
-on the IEEJ-D reference case.
+compare fields from two runs unless both report convergence.
+
+The Newton matrix defaults to the consistent tangent (`jacobian: tangent`),
+which in turn defaults to the energy line-search merit
+(`line_search_objective: energy`). On Cartesian test models (C-core, magnet
+circuit, motor; 256-512 px) the default pairing converged in every case in
+6-24 outer iterations, where the former default `jacobian: secant` (residual
+merit) needed 23-75 or did not converge; the tangent with the residual merit
+needed 4-13 but failed in deep saturation. The tangent needs about 1.6x the memory of the secant. Set
+`jacobian: secant` (residual merit by default) to restore the former
+behaviour; `line_search_objective` can be set explicitly for either.
 
 The stable baseline is Newton-Krylov with `anderson.enabled: false`. Anderson
 acceleration is an experimental opt-in: each candidate is rebuilt with its own
