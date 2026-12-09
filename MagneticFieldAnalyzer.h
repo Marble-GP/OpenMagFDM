@@ -89,6 +89,8 @@ public:
     // The transient logger uses this for a concise per-step summary when
     // nonlinear_solver.verbose is false.
     int  getLastNonlinearIterations() const { return last_nonlinear_iterations_; }
+    // Fixed-point fallback steps taken by the most recent Newton-Krylov solve.
+    int  getLastFixedPointSteps() const { return last_fixed_point_steps_; }
     double getLastNonlinearResidual() const { return last_nonlinear_residual_; }
     bool lastNonlinearConverged() const { return last_nonlinear_converged_; }
     bool lastNonlinearWarmStartSafe() const { return last_nonlinear_warm_start_safe_; }
@@ -96,6 +98,7 @@ public:
     long total_linear_iters_ = 0;
     int  num_linear_solves_  = 0;
     int  last_nonlinear_iterations_ = 0;
+    int  last_fixed_point_steps_ = 0;
     double last_nonlinear_residual_ = 0.0;
     bool last_nonlinear_converged_ = true;
     bool last_nonlinear_warm_start_safe_ = false;
@@ -401,6 +404,15 @@ public:
      * @return Derivative dμ_r/dH [m/A] (needed for Newton-Krylov Jacobian)
      */
     double evaluateMuDerivative(const MuValue& mu_val, double H_magnitude);
+
+    /**
+     * @brief Constant permeability of the fixed-point (polarization) fallback.
+     *
+     * Samples B(H) of a material and returns 1/nu_FP [H/m], where nu_FP is
+     * the mid-range of the sampled differential and secant reluctivities
+     * [lo, hi]. A STATIC material returns its own permeability.
+     */
+    double fixedPointPermeability(const MuValue& mu_val);
 
 private:
     omfdm::LinearSolveCounters linear_profile_;

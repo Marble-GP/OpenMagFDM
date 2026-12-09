@@ -32,6 +32,36 @@
 #include <omp.h>
 #endif
 
+double MagneticFieldAnalyzer::fixedPointPermeability(const MuValue& mu_val) {
+    const double MU_0 = 4.0 * M_PI * 1e-7;
+    if (mu_val.type == MuType::STATIC) return mu_val.static_value * MU_0;
+    // B(H) = mu0 mu_r(H) H on a log grid well past saturation. The slopes of
+    // consecutive samples (differential) and B/H (secant) bound the
+    // reluctivities the residual can see. A table's own range is included.
+    double H_top = 1e7;
+    if (!mu_val.H_table.empty()) H_top = std::max(H_top, 100.0 * mu_val.H_table.back());
+    const int samples = 2000;
+    const double h_lo = 1e-3;
+    double lo = std::numeric_limits<double>::infinity(), hi = 0.0;
+    auto take = [&](double nu) {
+        if (!std::isfinite(nu) || nu <= 0.0) return;
+        lo = std::min(lo, nu);
+        hi = std::max(hi, nu);
+    };
+    take(1.0 / (MU_0 * evaluateMu(mu_val, 0.0)));
+    double H_prev = 0.0, B_prev = 0.0;
+    for (int k = 0; k <= samples; ++k) {
+        const double H = h_lo * std::pow(H_top / h_lo, static_cast<double>(k) / samples);
+        const double B = MU_0 * evaluateMu(mu_val, H) * H;
+        take(H / B);
+        if (B > B_prev) take((H - H_prev) / (B - B_prev));
+        H_prev = H;
+        B_prev = B;
+    }
+    if (!(hi > 0.0) || !std::isfinite(lo)) return MU_0 * evaluateMu(mu_val, 0.0);
+    return 2.0 / (lo + hi);
+}
+
 /**
  * @brief Main Newton-Krylov solver
  */
@@ -43,6 +73,7 @@ void MagneticFieldAnalyzer::solveNonlinearNewtonKrylov() {
     const bool direct_transient_start = initialization_mode != "linear";
     const auto initialization_start = omfdm::ProfileClock::now();
     last_nonlinear_iterations_ = 0;
+    last_fixed_point_steps_ = 0;
     last_nonlinear_residual_ = std::numeric_limits<double>::infinity();
     last_nonlinear_converged_ = false;
     last_nonlinear_warm_start_safe_ = false;
@@ -388,6 +419,65 @@ void MagneticFieldAnalyzer::solveNonlinearNewtonKrylov() {
     };
 
     RowMatrix A_matrix, tangent_matrix; // retain CRS allocation across outer iterations
+
+    // Fixed-point (polarization) fallback for a failed line search, the same
+    // scheme as the FEM engine: A <- A - K_FP^{-1} R(A), where K_FP is the
+    // operator with the constant permeability fixedPointPermeability() in
+    // every nonlinear cell. For a variational discretization this is a
+    // contraction with factor (hi-lo)/(hi+lo); the FDM operator (cell mu,
+    // face averaging, cell-centred B) is not variational, so here it is a
+    // safeguarded heuristic: the best state is kept and the step budget is
+    // bounded. K_FP is built and factorized once per solve.
+    RowMatrix fp_matrix;
+    Eigen::SparseLU<Eigen::SparseMatrix<double>> fp_lu;
+    bool fp_ready = false, fp_direct = false;
+    const int fp_budget = 20 * MAX_ITER;
+    auto prepareFixedPoint = [&]() {
+        std::map<std::string, double> mu_fp;
+        for (auto& entry : material_mu)
+            if (entry.second.type != MuType::STATIC)
+                mu_fp[entry.first] = fixedPointPermeability(entry.second);
+        cv::Mat image_to_use;
+        cv::flip(image, image_to_use, 0);  // same orientation as updateMuDistribution()
+        Eigen::MatrixXd fp_map = mu_map;
+        for (int j = 0; j < image_to_use.rows; ++j) for (int i = 0; i < image_to_use.cols; ++i) {
+            const cv::Vec3b pixel = image_to_use.at<cv::Vec3b>(j, i);
+            const int rgb_key = (pixel[0] << 16) | (pixel[1] << 8) | pixel[2];
+            const auto lut_it = rgb_to_material.find(rgb_key);
+            if (lut_it == rgb_to_material.end()) continue;
+            const auto mu_it = material_mu.find(lut_it->second.name);
+            if (mu_it == material_mu.end()) fp_map(j, i) = 4.0 * M_PI * 1e-7;  // as updateMuDistribution
+            else if (mu_it->second.type != MuType::STATIC) fp_map(j, i) = mu_fp[mu_it->first];
+        }
+        Eigen::VectorXd unused_rhs;
+        std::swap(mu_map, fp_map);
+        try {
+            buildRowSystem(fp_matrix, unused_rhs, is_polar);
+        } catch (...) {
+            std::swap(mu_map, fp_map);
+            throw;
+        }
+        std::swap(mu_map, fp_map);
+        fp_direct = fp_matrix.rows() <= AMGCL_THRESHOLD;
+        if (fp_direct) {
+            const Eigen::SparseMatrix<double> K = fp_matrix;
+            fp_lu.compute(K);
+            if (fp_lu.info() != Eigen::Success) return false;
+        }
+        fp_ready = true;
+        return true;
+    };
+    auto fixedPointSolve = [&](const Eigen::VectorXd& r, Eigen::VectorXd& x) {
+        if (fp_direct) {
+            x = fp_lu.solve(r);
+            if (fp_lu.info() != Eigen::Success) return false;
+        } else {
+            x = solveLinearSystem(fp_matrix, r, Eigen::VectorXd(), -1.0);
+        }
+        return x.allFinite();
+    };
+    bool fixed_point_exhausted = false;
+
     int iterations_done = 0;
     Eigen::VectorXd b_vec, trial_residual, trial_rhs;
     for (int iter = 0; iter < MAX_ITER; iter++) {
@@ -845,6 +935,7 @@ void MagneticFieldAnalyzer::solveNonlinearNewtonKrylov() {
         // custom Galerkin coarsening eliminated, the only update path is the
         // classic Armijo backtracking line search below.
         int nkp_ls_trials = 0;
+        bool ls_accepted = false;
         for (int ls = 0; ls < max_line_search; ls++) {
             nkp_ls_trials++;
             // Trial step: A_trial = A + α·δA
@@ -862,8 +953,7 @@ void MagneticFieldAnalyzer::solveNonlinearNewtonKrylov() {
                 // Skips the per-trial matrix rebuild entirely (the residual is
                 // recomputed at the top of the next NK iteration anyway).
                 const double W_trial = computeEnergyObjective();
-                accept = (std::isfinite(W_trial) &&
-                          W_trial <= W0 + c * alpha * g0) || alpha < alpha_min;
+                accept = std::isfinite(W_trial) && W_trial <= W0 + c * alpha * g0;
                 if (accept && VERBOSE && ls == 0) std::cout << " [W-LS α=" << alpha << "]";
             } else {
                 double residual_trial_norm;
@@ -872,8 +962,7 @@ void MagneticFieldAnalyzer::solveNonlinearNewtonKrylov() {
                     residual_trial_norm = trial_residual.norm();
                 }
                 // Check Armijo condition: ||R(A + α·δA)|| <= ||R(A)||·(1 - c·α)
-                accept = residual_trial_norm <= residual_0 * (1.0 - c * alpha) ||
-                         alpha < alpha_min;
+                accept = residual_trial_norm <= residual_0 * (1.0 - c * alpha);
             }
 
             if (accept) {
@@ -881,6 +970,7 @@ void MagneticFieldAnalyzer::solveNonlinearNewtonKrylov() {
                 // from syncMemberAz above, so no extra write is needed.
                 Az_vec = Az_trial;
                 accepted_fields_current = reuse_fields;
+                ls_accepted = true;
                 if (VERBOSE && ls > 0) {
                     std::cout << " [LS: α=" << alpha << ", " << ls+1 << " trials]";
                 }
@@ -889,14 +979,64 @@ void MagneticFieldAnalyzer::solveNonlinearNewtonKrylov() {
 
             // Reject step and backtrack
             alpha *= rho;
+            if (alpha < alpha_min) break;
+        }
 
-            if (ls == max_line_search - 1) {
-                // Line search failed, accept minimal step.
-                Az_vec = Az_vec_0 + alpha_min * delta_A;
-                syncMemberAz(Az_vec);
-                if (VERBOSE) {
-                    std::cout << " [LS failed, using α=" << alpha_min << "]";
+        // Line search failed: no step length down to alpha_min gave the
+        // Armijo decrease (it used to accept that unchecked minimal step).
+        bool fixed_point_used = false;
+        if (!ls_accepted && use_coarse) {
+            // The coarse-native operator has no K_FP; keep the minimal step.
+            Az_vec = Az_vec_0 + alpha_min * delta_A;
+            syncMemberAz(Az_vec);
+            if (VERBOSE) std::cout << " [LS failed, using α=" << alpha_min << "]";
+        } else if (!ls_accepted) {
+            // Fixed-point steps from the failed Newton point until the
+            // residual meets the Armijo decrease (or the tolerance); Newton
+            // then resumes. Running out of budget keeps the best state and
+            // ends the solve as non-converged.
+            fixed_point_used = true;
+            const int steps_before = last_fixed_point_steps_;
+            Az_vec = Az_vec_0;
+            Eigen::VectorXd Rk = residual_coarse;  // residual at Az_vec_0
+            Eigen::VectorXd bestA = Az_vec_0, step;
+            double bestR = residual_0;
+            bool resumed = false;
+            if (fp_ready || prepareFixedPoint()) {
+                while (last_fixed_point_steps_ < fp_budget) {
+                    if (!fixedPointSolve(Rk, step)) break;
+                    Az_vec -= step;
+                    ++last_fixed_point_steps_;
+                    syncMemberAz(Az_vec);
+                    updateFieldAndMu();
+                    residualForSolve(Az_vec, trial_residual, trial_rhs);
+                    const double rn = trial_residual.norm();
+                    if (!std::isfinite(rn)) break;
+                    Rk = trial_residual;
+                    if (rn < bestR) { bestR = rn; bestA = Az_vec; }
+                    if (rn / (trial_rhs.norm() + 1e-12) < TOL || rn <= (1.0 - c) * residual_0) {
+                        resumed = true;
+                        break;
+                    }
                 }
+            }
+            if (VERBOSE) {
+                std::cout << " [LS failed, fixed-point " << (last_fixed_point_steps_ - steps_before)
+                          << " steps" << (resumed ? "" : ", budget exhausted") << "]";
+            }
+            if (resumed) {
+                accepted_fields_current = reuse_fields;  // fields match Az_vec
+            } else {
+                Az_vec = bestA;
+                syncMemberAz(Az_vec);
+                updateFieldAndMu();
+                const double best_rel = bestR / (b_vec_norm + 1e-12);
+                if (best_rel < best_residual_rel) {
+                    best_residual_rel = best_rel;
+                    best_Az_vec = bestA;
+                    best_iteration = iter + 1;
+                }
+                fixed_point_exhausted = true;
             }
         }
 
@@ -907,8 +1047,18 @@ void MagneticFieldAnalyzer::solveNonlinearNewtonKrylov() {
         profile.line_search_ms = nkprof_ms(nkp_t_solve, nkp_t_ls);
         profile.ls_trials = nkp_ls_trials;
 
+        if (fixed_point_exhausted) {
+            profile.outcome = "fixed_point_exhausted";
+            break;  // common best-evaluated-state restoration below
+        }
+
         // ===== Step 7: Safeguarded Anderson Acceleration =====
-        if (anderson_active) {
+        // A fixed-point update is not the Newton map whose history Anderson
+        // mixes, so the history restarts after one.
+        if (fixed_point_used) {
+            Az_history.clear();
+            g_history.clear();
+        } else if (anderson_active) {
             invalidateAcceptedFields();
             profile.aa = "history";
             const Eigen::VectorXd Az_base = Az_vec;    // Armijo-accepted update
