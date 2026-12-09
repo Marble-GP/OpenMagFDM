@@ -20,7 +20,7 @@
             'fine_finishing_tolerance', 'strict_convergence', 'eisenstat_walker_enabled'],
         'nonlinear_solver.eisenstat_walker': ['residual_cap'],
         'solver': ['engine', 'fem'],
-        'solver.fem': ['mesh', 'refinement'],
+        'solver.fem': ['mesh', 'refinement', 'mesh_only'],
         'solver.fem.mesh': ['boundary_tolerance', 'min_spacing', 'max_spacing',
             'min_angle_deg', 'max_nodes'],
         'solver.fem.refinement': ['enabled', 'max_rounds', 'theta', 'target_relative_error'],
@@ -187,6 +187,24 @@
                 report(['nonlinear_solver', 'anderson', 'depth'], 'Must be at least 1.', 'error');
             if (own(aa, 'beta') && number(aa.beta) !== null && !(number(aa.beta) >= 0 && number(aa.beta) <= 1))
                 report(['nonlinear_solver', 'anderson', 'beta'], 'Must be between 0 and 1.', 'error');
+        }
+        if (map(doc.solver) && doc.solver.engine === 'fem') {
+            // Mirrors the FEM engine's own refusals (FEM_UNSUPPORTED); the solver stays authoritative.
+            const enabled = v => v === true || v === 'true';
+            if (own(doc, 'coordinate_system') && doc.coordinate_system !== 'cartesian')
+                report(['coordinate_system'], 'FEM supports cartesian coordinates only; the FEM run will be refused.', 'error');
+            if (map(doc.transient) && enabled(doc.transient.enabled))
+                report(['transient', 'enabled'], 'FEM is static only; disable transient or use engine: fdm.', 'error');
+            if (map(doc.domain_decomposition) && enabled(doc.domain_decomposition.enabled))
+                report(['domain_decomposition', 'enabled'], 'Domain decomposition is not available with engine: fem.', 'error');
+            const gate = number(doc.solver.fem?.mesh?.min_angle_deg);
+            if (gate !== null && !(gate >= 0 && gate <= 30))
+                report(['solver', 'fem', 'mesh', 'min_angle_deg'], 'Use 0 to 30 degrees; larger gates do not terminate and are refused.', 'error');
+            if (map(doc.materials)) for (const [name, m] of Object.entries(doc.materials)) {
+                if (!map(m)) continue;
+                for (const key of ['mu_r', 'jz']) if (own(m, key) && typeof m[key] === 'string' && !Number.isFinite(Number(m[key])))
+                    report(['materials', name, key], `FEM accepts numeric ${key} only; formulas are refused.`, 'error');
+            }
         }
         const materials = materialNames(doc);
         if (Array.isArray(doc.flux_linkage)) doc.flux_linkage.forEach((coil, i) => {

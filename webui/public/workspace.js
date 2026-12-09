@@ -31,10 +31,12 @@ const Workbench = (() => {
         const s = report.summary || {};
         const values = [
             ['Configuration', AppState.loadedConfigFile || 'None'], ['Input image', AppState.uploadedImageFilename || 'Not selected'],
-            ['Material library', AppState.selectedLibrary || 'None'], ['Coordinates', s.coordinates || 'Invalid YAML'],
+            ['Material library', AppState.selectedLibrary || 'None'], ['Engine', s.engine || '—'], ['Coordinates', s.coordinates || 'Invalid YAML'],
             ['Nonlinear / method', `${s.nonlinear || '—'} / ${s.solver || '—'}`], ['Outer tolerance', s.tolerance || '—'],
             ['Transient / steps', `${s.transient || '—'} / ${s.steps || '—'}`], ['Threads / chunks', `${s.threads || '—'} / ${s.chunks || '—'}`],
         ];
+        if (s.femMesh) values.push(['FEM run', s.femMesh.meshOnly ? 'Mesh only (no solve)' : `Solve${s.femMesh.refinement ? ' + adaptive refinement' : ''}`],
+            ['FEM spacing min / max [m]', `${s.femMesh.minSpacing} / ${s.femMesh.maxSpacing}`], ['FEM min angle [deg]', s.femMesh.minAngle]);
         const review = el('workspaceReview'); review.replaceChildren();
         for (const [label, value] of values) {
             const group = document.createElement('div'), dt = document.createElement('dt'), dd = document.createElement('dd');

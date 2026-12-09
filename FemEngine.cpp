@@ -1153,6 +1153,7 @@ void FemEngine::exportMeshArtifacts(const std::string& outDir, int missingSample
        << ",\"bounds\":{\"xmin\":" << domain().x0 << ",\"xmax\":" << domain().x1
        << ",\"ymin\":" << domain().y0 << ",\"ymax\":" << domain().y1 << "}"
        << ",\"coordinates\":\"pixel-point-y-up\""
+       << ",\"grid\":{\"nx\":" << nx_ << ",\"ny\":" << ny_ << ",\"dx\":" << dx_ << ",\"dy\":" << dy_ << "}"
        << ",\"missing_samples\":" << missingSamples
        << ",\"quality\":{\"passed\":" << (mesh_.quality.passed ? "true" : "false")
        << ",\"failure_reason\":" << jsonString(mesh_.quality.failureReason)
@@ -1178,6 +1179,8 @@ void FemEngine::exportMeshArtifacts(const std::string& outDir, int missingSample
     mf << "],\"files\":{\"nodes\":\"Mesh/nodes.csv\",\"triangles\":\"Mesh/triangles.csv\""
        << (!imageRaw_.empty() && nTri > 0 ? ",\"image\":\"Mesh/mesh.png\"" : "") << "}"
        << ",\"image\":{\"scale_px_per_pixel\":" << scale
+       << ",\"extent_m\":{\"xmin\":" << -0.5 * dx_ << ",\"xmax\":" << (nx_ - 0.5) * dx_
+       << ",\"ymin\":" << -0.5 * dy_ << ",\"ymax\":" << (ny_ - 0.5) * dy_ << "}"
        << ",\"legend\":{\"gray\":\"triangle edges\",\"red\":\"material interfaces and domain boundary\","
        << "\"orange\":\"triangles with minimum angle below flag_angle_deg\"}}}";
     closeChecked(mf, meshDir / "mesh.json");

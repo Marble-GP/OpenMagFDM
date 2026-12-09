@@ -805,8 +805,22 @@ async function isAnalysisResult(folderPath) {
 
         return true;
     } catch {
-        return false;
+        // FEM mesh-only runs and FEM runs refused after meshing have no fields
+        // but leave a report and mesh artifacts to inspect (FEM Mesh plot).
+        try {
+            await fs.access(path.join(folderPath, 'fem_report.json'));
+            await fs.access(path.join(folderPath, 'Mesh', 'mesh.json'));
+            return true;
+        } catch {
+            return false;
+        }
     }
+}
+
+// Field steps of a result folder; 0 for FEM mesh-only results without Az.
+async function countResultSteps(folderPath) {
+    try { return countTransientSteps(await fs.readdir(path.join(folderPath, 'Az'))); }
+    catch (error) { if (error.code === 'ENOENT') return 0; throw error; }
 }
 
 /**
@@ -3430,9 +3444,7 @@ app.get('/api/results', async (req, res) => {
                     try {
                         // Count steps (CSV or TIFF; same step number written
                         // in both formats counts once)
-                        const azFolder = path.join(folderPath, 'Az');
-                        const azFiles = await fs.readdir(azFolder);
-                        const stepCount = countTransientSteps(azFiles);
+                        const stepCount = await countResultSteps(folderPath);
 
                         resultFolders.push({
                             name: folderName,
@@ -3502,12 +3514,11 @@ app.get('/api/user-files', async (req, res) => {
             const folderPath = path.join(outputDir, entry.name);
             if (!await isAnalysisResult(folderPath)) continue;
             const stat = await fs.stat(folderPath);
-            const azFiles = await fs.readdir(path.join(folderPath, 'Az'));
             files.push({
                 category: 'results', kind: 'result', name: entry.name,
                 size: await getDirectorySize(folderPath),
                 modified: stat.mtime.toISOString(),
-                steps: countTransientSteps(azFiles),
+                steps: await countResultSteps(folderPath),
                 path: `outputs/${userIdKey}/${entry.name}`,
             });
         }
@@ -3968,6 +3979,7 @@ async function submitAnalysisJob(input, options = {}) {
         const consumeStdoutLine = (line) => {
             if (!line.trim()) return;
             appendJobLine(line);
+            if (line.startsWith('FEM mesh generated (mesh_only, no solve)')) job.femMeshOnly = true;
             const stepMatch = line.match(/---\s*Step\s+(\d+)\s*\/\s*(\d+)\s*---/i);
             if (stepMatch) {
                 const current = parseInt(stepMatch[1]);
@@ -3998,6 +4010,11 @@ async function submitAnalysisJob(input, options = {}) {
             job.converged = outcome.converged;
             job.warning = outcome.warning;
             job.message = outcome.message;
+            if (job.femMeshOnly && code === 0) {
+                // Exit 0 of a FEM mesh-only run: nothing was solved, so nothing converged.
+                job.converged = false;
+                job.message = 'FEM mesh generated (solver.fem.mesh_only): no fields were solved; inspect it with the FEM Mesh plot';
+            }
             job.finished = new Date().toISOString();
             if (job.process === solverProcess) job.process = null;
             if (outcome.completed) {
@@ -4591,6 +4608,22 @@ app.get('/api/get-coarsening-mask', async (req, res) => {
         res.sendFile(maskPath);
     } catch (error) {
         res.status(404).send(`Coarsening mask not found: ${error.message}`);
+    }
+});
+
+// FEM mesh inspection artifacts written by the FEM engine (also for mesh_only
+// and failed meshes): /api/fem-mesh?result=...&file=image|json|report
+const FEM_MESH_FILES = {image: ['Mesh', 'mesh.png'], json: ['Mesh', 'mesh.json'], report: ['fem_report.json']};
+app.get('/api/fem-mesh', async (req, res) => {
+    const file = FEM_MESH_FILES[req.query.file];
+    if (!req.query.result || !file) return res.status(400).send('Missing result or file parameter (image, json, report)');
+    try {
+        const target = path.join(resolveResultDirectory(req.query.result), ...file);
+        await fs.access(target);
+        res.set('Cache-Control', 'no-store');
+        res.sendFile(target);
+    } catch (error) {
+        res.status(error.statusCode || 404).send(`FEM mesh file not found: ${error.message}`);
     }
 });
 

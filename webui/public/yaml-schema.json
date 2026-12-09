@@ -18,9 +18,15 @@
     },
     "fem": {
       "description": "Image-based 2D FEM options (cartesian static analysis only).",
-      "children": ["mesh", "refinement"],
+      "children": ["mesh", "refinement", "mesh_only"],
       "example": "fem:\n  mesh:\n    min_spacing: 0.001\n  refinement:\n    enabled: true",
       "validParents": ["solver"]
+    },
+    "mesh_only": {
+      "description": "FEM: build and check the mesh, then stop before the solve. Writes Mesh/mesh.png, Mesh/mesh.json, Mesh/nodes.csv, Mesh/triangles.csv and fem_report.json.",
+      "type": "boolean",
+      "example": "mesh_only: true",
+      "validParents": ["fem"]
     },
     "min_spacing": {
       "description": "FEM minimum mesh edge spacing [m].",

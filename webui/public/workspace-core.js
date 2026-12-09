@@ -3,6 +3,13 @@
     else root.WorkspaceCore = factory(root.OpenMagYaml);
 })(typeof globalThis !== 'undefined' ? globalThis : this, function (assist) {
     'use strict';
+    function femMesh(fem) {
+        const mesh = fem?.mesh && typeof fem.mesh === 'object' ? fem.mesh : {};
+        const num = (v, fallback) => ['number', 'string'].includes(typeof v) ? String(v) : fallback;
+        return {meshOnly: fem?.mesh_only === true, minSpacing: num(mesh.min_spacing, 'dx (default)'),
+            maxSpacing: num(mesh.max_spacing, '10·dx (default)'), minAngle: num(mesh.min_angle_deg, '25 (default)'),
+            refinement: fem?.refinement?.enabled === true};
+    }
     function dirty(current, saved) { return saved !== null && current !== saved; }
     function inspect(content, schema, yaml) {
         const diagnostics = assist.analyze(content, schema, yaml);
@@ -17,6 +24,8 @@
             materialCount: presets && typeof presets === 'object' && !Array.isArray(presets) ? Object.keys(presets).length : 0,
         } : object ? {
             kind: 'config',
+            engine: scalar(doc.solver?.engine, 'fdm (default)'),
+            femMesh: doc.solver?.engine === 'fem' ? femMesh(doc.solver.fem) : null,
             coordinates: scalar(doc.coordinate_system, 'cartesian (default)'),
             solver: scalar(doc.nonlinear_solver?.solver_type, 'solver default'),
             nonlinear: scalar(doc.nonlinear_solver?.enabled, 'false (default)'),

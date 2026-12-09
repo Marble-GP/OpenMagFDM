@@ -54,6 +54,19 @@ static int meshArtifacts(const fs::path& dir, double dx) {
     const json report = readJson(dir / "out_mesh_only" / "fem_report.json");
     if (report["status"] != "mesh_only" || report["exit_code"] != 0) return fail("mesh_only: report status " + report.dump());
     if (!fs::exists(m / "mesh.png")) return fail("mesh_only: no mesh.png");
+    {
+        // The WebUI places mesh.png by image.extent_m: image pixel i covers [(i-0.5)dx, (i+0.5)dx].
+        const cv::Mat png = cv::imread((m / "mesh.png").string());
+        const int s = mesh["image"]["scale_px_per_pixel"].get<int>();
+        const json& g = mesh["grid"];
+        const json& e = mesh["image"]["extent_m"];
+        // The config writes dx with 6 significant digits; extents are checked against the parsed dx.
+        const double gdx = g["dx"].get<double>();
+        if (g["nx"] != n || g["ny"] != n || std::fabs(gdx - dx) > 1e-5 * dx) return fail("mesh_only: grid " + g.dump());
+        if (png.cols != n * s || png.rows != n * s) return fail("mesh_only: mesh.png size does not match grid * scale");
+        if (std::fabs(e["xmin"].get<double>() + 0.5 * gdx) > 1e-9 * gdx || std::fabs(e["ymax"].get<double>() - (n - 0.5) * gdx) > 1e-9 * gdx)
+            return fail("mesh_only: image extent " + e.dump());
+    }
     if (lineCount(m / "nodes.csv") != mesh["nodes"].get<size_t>() + 1) return fail("mesh_only: nodes.csv row count");
     if (lineCount(m / "triangles.csv") != mesh["triangles"].get<size_t>() + 1) return fail("mesh_only: triangles.csv row count");
     if (!mesh["quality"]["passed"].get<bool>() || !mesh["issues"].empty()) return fail("mesh_only: unexpected issues " + mesh["issues"].dump());
