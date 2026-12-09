@@ -229,6 +229,17 @@ static void triangleGradients(const Point2D& p0, const Point2D& p1, const Point2
     g[2][0] = (p0.y - p1.y) * inv2A; g[2][1] = (p1.x - p0.x) * inv2A;
 }
 
+// Flux density of the P1 potential on one element, B = curl(Az ez) =
+// (dAz/dy, -dAz/dx), from the shape-function gradients g.
+static void elementFluxDensity(const Eigen::VectorXd& A, const int v[3], const double g[3][2],
+                               double& Bx, double& By) {
+    Bx = 0.0; By = 0.0;
+    for (int a = 0; a < 3; ++a) {
+        Bx += A[v[a]] * g[a][1];
+        By += -A[v[a]] * g[a][0];
+    }
+}
+
 } // anon
 
 FemEngine::FemEngine(const std::string& configPath, const std::string& imagePath)
@@ -1092,11 +1103,8 @@ void FemEngine::assemble() {
         const int mid = tri.material;
         if (area < kDegenerate) { elemMu_.push_back(kMu0); continue; }
 
-        double Bx = 0.0, By = 0.0;
-        for (int a = 0; a < 3; ++a) {
-            Bx += A_[vi[a]] * g[a][1];
-            By += -A_[vi[a]] * g[a][0];
-        }
+        double Bx, By;
+        elementFluxDensity(A_, vi, g, Bx, By);
         const double Bmag = std::hypot(Bx, By);
         const double nu = evalNu(Bmag, mid);
         elemMu_.push_back(1.0 / nu);
@@ -1105,9 +1113,7 @@ void FemEngine::assemble() {
                 trips.push_back(Eigen::Triplet<double>(vi[a], vi[b],
                     nu * area * (g[a][0]*g[b][0] + g[a][1]*g[b][1])));
 
-        const double matJz = (mid >= 0 && mid < (int)matData_.size()) ? matData_[mid].jz : 0.0;
-        double jz = matJz;
-        if (mid >= 0 && mid < (int)jzScale_.size()) jz *= jzScale_[mid];
+        double jz = appliedJz(mid);
         if (sourceFn_) {
             jz = sourceFn_((p0.x + p1.x + p2.x) / 3.0, (p0.y + p1.y + p2.y) / 3.0);
         }
@@ -1135,20 +1141,11 @@ void FemEngine::assemble() {
         for (int a = 0; a < 3; ++a) rhs_[tri.v[a]] += area * (Mx * g[a][1] - My * g[a][0]);
     }
 
-    // Robin natural BC: P1 mass matrix len/6 * [[2,1],[1,2]].
+    // Robin natural BC: P1 mass matrix len/6 * [[2,1],[1,2]], load len/2.
+    appendRobinTriplets(trips);
     for (const auto& re : robinEdges_) {
-        const auto& pi = mesh_.vertices[re.i].p;
-        const auto& pj = mesh_.vertices[re.j].p;
-        const double len = std::hypot(pj.x-pi.x, pj.y-pi.y);
-        if (len < kDegenerate || std::fabs(re.beta) < kDegenerate) continue;
-        const auto [mx, my] = pixelOf({(pi.x+pj.x)*0.5, (pi.y+pj.y)*0.5});
-        const int mid = (mx + my*nx_ < (int)mask_.size()) ? mask_[my*nx_+mx] : -1;
-        const double nu = evalNu(0.0, mid);
-        const double c = nu * (re.alpha / re.beta) * len / 6.0;
-        trips.push_back(Eigen::Triplet<double>(re.i, re.i, 2.0*c));
-        trips.push_back(Eigen::Triplet<double>(re.j, re.j, 2.0*c));
-        trips.push_back(Eigen::Triplet<double>(re.i, re.j, c));
-        trips.push_back(Eigen::Triplet<double>(re.j, re.i, c));
+        double len, nu;
+        if (!robinEdge(re, len, nu)) continue;
         const double f = nu * (re.gamma / re.beta) * len * 0.5;
         rhs_[re.i] += f;
         rhs_[re.j] += f;
@@ -1188,13 +1185,9 @@ Eigen::VectorXd FemEngine::residualMatrixFree() const {
     }
     // Robin edges, as in assemble().
     for (const auto& re : robinEdges_) {
-        const auto& pi = mesh_.vertices[re.i].p;
-        const auto& pj = mesh_.vertices[re.j].p;
-        const double len = std::hypot(pj.x-pi.x, pj.y-pi.y);
-        if (len < kDegenerate || std::fabs(re.beta) < kDegenerate) continue;
-        const auto [mx, my] = pixelOf({(pi.x+pj.x)*0.5, (pi.y+pj.y)*0.5});
-        const int mid = (mx + my*nx_ < (int)mask_.size()) ? mask_[my*nx_+mx] : -1;
-        const double c = evalNu(0.0, mid) * (re.alpha / re.beta) * len / 6.0;
+        double len, nu;
+        if (!robinEdge(re, len, nu)) continue;
+        const double c = nu * (re.alpha / re.beta) * len / 6.0;
         r[re.i] += c * (2.0 * A_[re.i] + A_[re.j]);
         r[re.j] += c * (A_[re.i] + 2.0 * A_[re.j]);
     }
@@ -1636,19 +1629,15 @@ void FemEngine::exportResults(const std::string& outDir) {
             const auto& p2 = mesh_.vertices[t.v[2]].p;
             double g[3][2], area = 0.0, signedArea = 0.0;
             triangleGradients(p0, p1, p2, g, area, signedArea);
-            double Bx = 0.0, By = 0.0;
-            for (int a = 0; a < 3; ++a) {
-                Bx += A_[t.v[a]] * g[a][1];
-                By += -A_[t.v[a]] * g[a][0];
-            }
+            double Bx, By;
+            elementFluxDensity(A_, t.v, g, Bx, By);
             const double Bmag = std::hypot(Bx, By);
             const double mu = elemMu_[ti];
             Hmag(ix, iy) = Bmag / mu;
             Mu(ix, iy) = mu;
             // The current density the system was assembled with.
             const int mid = t.material;
-            Jz(ix, iy) = (mid >= 0 && mid < (int)matData_.size())
-                ? matData_[mid].jz * (mid < (int)jzScale_.size() ? jzScale_[mid] : 1.0) : 0.0;
+            Jz(ix, iy) = appliedJz(mid);
             Ed(ix, iy) = coEnergyDensity(Bmag, t.material);
         }
     }
@@ -1773,8 +1762,8 @@ void FemEngine::exportResults(const std::string& outDir) {
         triGrad[ti] = {g[0][0], g[0][1], g[1][0], g[1][1], g[2][0], g[2][1]};
         if (area < kDegenerate) continue;
         triArea[ti] = area;
-        double bx = 0.0, by = 0.0;
-        for (int a = 0; a < 3; ++a) { bx += A_[t.v[a]]*g[a][1]; by += -A_[t.v[a]]*g[a][0]; }
+        double bx, by;
+        elementFluxDensity(A_, t.v, g, bx, by);
         triBx[ti] = bx; triBy[ti] = by;
         const int mid = t.material;
         if (mid < 0 || mid >= (int)matData_.size()) continue; // implicit air: M = 0
@@ -2096,7 +2085,7 @@ void FemEngine::exportResults(const std::string& outDir) {
     };
     // Field B_Y of the currents of body Y, per triangle (see above).
     bool selfFieldOk = true;
-    auto jzOf = [&](int mid) { return matData_[mid].jz * (mid < (int)jzScale_.size() ? jzScale_[mid] : 1.0); };
+    auto jzOf = [&](int mid) { return appliedJz(mid); };
     auto bodyField = [&](int body, std::vector<double>& fx, std::vector<double>& fy) {
         Eigen::VectorXd rf = Eigen::VectorXd::Zero(nFree);
         const double jz = jzOf(body);
@@ -2311,8 +2300,8 @@ void FemEngine::exportResults(const std::string& outDir) {
         double g[3][2], area = 0.0, signedArea = 0.0;
         triangleGradients(p0, p1, p2, g, area, signedArea);
         if (area < kDegenerate) continue;
-        double Bx = 0.0, By = 0.0;
-        for (int a = 0; a < 3; ++a) { Bx += A_[t.v[a]]*g[a][1]; By += -A_[t.v[a]]*g[a][0]; }
+        double Bx, By;
+        elementFluxDensity(A_, t.v, g, Bx, By);
         E += coEnergyDensity(std::hypot(Bx, By), t.material) * area;
     }
     if (!chunked_ || step_ == totalSteps_ - 1) { // the last step's
@@ -2686,11 +2675,8 @@ void FemEngine::assembleJacobian(Eigen::SparseMatrix<double,Eigen::RowMajor>& J)
         double g[3][2], area = 0.0, signedArea = 0.0;
         triangleGradients(p0, p1, p2, g, area, signedArea);
         if (area < kDegenerate) continue;
-        double Bx = 0.0, By = 0.0;
-        for (int a = 0; a < 3; ++a) {
-            Bx += A_[vi[a]] * g[a][1];
-            By += -A_[vi[a]] * g[a][0];
-        }
+        double Bx, By;
+        elementFluxDensity(A_, vi, g, Bx, By);
         const double Bmag = std::hypot(Bx, By);
         const double nu = evalNu(Bmag, tri.material);
         const double dnu = evalDnu(Bmag, tri.material);
@@ -2711,16 +2697,31 @@ void FemEngine::assembleJacobian(Eigen::SparseMatrix<double,Eigen::RowMajor>& J)
     J.setFromTriplets(trips.begin(), trips.end());
 }
 
-// Matrix part of the Robin terms, identical to assemble().
+// Length and boundary reluctivity (of the material at the edge midpoint)
+// of a Robin edge; false for a degenerate edge, which carries no term.
+bool FemEngine::robinEdge(const RobinEdge& re, double& len, double& nu) const {
+    const auto& pi = mesh_.vertices[re.i].p;
+    const auto& pj = mesh_.vertices[re.j].p;
+    len = std::hypot(pj.x-pi.x, pj.y-pi.y);
+    if (len < kDegenerate || std::fabs(re.beta) < kDegenerate) return false;
+    const auto [mx, my] = pixelOf({(pi.x+pj.x)*0.5, (pi.y+pj.y)*0.5});
+    const int mid = (mx + my*nx_ < (int)mask_.size()) ? mask_[my*nx_+mx] : -1;
+    nu = evalNu(0.0, mid);
+    return true;
+}
+
+// The current density a material is assembled with: its jz, scaled by the
+// thin-region conservation factor; zero for implicit air.
+double FemEngine::appliedJz(int mid) const {
+    if (mid < 0 || mid >= (int)matData_.size()) return 0.0;
+    return matData_[mid].jz * (mid < (int)jzScale_.size() ? jzScale_[mid] : 1.0);
+}
+
+// Matrix part of the Robin terms (assemble() adds the load).
 void FemEngine::appendRobinTriplets(std::vector<Eigen::Triplet<double>>& trips) const {
     for (const auto& re : robinEdges_) {
-        const auto& pi = mesh_.vertices[re.i].p;
-        const auto& pj = mesh_.vertices[re.j].p;
-        const double len = std::hypot(pj.x-pi.x, pj.y-pi.y);
-        if (len < kDegenerate || std::fabs(re.beta) < kDegenerate) continue;
-        const auto [mx, my] = pixelOf({(pi.x+pj.x)*0.5, (pi.y+pj.y)*0.5});
-        const int mid = (mx + my*nx_ < (int)mask_.size()) ? mask_[my*nx_+mx] : -1;
-        const double nu = evalNu(0.0, mid);
+        double len, nu;
+        if (!robinEdge(re, len, nu)) continue;
         const double c = nu * (re.alpha / re.beta) * len / 6.0;
         trips.push_back(Eigen::Triplet<double>(re.i, re.i, 2.0*c));
         trips.push_back(Eigen::Triplet<double>(re.j, re.j, 2.0*c));

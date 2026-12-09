@@ -257,6 +257,8 @@ private:
     // Robin terms as assemble().
     void assembleFixedPointMatrix(Eigen::SparseMatrix<double,Eigen::RowMajor>& K) const;
     void appendRobinTriplets(std::vector<Eigen::Triplet<double>>& trips) const;
+    bool robinEdge(const RobinEdge& re, double& len, double& nu) const;
+    double appliedJz(int mid) const;
 
     bool parseConfig(std::string& err);
     // Constant mu_r or B-H curve of a material from the model.
