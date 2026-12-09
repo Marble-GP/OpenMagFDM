@@ -126,6 +126,8 @@ private:
     std::vector<int> periodicSigns_; // +1 periodic, -1 antiperiodic
     // refinement config
     bool refinementEnabled_ = false;
+    // solver.fem.mesh_only: build, check and export the mesh without solving.
+    bool meshOnly_ = false;
     int refinementMaxRounds_ = 8;
     double refinementTheta_ = 0.5;
     double refinementTarget_ = 1e-3;
@@ -137,6 +139,15 @@ private:
     bool lastConverged_ = false;
 
     // helpers
+    // Per-material current-conservation scale (see assemble()).
+    std::vector<double> currentScales() const;
+    // Mesh inspection artifacts under outDir/Mesh: nodes.csv, triangles.csv,
+    // mesh.png (overlay on the input image) and mesh.json with the quality
+    // gate and logical checks. Also written for a mesh that failed the gate.
+    void exportMeshArtifacts(const std::string& outDir, int missingSamples) const;
+    // outDir/fem_report.json: run status, mesh summary and solver statistics.
+    void writeReport(const std::string& outDir, const std::string& status,
+                     const std::string& error, int exitCode) const;
     bool anyNonlinear() const;
     void parseNonlinearConfig();
     // Fails if opposite periodic sides do not have matching nodes.

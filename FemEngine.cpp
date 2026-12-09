@@ -81,6 +81,23 @@ static bool luSolve(const SpMat& M, const Eigen::VectorXd& b, Eigen::VectorXd& x
     x = lu.solve(b);
     return lu.info() == Eigen::Success && x.allFinite();
 }
+static std::string jsonString(const std::string& s) {
+    std::string out = "\"";
+    for (char ch : s) {
+        if (ch == '"' || ch == '\\') { out += '\\'; out += ch; }
+        else if ((unsigned char)ch < 0x20) out += ' ';
+        else out += ch;
+    }
+    return out + "\"";
+}
+static std::string jsonNumber(double v) {
+    if (!std::isfinite(v)) return "null";
+    std::ostringstream os;
+    os.precision(10);
+    os << v;
+    return os.str();
+}
+
 static bool solveSymmetric(const SpMat& M, const Eigen::VectorXd& b, Eigen::VectorXd& x) {
     Eigen::SimplicialLDLT<SpMat> ldlt(M);
     return ldltSolveChecked(ldlt, M, b, x) || luSolve(M, b, x);
@@ -402,6 +419,9 @@ bool FemEngine::parseConfig(std::string& err) {
         meshOpts_.periodicY = periodic("bottom");
     }
     parseNonlinearConfig();
+    meshOnly_ = false;
+    if (config_["solver"] && config_["solver"]["fem"] && config_["solver"]["fem"]["mesh_only"])
+        meshOnly_ = config_["solver"]["fem"]["mesh_only"].as<bool>();
     // refinement config
     refinementEnabled_ = false; refinementMaxRounds_ = 8; refinementTheta_ = 0.5; refinementTarget_ = 1e-3;
     if (config_["solver"] && config_["solver"]["fem"] && config_["solver"]["fem"]["refinement"]) {
@@ -680,6 +700,42 @@ std::vector<int> FemEngine::periodicDofRoots(const std::map<int,double>& fixed,
     return roots;
 }
 
+std::vector<double> FemEngine::currentScales() const {
+    const bool exactCurrent = !hasCurrentReturn();
+    std::vector<double> scales(matData_.size(), 1.0);
+    std::vector<double> truePx(matData_.size(), 0.0);
+    for (int y = 0; y < ny_; ++y)
+        for (int x = 0; x < nx_; ++x) {
+            int m = (x + y * nx_ < (int)mask_.size()) ? mask_[y * nx_ + x] : -1;
+            // Pixel area inside the domain: edge pixels of a nonperiodic
+            // direction are half cells.
+            const double inside = ((!meshOpts_.periodicX && (x == 0 || x == nx_ - 1)) ? 0.5 : 1.0) *
+                                  ((!meshOpts_.periodicY && (y == 0 || y == ny_ - 1)) ? 0.5 : 1.0);
+            if (m >= 0 && m < (int)matData_.size() && matData_[m].jz != 0.0) truePx[m] += inside;
+        }
+    std::vector<double> meshPx(matData_.size(), 0.0);
+    for (const auto& tri : mesh_.triangles) {
+        const auto& p0 = mesh_.vertices[tri.v[0]].p;
+        const auto& p1 = mesh_.vertices[tri.v[1]].p;
+        const auto& p2 = mesh_.vertices[tri.v[2]].p;
+        double a = (p1.x - p0.x) * (p2.y - p0.y) - (p2.x - p0.x) * (p1.y - p0.y);
+        a = std::fabs(a) * 0.5;
+        if (tri.material >= 0 && tri.material < (int)matData_.size())
+            meshPx[tri.material] += a / (dx_ * dy_);
+    }
+    for (size_t m = 0; m < matData_.size(); ++m) {
+        if (meshPx[m] > 1e-12 && truePx[m] > 0.0) {
+            double sc = truePx[m] / meshPx[m];
+            // Only correct significant inset (thin regions). Materials whose
+            // mesh already covers their pixel area (e.g. background air)
+            // keep scale 1 to avoid spurious amplitude drift.
+            if (sc < 1.05 && !exactCurrent) sc = 1.0;
+            scales[m] = sc;
+        }
+    }
+    return scales;
+}
+
 void FemEngine::assemble() {
     const int N = (int)mesh_.vertices.size();
     K_.resize(N, N);
@@ -695,40 +751,7 @@ void FemEngine::assemble() {
     // compensated the former pixel-centre contour inset of thin regions).
     // Without a current return path it is exact, so that balanced pixel
     // currents stay balanced on the mesh.
-    const bool exactCurrent = !hasCurrentReturn();
-    jzScale_.assign(matData_.size(), 1.0);
-    {
-        std::vector<double> truePx(matData_.size(), 0.0);
-        for (int y = 0; y < ny_; ++y)
-            for (int x = 0; x < nx_; ++x) {
-                int m = (x + y * nx_ < (int)mask_.size()) ? mask_[y * nx_ + x] : -1;
-                // Pixel area inside the domain: edge pixels of a nonperiodic
-                // direction are half cells.
-                const double inside = ((!meshOpts_.periodicX && (x == 0 || x == nx_ - 1)) ? 0.5 : 1.0) *
-                                      ((!meshOpts_.periodicY && (y == 0 || y == ny_ - 1)) ? 0.5 : 1.0);
-                if (m >= 0 && m < (int)matData_.size() && matData_[m].jz != 0.0) truePx[m] += inside;
-            }
-        std::vector<double> meshPx(matData_.size(), 0.0);
-        for (const auto& tri : mesh_.triangles) {
-            const auto& p0 = mesh_.vertices[tri.v[0]].p;
-            const auto& p1 = mesh_.vertices[tri.v[1]].p;
-            const auto& p2 = mesh_.vertices[tri.v[2]].p;
-            double a = (p1.x - p0.x) * (p2.y - p0.y) - (p2.x - p0.x) * (p1.y - p0.y);
-            a = std::fabs(a) * 0.5;
-            if (tri.material >= 0 && tri.material < (int)matData_.size())
-                meshPx[tri.material] += a / (dx_ * dy_);
-        }
-        for (size_t m = 0; m < matData_.size(); ++m) {
-            if (meshPx[m] > 1e-12 && truePx[m] > 0.0) {
-                double sc = truePx[m] / meshPx[m];
-                // Only correct significant inset (thin regions). Materials whose
-                // mesh already covers their pixel area (e.g. background air)
-                // keep scale 1 to avoid spurious amplitude drift.
-                if (sc < 1.05 && !exactCurrent) sc = 1.0;
-                jzScale_[m] = sc;
-            }
-        }
-    }
+    jzScale_ = currentScales();
 
     // Element stiffness evaluated at the current A_z. For B-H materials this
     // makes K_ * A_ - rhs_ the actual nonlinear residual, not a linear surrogate.
@@ -947,6 +970,244 @@ bool FemEngine::solveLinear() {
     return lastResidual_ < 1e-8;
 }
 
+void FemEngine::exportMeshArtifacts(const std::string& outDir, int missingSamples) const {
+    const fs::path meshDir = fs::path(outDir) / "Mesh";
+    fs::create_directories(meshDir);
+    const int nTri = (int)mesh_.triangles.size();
+    auto materialName = [&](int mid) {
+        return (mid >= 0 && mid < (int)matData_.size()) ? matData_[mid].name : std::string("air");
+    };
+    auto triAngles = [&](const MeshTriangle& t, double& minA, double& area) {
+        const Point2D* p[3] = {&mesh_.vertices[t.v[0]].p, &mesh_.vertices[t.v[1]].p, &mesh_.vertices[t.v[2]].p};
+        minA = 180.0;
+        for (int k = 0; k < 3; ++k) {
+            const Point2D& a = *p[k]; const Point2D& b = *p[(k+1)%3]; const Point2D& c = *p[(k+2)%3];
+            const double ux = b.x - a.x, uy = b.y - a.y, vx = c.x - a.x, vy = c.y - a.y;
+            const double lu = std::hypot(ux, uy), lv = std::hypot(vx, vy);
+            if (lu < 1e-300 || lv < 1e-300) { minA = 0.0; continue; }
+            const double cs = std::max(-1.0, std::min(1.0, (ux*vx + uy*vy) / (lu*lv)));
+            minA = std::min(minA, std::acos(cs) * 180.0 / M_PI);
+        }
+        area = 0.5 * std::fabs((p[1]->x - p[0]->x) * (p[2]->y - p[0]->y) - (p[2]->x - p[0]->x) * (p[1]->y - p[0]->y));
+    };
+    std::vector<double> triMinAngle(nTri, 0.0), triArea(nTri, 0.0);
+    for (int ti = 0; ti < nTri; ++ti) triAngles(mesh_.triangles[ti], triMinAngle[ti], triArea[ti]);
+
+    // Geometry: physical coordinates [m], y up (pixel (i, j) of the flipped
+    // image is the point (i*dx, j*dy)).
+    {
+        std::string buf = "x_m,y_m\n";
+        char tmp[64];
+        for (const auto& v : mesh_.vertices) {
+            std::snprintf(tmp, sizeof(tmp), "%.12e,%.12e\n", v.p.x, v.p.y);
+            buf += tmp;
+        }
+        std::ofstream nf(meshDir / "nodes.csv", std::ios::binary);
+        nf.write(buf.data(), (std::streamsize)buf.size());
+        closeChecked(nf, meshDir / "nodes.csv");
+    }
+    {
+        std::string buf = "v0,v1,v2,material,min_angle_deg,area_m2\n";
+        char tmp[160];
+        for (int ti = 0; ti < nTri; ++ti) {
+            const auto& t = mesh_.triangles[ti];
+            std::snprintf(tmp, sizeof(tmp), "%d,%d,%d,", t.v[0], t.v[1], t.v[2]);
+            buf += tmp;
+            buf += materialName(t.material);
+            std::snprintf(tmp, sizeof(tmp), ",%.6f,%.6e\n", triMinAngle[ti], triArea[ti]);
+            buf += tmp;
+        }
+        std::ofstream tf(meshDir / "triangles.csv", std::ios::binary);
+        tf.write(buf.data(), (std::streamsize)buf.size());
+        closeChecked(tf, meshDir / "triangles.csv");
+    }
+
+    // Interface edges: edges between triangles of different materials, and
+    // edges of one triangle only (the domain boundary).
+    std::vector<std::pair<uint64_t,int>> edges;
+    edges.reserve((size_t)nTri * 3);
+    for (int ti = 0; ti < nTri; ++ti)
+        for (int k = 0; k < 3; ++k) {
+            int a = mesh_.triangles[ti].v[k], b = mesh_.triangles[ti].v[(k+1)%3];
+            if (a > b) std::swap(a, b);
+            edges.push_back({((uint64_t)(uint32_t)a << 32) | (uint32_t)b, ti});
+        }
+    std::sort(edges.begin(), edges.end());
+    std::vector<std::pair<int,int>> interfaceEdges;
+    for (size_t i = 0; i < edges.size(); ) {
+        size_t j = i;
+        while (j < edges.size() && edges[j].first == edges[i].first) ++j;
+        bool differ = (j - i) == 1;
+        for (size_t k = i + 1; k < j; ++k)
+            if (mesh_.triangles[edges[k].second].material != mesh_.triangles[edges[i].second].material) differ = true;
+        if (differ) interfaceEdges.push_back({(int)(edges[i].first >> 32), (int)(uint32_t)edges[i].first});
+        i = j;
+    }
+
+    // Overlay image: the input image (lightened), every triangle edge in
+    // gray, interfaces and the domain boundary in red, and triangles below
+    // the minimum-angle gate filled orange.
+    const double flagAngle = meshOpts_.minAngleDeg; // triangles violating the quality gate
+    const int scale = std::max(1, std::min(8, (int)std::ceil(1600.0 / std::max(1, std::max(nx_, ny_)))));
+    if (!imageRaw_.empty() && nTri > 0) {
+        cv::Mat img;
+        cv::resize(imageRaw_, img, cv::Size(nx_ * scale, ny_ * scale), 0, 0, cv::INTER_NEAREST);
+        img.convertTo(img, -1, 0.45, 140.0);
+        constexpr int kShift = 3; // sub-pixel precision: 1/8 px
+        auto P = [&](const Point2D& p) {
+            const double X = (p.x / dx_ + 0.5) * scale, Y = ((ny_ - 0.5) - p.y / dy_) * scale;
+            return cv::Point((int)std::lround(X * (1 << kShift)), (int)std::lround(Y * (1 << kShift)));
+        };
+        cv::Mat flagged = img.clone();
+        bool anyFlagged = false;
+        for (int ti = 0; ti < nTri; ++ti) {
+            if (triMinAngle[ti] >= flagAngle) continue;
+            const auto& t = mesh_.triangles[ti];
+            const cv::Point pts[3] = {P(mesh_.vertices[t.v[0]].p), P(mesh_.vertices[t.v[1]].p), P(mesh_.vertices[t.v[2]].p)};
+            cv::fillConvexPoly(flagged, pts, 3, cv::Scalar(0, 140, 255), cv::LINE_AA, kShift);
+            anyFlagged = true;
+        }
+        if (anyFlagged) cv::addWeighted(flagged, 0.6, img, 0.4, 0.0, img);
+        for (const auto& e : edges) {
+            int a = (int)(e.first >> 32), b = (int)(uint32_t)e.first;
+            cv::line(img, P(mesh_.vertices[a].p), P(mesh_.vertices[b].p), cv::Scalar(90, 90, 90), 1, cv::LINE_AA, kShift);
+        }
+        for (const auto& e : interfaceEdges)
+            cv::line(img, P(mesh_.vertices[e.first].p), P(mesh_.vertices[e.second].p),
+                     cv::Scalar(0, 0, 220), scale >= 3 ? 2 : 1, cv::LINE_AA, kShift);
+        writeImageChecked((meshDir / "mesh.png").string(), img);
+    }
+
+    // Logical checks per material: mesh area against the pixel area (edge
+    // pixels of a nonperiodic side are half cells), and the current the
+    // solver applies (J_z times the conservation scale times the mesh area)
+    // against the pixel current.
+    std::vector<int> mask = mask_;
+    if (mask.empty() && !imageFlippedRgb_.empty()) mask = MeshBuilder::buildMask(imageFlippedRgb_, materials_);
+    const size_t nMat = matData_.size();
+    std::vector<double> pixelArea(nMat + 1, 0.0), meshArea(nMat + 1, 0.0);
+    std::vector<int> triCount(nMat + 1, 0);
+    auto slot = [&](int mid) { return (mid >= 0 && mid < (int)nMat) ? (size_t)mid : nMat; };
+    for (int y = 0; y < ny_; ++y)
+        for (int x = 0; x < nx_; ++x) {
+            const int m = (x + y * nx_ < (int)mask.size()) ? mask[y * nx_ + x] : -1;
+            const double inside = ((!meshOpts_.periodicX && (x == 0 || x == nx_ - 1)) ? 0.5 : 1.0) *
+                                  ((!meshOpts_.periodicY && (y == 0 || y == ny_ - 1)) ? 0.5 : 1.0);
+            pixelArea[slot(m)] += inside * dx_ * dy_;
+        }
+    for (int ti = 0; ti < nTri; ++ti) {
+        meshArea[slot(mesh_.triangles[ti].material)] += triArea[ti];
+        ++triCount[slot(mesh_.triangles[ti].material)];
+    }
+    std::vector<double> scales = jzScale_.size() == nMat ? jzScale_ : currentScales();
+    std::vector<std::string> issues;
+    std::ostringstream mats;
+    double netMeshCurrent = 0.0, netPixelCurrent = 0.0, grossPixelCurrent = 0.0;
+    for (size_t m = 0; m <= nMat; ++m) {
+        if (m == nMat && pixelArea[m] <= 0.0 && meshArea[m] <= 0.0) continue; // no implicit air
+        const std::string name = m < nMat ? matData_[m].name : "air (unregistered colours)";
+        const double jz = m < nMat ? matData_[m].jz : 0.0;
+        const double sc = m < nMat && m < scales.size() ? scales[m] : 1.0;
+        const double areaDiff = pixelArea[m] > 0.0 ? (meshArea[m] - pixelArea[m]) / pixelArea[m] : (meshArea[m] > 0.0 ? 1.0 : 0.0);
+        const double meshCurrent = jz * sc * meshArea[m], pixelCurrent = jz * pixelArea[m];
+        netMeshCurrent += meshCurrent; netPixelCurrent += pixelCurrent; grossPixelCurrent += std::fabs(pixelCurrent);
+        if (mats.tellp() > 0) mats << ",";
+        mats << "{\"name\":" << jsonString(name) << ",\"triangles\":" << triCount[m]
+             << ",\"mesh_area_m2\":" << jsonNumber(meshArea[m]) << ",\"pixel_area_m2\":" << jsonNumber(pixelArea[m])
+             << ",\"area_rel_diff\":" << jsonNumber(areaDiff);
+        if (jz != 0.0)
+            mats << ",\"jz_A_per_m2\":" << jsonNumber(jz) << ",\"current_scale\":" << jsonNumber(sc)
+                 << ",\"mesh_current_A\":" << jsonNumber(meshCurrent) << ",\"pixel_current_A\":" << jsonNumber(pixelCurrent);
+        mats << "}";
+        if (pixelArea[m] > 0.0 && meshArea[m] <= 0.0)
+            issues.push_back("material '" + name + "' has pixels but no mesh area");
+        else if (std::fabs(areaDiff) > 0.05 && pixelArea[m] > 4.0 * dx_ * dy_) {
+            std::ostringstream os; os.precision(3);
+            os << "material '" << name << "': mesh area differs from pixel area by " << 100.0 * areaDiff << " %";
+            issues.push_back(os.str());
+        }
+        if (jz != 0.0 && std::fabs(meshCurrent - pixelCurrent) > 0.01 * std::fabs(pixelCurrent)) {
+            std::ostringstream os; os.precision(3);
+            os << "material '" << name << "': applied current differs from pixel current by "
+               << 100.0 * (meshCurrent - pixelCurrent) / pixelCurrent << " %";
+            issues.push_back(os.str());
+        }
+    }
+    // Minimum-angle histogram (degrees).
+    const double binEdges[] = {0, 5, 10, 15, 20, 25, 30, 40, 50, 60.0001};
+    int bins[9] = {0};
+    int flaggedCount = 0;
+    for (int ti = 0; ti < nTri; ++ti) {
+        for (int b = 0; b < 9; ++b)
+            if (triMinAngle[ti] < binEdges[b + 1] || b == 8) { ++bins[b]; break; }
+        if (triMinAngle[ti] < flagAngle) ++flaggedCount;
+    }
+    if (!mesh_.quality.passed) issues.insert(issues.begin(), "mesh quality gate failed: " + mesh_.quality.failureReason);
+    if (missingSamples > 0) issues.push_back(std::to_string(missingSamples) + " output pixels are outside every triangle");
+
+    std::ofstream mf(meshDir / "mesh.json");
+    mf.precision(12);
+    mf << "{\"nodes\":" << mesh_.vertices.size()
+       << ",\"triangles\":" << nTri
+       << ",\"hash\":\"" << mesh_.hash() << "\""
+       << ",\"bounds\":{\"xmin\":" << domain().x0 << ",\"xmax\":" << domain().x1
+       << ",\"ymin\":" << domain().y0 << ",\"ymax\":" << domain().y1 << "}"
+       << ",\"coordinates\":\"pixel-point-y-up\""
+       << ",\"missing_samples\":" << missingSamples
+       << ",\"quality\":{\"passed\":" << (mesh_.quality.passed ? "true" : "false")
+       << ",\"failure_reason\":" << jsonString(mesh_.quality.failureReason)
+       << ",\"min_angle_deg\":" << jsonNumber(mesh_.quality.minAngleDeg)
+       << ",\"max_angle_deg\":" << jsonNumber(mesh_.quality.maxAngleDeg)
+       << ",\"min_angle_gate_deg\":" << meshOpts_.minAngleDeg
+       << ",\"inverted\":" << mesh_.quality.invertedCount
+       << ",\"nonconforming_edges\":" << mesh_.quality.nonConformingCount
+       << ",\"coverage_error\":" << jsonNumber(mesh_.quality.coverageError) << "}"
+       << ",\"checks\":{\"materials\":[" << mats.str() << "]"
+       << ",\"net_current_A\":{\"mesh\":" << jsonNumber(netMeshCurrent) << ",\"pixels\":" << jsonNumber(netPixelCurrent)
+       << ",\"pixels_gross\":" << jsonNumber(grossPixelCurrent) << "}"
+       << ",\"current_return_path\":" << (hasCurrentReturn() ? "true" : "false")
+       << ",\"min_angle_histogram\":{\"edges_deg\":[0,5,10,15,20,25,30,40,50,60],\"counts\":[";
+    for (int b = 0; b < 9; ++b) mf << (b ? "," : "") << bins[b];
+    mf << "]},\"flag_angle_deg\":" << flagAngle << ",\"flagged_triangles\":" << flaggedCount
+       << ",\"interface_edges\":" << interfaceEdges.size()
+       << ",\"periodic\":{\"x\":" << (meshOpts_.periodicX ? "true" : "false")
+       << ",\"y\":" << (meshOpts_.periodicY ? "true" : "false")
+       << ",\"node_pairs\":" << periodicPairs_.size() << "}}"
+       << ",\"issues\":[";
+    for (size_t i = 0; i < issues.size(); ++i) mf << (i ? "," : "") << jsonString(issues[i]);
+    mf << "],\"files\":{\"nodes\":\"Mesh/nodes.csv\",\"triangles\":\"Mesh/triangles.csv\""
+       << (!imageRaw_.empty() && nTri > 0 ? ",\"image\":\"Mesh/mesh.png\"" : "") << "}"
+       << ",\"image\":{\"scale_px_per_pixel\":" << scale
+       << ",\"legend\":{\"gray\":\"triangle edges\",\"red\":\"material interfaces and domain boundary\","
+       << "\"orange\":\"triangles with minimum angle below flag_angle_deg\"}}}";
+    closeChecked(mf, meshDir / "mesh.json");
+}
+
+void FemEngine::writeReport(const std::string& outDir, const std::string& status,
+                            const std::string& error, int exitCode) const {
+    std::error_code ec;
+    fs::create_directories(outDir, ec);
+    std::ofstream rf(fs::path(outDir) / "fem_report.json");
+    rf.precision(12);
+    rf << "{\"engine\":\"fem\",\"status\":" << jsonString(status) << ",\"exit_code\":" << exitCode
+       << ",\"error\":" << jsonString(error);
+    if (!mesh_.triangles.empty())
+        rf << ",\"mesh\":{\"nodes\":" << mesh_.vertices.size() << ",\"triangles\":" << mesh_.triangles.size()
+           << ",\"quality_passed\":" << (mesh_.quality.passed ? "true" : "false")
+           << ",\"min_angle_deg\":" << jsonNumber(mesh_.quality.minAngleDeg)
+           << ",\"details\":\"Mesh/mesh.json\"}";
+    if (status != "mesh_only" && status != "mesh_failed" && status != "config_error")
+        rf << ",\"solver\":{\"nonlinear\":" << (anyNonlinear() && nonlinearEnabled_ ? "true" : "false")
+           << ",\"converged\":" << (lastConverged_ ? "true" : "false")
+           << ",\"iterations\":" << lastIterations_
+           << ",\"residual\":" << jsonNumber(lastResidual_)
+           << ",\"fixed_point_steps\":" << lastFixedPointSteps_
+           << ",\"fixed_point_contraction\":" << jsonNumber(fixedPointContraction_)
+           << ",\"refinement\":" << (refinementEnabled_ ? "\"Mesh/refinement.json\"" : "null") << "}";
+    rf << "}";
+    rf.close();
+}
+
 void FemEngine::exportResults(const std::string& outDir) {
     const bool profile = std::getenv("OMFDM_PROFILE") != nullptr;
     auto clk = std::chrono::steady_clock::now();
@@ -1054,21 +1315,8 @@ void FemEngine::exportResults(const std::string& outDir) {
     if (!inp.empty()) writeImageChecked(outDir + "/InputImg/step_0001.png", inp);
     mark("write_fields");
 
-    // Mesh artifact includes bounds, coordinate convention and missing samples.
-    std::ofstream mf(outDir + "/Mesh/mesh.json");
-    mf << "{\"nodes\":" << mesh_.vertices.size()
-       << ",\"triangles\":" << mesh_.triangles.size()
-       << ",\"hash\":\"" << mesh_.hash() << "\""
-       << ",\"bounds\":{\"xmin\":" << domain().x0 << ",\"xmax\":" << domain().x1
-       << ",\"ymin\":" << domain().y0 << ",\"ymax\":" << domain().y1 << "}"
-       << ",\"coordinates\":\"pixel-point-y-up\""
-       << ",\"missing_samples\":" << missingSamples
-       << ",\"quality\":{\"min_angle_deg\":" << mesh_.quality.minAngleDeg
-       << ",\"max_angle_deg\":" << mesh_.quality.maxAngleDeg
-       << ",\"min_angle_gate_deg\":" << meshOpts_.minAngleDeg
-       << ",\"coverage_error\":" << mesh_.quality.coverageError << "}}";
-    closeChecked(mf, outDir + "/Mesh/mesh.json");
-    mark("mesh_hash");
+    exportMeshArtifacts(outDir, missingSamples);
+    mark("mesh_artifacts");
 
     // Direct FemEngine users do not go through MagFDMsolver's conditions
     // exporter. Create a minimal file only when it is absent; never overwrite
@@ -2300,15 +2548,45 @@ int FemEngine::run(const std::string& outDir, FemEngineResult* info) {    FemEng
     // yaml-cpp throws on a value of the wrong type.
     try { parsed = parseConfig(err); }
     catch (const std::exception& e) { err = std::string("FEM_UNSUPPORTED: invalid configuration value: ") + e.what(); }
-    if (!parsed) { res.exitCode = 1; res.error = err; if(info)*info=res; std::cerr << err << std::endl; return 1; }
+    // Every exit writes fem_report.json; once a mesh exists, its inspection
+    // artifacts are written too (also when it failed the quality gate).
+    auto failWith = [&](const char* status, bool withMesh) {
+        if (withMesh && !mesh_.triangles.empty()) {
+            try { exportMeshArtifacts(outDir, 0); }
+            catch (const std::exception& e) { std::cerr << "[WARNING] FEM: mesh artifacts not written: " << e.what() << std::endl; }
+        }
+        try { writeReport(outDir, status, err, 1); } catch (...) {}
+        res.exitCode = 1; res.error = err; if (info) *info = res;
+        std::cerr << err << std::endl;
+        return 1;
+    };
+    if (!parsed) return failWith("config_error", false);
     mark("parse_config");
-    if (!loadImage(err)) { res.exitCode = 1; res.error = err; if(info)*info=res; std::cerr << err << std::endl; return 1; }
+    if (!loadImage(err)) return failWith("config_error", false);
     mark("load_image");
-    if (!buildMesh(err)) { res.exitCode = 1; res.error = err; if(info)*info=res; std::cerr << err << std::endl; return 1; }
+    if (!buildMesh(err)) return failWith("mesh_failed", true);
     mark("build_mesh");
-    if (!parseRobinPeriodic(err)) { res.exitCode = 1; res.error = err; if(info)*info=res; std::cerr << err << std::endl; return 1; }
-    if (!checkForceBodies(err)) { res.exitCode = 1; res.error = err; if(info)*info=res; std::cerr << err << std::endl; return 1; }
-    if (!checkNetCurrent(err)) { res.exitCode = 1; res.error = err; if(info)*info=res; std::cerr << err << std::endl; return 1; }
+    if (!parseRobinPeriodic(err)) return failWith("rejected", true);
+    if (!checkForceBodies(err)) return failWith("rejected", true);
+    if (!checkNetCurrent(err)) return failWith("rejected", true);
+    if (meshOnly_) {
+        res.nodes = (int)mesh_.vertices.size();
+        res.triangles = (int)mesh_.triangles.size();
+        try {
+            exportMeshArtifacts(outDir, 0);
+            fs::create_directories(fs::path(outDir) / "InputImg");
+            cv::Mat inp = cv::imread(imagePath_, cv::IMREAD_COLOR);
+            if (!inp.empty()) writeImageChecked(outDir + "/InputImg/step_0001.png", inp);
+            writeReport(outDir, "mesh_only", "", 0);
+        } catch (const std::exception& e) {
+            err = std::string("FEM_EXPORT_FAILED: ") + e.what();
+            return failWith("export_failed", false);
+        }
+        if (info) *info = res;
+        std::cout << "FEM mesh generated (mesh_only, no solve). nodes=" << res.nodes
+                  << " triangles=" << res.triangles << std::endl;
+        return 0;
+    }
     int rc = 0;
     if (refinementEnabled_) {
         // refine() leaves A_ solved on the final mesh (no extra solve here).
@@ -2319,11 +2597,7 @@ int FemEngine::run(const std::string& outDir, FemEngineResult* info) {    FemEng
             rc = 3;
         }
         mark("refine+solve");
-        if (rc == 3) {
-            res.exitCode = 1; res.error = err; if (info) *info = res;
-            std::cerr << err << std::endl;
-            return 1; // mesh state is not trustworthy: do not export
-        }
+        if (rc == 3) return failWith("refinement_failed", false); // mesh state is not trustworthy: do not export
     } else {
         rc = solve();
         mark("solve");
@@ -2333,15 +2607,16 @@ int FemEngine::run(const std::string& outDir, FemEngineResult* info) {    FemEng
     try {
         exportResults(outDir);
     } catch (const std::exception& e) {
-        res.exitCode = 1; res.error = std::string("FEM_EXPORT_FAILED: ") + e.what();
-        if (info) *info = res;
-        std::cerr << res.error << std::endl;
-        return 1;
+        err = std::string("FEM_EXPORT_FAILED: ") + e.what();
+        return failWith("export_failed", false);
     }
     mark("export");
     res.exitCode = rc;
     if (rc == 1) res.error = "FEM_SOLVE_FAILED: factorization or solve failure";
     else if (rc == 2) res.error = "FEM_NONCONVERGED: nonlinear solver did not reach tolerance";
+    try {
+        writeReport(outDir, rc == 0 ? "completed" : rc == 2 ? "nonconverged" : "solve_failed", res.error, rc);
+    } catch (...) {}
     if (info) *info = res;
     if (rc == 0)
         std::cout << "FEM analysis completed. nodes=" << res.nodes << " triangles=" << res.triangles << std::endl;
