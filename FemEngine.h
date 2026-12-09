@@ -5,6 +5,7 @@
 #define FEMENGINE_H
 
 #include "FemMesh.h"
+#include "FemConstants.h"
 
 #include <Eigen/Sparse>
 #include <opencv2/opencv.hpp>
@@ -100,6 +101,11 @@ private:
         // B-H table (optional): pairs (H, B), monotone.
         std::vector<double> bhH, bhB;
         bool hasBH() const { return bhH.size() >= 2 && bhH.size() == bhB.size(); }
+        // Magnetically active (needs the reduced-potential source or a nonunit
+        // permeability); air and pure conductors are not.
+        bool isMagnetic() const {
+            return hasMagnetization || hasBH() || std::fabs(mu_r - 1.0) > kUnityMuTolerance;
+        }
     };
     std::vector<MatData> matData_;
     std::vector<double> nodeMu_;   // per-vertex mu (for export)
@@ -146,13 +152,13 @@ private:
     MeshBuildOptions meshOpts_;
     // nonlinear config
     bool nonlinearEnabled_ = true;
-    int nonlinearMaxIter_ = 50;
-    double nonlinearTol_ = 5e-4;
-    double relaxation_ = 0.7;               // parsed/validated for shared FDM configs; unused by FEM
+    int nonlinearMaxIter_ = kDefaultNonlinearMaxIterations;
+    double nonlinearTol_ = kDefaultNonlinearTolerance;
+    double relaxation_ = kDefaultRelaxation;          // parsed/validated for shared FDM configs; unused by FEM
     std::string jacobianMode_ = "tangent"; // only "tangent"; "secant" warns and uses tangent
-    double lineSearchC_ = 1e-4;
-    double lineSearchRho_ = 0.65;
-    int lineSearchMax_ = 50;
+    double lineSearchC_ = kDefaultLineSearchC;
+    double lineSearchRho_ = kDefaultLineSearchRho;
+    int lineSearchMax_ = kDefaultLineSearchTrials;
     // Robin BCs: list of (edge endpoints index pair, alpha,beta,gamma)
     struct RobinEdge { int i, j; double alpha,beta,gamma; };
     std::vector<RobinEdge> robinEdges_;
@@ -162,9 +168,9 @@ private:
     bool refinementEnabled_ = false;
     // solver.fem.mesh_only: build, check and export the mesh without solving.
     bool meshOnly_ = false;
-    int refinementMaxRounds_ = 8;
-    double refinementTheta_ = 0.5;
-    double refinementTarget_ = 1e-3;
+    int refinementMaxRounds_ = kDefaultRefinementRounds;
+    double refinementTheta_ = kDefaultRefinementTheta;
+    double refinementTarget_ = kDefaultRefinementTarget;
     std::vector<Point2D> extraInteriorPoints_;
     int lastIterations_ = 0;
     int lastFixedPointSteps_ = 0;

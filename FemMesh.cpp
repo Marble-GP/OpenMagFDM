@@ -1,4 +1,5 @@
 #include "FemMesh.h"
+#include "FemConstants.h"
 
 #include "picosha2.h"
 
@@ -57,7 +58,7 @@ static double signedPolygonArea(const std::vector<Point2D>& poly) {
 static double perpDist(const Point2D& p, const Point2D& a, const Point2D& b) {
     double dx = b.x - a.x, dy = b.y - a.y;
     double len = std::hypot(dx, dy);
-    if (len < 1e-30) return std::hypot(p.x - a.x, p.y - a.y);
+    if (len < kDegenerate) return std::hypot(p.x - a.x, p.y - a.y);
     return std::fabs(dy * (p.x - a.x) - dx * (p.y - a.y)) / len;
 }
 
@@ -120,7 +121,7 @@ static std::vector<Point2D> resampleClosed(const std::vector<Point2D>& in, doubl
             std::hypot(a.x - out.back().x, a.y - out.back().y) < 1e-12)
             continue; // duplicate/degenerate joint
         out.push_back(a);
-        if (segLen < 1e-30) continue;
+        if (segLen < kDegenerate) continue;
         const int sub = std::max(1, (int)std::ceil(segLen / spacing));
         for (int k = 1; k < sub; ++k) {
             const double t = (double)k / (double)sub;
@@ -138,7 +139,7 @@ static double minAngleDeg(const std::vector<Point2D>& tri) {
         double bx = tri[k].x - tri[i].x, by = tri[k].y - tri[i].y;
         double dot = ax*bx + ay*by;
         double la = std::hypot(ax, ay), lb = std::hypot(bx, by);
-        if (la < 1e-30 || lb < 1e-30) return 0.0;
+        if (la < kDegenerate || lb < kDegenerate) return 0.0;
         double c = dot / (la * lb);
         c = std::max(-1.0, std::min(1.0, c));
         return std::acos(c) * 180.0 / M_PI;
@@ -473,7 +474,7 @@ std::vector<Point2D> MeshBuilder::simplifyContour(const std::vector<Point2D>& in
     double tol = tolerance > 0 ? tolerance : 1e-12;
     auto dp = douglasPeucker(clean, tol);
     double L = arcLen(dp);
-    if (L < 1e-30) return dp;
+    if (L < kDegenerate) return dp;
     double spacing = minSpacing > 0 ? minSpacing : (maxSpacing > 0 ? maxSpacing * 0.5 : L / (double)dp.size());
     if (maxSpacing > 0 && spacing > maxSpacing) spacing = maxSpacing;
     if (minSpacing > 0 && spacing < minSpacing) spacing = minSpacing;
@@ -525,12 +526,12 @@ FemMesh buildOnce(const cv::Mat& imageRgb,
 
     // Interface chains along pixel edges, each simplified exactly once so the
     // two materials on either side share the same constrained vertices.
-    const double tol = opts.boundaryTolerance > 0 ? opts.boundaryTolerance : 0.5 * std::min(dx, dy);
+    const double tol = opts.boundaryTolerance > 0 ? opts.boundaryTolerance : kDefaultBoundaryTolerancePx * std::min(dx, dy);
     // Next to 1 px features the interface stays less than half a pixel from the
     // pixel edges, so that it cannot reach the pixel centres and erase them.
-    const double thinTol = std::min(tol, 0.499 * std::min(dx, dy));
-    const double minS = opts.minSpacing > 0 ? opts.minSpacing : dx;
-    const double maxS = opts.maxSpacing > 0 ? opts.maxSpacing : 10.0 * dx;
+    const double thinTol = std::min(tol, kThinFeatureTolerancePx * std::min(dx, dy));
+    const double minS = opts.minSpacing > 0 ? opts.minSpacing : kDefaultMinSpacingPx * dx;
+    const double maxS = opts.maxSpacing > 0 ? opts.maxSpacing : kDefaultMaxSpacingPx * dx;
     std::vector<std::vector<Point2D>> polylines; // constraint polylines
     std::vector<char> polylineClosed;
     std::vector<Point2D> boundaryStops = forcedBoundary; // plus chain ends on the domain boundary
@@ -1036,15 +1037,15 @@ FemMesh buildPolarOnce(const cv::Mat& imageRgb,
     for (auto& c : mesh.contours) for (auto& p : c.points) p = phys(p);
 
     const double rMaxAll = F.P.rStart + F.aMax * F.P.dr;
-    const double minS = opts.minSpacing > 0 ? opts.minSpacing : F.P.dr;
-    const double maxS = opts.maxSpacing > 0 ? opts.maxSpacing : 10.0 * F.P.dr;
+    const double minS = opts.minSpacing > 0 ? opts.minSpacing : kDefaultMinSpacingPx * F.P.dr;
+    const double maxS = opts.maxSpacing > 0 ? opts.maxSpacing : kDefaultMaxSpacingPx * F.P.dr;
     // Interfaces are simplified in lattice units, as buildOnce does in pixels
     // (a lattice line stays exact, a staircase is smoothed alike), then each
     // lattice segment is mapped to metres with a vertex every minSpacing, so
     // that the chords follow the arcs.
-    const double tolL = opts.boundaryTolerance > 0 ? opts.boundaryTolerance / F.P.dr : 0.5;
-    const double thinTolL = std::min(tolL, 0.499);
-    const double minSL = opts.minSpacing > 0 ? opts.minSpacing / F.P.dr : 1.0;
+    const double tolL = opts.boundaryTolerance > 0 ? opts.boundaryTolerance / F.P.dr : kDefaultBoundaryTolerancePx;
+    const double thinTolL = std::min(tolL, kThinFeatureTolerancePx);
+    const double minSL = opts.minSpacing > 0 ? opts.minSpacing / F.P.dr : kDefaultMinSpacingPx;
     auto toMetres = [&](const std::vector<Point2D>& lat, bool closed) {
         std::vector<Point2D> latDense;
         latDense.push_back(lat[0]);
@@ -1562,7 +1563,7 @@ void MeshBuilder::evaluateQuality(FemMesh& mesh, const MeshBuildOptions& opts, b
             double bx = tri[k].x - tri[i].x, by = tri[k].y - tri[i].y;
             double dot = ax*bx + ay*by;
             double la = std::hypot(ax, ay), lb = std::hypot(bx, by);
-            if (la < 1e-30 || lb < 1e-30) return 0.0;
+            if (la < kDegenerate || lb < kDegenerate) return 0.0;
             double c = dot / (la * lb);
             c = std::max(-1.0, std::min(1.0, c));
             return std::acos(c) * 180.0 / M_PI;
@@ -1645,7 +1646,7 @@ void MeshBuilder::evaluateQuality(FemMesh& mesh, const MeshBuildOptions& opts, b
     }
     const double expectedArea = P.enabled ? polarArea : Lx * Ly;
     // Relative signed coverage error: < 0 hole/deficit, > 0 overlap/excess.
-    const double coverageError = expectedArea > 1e-30 ? (triangleArea - expectedArea) / expectedArea : 1.0;
+    const double coverageError = expectedArea > kDegenerate ? (triangleArea - expectedArea) / expectedArea : 1.0;
     if (std::getenv("OMFDM_PROFILE")) {
         std::fprintf(stderr, "FEM_PROFILE mesh_area: expectedArea=%.6g triangleArea=%.6g coverageError=%.3e\n",
                      expectedArea, triangleArea, coverageError);

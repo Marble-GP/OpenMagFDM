@@ -22,6 +22,7 @@ add_library(omfdm_core STATIC
     FemMesh.h
     FemEngine.cpp
     FemEngine.h
+    FemConstants.h
     tinyexpr/tinyexpr.cpp
     tinyexpr/tinyexpr.h
 )
