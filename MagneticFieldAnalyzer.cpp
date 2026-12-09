@@ -2169,7 +2169,7 @@ void MagneticFieldAnalyzer::computeMagnetizationGrids(int step) {
                     int img_i, img_j;
                     if (is_polar) {
                         if (r_orientation == "horizontal") { img_i = i; img_j = j; }
-                        else { img_i = j; img_j = i; }
+                        else { img_i = i; img_j = j; } // Mx_map has the image shape
                     } else {
                         img_i = i; img_j = j;
                     }
@@ -2285,7 +2285,7 @@ void MagneticFieldAnalyzer::computeMagnetizationGrids(int step) {
                     int img_i, img_j;
                     if (is_polar) {
                         if (r_orientation == "horizontal") { img_i = i; img_j = j; }
-                        else { img_i = j; img_j = i; }
+                        else { img_i = i; img_j = j; } // Mx_map has the image shape
                     } else {
                         img_i = i; img_j = j;
                     }
@@ -2332,7 +2332,7 @@ void MagneticFieldAnalyzer::computeMagnetizationGrids(int step) {
                 int img_i, img_j;
                 if (is_polar) {
                     if (r_orientation == "horizontal") { img_i = i; img_j = j; }
-                    else                                { img_i = j; img_j = i; }
+                    else                                { img_i = i; img_j = j; } // Mx_map has the image shape
                 } else {
                     img_i = i; img_j = j;
                 }
