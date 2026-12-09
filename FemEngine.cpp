@@ -1710,6 +1710,68 @@ void FemEngine::exportResults(const std::string& outDir) {
         closeChecked(cf, conditionsPath);
     }
 
+    const std::map<std::string, BodyForce> frc = computeBodyForces();
+    // Total co-energy, consistent with the nonlinear B-H constitutive law.
+    double E = 0.0;
+    for (const auto& t : mesh_.triangles) {
+        const auto& p0 = mesh_.vertices[t.v[0]].p;
+        const auto& p1 = mesh_.vertices[t.v[1]].p;
+        const auto& p2 = mesh_.vertices[t.v[2]].p;
+        double g[3][2], area = 0.0, signedArea = 0.0;
+        triangleGradients(p0, p1, p2, g, area, signedArea);
+        if (area < kDegenerate) continue;
+        double Bx, By;
+        elementFluxDensity(A_, t.v, g, Bx, By);
+        E += coEnergyDensity(std::hypot(Bx, By), t.material) * area;
+    }
+    if (!chunked_ || step_ == totalSteps_ - 1) { // the last step's
+        std::ofstream ef(outDir + "/Energy.txt");
+        ef << std::setprecision(15) << E << std::endl;
+        closeChecked(ef, outDir + "/Energy.txt");
+    }
+
+    // Keep the long-standing FDM/WebUI Forces CSV contract.
+    const std::string forcesPath = outDir + "/Forces/" + stepName + ".csv";
+    std::ofstream ff(forcesPath);
+    ff << "Material,RGB_R,RGB_G,RGB_B,Force_X[N/m],Force_Y[N/m],Force_Magnitude[N/m],Force_Radial[N/m],Torque_Origin[N*m/m],Torque_Center[N*m/m],Magnetic_Energy[J/m],Boundary_Pixels\n";
+    ff << "# Note: Forces and energies are per unit depth (2D analysis)\n";
+    ff << "# Torque_Origin: torque about coordinate origin; multiply by axial depth [m] for N*m\n";
+    ff << "# Torque_Center: Cartesian nodal-grid midpoint, or polar origin\n";
+    ff << "# _SYSTEM_TOTAL: Existing co-energy diagnostic; derivatives require fixed excitation and consistent PM energy\n";
+    ff << "# Boundary_Pixels: FEM: number of material triangles (legacy column name)\n";
+    ff << "# Force calculation method: Amperian, J = J_free + curl(M_source) + div((nu_body-nu0_body) grad(Az)), F = integral(J x B)\n";
+    ff << "# FEM: F_X = integral (J_X + curl M_X) x (B - B_X), B_X the open-space field of body X's own currents; mutual forces between bodies antisymmetrized (single field state)\n";
+    ff << "# Per-material Magnetic_Energy is not evaluated (legacy zero placeholder); use _SYSTEM_TOTAL only\n";
+    ff << "# Touching-material rows are an additive source decomposition, not contact tractions\n";
+    ff << std::scientific << std::setprecision(15);
+    std::map<std::string, const MatData*> materialByName;
+    for (const auto& md : matData_) materialByName.emplace(md.name, &md); // not a sign twin's colour
+    // Polar: about the origin, as the FDM.
+    const double centerX = polar() ? 0.0 : 0.5*(nx_-1)*dx_, centerY = polar() ? 0.0 : 0.5*(ny_-1)*dy_;
+    double tFx = 0.0, tFy = 0.0, tTq = 0.0;
+    for (const auto& kv : frc) {
+        const auto& r = kv.second;
+        int cr = 255, cg = 255, cb = 255;
+        auto it = materialByName.find(kv.first);
+        if (it != materialByName.end()) { cr = it->second->rgb[0]; cg = it->second->rgb[1]; cb = it->second->rgb[2]; }
+        const double fmag = std::hypot(r.fx, r.fy);
+        const double tqCenter = r.tq - (centerX*r.fy - centerY*r.fx);
+        ff << kv.first << "," << cr << "," << cg << "," << cb << ","
+           << r.fx << "," << r.fy << "," << fmag << ",0,"
+           << r.tq << "," << tqCenter << ",0," << r.count << "\n";
+        tFx += r.fx; tFy += r.fy; tTq += r.tq;
+    }
+    ff << "_SYSTEM_TOTAL,0,0,0,0,0,0,0,0,0," << E << ",0\n";
+    closeChecked(ff, forcesPath);
+    mark("forces");
+
+    updateFluxLinkage(Az, outDir);
+    mark("postprocess");
+}
+
+// Amperian force and torque of each calc_force material in the current
+// field state (see the derivation below); count is its triangle count.
+std::map<std::string, FemEngine::BodyForce> FemEngine::computeBodyForces() {
     // Amperian forces per body (material), the FEM form of the FDM contract
     // (AmperianForce.h): body X carries its free current J_X and its
     // magnetization M_X = (nu0 - nu(|B|)) B + M_source (zero outside X), i.e.
@@ -1741,7 +1803,7 @@ void FemEngine::exportResults(const std::string& outDir) {
     // K = M_X x n of the element(s) of X beside it, against the mean field of
     // the two elements. Source-free materials (mu_r = 1, no current, no
     // magnetization) and implicit air carry no current and get no force.
-    struct ForceAccum { double fx = 0.0, fy = 0.0, tq = 0.0; int count = 0; };
+    using ForceAccum = BodyForce;
     std::map<std::string, ForceAccum> frc;
     const int nTri = (int)mesh_.triangles.size();
     const int nVert = (int)mesh_.vertices.size();
@@ -2291,117 +2353,67 @@ void FemEngine::exportResults(const std::string& outDir) {
         auto& acc = frc[matData_[x].name];
         acc.fx += f.fx; acc.fy += f.fy; acc.tq += f.tq;
     }
-    // Total co-energy, consistent with the nonlinear B-H constitutive law.
-    double E = 0.0;
-    for (const auto& t : mesh_.triangles) {
-        const auto& p0 = mesh_.vertices[t.v[0]].p;
-        const auto& p1 = mesh_.vertices[t.v[1]].p;
-        const auto& p2 = mesh_.vertices[t.v[2]].p;
-        double g[3][2], area = 0.0, signedArea = 0.0;
-        triangleGradients(p0, p1, p2, g, area, signedArea);
-        if (area < kDegenerate) continue;
-        double Bx, By;
-        elementFluxDensity(A_, t.v, g, Bx, By);
-        E += coEnergyDensity(std::hypot(Bx, By), t.material) * area;
-    }
-    if (!chunked_ || step_ == totalSteps_ - 1) { // the last step's
-        std::ofstream ef(outDir + "/Energy.txt");
-        ef << std::setprecision(15) << E << std::endl;
-        closeChecked(ef, outDir + "/Energy.txt");
-    }
+    return frc;
+}
 
-    // Keep the long-standing FDM/WebUI Forces CSV contract.
-    const std::string forcesPath = outDir + "/Forces/" + stepName + ".csv";
-    std::ofstream ff(forcesPath);
-    ff << "Material,RGB_R,RGB_G,RGB_B,Force_X[N/m],Force_Y[N/m],Force_Magnitude[N/m],Force_Radial[N/m],Torque_Origin[N*m/m],Torque_Center[N*m/m],Magnetic_Energy[J/m],Boundary_Pixels\n";
-    ff << "# Note: Forces and energies are per unit depth (2D analysis)\n";
-    ff << "# Torque_Origin: torque about coordinate origin; multiply by axial depth [m] for N*m\n";
-    ff << "# Torque_Center: Cartesian nodal-grid midpoint, or polar origin\n";
-    ff << "# _SYSTEM_TOTAL: Existing co-energy diagnostic; derivatives require fixed excitation and consistent PM energy\n";
-    ff << "# Boundary_Pixels: FEM: number of material triangles (legacy column name)\n";
-    ff << "# Force calculation method: Amperian, J = J_free + curl(M_source) + div((nu_body-nu0_body) grad(Az)), F = integral(J x B)\n";
-    ff << "# FEM: F_X = integral (J_X + curl M_X) x (B - B_X), B_X the open-space field of body X's own currents; mutual forces between bodies antisymmetrized (single field state)\n";
-    ff << "# Per-material Magnetic_Energy is not evaluated (legacy zero placeholder); use _SYSTEM_TOTAL only\n";
-    ff << "# Touching-material rows are an additive source decomposition, not contact tractions\n";
-    ff << std::scientific << std::setprecision(15);
-    std::map<std::string, const MatData*> materialByName;
-    for (const auto& md : matData_) materialByName.emplace(md.name, &md); // not a sign twin's colour
-    // Polar: about the origin, as the FDM.
-    const double centerX = polar() ? 0.0 : 0.5*(nx_-1)*dx_, centerY = polar() ? 0.0 : 0.5*(ny_-1)*dy_;
-    double tFx = 0.0, tFy = 0.0, tTq = 0.0;
-    for (const auto& kv : frc) {
-        const auto& r = kv.second;
-        int cr = 255, cg = 255, cb = 255;
-        auto it = materialByName.find(kv.first);
-        if (it != materialByName.end()) { cr = it->second->rgb[0]; cg = it->second->rgb[1]; cb = it->second->rgb[2]; }
-        const double fmag = std::hypot(r.fx, r.fy);
-        const double tqCenter = r.tq - (centerX*r.fy - centerY*r.fx);
-        ff << kv.first << "," << cr << "," << cg << "," << cb << ","
-           << r.fx << "," << r.fy << "," << fmag << ",0,"
-           << r.tq << "," << tqCenter << ",0," << r.count << "\n";
-        tFx += r.fx; tFy += r.fy; tTq += r.tq;
-    }
-    ff << "_SYSTEM_TOTAL,0,0,0,0,0,0,0,0,0," << E << ",0\n";
-    closeChecked(ff, forcesPath);
-    mark("forces");
-
-    // flux linkage (material-pair variant)
-    if (config_["flux_linkage"]) {
-        auto sampleAz = [&](double x, double y, double& value) {
-            const int ti = findTriangle(x, y);
-            if (ti < 0) return false;
-            double l0,l1,l2;
-            if (!pointInTri(x,y,mesh_,ti,l0,l1,l2)) return false;
-            const auto& t = mesh_.triangles[ti];
-            value = l0*A_[t.v[0]] + l1*A_[t.v[1]] + l2*A_[t.v[2]];
-            return true;
-        };
-        std::vector<std::string> names;
-        std::vector<double> values;
-        for (const auto& p : config_["flux_linkage"]) {
-            names.push_back(p["name"] ? p["name"].as<std::string>() : "path");
-            const bool hasA = (bool)p["material_a"], hasB = (bool)p["material_b"];
-            const bool useMat = hasA || hasB || (p["use_material"] && p["use_material"].as<bool>());
-            double phi = std::numeric_limits<double>::quiet_NaN();
-            if (useMat) {
-                const std::string ma = hasA ? p["material_a"].as<std::string>() : "";
-                const std::string mb = hasB ? p["material_b"].as<std::string>() : "";
-                double sa = 0.0, sb = 0.0, wa = 0.0, wb = 0.0;
-                int ca = 0, cb = 0;
-                for (int iy = 0; iy < ny_; ++iy) {
-                    for (int ix = 0; ix < nx_; ++ix) {
-                        const int midx = mask_[iy*nx_+ix];
-                        const std::string mname = (midx >= 0 && midx < (int)matData_.size()) ? matData_[midx].name : "air";
-                        if ((!hasA || mname != ma) && (!hasB || mname != mb)) continue;
-                        const double a = Az(ix, iy);
-                        if (!std::isfinite(a)) continue;
-                        // Polar: weight r (the cell Jacobian), as the FDM.
-                        const double w = polar() ? meshOpts_.polar.rStart +
-                            (meshOpts_.polar.rOnColumns ? ix : iy) * meshOpts_.polar.dr : 1.0;
-                        if (hasA && mname == ma) { sa += w * a; wa += w; ++ca; }
-                        if (hasB && mname == mb) { sb += w * a; wb += w; ++cb; }
-                    }
+// Flux linkage of the configured paths (material-pair averages or
+// start-end differences of Az) for this step; Az is the exported
+// pixel-lattice potential.
+void FemEngine::updateFluxLinkage(const Eigen::MatrixXd& Az, const std::string& outDir) {
+    if (!config_["flux_linkage"]) return;
+    auto sampleAz = [&](double x, double y, double& value) {
+        const int ti = findTriangle(x, y);
+        if (ti < 0) return false;
+        double l0,l1,l2;
+        if (!pointInTri(x,y,mesh_,ti,l0,l1,l2)) return false;
+        const auto& t = mesh_.triangles[ti];
+        value = l0*A_[t.v[0]] + l1*A_[t.v[1]] + l2*A_[t.v[2]];
+        return true;
+    };
+    std::vector<std::string> names;
+    std::vector<double> values;
+    for (const auto& p : config_["flux_linkage"]) {
+        names.push_back(p["name"] ? p["name"].as<std::string>() : "path");
+        const bool hasA = (bool)p["material_a"], hasB = (bool)p["material_b"];
+        const bool useMat = hasA || hasB || (p["use_material"] && p["use_material"].as<bool>());
+        double phi = std::numeric_limits<double>::quiet_NaN();
+        if (useMat) {
+            const std::string ma = hasA ? p["material_a"].as<std::string>() : "";
+            const std::string mb = hasB ? p["material_b"].as<std::string>() : "";
+            double sa = 0.0, sb = 0.0, wa = 0.0, wb = 0.0;
+            int ca = 0, cb = 0;
+            for (int iy = 0; iy < ny_; ++iy) {
+                for (int ix = 0; ix < nx_; ++ix) {
+                    const int midx = mask_[iy*nx_+ix];
+                    const std::string mname = (midx >= 0 && midx < (int)matData_.size()) ? matData_[midx].name : "air";
+                    if ((!hasA || mname != ma) && (!hasB || mname != mb)) continue;
+                    const double a = Az(ix, iy);
+                    if (!std::isfinite(a)) continue;
+                    // Polar: weight r (the cell Jacobian), as the FDM.
+                    const double w = polar() ? meshOpts_.polar.rStart +
+                        (meshOpts_.polar.rOnColumns ? ix : iy) * meshOpts_.polar.dr : 1.0;
+                    if (hasA && mname == ma) { sa += w * a; wa += w; ++ca; }
+                    if (hasB && mname == mb) { sb += w * a; wb += w; ++cb; }
                 }
-                if ((!hasA || ca > 0) && (!hasB || cb > 0))
-                    phi = (wa > 0.0 ? sa/wa : 0.0) - (wb > 0.0 ? sb/wb : 0.0);
-            } else if (p["start"] && p["end"]) {
-                const auto s = p["start"].as<std::vector<double>>();
-                const auto e = p["end"].as<std::vector<double>>();
-                double a0 = 0.0, a1 = 0.0;
-                if (s.size() >= 2 && e.size() >= 2 && sampleAz(s[0], s[1], a0) && sampleAz(e[0], e[1], a1))
-                    phi = a1 - a0;
             }
-            values.push_back(phi);
+            if ((!hasA || ca > 0) && (!hasB || cb > 0))
+                phi = (wa > 0.0 ? sa/wa : 0.0) - (wb > 0.0 ? sb/wb : 0.0);
+        } else if (p["start"] && p["end"]) {
+            const auto s = p["start"].as<std::vector<double>>();
+            const auto e = p["end"].as<std::vector<double>>();
+            double a0 = 0.0, a1 = 0.0;
+            if (s.size() >= 2 && e.size() >= 2 && sampleAz(s[0], s[1], a0) && sampleAz(e[0], e[1], a1))
+                phi = a1 - a0;
         }
-        // All steps so far, rewritten after every step (as the FDM).
-        if (step_ == 0) fluxRows_.clear();
-        fluxNames_ = names;
-        if ((int)fluxRows_.size() < step_ + 1) fluxRows_.resize(step_ + 1);
-        fluxRows_[step_] = values;
-        // Chunks of a parallel sweep leave the shared files to the merge (run()).
-        if (!chunked_) writeFluxFiles(outDir);
+        values.push_back(phi);
     }
-    mark("postprocess");
+    // All steps so far, rewritten after every step (as the FDM).
+    if (step_ == 0) fluxRows_.clear();
+    fluxNames_ = names;
+    if ((int)fluxRows_.size() < step_ + 1) fluxRows_.resize(step_ + 1);
+    fluxRows_[step_] = values;
+    // Chunks of a parallel sweep leave the shared files to the merge (run()).
+    if (!chunked_) writeFluxFiles(outDir);
 }
 
 void FemEngine::writeFluxFiles(const std::string& outDir) const {

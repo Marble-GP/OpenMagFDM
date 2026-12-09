@@ -282,6 +282,10 @@ private:
     // A failed remesh rolls back to the previous valid mesh and stops.
     int refine(const std::string& outDir, std::string& err);
     void exportResults(const std::string& outDir);
+    // Amperian force, torque and triangle count of a calc_force material.
+    struct BodyForce { double fx = 0.0, fy = 0.0, tq = 0.0; int count = 0; };
+    std::map<std::string, BodyForce> computeBodyForces();
+    void updateFluxLinkage(const Eigen::MatrixXd& Az, const std::string& outDir);
     // Model image, sources and sign twins of a transient step: pixels of a
     // source material that crossed an antiperiodic seam an odd number of
     // times become a twin material (same name and law, negated sources) with
