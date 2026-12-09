@@ -3095,6 +3095,8 @@ int FemEngine::run(const std::string& outDir, FemEngineResult* info) {    FemEng
     for (int step = 0; step < steps; ++step) {
         step_ = step;
         if (transient_) {
+            // Same header as the FDM: the WebUI reads it for progress.
+            std::cout << "\n--- Step " << step + 1 << " / " << steps << " ---" << std::endl;
             if (step > 0 && model_->modelSliding()) model_->modelAdvanceSlide();
             if (!prepareStep(step, err)) return failWith("config_error", step > 0);
         }

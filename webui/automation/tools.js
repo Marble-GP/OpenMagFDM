@@ -17,7 +17,7 @@ const definitions = [
     ['files_stat','read','Get size and revision. For deletion, inspect this exact target first; directories include descendants.',{id}],
     ['files_read','read','Read a bounded text or binary segment of a workspace file. Never accepts OS paths.',{id,offset:page.offset,length:z.number().int().min(1).max(524288).default(262144),text:z.boolean().default(false)}],
     ['yaml_inspect','read','Editor-level YAML checks; does not certify physics or resolve external references.',{content:z.string().max(1024*1024)}],
-    ['yaml_template','read','Generate a conservative editable starter configuration or material library, without saving it. kind fem: static cartesian model on the image-based FEM engine, starting with a mesh-only check.',{kind:z.enum(['cartesian','polar','materials','fem'])}],
+    ['yaml_template','read','Generate a conservative editable starter configuration or material library, without saving it. kind fem: cartesian model on the image-based FEM engine, starting with a mesh-only check.',{kind:z.enum(['cartesian','polar','materials','fem'])}],
     ['yaml_write','edit','Create/update configuration or materials. expectedRevision=null means create only. Replacing also requires replace permission.',{id,content:z.string().max(100*1024),expectedRevision:expected}],
     ['files_rename','edit','Rename an unchanged file or result directory within its category. Never overwrites another target.',{id,targetId:id,revision}],
     ['files_delete','delete','PERMANENTLY delete this exact unchanged target. Obtain its revision/size with files_stat first. No recycle bin; active output cannot be deleted.',{id,revision}],
@@ -71,7 +71,7 @@ const outputs={
 function template(kind) {
     if(kind==='materials')return schema.snippets?.lib_file_template?.snippet || 'material_presets:\n  air:\n    mu_r: 1.0\n';
     const bc={type:'dirichlet',value:0};
-    if(kind==='fem')return '# Starter FEM model (static, cartesian, numeric mu_r/jz or B-H tables). mesh_only builds and checks the mesh\n'+
+    if(kind==='fem')return '# Starter FEM model (cartesian; materials, formulas and transient as for the FDM). mesh_only builds and checks the mesh\n'+
         '# (Mesh/mesh.png, Mesh/mesh.json, fem_report.json) without solving; set it to false to solve.\n'+
         template('cartesian').replace(/^#.*\n/,'')+yaml.dump({solver:{engine:'fem',fem:{mesh_only:true,mesh:{min_angle_deg:25}}}});
     return '# Starter model: set RGB materials and physical dimensions before running.\n'+yaml.dump({coordinate_system:kind,mesh:{dx:0.001,dy:0.001},

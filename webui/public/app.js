@@ -4507,9 +4507,9 @@ function buildCartesianYamlBlock(filename, opts) {
         lines.push('# materials: run "Detect Colors & Generate YAML Template" on this image to');
         lines.push('#            populate rgb -> {mu_r | B-H | magnetization | jz} for each region.');
     }
-    // Commented FEM switch: static cartesian models can run on the image-based FEM
+    // Commented FEM switch: cartesian models can run on the image-based FEM
     // engine; mesh_only checks the mesh (Results > FEM Mesh) before a full solve.
-    lines.push('# --- Optional: image-based FEM engine (static cartesian only; no transient, no formulas) ---');
+    lines.push('# --- Optional: image-based FEM engine (cartesian only; no domain decomposition) ---');
     lines.push('# solver:');
     lines.push('#   engine: fem');
     lines.push('#   fem:');
