@@ -15,5 +15,7 @@
     "**/third_party/**"
   ],
   "workflowMode": "actions",
-  "maxChunks": 5
+  "maxChunks": 5,
+  "integrate": true,
+  "fetchHeadFiles": true
 }

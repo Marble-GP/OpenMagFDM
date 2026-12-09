@@ -31,19 +31,51 @@ export function isExcluded(path, patterns) {
   });
 }
 
+/**
+ * git が引用符で囲んだパス（"a/\346\227\245.txt" など）を元の文字列に戻す。
+ * 非 ASCII 文字は UTF-8 のバイト列が 8 進数（\ooo）で表記されるため、バイト列として復元してから復号する。
+ */
+export function unquoteGitPath(s) {
+  if (!(s.length >= 2 && s.startsWith('"') && s.endsWith('"'))) return s;
+  const bytes = [];
+  const body = s.slice(1, -1);
+  const esc = { a: 7, b: 8, t: 9, n: 10, v: 11, f: 12, r: 13, '"': 34, "\\": 92 };
+  for (let i = 0; i < body.length; i++) {
+    const c = body[i];
+    if (c !== "\\") { bytes.push(...Buffer.from(c, "utf8")); continue; }
+    const oct = body.slice(i + 1, i + 4);
+    if (/^[0-3][0-7]{2}$/.test(oct)) { bytes.push(parseInt(oct, 8)); i += 3; continue; }
+    const n = body[i + 1];
+    bytes.push(esc[n] ?? n.charCodeAt(0));
+    i += 1;
+  }
+  return Buffer.from(bytes).toString("utf8");
+}
+
+const stripSide = (p) => p.replace(/^[ab]\//, "");
+
+// 1 ファイル分の差分から、変更後のパス（削除の場合は変更前のパス）を求める
+function diffPath(text) {
+  const line = (re) => text.match(re)?.[1]?.replace(/\t$/, "");
+  const plus = line(/^\+\+\+ (.+)$/m);
+  const minus = line(/^--- (.+)$/m);
+  if (plus && plus !== "/dev/null") return stripSide(unquoteGitPath(plus));
+  if (minus && minus !== "/dev/null") return stripSide(unquoteGitPath(minus));
+  // バイナリ・モード変更・名前の変更のみの場合は ---/+++ 行がない
+  const renameTo = line(/^rename to (.+)$/m);
+  if (renameTo) return unquoteGitPath(renameTo);
+  const head = text.match(/^diff --git (.+)$/m)?.[1] ?? "";
+  const quoted = head.match(/^("(?:[^"\\]|\\.)*"|\S+) ("(?:[^"\\]|\\.)*")$/) ?? head.match(/^("(?:[^"\\]|\\.)*") (.+)$/);
+  if (quoted) return stripSide(unquoteGitPath(quoted[2]));
+  const plain = head.match(/^a\/(.+?) b\/(.+)$/);
+  return plain ? plain[2] : "";
+}
+
 export function splitDiff(diff) {
   return diff
     .split(/^(?=diff --git )/m)
     .filter(Boolean)
-    .map((text) => {
-      const match = text.match(/^diff --git a\/(.+?) b\/(.+)$/m);
-      let path = match ? match[2].trim() : "";
-      // git quotes paths containing special characters
-      if (path.startsWith('"') && path.endsWith('"')) {
-        path = path.slice(1, -1).replace(/\\(.)/g, "$1");
-      }
-      return { path, text };
-    });
+    .map((text) => ({ path: diffPath(text), text }));
 }
 
 export function filterDiff(diff, excludePaths) {
@@ -86,18 +118,80 @@ function cutAtLine(text, maxChars) {
   return nl > 0 ? slice.slice(0, nl + 1) : slice;
 }
 
+const HUNK_HEADER = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(.*)$/;
+const LINE_CUT_MARKER = " ... (この行は長すぎるため途中で切り捨てました)";
+
+/**
+ * 上限を超える 1 ハンクを、行単位で maxChars 以内の小ハンクに分ける。
+ * 各小ハンクには行番号を計算し直したハンクヘッダを付けるため、分けた後も行番号で指摘できる。
+ * 1 行だけで上限を超える場合（minify されたコードなど）のみ、その行を途中で切り、cut とする。
+ * 戻り値: [{ text, cut }]
+ */
+export function splitHunk(hunk, maxChars) {
+  if (hunk.length <= maxChars) return [{ text: hunk, cut: false }];
+  const nl = hunk.indexOf("\n");
+  const headLine = nl >= 0 ? hunk.slice(0, nl) : hunk;
+  const m = headLine.match(HUNK_HEADER);
+  if (!m) return [{ text: cutAtLine(hunk, maxChars - CUT_MARKER.length) + CUT_MARKER, cut: true }];
+  const context = m[5];
+  let oldLine = Number(m[1]);
+  let newLine = Number(m[3]);
+  const lines = hunk.slice(nl + 1).split(/(?<=\n)/);
+
+  const out = [];
+  let seg = [];
+  let segLen = 0;
+  let segOld = oldLine;
+  let segNew = newLine;
+  let segCut = false;
+  let oldCount = 0;
+  let newCount = 0;
+  const headerFor = (os, oc, ns, nc) =>
+    `@@ -${oc === 0 ? Math.max(0, os - 1) : os},${oc} +${nc === 0 ? Math.max(0, ns - 1) : ns},${nc} @@${context}\n`;
+  // ヘッダ行の長さは行番号の桁数で変わるため、元のヘッダ + 余裕を見込む
+  // 元のヘッダで件数が省略されていても（"@@ -1 +1 @@"）、",N" の追加と行番号の桁増えに足りる余裕を取る
+  const headerReserve = headLine.length + 48;
+  // 分割位置の直後に来る "\ No newline at end of file" 行（約 30 文字）も収まるよう余裕を取る
+  const lineBudget = maxChars - headerReserve - 40;
+  const flush = () => {
+    if (seg.length === 0) return;
+    out.push({ text: headerFor(segOld, oldCount, segNew, newCount) + seg.join(""), cut: segCut });
+    seg = []; segLen = 0; segCut = false; oldCount = 0; newCount = 0;
+    segOld = oldLine; segNew = newLine;
+  };
+  for (let line of lines) {
+    let lineCut = false;
+    if (line.length > lineBudget) {
+      line = line.slice(0, Math.max(1, lineBudget - LINE_CUT_MARKER.length - 1)) + LINE_CUT_MARKER + "\n";
+      lineCut = true;
+    }
+    // "\ No newline at end of file" は直前の行の注記なので、その前では分けない
+    if (segLen + line.length > lineBudget && line[0] !== "\\") flush();
+    seg.push(line);
+    segLen += line.length;
+    segCut = segCut || lineCut;
+    const tag = line[0];
+    if (tag === " " || tag === "\n") { oldLine++; newLine++; oldCount++; newCount++; }
+    else if (tag === "-") { oldLine++; oldCount++; }
+    else if (tag === "+") { newLine++; newCount++; }
+    // "\ No newline at end of file" は行番号に数えない
+  }
+  flush();
+  return out;
+}
+
 /**
  * 1 ファイルの差分を maxChars 以内の断片に分ける。
  * 収まる場合は 1 断片。収まらない場合はハンク単位で分け、各断片にファイルヘッダを付ける。
- * 1 ハンクだけで収まらない場合はそのハンクを切り捨てて partial とする。
+ * 1 ハンクだけで収まらない場合は、そのハンクを行単位の小ハンクに分ける（内容は捨てない）。
  */
 export function splitFileDiff(file, maxChars) {
   if (file.text.length <= maxChars) {
     return [{ path: file.path, text: file.text, part: 1, parts: 1, cut: false }];
   }
   const { header, hunks } = splitHunks(file.text);
-  const budget = maxChars - header.length - CUT_MARKER.length;
-  if (hunks.length === 0 || budget < 200) {
+  const budget = maxChars - header.length;
+  if (hunks.length === 0 || budget < 400) {
     // ヘッダだけで上限近い（巨大なバイナリ/リネーム情報など）: 先頭だけを使う
     return [{ path: file.path, text: cutAtLine(file.text, maxChars - CUT_MARKER.length) + CUT_MARKER, part: 1, parts: 1, cut: true }];
   }
@@ -108,13 +202,10 @@ export function splitFileDiff(file, maxChars) {
     if (cur) pieces.push({ text: header + cur, cut });
     cur = ""; cut = false;
   };
-  for (const hunk of hunks) {
-    let h = hunk;
-    let hunkCut = false;
-    if (h.length > budget) { h = cutAtLine(h, budget) + CUT_MARKER; hunkCut = true; }
-    if (cur && cur.length + h.length > maxChars - header.length) flush();
-    cur += h;
-    cut = cut || hunkCut;
+  for (const sub of hunks.flatMap((h) => splitHunk(h, budget))) {
+    if (cur && cur.length + sub.text.length > budget) flush();
+    cur += sub.text;
+    cut = cut || sub.cut;
   }
   flush();
   return pieces.map((p, i) => ({ path: file.path, text: p.text, part: i + 1, parts: pieces.length, cut: p.cut }));
