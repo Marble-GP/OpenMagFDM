@@ -6,7 +6,7 @@
       "example": "coordinate_system: polar"
     },
     "solver": {
-      "description": "Solver engine selection. 'fdm' (default) or 'fem' (image-based 2D FEM). FEM supports cartesian static analysis only.",
+      "description": "Solver engine selection. 'fdm' (default) or 'fem' (image-based 2D FEM). FEM supports cartesian and polar coordinates (static and transient analysis; domain_decomposition is an FDM mode and is ignored).",
       "children": ["engine", "fem"],
       "example": "solver:\n  engine: fem\n  fem:\n    mesh:\n      min_spacing: 0.001"
     },
@@ -17,7 +17,7 @@
       "validParents": ["solver"]
     },
     "fem": {
-      "description": "Image-based 2D FEM options (cartesian static analysis only).",
+      "description": "Image-based 2D FEM options (cartesian or polar coordinates; spacings in metres). The FEM writes the FDM result folders (Az, Mu, H, Jz, EnergyDensity, Forces, FluxLinkage) on the same pixel lattice, plus FEM-only outputs: Energy.txt (total co-energy, also the _SYSTEM_TOTAL row; written with Forces), Mesh/ and fem_report.json (fem_steps.csv for a transient run). Forces rows: calc_force materials in configuration order, then _GROUP:a+b rows for touching bodies.",
       "children": ["mesh", "refinement", "mesh_only"],
       "example": "fem:\n  mesh:\n    min_spacing: 0.001\n  refinement:\n    enabled: true",
       "validParents": ["solver"]
@@ -35,7 +35,7 @@
       "validParents": ["mesh"]
     },
     "max_spacing": {
-      "description": "FEM maximum mesh edge spacing [m].",
+      "description": "FEM maximum mesh edge spacing [m]: the node spacing inside the regions (default 10·dx). A material's fem_max_spacing replaces it inside that material.",
       "type": "number",
       "example": "max_spacing: 0.005",
       "validParents": ["mesh"]
@@ -52,6 +52,18 @@
       "example": "min_angle_deg: 20",
       "validParents": ["mesh"]
     },
+    "max_growth_ratio": {
+      "description": "FEM element size grading (> 1, e.g. 1.3): the target size grows by at most (ratio - 1) times the distance from the material interfaces and walls (where it is min_spacing) and from a finer material. Smaller values give a smoother, finer mesh with more nodes. Omitted: no grading (sizes change at the interfaces).",
+      "type": "number",
+      "example": "max_growth_ratio: 1.3",
+      "validParents": ["mesh"]
+    },
+    "gap_layers": {
+      "description": "FEM element layers across a narrow air gap between two bodies (0 disables, at most 16). The force on a body is read from the field in the air around it, which needs nodes inside the gap.",
+      "type": "integer",
+      "example": "gap_layers: 2",
+      "validParents": ["mesh"]
+    },
     "max_nodes": {
       "description": "FEM mesh node budget.",
       "type": "integer",
@@ -59,8 +71,8 @@
       "validParents": ["mesh"]
     },
     "refinement": {
-      "description": "FEM adaptive ZZ refinement options.",
-      "children": ["enabled", "max_rounds", "theta", "target_relative_error"],
+      "description": "FEM adaptive ZZ refinement options. With a calc_force material and no enabled key, the mesh is refined for the forces automatically (stopped by force_tolerance).",
+      "children": ["enabled", "max_rounds", "theta", "target_relative_error", "force_tolerance"],
       "example": "refinement:\n  enabled: true\n  max_rounds: 8\n  theta: 0.5",
       "validParents": ["fem"]
     },
@@ -80,6 +92,12 @@
       "description": "Relative ZZ error target for stopping FEM refinement.",
       "type": "number",
       "example": "target_relative_error: 0.001",
+      "validParents": ["refinement"]
+    },
+    "force_tolerance": {
+      "description": "FEM force-goal refinement: stop when the forces and torques of the calc_force bodies change by less than this fraction between rounds (default 0.05; used automatically with calc_force materials).",
+      "type": "number",
+      "example": "force_tolerance: 0.05",
       "validParents": ["refinement"]
     },
     "variables": {
@@ -169,7 +187,7 @@
       "example": "type: dirichlet"
     },
     "value": {
-      "description": "Boundary condition value. For Dirichlet: fixed Az value. For Neumann: normal derivative. For periodic: >=0 normal periodic, <0 anti-periodic",
+      "description": "Boundary condition value. For Dirichlet: fixed Az value. For Neumann: ignored (zero-flux side; use robin with alpha 0 for a given flux). For periodic: >=0 normal periodic, <0 anti-periodic",
       "type": "number",
       "example": "value: 0.0"
     },
@@ -278,7 +296,7 @@
     "materials": {
       "description": "Material definitions (any material name is allowed)",
       "acceptsAnyChild": true,
-      "childrenProperties": ["rgb", "mu_r", "B-H", "bh_type", "jz", "calc_force", "anti_aliasing", "preset", "magnetization"],
+      "childrenProperties": ["rgb", "mu_r", "B-H", "bh_type", "jz", "calc_force", "anti_aliasing", "preset", "magnetization", "fem_max_spacing"],
       "example": "materials:\n  air:\n    rgb: [255, 255, 255]\n    mu_r: 1.0\n    jz: 0.0\n  iron:\n    rgb: [128, 128, 128]\n    mu_r: 1000.0\n    jz: 0.0\n    calc_force: true"
     },
     "rgb": {
@@ -303,6 +321,12 @@
       "description": "Calculate Maxwell stress force on this material (true/false)",
       "type": "boolean",
       "example": "calc_force: true",
+      "validParents": ["materials"]
+    },
+    "fem_max_spacing": {
+      "description": "FEM only (the FDM ignores it): target element size [m] inside this material, in place of solver.fem.mesh.max_spacing; finer (an air gap, a magnet) or coarser (outer air) than it, not below min_spacing. Mesh/mesh.json reports each material's mean and largest element edge.",
+      "type": "number",
+      "example": "fem_max_spacing: 0.0005",
       "validParents": ["materials"]
     },
     "anti_aliasing": {
@@ -651,7 +675,7 @@
       "validParents": ["magnetization"]
     },
     "Br": {
-      "description": "Residual flux density [T] for permanent magnets (remanence). Preferred over Hc — directly available from datasheets. Internally converts to M0=Br/μ₀. Can also be derived automatically from B-H: data when H[0]=0",
+      "description": "Residual flux density [T] for permanent magnets (remanence). Preferred over Hc — directly available from datasheets. Internally M0=Br/(μ₀·μr) with the linear (recoil) mu_r, so that B=Br at H=0 (Br/μ₀ for a nonlinear mu_r law). Can also be derived automatically from B-H: data when H[0]=0",
       "type": "number",
       "example": "Br: 1.2",
       "validParents": ["magnetization"]

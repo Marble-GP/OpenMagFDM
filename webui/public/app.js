@@ -4309,6 +4309,26 @@ function ensureDDHintBlock(yamlString) {
     return yamlString + sep + DD_HINT_BLOCK;
 }
 
+// Commented FEM switch of the generated YAML (cartesian and polar models can
+// run on the image-based FEM engine; mesh_only checks the mesh in Results >
+// FEM Mesh before a full solve). Pure function: shared with the tests.
+function femSwitchCommentLines() {
+    return [
+        '# --- Optional: image-based FEM engine (cartesian or polar; domain decomposition is ignored) ---',
+        '# solver:',
+        '#   engine: fem',
+        '#   fem:',
+        '#     mesh_only: true             # build + check the mesh only; open the "FEM Mesh" plot, then remove',
+        '#     mesh:',
+        '#       min_angle_deg: 25         # triangle quality gate',
+        '#       gap_layers: 2             # element layers across narrow air gaps (needed for forces)',
+        '#       max_growth_ratio: 1.3     # grade the element size away from interfaces (omit: no grading)',
+        '#       # per material: materials.<name>.fem_max_spacing: 0.0005 (element size [m] inside it)',
+        '#     refinement:                 # with calc_force the mesh is refined for the forces by default',
+        '#       force_tolerance: 0.05     # stop when the forces change by less than 5 % between rounds',
+    ];
+}
+
 // Build the polar coordinate_system / polar_domain / boundary block as a
 // hand-rolled YAML string. `jsyaml.dump` strips comments, so the block
 // has to be assembled as text instead of through the dumper.
@@ -4357,6 +4377,7 @@ function buildPolarYamlBlock(filename, polarDomain) {
     // YAML elsewhere preserves that link.
     lines.push('# The CLI image argument is authoritative; this filename records the image used to size the mesh.');
     lines.push(`image_path: ${filename}`);
+    lines.push(...femSwitchCommentLines());
 
     // Phase D.3 / Phase F.2: optional transient slide skeleton from the
     // air-gap marker. Polar save target only; the cartesian path emits
@@ -4507,15 +4528,7 @@ function buildCartesianYamlBlock(filename, opts) {
         lines.push('# materials: run "Detect Colors & Generate YAML Template" on this image to');
         lines.push('#            populate rgb -> {mu_r | B-H | magnetization | jz} for each region.');
     }
-    // Commented FEM switch: static cartesian models can run on the image-based FEM
-    // engine; mesh_only checks the mesh (Results > FEM Mesh) before a full solve.
-    lines.push('# --- Optional: image-based FEM engine (static cartesian only; no transient, no formulas) ---');
-    lines.push('# solver:');
-    lines.push('#   engine: fem');
-    lines.push('#   fem:');
-    lines.push('#     mesh_only: true             # build + check the mesh only; open the "FEM Mesh" plot, then remove');
-    lines.push('#     mesh:');
-    lines.push('#       min_angle_deg: 25         # triangle quality gate');
+    lines.push(...femSwitchCommentLines());
     // Commented LINEAR-slide transient skeleton (the linear-motor analogue of the
     // rotary sweep). Left commented because the slide region is image-specific.
     lines.push('# --- Optional: linear motion (mover translation along the travel axis) ---');
@@ -10057,13 +10070,23 @@ function femMeshSummary(mesh, report) {
     const q = mesh?.quality || {}, num = (v, d = 1) => Number.isFinite(v) ? v.toFixed(d) : '?';
     const parts = [];
     if (report?.status) parts.push(report.status === 'completed' ? 'solved' : report.status.replace(/_/g, ' '));
-    parts.push(`${mesh?.nodes ?? '?'} nodes / ${mesh?.triangles ?? '?'} triangles`);
+    // A transient run remeshes every step; the artifacts are one step's mesh.
+    const stepLabel = mesh?.remeshed_each_step ? `step ${mesh.step ?? 1} mesh (remeshed each step): ` : '';
+    parts.push(`${stepLabel}${mesh?.nodes ?? '?'} nodes / ${mesh?.triangles ?? '?'} triangles`);
     parts.push(`min angle ${num(q.min_angle_deg)}° (gate ${num(q.min_angle_gate_deg, 0)}°)`);
     if (mesh?.checks?.flagged_triangles > 0) parts.push(`${mesh.checks.flagged_triangles} flagged (orange)`);
+    const growth = mesh?.size_control?.max_growth_ratio;
+    if (Number.isFinite(growth)) parts.push(`growth ≤ ${growth}`);
+    const mm = v => Number.isFinite(v) ? (v * 1e3).toPrecision(3) : '?';
+    for (const m of Array.isArray(mesh?.checks?.materials) ? mesh.checks.materials : [])
+        if (Number.isFinite(m?.fem_max_spacing_m))
+            parts.push(`${m.name} edge ${mm(m.mean_edge_m)} mm (target ${mm(m.fem_max_spacing_m)} mm)`);
     const issues = Array.isArray(mesh?.issues) ? mesh.issues.slice() : [];
     const reason = String(report?.error || '').replace(/^FEM_[A-Z_]+:\s*/, '');
     if (reason && !issues.some(i => i.includes(reason))) issues.unshift(report.error);
     if (report?.solver && report.solver.converged === false && report.status !== 'mesh_only') issues.push('nonlinear solve did not converge');
+    if (report?.solver?.force_not_converged_steps > 0)
+        issues.push(`forces not converged to force_tolerance in ${report.solver.force_not_converged_steps} step(s); refine the mesh`);
     return {passed: q.passed === true, text: parts.join(' · '), issues};
 }
 
@@ -10888,6 +10911,63 @@ function resetFluxLinkagePoints(containerId) {
 }
 
 // Helper: Load force data for a specific step
+// Forces CSV rows. Material rows are bodies; rows starting with "_" are not
+// (_SYSTEM_TOTAL: the co-energy; _GROUP:a+b: touching bodies as one rigid
+// body, already the sum of its materials) and stay out of the totals.
+// Pure function: shared with the tests.
+function parseForcesCsv(textData) {
+    const lines = String(textData || '').trim().split(/\r?\n/);
+    const headerIdx = lines.findIndex(l => l.startsWith('Material,'));
+    if (headerIdx === -1) return null;
+    const headers = lines[headerIdx].split(',');
+    const col = test => headers.findIndex(h => h && test(h.trim()));
+    const materialIdx = col(h => h === 'Material');
+    const rgbRIdx = col(h => h.includes('RGB_R')), rgbGIdx = col(h => h.includes('RGB_G')), rgbBIdx = col(h => h.includes('RGB_B'));
+    const forceXIdx = col(h => h.includes('Force_X')), forceYIdx = col(h => h.startsWith('Force_Y'));
+    const torqueOriginIdx = col(h => h.includes('Torque_Origin'));
+    const energyIdx = col(h => h.includes('Magnetic_Energy'));
+    // Fallback: old format (Torque only)
+    const torqueIdx = torqueOriginIdx !== -1 ? torqueOriginIdx : col(h => h.includes('Torque'));
+    if (forceXIdx === -1 || forceYIdx === -1 || torqueIdx === -1) return null;
+    const materials = [];
+    const total = { force_x: 0, force_y: 0, torque: 0 };
+    let systemTotalEnergy = 0;
+    for (let i = headerIdx + 1; i < lines.length; i++) {
+        const line = lines[i].trim();
+        if (line.startsWith('#') || line.length === 0) continue;
+        const values = line.split(',');
+        if (values.length <= Math.max(forceXIdx, forceYIdx, torqueIdx)) continue;
+        const name = materialIdx !== -1 ? values[materialIdx].trim() : `Material_${materials.length}`;
+        if (name === '_SYSTEM_TOTAL') {
+            systemTotalEnergy = energyIdx !== -1 ? (parseFloat(values[energyIdx]) || 0) : 0;
+            continue;
+        }
+        const int = idx => idx !== -1 ? parseInt(values[idx]) || 0 : 0;
+        const row = {
+            name,
+            color: `rgb(${int(rgbRIdx)}, ${int(rgbGIdx)}, ${int(rgbBIdx)})`,
+            force_x: parseFloat(values[forceXIdx]) || 0,
+            force_y: parseFloat(values[forceYIdx]) || 0,
+            torque: parseFloat(values[torqueIdx]) || 0,
+            energy: energyIdx !== -1 ? (parseFloat(values[energyIdx]) || 0) : 0,
+            group: name.startsWith('_GROUP:')
+        };
+        materials.push(row);
+        if (name.startsWith('_')) continue;
+        total.force_x += row.force_x;
+        total.force_y += row.force_y;
+        total.torque += row.torque;
+    }
+    return { total, materials, system_total_energy: systemTotalEnergy };
+}
+
+// Legend label and line style of a Forces row: a _GROUP row is drawn dashed
+// as "a+b (group)".
+function forceRowStyle(name) {
+    if (String(name).startsWith('_GROUP:')) return { label: `${name.slice(7)} (group)`, dash: 'dash' };
+    return { label: name, dash: 'solid' };
+}
+
 async function loadForceData(step, providedResultPath = null, signal = null) {
     const resultPath = providedResultPath || getCurrentResultPath();
     if (!resultPath) return null;
@@ -10909,109 +10989,10 @@ async function loadForceData(step, providedResultPath = null, signal = null) {
             console.warn(`Empty forces data for step ${step}`);
             return null;
         }
-
-        // Parse Forces CSV
-        // Format: Material,RGB_R,RGB_G,RGB_B,Force_X[N/m],Force_Y[N/m],Force_Magnitude[N/m],Torque[N],Boundary_Pixels
-        const lines = textData.trim().split('\n');
-
-        // Find header line
-        let headerIdx = -1;
-        for (let i = 0; i < lines.length; i++) {
-            if (lines[i].startsWith('Material,')) {
-                headerIdx = i;
-                break;
-            }
-        }
-
-        if (headerIdx === -1) {
-            console.error(`No header line found in forces file for step ${step}`);
-            return null;
-        }
-
-        const headers = lines[headerIdx].split(',');
-
-        // Get column indices
-        const materialIdx = headers.findIndex(h => h && h.trim() === 'Material');
-        const rgbRIdx = headers.findIndex(h => h && h.includes('RGB_R'));
-        const rgbGIdx = headers.findIndex(h => h && h.includes('RGB_G'));
-        const rgbBIdx = headers.findIndex(h => h && h.includes('RGB_B'));
-        const forceXIdx = headers.findIndex(h => h && h.includes('Force_X'));
-        const forceYIdx = headers.findIndex(h => h && h.trim().startsWith('Force_Y'));
-        const torqueOriginIdx = headers.findIndex(h => h && h.includes('Torque_Origin'));
-        const torqueCenterIdx = headers.findIndex(h => h && h.includes('Torque_Center'));
-        const energyIdx = headers.findIndex(h => h && h.includes('Magnetic_Energy'));
-
-        // Fallback: old format (Torque only)
-        const torqueIdx = torqueOriginIdx !== -1 ? torqueOriginIdx :
-                         headers.findIndex(h => h && h.includes('Torque'));
-
-        if (forceXIdx === -1 || forceYIdx === -1 || torqueIdx === -1) {
-            console.error(`Missing force columns in step ${step}`);
-            return null;
-        }
-
-        // Material data and totals
-        const materials = [];
-        let totalForceX = 0;
-        let totalForceY = 0;
-        let totalTorque = 0;
-        let systemTotalEnergy = 0;  // System total energy from _SYSTEM_TOTAL row
-        let dataRowCount = 0;
-
-        for (let i = headerIdx + 1; i < lines.length; i++) {
-            const line = lines[i].trim();
-            if (line.startsWith('#') || line.length === 0) continue;
-
-            const values = line.split(',');
-            if (values.length > Math.max(forceXIdx, forceYIdx, torqueIdx)) {
-                const materialName = materialIdx !== -1 ? values[materialIdx].trim() : `Material_${dataRowCount}`;
-
-                // Check for special _SYSTEM_TOTAL row
-                if (materialName === '_SYSTEM_TOTAL') {
-                    systemTotalEnergy = energyIdx !== -1 ? (parseFloat(values[energyIdx]) || 0) : 0;
-                    continue;  // Don't add to materials list
-                }
-
-                const forceX = parseFloat(values[forceXIdx]) || 0;
-                const forceY = parseFloat(values[forceYIdx]) || 0;
-                const torque = parseFloat(values[torqueIdx]) || 0;
-                const energy = energyIdx !== -1 ? (parseFloat(values[energyIdx]) || 0) : 0;
-
-                // Get RGB values (for color code creation)
-                const r = rgbRIdx !== -1 ? parseInt(values[rgbRIdx]) || 0 : 0;
-                const g = rgbGIdx !== -1 ? parseInt(values[rgbGIdx]) || 0 : 0;
-                const b = rgbBIdx !== -1 ? parseInt(values[rgbBIdx]) || 0 : 0;
-                const color = `rgb(${r}, ${g}, ${b})`;
-
-                materials.push({
-                    name: materialName,
-                    color: color,
-                    force_x: forceX,
-                    force_y: forceY,
-                    torque: torque,
-                    energy: energy
-                });
-
-                totalForceX += forceX;
-                totalForceY += forceY;
-                totalTorque += torque;
-                dataRowCount++;
-            }
-        }
-
-        if (dataRowCount === 0) {
-            console.log(`No valid data rows found in forces file for step ${step}`);
-        }
-
-        return {
-            total: {
-                force_x: totalForceX,
-                force_y: totalForceY,
-                torque: totalTorque
-            },
-            materials: materials,
-            system_total_energy: systemTotalEnergy
-        };
+        const parsed = parseForcesCsv(textData);
+        if (!parsed) console.error(`Forces file for step ${step} has no header or force columns`);
+        else if (parsed.materials.length === 0) console.log(`No valid data rows found in forces file for step ${step}`);
+        return parsed;
     } catch (error) {
         if (error && error.name === 'AbortError') throw error;
         console.error(`Force data load error for step ${step}:`, error);
@@ -11096,8 +11077,8 @@ async function renderForceXTime(containerId, step, renderContext = null) {
                 y: forceData,
                 type: 'scatter',
                 mode: 'lines+markers',
-                name: matName,
-                line: { color: matColor, width: 2 },
+                name: forceRowStyle(matName).label,
+                line: { color: matColor, width: 2, dash: forceRowStyle(matName).dash },
                 marker: { color: matColor, size: getMarkerSizes(6, 14) }
             });
         });
@@ -11224,8 +11205,8 @@ async function renderForceYTime(containerId, step, renderContext = null) {
                 y: forceData,
                 type: 'scatter',
                 mode: 'lines+markers',
-                name: matName,
-                line: { color: matColor, width: 2 },
+                name: forceRowStyle(matName).label,
+                line: { color: matColor, width: 2, dash: forceRowStyle(matName).dash },
                 marker: { color: matColor, size: getMarkerSizes(6, 14) }
             });
         });
@@ -11349,8 +11330,8 @@ async function renderTorqueTime(containerId, step, renderContext = null) {
                 y: torqueData,
                 type: 'scatter',
                 mode: 'lines+markers',
-                name: matName,
-                line: { color: matColor, width: 2 },
+                name: forceRowStyle(matName).label,
+                line: { color: matColor, width: 2, dash: forceRowStyle(matName).dash },
                 marker: { color: matColor, size: getMarkerSizes(6, 14) }
             });
         });
@@ -11674,8 +11655,8 @@ async function renderEnergyTime(containerId, step, renderContext = null) {
                 y: energyData,
                 type: 'scatter',
                 mode: 'lines+markers',
-                name: matName,
-                line: { color: matColor, width: 2 },
+                name: forceRowStyle(matName).label,
+                line: { color: matColor, width: 2, dash: forceRowStyle(matName).dash },
                 marker: { color: matColor, size: getMarkerSizes(6, 14) }
             });
         });

@@ -3,6 +3,32 @@
 All notable user-facing changes are summarized here. Detailed technical
 investigations remain under `docs/archive/research/`.
 
+## 1.8.0 — 2026-12-10
+
+- Make the image-based 2D FEM engine (`solver.engine: fem`) run the FDM's
+  models: materials, magnetization patterns and B-H curves read through the
+  FDM model, polar coordinates on the FDM's (r, theta) lattice, transient runs
+  with slides and concurrent `parallel_chunks`, and the FDM's anti-aliased
+  edge permeability. Results use the FDM result folders.
+- FEM forces: a body of its own gets the virtual work of the field around it
+  (all bodies and walls balance), touching bodies are reported as
+  `_GROUP:a+b` rows, and the mesh is refined until the forces settle
+  (`force_tolerance`, default 5 %). Element size by material
+  (`fem_max_spacing`), size grading (`max_growth_ratio`) and gap layers.
+- Magnets: `Br` is the remanence on the recoil line, `M0 = Br/(mu0*mu_r)`, so
+  `B = Br` at `H = 0` (was `mu_r*Br`). Applies to `Br`, demagnetisation B-H
+  curves and B-H remanence in the FDM and the FEM. `Hc` and nonlinear `mu_r`
+  laws are unchanged.
+- Validate boundary types and periodic pairs, read mesh spacing, polar radii,
+  boundary values and magnetisation numbers as numbers or expressions (other
+  text is an error), reject a polar Robin side with `beta = 0`, and reject
+  domain decomposition with `r_orientation: vertical`.
+- Fix polar Neumann sector sides (zero flux), metre slide bands (nearest nodes,
+  mirrored rows) and band shifts beyond the axis length, path flux linkage in
+  polar coordinates, a static `jz` array, anti-aliased permeability in
+  transient steps, `conditions.json` for vertical polar images, and console
+  and log output from parallel chunks.
+
 ## 1.7.5 — 2026-11-12
 
 - Estimate flux-linkage and back-EMF display curves through residual-driven

@@ -206,11 +206,12 @@ static int testBHValidation(const fs::path& root) {
     writeConfig(dir / "remanent.yaml", dx,
         "  air: { rgb: [255,255,255], mu_r: 1.0, jz: 0.0 }\n"
         "  iron: { rgb: [0,0,255], jz: 1.0e6, B-H: [[0,1000],[0.5,1.2]] }\n");
-    FemEngine bad((dir / "remanent.yaml").string(), (dir / "model.png").string());
+    // A curve with remanence is a permanent magnet, as in the FDM (its
+    // remanence and recoil permeability; parallel at 0 deg by default).
+    FemEngine magnet((dir / "remanent.yaml").string(), (dir / "model.png").string());
     FemEngineResult info;
-    if (bad.run((dir / "out_bad").string(), &info) == 0) return fail("bh: remanent table accepted by run()");
-    if (info.error.find("FEM_UNSUPPORTED") == std::string::npos)
-        return fail("bh: remanent table error lacks FEM_UNSUPPORTED: " + info.error);
+    if (magnet.run((dir / "out_magnet").string(), &info) != 0)
+        return fail("bh: remanent table did not run as a magnet: " + info.error);
     std::cout << "bh validation: OK" << std::endl;
     return 0;
 }
@@ -291,16 +292,19 @@ static int testNonlinearOptions(const fs::path& root) {
     {
         // nu_FP is the mid-range of the B-H slopes [lo, hi]; contraction
         // q = (hi-lo)/(hi+lo) < 1 for a strictly increasing table.
+        // The table is the FDM's PCHIP curve: hi is the slope above it
+        // (1/mu0); lo, its steepest part, lies below the first secant.
         const double mu0 = 4e-7 * M_PI;
-        const double lo = 100.0 / 0.6, hi = 1.0 / mu0; // first slope, slope above the table
-        const double expectNu = 0.5 * (lo + hi), expectQ = (hi - lo) / (hi + lo);
+        const double hi = 1.0 / mu0, secant = 100.0 / 0.6;
         const int ironId = 1; // materials keep YAML order: air = 0, iron = 1
         if (std::fabs(eng.fixedPointNu(0) - 1.0 / mu0) > 1e-9 / mu0)
             return fail("nonlinear: nu_FP of linear air is not its reluctivity");
-        if (std::fabs(eng.fixedPointNu(ironId) - expectNu) > 1e-9 * expectNu)
-            return fail("nonlinear: nu_FP " + std::to_string(eng.fixedPointNu(ironId)) + " != " + std::to_string(expectNu));
-        if (std::fabs(eng.fixedPointContraction() - expectQ) > 1e-12 || !(eng.fixedPointContraction() < 1.0))
-            return fail("nonlinear: fixed-point contraction factor wrong: " + std::to_string(eng.fixedPointContraction()));
+        const double nu = eng.fixedPointNu(ironId), q = eng.fixedPointContraction();
+        const double lo = 2.0 * nu - hi;
+        if (!(lo > 0.0 && lo <= secant * (1 + 1e-9)))
+            return fail("nonlinear: nu_FP " + std::to_string(nu) + " is not the mid-range of the B-H slopes");
+        if (std::fabs(q - (hi - lo) / (hi + lo)) > 1e-12 || !(q < 1.0))
+            return fail("nonlinear: fixed-point contraction factor wrong: " + std::to_string(q));
     }
     writeConfig(dir / "fixed_point.yaml", dx, mats, "",
         "nonlinear_solver: { enabled: true, tolerance: 1.0e-8, max_iterations: 200, line_search_max_trials: 1 }\n");
@@ -602,17 +606,23 @@ static int testForces(const fs::path& root) {
                                   "  ia: { rgb: [0,128,0], mu_r: 1000.0, jz: 0.0, calc_force: true }\n";
             if (split) m += "  ib: { rgb: [128,0,128], mu_r: 1000.0, jz: 0.0, calc_force: true }\n";
             if (int rc = runForceCase(root / (split ? "force_split" : "force_whole"), img, dx, m, f)) return rc;
-            const double fx = f["ia"].fx + (split ? f["ib"].fx : 0.0);
-            const double fy = f["ia"].fy + (split ? f["ib"].fy : 0.0);
-            if (!split) { whole[0] = fx; whole[1] = fy; continue; }
-            const double diff = std::hypot(fx - whole[0], fy - whole[1]) / std::hypot(whole[0], whole[1]);
-            // The split adds an interface constraint, so the meshes (and fields)
-            // differ: equal only to discretisation level (0.16 % here; 0.5 %,
-            // 0.03 %, 0.09 % at 128/256/512 px in the force benchmark).
-            if (diff > 5e-3) return fail("forces: split body sum differs from whole body by " + std::to_string(diff));
+            if (!split) { whole[0] = f["ia"].fx; whole[1] = f["ia"].fy; continue; }
+            // The two touching halves are one body: its _GROUP row is the
+            // virtual work of the pair, as the whole body's row. The split
+            // adds an interface constraint, so the meshes (and fields) differ:
+            // equal only to discretisation level.
+            if (!f.count("_GROUP:ia+ib")) return fail("forces: no group row for the split body");
+            const auto& g = f["_GROUP:ia+ib"];
+            const double norm = std::hypot(whole[0], whole[1]);
+            const double diff = std::hypot(g.fx - whole[0], g.fy - whole[1]) / norm;
+            if (diff > 1e-2) return fail("forces: split body group differs from whole body by " + std::to_string(diff));
+            // The halves' rows are the Amperian decomposition of the pair: their
+            // sum is another estimate of the same force.
+            const double sum = std::hypot(f["ia"].fx + f["ib"].fx - g.fx, f["ia"].fy + f["ib"].fy - g.fy) / norm;
+            if (sum > 0.05) return fail("forces: split halves sum differs from the group by " + std::to_string(sum));
             if (!(f["ia"].fx < 0.0 && f["ib"].fx < 0.0)) return fail("forces: split halves not attracted to the conductor");
-            std::cout << "forces split body: OK whole " << whole[0] << " split " << f["ia"].fx << " + "
-                      << f["ib"].fx << " diff " << diff << std::endl;
+            std::cout << "forces split body: OK whole " << whole[0] << " group " << g.fx << " (diff " << diff
+                      << ") halves " << f["ia"].fx << " + " << f["ib"].fx << " (vs group " << sum << ")" << std::endl;
         }
     }
     // FDM contract: rows only for calc_force materials; a magnetized
@@ -931,12 +941,13 @@ static int testSecondReview(const fs::path& root) {
     }
     // B-H material with no source, driven by a Dirichlet value small enough
     // that the unsolved residual is below the tolerance as an absolute number.
-    // 1.0e-1 is deep in saturation (B about 3 T).
+    // 1.0e-1 is deep in saturation (B about 3 T). The curve is the FDM's PCHIP
+    // curve, nonlinear at every B, so the tolerance bounds the field error.
     for (const char* value : {"1.0e-1", "1.0e-2", "1.0e-12", "1.0e-14"}) {
         const std::string iron = "  air: { rgb: [255,255,255], B-H: [[100,1000,10000],[0.5,1.2,1.6]] }\n";
         if (runCase(dir / "bh_dirichlet", small,
                     yamlCase(iron, zero, std::string("{ type: dirichlet, value: ") + value + " }", neumann, 3 * kDx,
-                             "nonlinear_solver: { enabled: true }\n"), &log) != 0)
+                             "nonlinear_solver: { enabled: true, tolerance: 1.0e-8 }\n"), &log) != 0)
             return fail(std::string("dirichlet-driven B-H failed at ") + value + ": " + log);
         const double e = linearFieldError(readGrid(dir / "bh_dirichlet" / "out" / "Az" / "step_0001.csv"),
                                           std::stod(value));
@@ -1072,13 +1083,88 @@ static int testThirdReview(const fs::path& root) {
     {
         const std::string smooth = "  air: { rgb: [255,255,255], mu_r: 1.0, anti_aliasing: true }\n";
         std::string yaml = yamlCase(smooth, zero, zero, zero, 3 * kDx);
-        yaml.replace(yaml.find("min_angle_deg: 10"), 17, "min_angle_deg: 10, max_growth_ratio: 1.4");
+        yaml.replace(yaml.find("min_angle_deg: 10"), 17, "min_angle_deg: 10, boundary_attraction: 0.6");
         if (runCase(dir / "ignored", blank(32), yaml, &log) != 0) return fail("ignored settings rejected: " + log);
-        if (log.find("anti_aliasing") == std::string::npos || log.find("max_growth_ratio has no effect") == std::string::npos)
+        // anti_aliasing is applied as in the FDM (fem_model_test), not ignored.
+        if (log.find("anti_aliasing") != std::string::npos || log.find("boundary_attraction has no effect") == std::string::npos)
             return fail("ignored settings not reported: " + log);
-        yaml.replace(yaml.find("max_growth_ratio: 1.4"), 21, "max_nodes: many");
+        yaml.replace(yaml.find("boundary_attraction: 0.6"), 24, "max_nodes: many");
         if (runCase(dir / "type", blank(32), yaml, &log) != 1 || log.find("invalid configuration value") == std::string::npos)
             return fail("wrong type not reported: " + log);
+    }
+    return 0;
+}
+
+// ---------------------------------------------------------------- review 4
+// Numeric boundary settings accept expressions (as the FDM model reads them),
+// Robin parameters take the FDM defaults, and an error thrown inside a step
+// ends the run with a report.
+static int testFourthReview(const fs::path& root) {
+    const fs::path dir = root / "review4";
+    const int n = 32;
+    cv::Mat img(n, n, CV_8UC3, cv::Scalar(255, 255, 255));
+    fillRect(img, 10, 16, 10, 22, cv::Vec3b(0, 0, 255));   // coil
+    fillRect(img, 18, 24, 8, 24, cv::Vec3b(255, 0, 0));    // iron
+    auto az = [&](const BoundaryCase& bc, std::vector<std::vector<double>>& grid) {
+        if (runBoundaryCase(dir, img, bc) != 0) return false;
+        grid = readGrid(dir / "out" / "Az" / "step_0001.csv");
+        return !grid.empty();
+    };
+    auto same = [](const std::vector<std::vector<double>>& a, const std::vector<std::vector<double>>& b) {
+        if (a.size() != b.size()) return false;
+        double d = 0.0, m = 0.0;
+        for (size_t i = 0; i < a.size(); ++i) {
+            if (a[i].size() != b[i].size()) return false;
+            for (size_t j = 0; j < a[i].size(); ++j) {
+                if (std::isfinite(a[i][j]) != std::isfinite(b[i][j])) return false;
+                if (!std::isfinite(a[i][j])) continue;
+                d = std::max(d, std::fabs(a[i][j] - b[i][j])); m = std::max(m, std::fabs(a[i][j]));
+            }
+        }
+        return d <= 1e-12 * std::max(m, 1e-30);
+    };
+    std::vector<std::vector<double>> plain, expr;
+    BoundaryCase bc;
+    bc.left = "{ type: dirichlet, value: 0.002 }";
+    bc.right = "{ type: robin, alpha: 0, beta: 0.5, gamma: 1.0e-3 }";
+    if (!az(bc, plain)) return fail("review4: numeric boundary run failed");
+    bc.left = "{ type: dirichlet, value: 1e-3*2 }";
+    bc.right = "{ type: robin, alpha: 0, beta: 1/2, gamma: 2*0.5e-3 }";
+    if (!az(bc, expr)) return fail("review4: expression boundary run failed");
+    if (!same(plain, expr)) return fail("review4: boundary expressions differ from their values");
+    // Robin defaults: a missing gamma is 0 (as in the FDM), not an error.
+    bc.left = "{ type: dirichlet, value: 0 }";
+    bc.right = "{ type: robin, alpha: 0, beta: 1, gamma: 0 }";
+    if (!az(bc, plain)) return fail("review4: full robin run failed");
+    bc.right = "{ type: robin, alpha: 0, beta: 1 }";
+    if (!az(bc, expr)) return fail("review4: robin without gamma rejected");
+    if (!same(plain, expr)) return fail("review4: robin default gamma is not 0");
+    // A jz array shorter than the sweep: the step that runs past it fails with
+    // a report, also with parallel chunks.
+    for (int chunks : {1, 2}) {
+        const fs::path tdir = dir / ("steps" + std::to_string(chunks));
+        fs::remove_all(tdir);
+        fs::create_directories(tdir);
+        cv::imwrite((tdir / "model.png").string(), img);
+        std::ofstream c(tdir / "c.yaml");
+        c << "coordinate_system: cartesian\nmesh: { dx: " << kDx << ", dy: " << kDx << " }\n"
+          << "materials:\n  coil: { rgb: [255,0,0], mu_r: 1.0, jz: [1.0e6, 2.0e6] }\n"
+          << "  iron: { rgb: [0,0,255], mu_r: 1000 }\n  air: { rgb: [255,255,255], mu_r: 1.0 }\n"
+          << "boundary_conditions:\n  left: { type: dirichlet }\n  right: { type: dirichlet }\n"
+          << "  bottom: { type: dirichlet }\n  top: { type: dirichlet }\n"
+          << "transient: { enabled: true, enable_sliding: false, total_steps: 4, parallel_chunks: " << chunks << " }\n"
+          << "solver:\n  engine: fem\n  fem:\n    mesh: { min_spacing: " << kDx << ", max_spacing: " << 3 * kDx << " }\n"
+          << "export: { format: csv, async: false }\n";
+        c.close();
+        FemEngine eng((tdir / "c.yaml").string(), (tdir / "model.png").string());
+        FemEngineResult info;
+        int rc = 0;
+        try { rc = eng.run((tdir / "out").string(), &info); }
+        catch (const std::exception& e) { return fail(std::string("review4: step error escaped run(): ") + e.what()); }
+        const std::string report = readFile(tdir / "out" / "fem_report.json");
+        if (rc == 0 || report.find("\"solve_failed\"") == std::string::npos ||
+            report.find("out of range for the Jz array") == std::string::npos)
+            return fail("review4: step failure not reported (chunks " + std::to_string(chunks) + "): " + report);
     }
     return 0;
 }
@@ -1101,6 +1187,7 @@ int main() {
         if (int r = testBoundaryReview(root)) return r;
         if (int r = testSecondReview(root)) return r;
         if (int r = testThirdReview(root)) return r;
+        if (int r = testFourthReview(root)) return r;
         std::cout << "All fem_review_fixes checks passed." << std::endl;
         return 0;
     } catch (const std::exception& e) {

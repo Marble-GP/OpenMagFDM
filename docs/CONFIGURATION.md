@@ -1,4 +1,4 @@
-# OpenMagFDM v1.7.2 configuration reference
+# OpenMagFDM v1.8.0 configuration reference
 
 This document is the normative reference for analysis YAML in v1.7.2. The
 WebUI autocomplete file `webui/public/yaml-schema.json` must describe the same
@@ -13,6 +13,9 @@ but only the keys documented here are supported for production use.
   coordinates are metres.
 - Pixel ranges use zero-based image coordinates. Band end values follow the
   existing sliding implementation; verify the resolved range printed at start.
+  Metre band bounds select the grid nodes nearest to both bounds, both
+  included. `y` and `r` count upwards from the bottom image row, so a metre
+  band along the rows is mirrored to image rows.
 - User variables in `variables:` may be referenced as `$name` throughout the
   configuration. Runtime tokens such as `$step` are evaluated at solve time.
 
@@ -22,6 +25,7 @@ but only the keys documented here are supported for production use.
 coordinate_system: cartesian  # cartesian | polar
 variables: {}
 omp: { threads: 0 }
+solver: {}
 mesh: {}
 polar_domain: {}
 boundary_conditions: {}
@@ -57,6 +61,15 @@ polar_boundary_conditions:
 boundary; Neumann and Robin conditions are singular at the axis and fail fast.
 For a periodic pair use `value: 1.0`; use `value: -1.0` for anti-periodicity.
 
+Boundary `type` is one of `dirichlet`, `neumann`, `robin` and `periodic`; any
+other value is an error. `periodic` must be set on both opposite sides, and
+the radial `inner`/`outer` sides cannot be periodic. `neumann` is the
+zero-flux side (`dAz/dn = 0`) and ignores `value`; for a given flux use
+`robin` with `alpha: 0, beta: 1, gamma: <dAz/dn>`. Numeric values (`value`,
+`alpha`, `beta`, `gamma`, `mesh.dx/dy`, `polar_domain` radii, magnetisation
+`Br`/`Hc`/angles) accept a number or an expression such as `1.2*0.98`; text
+that does not evaluate to a number is an error.
+
 ## Materials, presets and magnetisation
 
 Every image colour used by the model should map to one `materials` entry.
@@ -80,6 +93,14 @@ material-library manager merges the selected library before launching the
 solver. Magnetisation patterns include `parallel`, `parallel_array`,
 `halbach_continuous`, `polar_anisotropy`, and `custom`; consult autocomplete
 for the pattern-specific parameters.
+
+A magnet follows `B = mu0 * mu_r * (H + M0)` with its linear (recoil) `mu_r`.
+`Br` is the remanence (`B = Br` at `H = 0`), so `M0 = Br / (mu0 * mu_r)`; `Hc`
+is the coercivity (`B = 0` at `H = -Hc`), so `M0 = Hc`. A demagnetisation
+B-H curve gives `Br` and the recoil `mu_r`. With a nonlinear `mu_r` law there
+is no single recoil slope and `M0 = Br / mu0`. Before 1.8.0 `M0 = Br / mu0`
+was used for every magnet, which made a magnet with `mu_r > 1` about `mu_r`
+times too strong.
 
 ## Nonlinear solver
 
@@ -223,6 +244,56 @@ Keep air gaps, magnets, coils and saturated teeth at `1,1`, and place band
 interfaces inside iron. Experimental theta patching/coarse-space/gap-link
 knobs remain off by default and are not supported through the WebUI.
 
+## Solver engine (FDM or FEM)
+
+`solver.engine` selects the solver: `fdm` (default) or `fem`, the image-based
+2D finite element engine. Any other value is an error. The FEM reads the same
+configuration and image: Cartesian and polar coordinates, materials, presets,
+magnetisation patterns, B-H curves and formulas, `variables`, transient runs
+with slides and `parallel_chunks`, and anti-aliased permeability. It writes
+the FDM result folders on the same pixel lattice, plus `Energy.txt` (total
+co-energy), `Mesh/` and `fem_report.json` (`fem_steps.csv` for a transient
+run).
+
+```yaml
+solver:
+  engine: fem
+  fem:
+    mesh:
+      min_spacing: 0.0002      # [m] at material interfaces and walls
+      max_spacing: 0.002       # [m] inside regions (default 10*dx)
+      max_growth_ratio: 1.3    # optional size grading (> 1)
+      gap_layers: 2            # element layers across a narrow air gap
+    refinement:
+      enabled: true            # adaptive ZZ refinement
+      max_rounds: 3
+      force_tolerance: 0.05    # force-goal stop (used with calc_force)
+    mesh_only: false           # true: build and check the mesh only
+materials:
+  magnet: { rgb: [255, 0, 0], mu_r: 1.05, fem_max_spacing: 0.0005 }
+```
+
+Other mesh keys are `boundary_tolerance`, `min_angle_deg` and `max_nodes`;
+refinement also takes `theta` and `target_relative_error`. With a
+`calc_force` material the mesh is refined for the forces automatically. A
+`calc_force` body that touches no other body or wall gets the virtual work of
+the field around it; touching bodies are also reported together as a
+`_GROUP:a+b` row. Rows starting with `_` are not bodies of their own.
+
+Known limits:
+
+- A magnetised `calc_force` body that touches the domain boundary is rejected,
+  as in the FDM; enlarge the domain or choose an interior body.
+- `domain_decomposition` is an FDM mode; the FEM warns and solves the whole
+  domain.
+- A net current without a return path (no Dirichlet, Robin or anti-periodic
+  side) is rejected.
+- A `_GROUP` row on a wall sums its Amperian rows; when its materials also form
+  other bodies a warning says their forces are included.
+- Anti-periodic theta over the full turn is not supported.
+- FEM and FDM results differ by their discretisation error, mostly the field
+  mesh; refine both for a comparison.
+
 ## Force, flux and output
 
 `calc_force: true` selects materials for the default Distributed Amperian
@@ -231,7 +302,9 @@ implementations remain research APIs but are not the default export path.
 
 `flux_linkage` supports a point/path form and an area-averaged material form in
 both Cartesian and polar coordinates. In polar coordinates the average uses the
-physical-area Jacobian (`r * dr * dtheta`). A material entry may define both
+physical-area Jacobian (`r * dr * dtheta`), and a path point `[x, y]` is in
+metres about the polar origin (`r = |(x, y)|`, angle `atan2(y, x)` minus
+`theta_offset`), as the FEM engine reads it. A material entry may define both
 sides or only the coil cross-section present in an antiperiodic half-period
 domain:
 

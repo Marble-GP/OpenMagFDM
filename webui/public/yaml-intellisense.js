@@ -22,8 +22,8 @@
         'solver': ['engine', 'fem'],
         'solver.fem': ['mesh', 'refinement', 'mesh_only'],
         'solver.fem.mesh': ['boundary_tolerance', 'min_spacing', 'max_spacing',
-            'min_angle_deg', 'max_nodes'],
-        'solver.fem.refinement': ['enabled', 'max_rounds', 'theta', 'target_relative_error'],
+            'min_angle_deg', 'max_nodes', 'gap_layers', 'max_growth_ratio'],
+        'solver.fem.refinement': ['enabled', 'max_rounds', 'theta', 'target_relative_error', 'force_tolerance'],
         'materials.*': ['coarsen', 'coarsen_ratio'],
     };
     const fields = {
@@ -191,20 +191,45 @@
         if (map(doc.solver) && doc.solver.engine === 'fem') {
             // Mirrors the FEM engine's own refusals (FEM_UNSUPPORTED); the solver stays authoritative.
             const enabled = v => v === true || v === 'true';
-            if (own(doc, 'coordinate_system') && doc.coordinate_system !== 'cartesian')
-                report(['coordinate_system'], 'FEM supports cartesian coordinates only; the FEM run will be refused.', 'error');
-            if (map(doc.transient) && enabled(doc.transient.enabled))
-                report(['transient', 'enabled'], 'FEM is static only; disable transient or use engine: fdm.', 'error');
+            if (own(doc, 'coordinate_system') && !['cartesian', 'polar'].includes(doc.coordinate_system))
+                report(['coordinate_system'], 'FEM supports cartesian and polar coordinates; the FEM run will be refused.', 'error');
+            const pbc = doc.polar_boundary_conditions;
+            const range = doc.polar_domain?.theta_range;
+            const fullTurn = range === undefined || /^\s*2\s*\*\s*pi\s*$/i.test(String(range)) || Math.abs(Number(range) - 2 * Math.PI) < 1e-6;
+            const anti = side => map(pbc?.[side]) && pbc[side].type === 'periodic' && number(pbc[side].value) !== null && number(pbc[side].value) < 0;
+            if (doc.coordinate_system === 'polar' && fullTurn && (anti('theta_min') || anti('theta_max')))
+                report(['polar_boundary_conditions', anti('theta_min') ? 'theta_min' : 'theta_max'],
+                    'FEM refuses an anti-periodic theta over the full turn (theta_range: 2*pi).', 'error');
             if (map(doc.domain_decomposition) && enabled(doc.domain_decomposition.enabled))
-                report(['domain_decomposition', 'enabled'], 'Domain decomposition is not available with engine: fem.', 'error');
+                report(['domain_decomposition', 'enabled'], 'Domain decomposition is an FDM solution mode; the FEM ignores it and solves the whole domain.');
             const gate = number(doc.solver.fem?.mesh?.min_angle_deg);
             if (gate !== null && !(gate >= 0 && gate <= 30))
                 report(['solver', 'fem', 'mesh', 'min_angle_deg'], 'Use 0 to 30 degrees; larger gates do not terminate and are refused.', 'error');
+            const layers = number(doc.solver.fem?.mesh?.gap_layers);
+            if (layers !== null && !(Number.isInteger(layers) && layers >= 0 && layers <= 16))
+                report(['solver', 'fem', 'mesh', 'gap_layers'], 'Use an integer from 0 to 16; the FEM run will be refused.', 'error');
+            const growth = doc.solver.fem?.mesh?.max_growth_ratio;
+            if (growth !== undefined && !(number(growth) > 1))
+                report(['solver', 'fem', 'mesh', 'max_growth_ratio'], 'Use a ratio above 1 (e.g. 1.3); the FEM run will be refused.', 'error');
+            // min_spacing <= 0 (or omitted) is the default, one cell (dx).
+            const configured = number(doc.solver.fem?.mesh?.min_spacing);
+            const minSpacing = configured > 0 ? configured :
+                (doc.coordinate_system === 'polar' ? null : number(doc.mesh?.dx ?? doc.dx));
             if (map(doc.materials)) for (const [name, m] of Object.entries(doc.materials)) {
-                if (!map(m)) continue;
-                for (const key of ['mu_r', 'jz']) if (own(m, key) && typeof m[key] === 'string' && !Number.isFinite(Number(m[key])))
-                    report(['materials', name, key], `FEM accepts numeric ${key} only; formulas are refused.`, 'error');
+                if (!map(m) || !own(m, 'fem_max_spacing')) continue;
+                const size = number(m.fem_max_spacing);
+                if (!(size > 0))
+                    report(['materials', name, 'fem_max_spacing'], 'Use a positive length [m]; the FEM run will be refused.', 'error');
+                else if (minSpacing !== null && minSpacing > 0 && size < minSpacing)
+                    report(['materials', name, 'fem_max_spacing'], `Below the FEM min_spacing (${minSpacing} m); the FEM run will be refused.`, 'error');
             }
+            const ftol = number(doc.solver.fem?.refinement?.force_tolerance);
+            if (ftol !== null && !(ftol > 0))
+                report(['solver', 'fem', 'refinement', 'force_tolerance'], 'Use a positive fraction (e.g. 0.05); the FEM run will be refused.', 'error');
+        } else if (map(doc.materials)) {
+            for (const [name, m] of Object.entries(doc.materials))
+                if (map(m) && own(m, 'fem_max_spacing'))
+                    report(['materials', name, 'fem_max_spacing'], 'FEM only: the FDM engine ignores fem_max_spacing (solver.engine: fem uses it).');
         }
         const materials = materialNames(doc);
         if (Array.isArray(doc.flux_linkage)) doc.flux_linkage.forEach((coil, i) => {

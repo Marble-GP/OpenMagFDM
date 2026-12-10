@@ -10,6 +10,9 @@
 #include <algorithm>
 #include <limits>
 #include <sstream>
+#include <functional>
+#include <memory>
+#include <Eigen/SparseLU>
 #include <amgcl/adapter/eigen.hpp>
 #include <amgcl/adapter/zero_copy.hpp>
 #ifdef _OPENMP
@@ -804,6 +807,183 @@ struct SolverNumericsTest {
         environment("OMFDM_TANGENT_PRECONDITIONER","");
         std::cout << "FGMRES A/B/C and nonfinite rejection passed\n";
     }
+    // ---- Review round 3: input validation, polar stencil sides, slides ----
+    static std::unique_ptr<MagneticFieldAnalyzer> analyzerFor(const std::filesystem::path& dir, const std::string& name,
+                                                              const std::string& yaml, const cv::Mat& image) {
+        const auto y = dir / (name + ".yaml"), p = dir / (name + ".png");
+        std::ofstream f(y); f << yaml; f.close();
+        if (!cv::imwrite(p.string(), image)) throw std::runtime_error("fixture image write failed: " + name);
+        return std::make_unique<MagneticFieldAnalyzer>(y.string(), p.string());
+    }
+    static void requireThrows(const std::function<void()>& fn, const std::string& needle, const char* message) {
+        try { fn(); } catch (const std::exception& e) {
+            if (std::string(e.what()).find(needle) != std::string::npos) return;
+            throw std::runtime_error(std::string(message) + " (wrong error: " + e.what() + ")");
+        }
+        throw std::runtime_error(std::string(message) + " (no error)");
+    }
+    static void reviewRound3Tests(MagneticFieldAnalyzer& a, const std::filesystem::path& dir) {
+        const cv::Mat white(12, 8, CV_8UC3, cv::Scalar(255,255,255));
+        const std::string head = "omp: {threads: 2}\ncoordinate_system: cartesian\nmesh: {dx: 0.001, dy: 0.001}\nexport: {async: false}\n";
+        const std::string air = "materials:\n  air: {rgb: [255,255,255], mu_r: 1, jz: 0}\n";
+        auto cartBc = [](const std::string& left, const std::string& right) {
+            return "boundary_conditions:\n  left: {type: " + left + "}\n  right: {type: " + right +
+                   "}\n  bottom: {type: dirichlet}\n  top: {type: dirichlet}\n";
+        };
+        // Boundary types: a typo or a lone periodic side is an error, not a silent natural side.
+        requireThrows([&]{ analyzerFor(dir, "bc_typo", head + air + cartBc("dirichelt", "dirichlet"), white); },
+                      "boundary_conditions.left.type 'dirichelt'", "BC type typo accepted");
+        requireThrows([&]{ analyzerFor(dir, "bc_half", head + air + cartBc("periodic", "neumann"), white); },
+                      "left and right must both be periodic", "lone periodic side accepted");
+        const std::string polarHead = "omp: {threads: 2}\ncoordinate_system: polar\nexport: {async: false}\n"
+                                      "polar_domain: {r_start: 0.01, r_end: 0.02, theta_range: pi/4}\n";
+        requireThrows([&]{ analyzerFor(dir, "bc_inner", polarHead + air +
+                          "polar_boundary_conditions:\n  inner: {type: periodic}\n", white); },
+                      "polar_boundary_conditions.inner.type 'periodic'", "periodic radial side accepted");
+        requireThrows([&]{ analyzerFor(dir, "bc_theta", polarHead + air +
+                          "polar_boundary_conditions:\n  theta_min: {type: periodic}\n  theta_max: {type: neumann}\n", white); },
+                      "theta_min and theta_max must both be periodic", "lone periodic theta side accepted");
+        // A polar robin side divides by beta: beta = 0 (its default) is an error.
+        requireThrows([&]{ analyzerFor(dir, "bc_robin0", polarHead + air +
+                          "polar_boundary_conditions:\n  outer: {type: robin, alpha: 1}\n", white); },
+                      "polar robin side needs beta != 0", "polar robin with beta = 0 accepted");
+        // Numbers: expressions are evaluated, text that is not a number is an error.
+        {
+            cv::Mat img = white.clone();
+            img(cv::Rect(2, 3, 3, 4)).setTo(cv::Scalar(255, 0, 0)); // BGR of rgb [0,0,255]
+            auto m = analyzerFor(dir, "num_ok", "omp: {threads: 2}\ncoordinate_system: cartesian\nmesh: {dx: 2*0.0005, dy: 0.001}\n"
+                "export: {async: false}\nmaterials:\n  air: {rgb: [255,255,255], mu_r: 1, jz: [1.0e6, 2.0e6]}\n"
+                "  magnet: {rgb: [0,0,255], mu_r: 1.05, magnetization: {Br: 1.2*0.5, pattern: parallel, angle: 45+45}}\n", img);
+            require(std::fabs(m->dx - 0.001) < 1e-15, "mesh.dx expression not evaluated");
+            const auto& mc = m->material_magnetization.at("magnet");
+            // Remanence: B = Br at H = 0 on the recoil line, so M0 = Br/(mu0*mu_r).
+            require(std::fabs(mc.Hc * 4e-7 * M_PI * 1.05 - 0.6) < 1e-12, "magnetization.Br expression not evaluated");
+            require(std::fabs(mc.angle_deg - 90.0) < 1e-12, "magnetization.angle expression not evaluated");
+            // A static run takes the first value of a jz array (total_steps is 0).
+            require(std::fabs(m->jz_map(0, 0) - 1.0e6) < 1e-6, "static jz array did not use its first value");
+            // A coercivity is M0 itself; a demagnetisation curve gives Br and the recoil mu_r.
+            auto hc = analyzerFor(dir, "num_hc", head + "materials:\n  air: {rgb: [255,255,255], mu_r: 1, jz: 0}\n"
+                "  magnet: {rgb: [0,0,255], mu_r: 1.05, magnetization: {Hc: 9.0e5, pattern: parallel}}\n", img);
+            require(std::fabs(hc->material_magnetization.at("magnet").Hc - 9.0e5) < 1e-6, "magnetization.Hc changed");
+            auto dm = analyzerFor(dir, "num_demag", head + "materials:\n  air: {rgb: [255,255,255], mu_r: 1, jz: 0}\n"
+                "  magnet: {rgb: [0,0,255], B-H: [[-9.0e5, 0.0], [0.0, 1.2]], magnetization: {pattern: parallel}}\n", img);
+            const double recoil = dm->material_mu.at("magnet").static_value;
+            require(recoil > 1.0 && std::fabs(dm->material_magnetization.at("magnet").Hc * 4e-7 * M_PI * recoil - 1.2) < 1e-9,
+                    "demagnetisation-curve remanence not on the recoil line");
+            requireThrows([&]{ analyzerFor(dir, "num_bad", head + "materials:\n  air: {rgb: [255,255,255], mu_r: 1, jz: 0}\n"
+                              "  magnet: {rgb: [0,0,255], mu_r: 1.05, magnetization: {Br: abc, pattern: parallel}}\n", img); },
+                          "materials.magnet.magnetization.Br: 'abc'", "non-numeric Br accepted");
+        }
+        // Transient steps keep the anti-aliased edge pixels of the static setup.
+        {
+            cv::Mat img = white.clone();
+            img(cv::Rect(0, 0, 4, 12)).setTo(cv::Scalar(0, 0, 0));
+            img.at<cv::Vec3b>(5, 4) = cv::Vec3b(128, 128, 128);
+            auto m = analyzerFor(dir, "aa", head + "materials:\n  air: {rgb: [255,255,255], mu_r: 1, anti_aliasing: true}\n"
+                "  iron: {rgb: [0,0,0], mu_r: 1000, anti_aliasing: true}\n", img);
+            const double staticMu = m->mu_map(12 - 1 - 5, 4);
+            require(staticMu > 1.5 * 4e-7 * M_PI, "fixture: anti-aliased pixel not blended"); // harmonic blend: ~2 mu0
+            m->setupMaterialPropertiesForStep(0);
+            require(std::fabs(m->mu_map(12 - 1 - 5, 4) - staticMu) <= 1e-12 * staticMu,
+                    "transient step dropped the anti-aliased permeability");
+        }
+        // Polar sector with zero-flux (neumann) theta sides: the stencil stays on the grid, is
+        // symmetric, and a theta-uniform source gives a theta-uniform field.
+        for (bool horizontal : {true, false}) {
+            grid(a, true, horizontal);
+            a.bc_inner = a.bc_outer = bc("dirichlet");
+            a.bc_inner.value = a.bc_outer.value = 0.0;
+            a.bc_theta_min = a.bc_theta_max = bc("neumann");
+            a.mu_map.setConstant(4e-7 * M_PI);
+            a.jz_map.setConstant(1e6);
+            a.Jz_mag_map.setZero();
+            MagneticFieldAnalyzer::RowMatrix A; Eigen::VectorXd b;
+            a.buildRowSystem(A, b, true);
+            const Eigen::SparseMatrix<double> S = A;
+            require((S - Eigen::SparseMatrix<double>(S.transpose())).norm() <= 1e-12 * S.norm(),
+                    "theta-neumann polar matrix not symmetric");
+            Eigen::SparseLU<Eigen::SparseMatrix<double>> lu(S);
+            require(lu.info() == Eigen::Success, "theta-neumann polar matrix singular");
+            const Eigen::VectorXd x = lu.solve(b);
+            double spread = 0.0;
+            for (int i = 0; i < a.nr; ++i) {
+                const auto ring = x.segment(i * a.ntheta, a.ntheta);
+                spread = std::max(spread, ring.maxCoeff() - ring.minCoeff());
+            }
+            require(x.cwiseAbs().maxCoeff() > 0 && spread <= 1e-10 * x.cwiseAbs().maxCoeff(),
+                    "theta-neumann sides are not zero-flux");
+        }
+        // Path flux linkage in polar: Az at a physical point (x, y) about the origin.
+        for (bool horizontal : {true, false}) {
+            grid(a, true, horizontal);
+            a.theta_offset = 0.1;
+            a.Az.resize(a.ny, a.nx);
+            for (int ir = 0; ir < a.nr; ++ir) for (int it = 0; it < a.ntheta; ++it)
+                (horizontal ? a.Az(it, ir) : a.Az(ir, it)) = ir + 10.0 * it;
+            auto azAt = [&](double ia, double ib) {
+                const double r = a.r_start + ia * a.dr, th = a.theta_offset + ib * a.dtheta;
+                return a.interpolateAz(r * std::cos(th), r * std::sin(th));
+            };
+            a.bc_theta_min = a.bc_theta_max = bc("dirichlet");
+            require(std::fabs(azAt(3.25, 4.5) - 48.25) < 1e-9, "polar path Az interpolation (sector)");
+            a.bc_theta_min = a.bc_theta_max = bc("periodic");
+            a.bc_theta_min.value = a.bc_theta_max.value = 1.0;
+            require(std::fabs(azAt(3.25, a.ntheta + 2.5) - 28.25) < 1e-9, "polar path Az interpolation (periodic)");
+            a.bc_theta_min.value = a.bc_theta_max.value = -1.0;
+            require(std::fabs(azAt(3.25, a.ntheta + 2.5) + 28.25) < 1e-9, "polar path Az interpolation (antiperiodic)");
+            a.theta_offset = 0.0;
+        }
+        // Metre slide bounds: nearest nodes, both ends included, rows counted from the bottom.
+        {
+            grid(a, false, true);   // nx = 8, ny = 12
+            a.transient_config.enabled = a.transient_config.enable_sliding = true;
+            MagneticFieldAnalyzer::SlideRegion rows, cols;
+            rows.direction = "horizontal"; rows.region_in_metres = true;
+            rows.region_start_m = 0.0; rows.region_end_m = 2 * a.dy;
+            cols.direction = "vertical"; cols.region_in_metres = true;
+            cols.region_start_m = 1 * a.dx; cols.region_end_m = 3 * a.dx;
+            a.transient_config.slides = {rows, cols};
+            a.finalizeSlideRegionUnits();
+            const auto& r = a.transient_config.slides[0];
+            const auto& c = a.transient_config.slides[1];
+            require(r.region_start == 9 && r.region_end == 12, "metre row band not mirrored to image rows");
+            require(c.region_start == 1 && c.region_end == 4, "metre column band end not inclusive");
+            a.transient_config.enabled = false;
+        }
+        // A periodic band shift beyond the axis length wraps (whole turns change an
+        // antiperiodic band's sign).
+        for (bool anti : {false, true}) {
+            grid(a, false, true);
+            cv::Mat img(a.ny, a.nx, CV_8UC3);
+            for (int y = 0; y < a.ny; ++y) for (int x = 0; x < a.nx; ++x)
+                img.at<cv::Vec3b>(y, x) = cv::Vec3b((uchar)(20 * y), (uchar)(30 * x), 7);
+            auto slideBy = [&](int shift, cv::Mat& sign) {
+                a.image = img.clone();
+                a.slide_sign_map.release();
+                a.rect_slide_states.clear(); a.slide_step_counter = 0;
+                MagneticFieldAnalyzer::SlideRegion s;
+                s.direction = "vertical"; s.region_start = 0; s.region_end = a.nx;
+                s.pixels_per_step = shift; s.wrap_mode = anti ? "antiperiodic" : "periodic";
+                a.transient_config.slides = {s};
+                a.slideImageRegion();
+                sign = a.slide_sign_map.clone();
+                return a.image.clone();
+            };
+            cv::Mat s1, sBig;
+            const cv::Mat one = slideBy(1, s1), big = slideBy(a.ny + 1, sBig);
+            require(cv::norm(one, big, cv::NORM_INF) == 0, "band shift beyond the axis does not wrap");
+            cv::Mat s1n; s1.convertTo(s1n, CV_32S, anti ? -1 : 1);
+            cv::Mat sBigI; sBig.convertTo(sBigI, CV_32S);
+            require(cv::norm(s1n, sBigI, cv::NORM_INF) == 0, "full-turn sign of a wrapped band");
+        }
+        // Domain decomposition assumes r along the image columns.
+        {
+            grid(a, true, false);
+            requireThrows([&]{ a.solveDomainDecomposition(); }, "r_orientation: horizontal",
+                          "domain decomposition accepted r_orientation: vertical");
+        }
+        std::cout << "review round 3 checks passed\n";
+    }
 };
 
 int main(int argc, char** argv) {
@@ -832,6 +1012,7 @@ int main(int argc, char** argv) {
         SolverNumericsTest::fixedPointTests(a);
         SolverNumericsTest::initializationTests(a);
         SolverNumericsTest::predictionTests(a);
+        SolverNumericsTest::reviewRound3Tests(a, dir);
         return 0;
     } catch (const std::exception& e) {
         std::cerr << e.what() << '\n'; return 1;

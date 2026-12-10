@@ -6,6 +6,8 @@ const yaml = require('js-yaml');
 const {Workspace, WorkspaceError, fail} = require('./workspace');
 const core = require('../public/workspace-core');
 const schema = require('../public/yaml-schema.json');
+// The release version (package.json; a copy of the server without it still runs).
+const PACKAGE_VERSION = (() => { try { return require('../package.json').version; } catch { return 'unknown'; } })();
 const id=z.string().min(1).max(1024), revision=z.string().regex(/^[a-f0-9]{64}$/), expected=revision.nullable();
 const file=z.object({id,revision}).strict();
 const target=z.object({id,revision:expected}).strict();
@@ -17,7 +19,7 @@ const definitions = [
     ['files_stat','read','Get size and revision. For deletion, inspect this exact target first; directories include descendants.',{id}],
     ['files_read','read','Read a bounded text or binary segment of a workspace file. Never accepts OS paths.',{id,offset:page.offset,length:z.number().int().min(1).max(524288).default(262144),text:z.boolean().default(false)}],
     ['yaml_inspect','read','Editor-level YAML checks; does not certify physics or resolve external references.',{content:z.string().max(1024*1024)}],
-    ['yaml_template','read','Generate a conservative editable starter configuration or material library, without saving it. kind fem: static cartesian model on the image-based FEM engine, starting with a mesh-only check.',{kind:z.enum(['cartesian','polar','materials','fem'])}],
+    ['yaml_template','read','Generate a conservative editable starter configuration or material library, without saving it. kind fem / fem_polar: cartesian / polar model on the image-based FEM engine, starting with a mesh-only check.',{kind:z.enum(['cartesian','polar','materials','fem','fem_polar'])}],
     ['yaml_write','edit','Create/update configuration or materials. expectedRevision=null means create only. Replacing also requires replace permission.',{id,content:z.string().max(100*1024),expectedRevision:expected}],
     ['files_rename','edit','Rename an unchanged file or result directory within its category. Never overwrites another target.',{id,targetId:id,revision}],
     ['files_delete','delete','PERMANENTLY delete this exact unchanged target. Obtain its revision/size with files_stat first. No recycle bin; active output cannot be deleted.',{id,revision}],
@@ -40,7 +42,7 @@ const definitions = [
     ['analysis_get','read','Get owned job progress, convergence/warnings and bounded log tail.',{jobId:z.uuid()}],
     ['analysis_cancel','cancel','Request cancellation of a job in this workspace.',{jobId:z.uuid()}],
     ['analysis_resume','run','Resume held queued jobs in this workspace after a server restart. Interrupted computations are not resumed.',{}],
-    ['result_summary','read','Get conditions, recorded convergence/warnings and available Az steps; for FEM results also the run report (fem_report.json) and mesh checks (Mesh/mesh.json). Unknown convergence is never reported as success.',{id,...page}],
+    ['result_summary','read','Get conditions, recorded convergence/warnings and available Az steps; for FEM results also the run report (fem_report.json) and mesh checks (Mesh/mesh.json: quality, size_control, per-material element edges and angles). Unknown convergence is never reported as success.',{id,...page}],
     ['results_table','read','Read a bounded row/column window of a CSV field or waveform; no full-matrix buffering.',{id,row:page.offset,rows:z.number().int().min(1).max(200).default(50),column:page.offset,columns:z.number().int().min(1).max(200).default(20)}],
     ['result_description','edit','Set a result description without changing calculation data.',{id,content:z.string().max(8192),expectedRevision:expected}]
 ];
@@ -65,15 +67,18 @@ const outputs={
     backup_import:z.object({applied:z.array(id)}),
     analysis_start:job,analysis_get:job.extend({logTail:z.array(z.string())}),analysis_cancel:job.extend({logTail:z.array(z.string())}),analysis_list:z.object({jobs:z.array(job)}),analysis_resume:z.object({jobs:z.array(job)}),
     result_summary:z.object({id,status:z.string(),converged:z.boolean().nullable(),conditions:z.unknown(),steps:z.array(z.number()),totalSteps:z.number(),nextOffset:z.number().nullable(),warnings:z.array(z.string()),
-        fem:z.object({report:z.unknown(),mesh:z.unknown().nullable()}).nullable()}),
+        fem:z.object({report:z.unknown(),mesh:z.unknown().nullable(),problems:z.array(z.string()).optional()}).nullable()}),
     results_table:z.object({row:z.number(),column:z.number(),rows:z.array(z.array(z.string())),nextRow:z.number().nullable()})
 };
 function template(kind) {
     if(kind==='materials')return schema.snippets?.lib_file_template?.snippet || 'material_presets:\n  air:\n    mu_r: 1.0\n';
     const bc={type:'dirichlet',value:0};
-    if(kind==='fem')return '# Starter FEM model (static, cartesian, numeric mu_r/jz or B-H tables). mesh_only builds and checks the mesh\n'+
-        '# (Mesh/mesh.png, Mesh/mesh.json, fem_report.json) without solving; set it to false to solve.\n'+
-        template('cartesian').replace(/^#.*\n/,'')+yaml.dump({solver:{engine:'fem',fem:{mesh_only:true,mesh:{min_angle_deg:25}}}});
+    if(kind==='fem'||kind==='fem_polar')return `# Starter FEM model (${kind==='fem'?'cartesian':'polar'}; materials, formulas and transient as for the FDM). mesh_only builds and checks the mesh\n`+
+        '# (Mesh/mesh.png, Mesh/mesh.json, fem_report.json) without solving; set it to false to solve. With calc_force\n'+
+        '# materials the mesh is refined until the forces change by less than refinement.force_tolerance.\n'+
+        '# Element sizes: mesh.min_spacing / max_spacing [m], mesh.max_growth_ratio (e.g. 1.3, grading from the\n'+
+        '# interfaces) and materials.<name>.fem_max_spacing [m] (finer or coarser inside one material).\n'+
+        template(kind==='fem'?'cartesian':'polar').replace(/^#.*\n/,'')+yaml.dump({solver:{engine:'fem',fem:{mesh_only:true,mesh:{min_angle_deg:25}}}});
     return '# Starter model: set RGB materials and physical dimensions before running.\n'+yaml.dump({coordinate_system:kind,mesh:{dx:0.001,dy:0.001},
         ...(kind==='polar'?{polar_domain:{r_start:0.01,r_end:0.1,r_orientation:'horizontal',theta_range:'2*pi'},polar_boundary_conditions:{inner:bc,outer:bc,theta_min:{type:'periodic',value:1},theta_max:{type:'periodic',value:1}}}:{boundary_conditions:{left:bc,right:bc,top:bc,bottom:bc}}),
         materials:{air:{rgb:[255,255,255],mu_r:1,jz:0}},nonlinear_solver:{enabled:false},transient:{enabled:false}}, {noRefs:true});
@@ -164,26 +169,41 @@ async function execute(name,input,actor,services) {
         default: fail('NOT_FOUND','Unknown operation',404);
     }
 }
-// FEM run report and mesh checks of a result, or null for FDM results.
-async function femSummary(ws,id) {
-    const json=async(name,limit)=>{
-        try {const data=await ws.read(`${id}/${name}`,{text:true,length:limit});if(data.nextOffset!==null)fail('LIMIT_EXCEEDED',`${name} exceeds ${limit>>10} KiB`);return JSON.parse(data.content);}
-        catch(e){if(e.code==='ENOENT')return null;throw e;}
+// FEM run report and mesh checks of a result, or null for FDM results. A file
+// that is too large or not JSON is listed in problems (and the warnings): the
+// rest of the summary stays usable.
+const FEM_SUMMARY_LIMIT=524288; // the largest workspace read
+async function femSummary(ws,id,limit=FEM_SUMMARY_LIMIT) {
+    const json=async name=>{
+        try {
+            const data=await ws.read(`${id}/${name}`,{text:true,length:limit});
+            if(data.nextOffset!==null)return {problem:`${name} exceeds ${limit>>10} KiB and was not read`};
+            return {value:JSON.parse(data.content)};
+        } catch(e) {
+            if(e.code==='ENOENT')return {missing:true};
+            if(e instanceof SyntaxError)return {problem:`${name} is not valid JSON`};
+            throw e;
+        }
     };
-    const report=await json('fem_report.json',65536);
-    return report?{report,mesh:await json('Mesh/mesh.json',524288)}:null;
+    const report=await json('fem_report.json');
+    if(report.missing)return null;
+    const mesh=await json('Mesh/mesh.json');
+    const problems=[report.problem,mesh.problem].filter(Boolean);
+    return {report:report.value??null,mesh:mesh.value??null,...(problems.length?{problems}:{})};
 }
 function femWarnings(fem) {
     if(!fem)return [];
     const r=fem.report||{},out=[];
     if(r.status==='mesh_only')out.push('FEM mesh-only run: no fields were solved. Check the mesh, then remove solver.fem.mesh_only to solve.');
     else if(r.status&&r.status!=='completed')out.push(`FEM run status ${r.status}${r.error?`: ${r.error}`:''}`);
-    if(!fem.mesh&&r.mesh)out.push('FEM mesh checks (Mesh/mesh.json) are missing.');
+    for(const p of fem.problems||[])out.push(`FEM: ${p}`);
+    if(!fem.mesh&&r.mesh&&!(fem.problems||[]).some(p=>p.startsWith('Mesh/')))out.push('FEM mesh checks (Mesh/mesh.json) are missing.');
+    if(r.solver?.force_not_converged_steps>0)out.push(`FEM forces did not converge to force_tolerance in ${r.solver.force_not_converged_steps} step(s): refine the mesh before relying on them.`);
     for(const issue of Array.isArray(fem.mesh?.issues)?fem.mesh.issues:[])out.push(`FEM mesh: ${issue}`);
     return out;
 }
 function createToolServer(invoke) {
-    const server=new McpServer({name:'OpenMagFDM',version:'1.7.0'},{instructions:'Operate only on assigned workspace IDs. Never supply OS paths. Inspect revisions before writes; deletion is permanent. Editor validation is not physical validation. Nonconverged outputs are diagnostic, not converged solutions.'});
+    const server=new McpServer({name:'OpenMagFDM',version:PACKAGE_VERSION},{instructions:'Operate only on assigned workspace IDs. Never supply OS paths. Inspect revisions before writes; deletion is permanent. Editor validation is not physical validation. Nonconverged outputs are diagnostic, not converged solutions.'});
     for(const [name,permission,description,shape] of definitions) server.registerTool(name,{
         description,inputSchema:z.object(shape).strict(),outputSchema:outputs[name],
         annotations:{readOnlyHint:permission==='read'&&!name.startsWith('transfer_'),destructiveHint:['delete','edit','images'].includes(permission),openWorldHint:false}
@@ -205,4 +225,4 @@ function serverFor(actor,services) {
         }
     });
 }
-module.exports={definitions,outputs,execute,createToolServer,serverFor,template};
+module.exports={definitions,outputs,execute,createToolServer,serverFor,template,femSummary};

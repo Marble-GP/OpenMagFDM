@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.5)
 
-project(MagFDMsolver VERSION 1.7.5 LANGUAGES CXX)
+project(MagFDMsolver VERSION 1.8.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -22,6 +22,7 @@ add_library(omfdm_core STATIC
     FemMesh.h
     FemEngine.cpp
     FemEngine.h
+    FemConstants.h
     tinyexpr/tinyexpr.cpp
     tinyexpr/tinyexpr.h
 )
@@ -205,4 +206,9 @@ if(BUILD_TESTING)
     target_include_directories(fem_review_fixes_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
     target_link_libraries(fem_review_fixes_test PRIVATE omfdm_core)
     add_test(NAME fem_review_fixes COMMAND fem_review_fixes_test)
+
+    add_executable(fem_model_test tests/fem_model_test.cpp)
+    target_include_directories(fem_model_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    target_link_libraries(fem_model_test PRIVATE omfdm_core)
+    add_test(NAME fem_model COMMAND fem_model_test)
 endif()

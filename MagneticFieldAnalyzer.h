@@ -25,6 +25,8 @@
 #include "SolverDiagnostics.h"
 #include "DiscreteStencil.h"
 
+namespace openmagfdm { namespace detail { struct AmperianGrid; } }
+
 // AMGCL headers for advanced iterative solvers
 // The `builtin` backend supports OpenMP-parallel SpMV / vector operations
 // inside CG and AMG smoothing. We switched from `backend::eigen` because the
@@ -414,7 +416,73 @@ public:
      */
     double fixedPointPermeability(const MuValue& mu_val);
 
+    // ---- Model access for the FEM engine (solver.engine: fem) ----------
+    // FemEngine builds this analyzer from the same configuration and reads
+    // the model from it (variables, materials, magnetization patterns,
+    // transient slides), so both engines interpret a configuration alike.
+    // Nothing here changes the FDM path.
+    // The configuration after `$variable` expansion.
+    const YAML::Node& modelConfig() const { return config; }
+    // The image of the current step: RGB, rows top-down (as loaded), slid.
+    const cv::Mat& modelImage() const { return image; }
+    // Per-pixel +1/-1 of the antiperiodic slide wrap (CV_8S, image rows
+    // top-down); empty before the first slide.
+    const cv::Mat& modelSlideSign() const { return slide_sign_map; }
+    // Material sources of step `step` (0-based): jz_map and Mx_map/My_map,
+    // (ny, nx) with row j at y = j*dy, slide signs applied.
+    void modelPrepareStep(int step) { setupMaterialPropertiesForStep(step); }
+    void modelAdvanceSlide() { slideImageRegion(); }
+    const Eigen::MatrixXd& modelJz() const { return jz_map; }
+    // Permeability [H/m] per pixel as set up (anti-aliased pixels included).
+    const Eigen::MatrixXd& modelMuMap() const { return mu_map; }
+    // coordinate_system: polar lattice as set up: r_i = r_start + i*dr,
+    // theta_j = theta_offset + j*dtheta (dtheta = theta_range/ntheta).
+    bool modelPolar() const { return coordinate_system == "polar"; }
+    void modelPolarGeometry(double& rStart, double& rEnd, double& drOut, double& dthetaOut,
+                            double& thetaRange, double& thetaOffset, bool& rOnColumns) const {
+        rStart = r_start; rEnd = r_end; drOut = dr; dthetaOut = dtheta;
+        thetaRange = theta_range; thetaOffset = theta_offset;
+        rOnColumns = r_orientation == "horizontal";
+    }
+    const Eigen::MatrixXd& modelMx() const { return Mx_map; }
+    const Eigen::MatrixXd& modelMy() const { return My_map; }
+    // Current density of a material at a step (before slide signs).
+    double modelMaterialJz(const std::string& name, int step) {
+        auto it = material_jz.find(name);
+        return it == material_jz.end() ? 0.0 : evaluateJz(it->second, step, name);
+    }
+    // Permeability law of a material (nullptr: none parsed, mu_r = 1).
+    const MuValue* modelMu(const std::string& name) const {
+        auto it = material_mu.find(name);
+        return it == material_mu.end() ? nullptr : &it->second;
+    }
+    // |H|(|B|) table the FDM interpolates linearly for a nonlinear material
+    // (PCHIP B(H) of the mu_r law sampled densely); nullptr for linear ones.
+    const BHTable* modelBHTable(const std::string& name) const {
+        auto it = material_bh_tables.find(name);
+        return it == material_bh_tables.end() || !it->second.is_valid ? nullptr : &it->second;
+    }
+    bool modelMagnetized(const std::string& name) const {
+        auto it = material_magnetization.find(name);
+        return it != material_magnetization.end() && it->second.enabled;
+    }
+    bool modelTransient() const { return transient_config.enabled; }
+    bool modelSliding() const { return transient_config.enable_sliding; }
+    int modelTotalSteps() const { return transient_config.total_steps; }
+    int modelParallelChunks() const { return transient_config.parallel_chunks; }
+    const std::vector<std::string>& modelExportFields() const { return transient_config.export_fields; }
+
+    // A YAML number or an expression of numbers (pi, e, mu0 and the usual
+    // operators/functions; $variables are expanded before). False when the
+    // text is neither or the value is not finite.
+    static bool evaluateNumberText(const std::string& text, double& value);
+
 private:
+    // "_GROUP:a+b" Forces rows: touching bodies with a calc_force member as
+    // one body (see calculateForceDistributedAmperian; the FEM writes the same).
+    void calculateForceGroupsAmperian(const Eigen::MatrixXd& a, const Eigen::MatrixXd& b1,
+                                      const Eigen::MatrixXd& b2, const openmagfdm::detail::AmperianGrid& g,
+                                      const cv::Mat& flipped, bool transpose);
     omfdm::LinearSolveCounters linear_profile_;
     std::vector<int> last_chunk_openmp_teams_;
     using RowMatrix = Eigen::SparseMatrix<double, Eigen::RowMajor>;
@@ -811,7 +879,7 @@ private:
 
     // Mesh parameters (Cartesian)
     int nx, ny;        // Number of grid points
-    double dx, dy;     // Mesh spacing
+    double dx = 0.0, dy = 0.0;     // Mesh spacing (Cartesian)
 
     // Polar coordinate parameters
     int nr, ntheta;    // Number of grid points (radial, angular)
@@ -1230,13 +1298,21 @@ private:
     // pixel indices once the mesh spacing (dr / dx / dy) is known. No-op for
     // legacy integer (pixel) bounds.
     void finalizeSlideRegionUnits();
+    void warnUnanchoredNetCurrent() const;
+    void parseBoundarySide(const YAML::Node& node, BoundaryCondition& bc_out,
+                           const std::string& key, bool allow_periodic, bool polar) const;
     // Tinyexpr-aware scalar evaluation helpers used by parseTransientConfig.
     double evaluateScalarAsDouble(const YAML::Node& node, double fallback) const;
     int    evaluateScalarAsInt   (const YAML::Node& node, int    fallback) const;
+    // As evaluateScalarAsDouble for a physical setting that must not fall
+    // back silently: absent -> fallback, otherwise a number or an expression
+    // of numbers, else an error naming `key`.
+    double requireScalarAsDouble(const YAML::Node& node, double fallback, const std::string& key) const;
 
     // Flux linkage calculation methods
     void parseFluxLinkagePaths();           // Parse flux_linkage section from YAML
     double interpolateAz(double x_phys, double y_phys) const;  // Bilinear interpolation of Az
+    void applyAntialiasPass(const cv::Mat& image_flipped, bool verbose);  // material setup PASS 3
     double calculateFluxLinkage(const FluxLinkagePath& path) const;  // Φ = Az(end) - Az(start)
     void calculateAllFluxLinkages(int step);  // Calculate and store all flux linkages
     void exportFluxLinkageCSV(const std::string& output_dir) const;  // Export to CSV

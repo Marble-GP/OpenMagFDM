@@ -19,6 +19,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <algorithm>
+#include <array>
+#include <numeric>
 #include <filesystem>
 #include <thread>
 #include <exception>
@@ -408,6 +410,7 @@ MagneticFieldAnalyzer::MagneticFieldAnalyzer(const std::string& config_path,
     // user_variables map populated.)
     setupMaterialProperties();  // This may set has_nonlinear_materials = true
     validateBoundaryConditions();
+    warnUnanchoredNetCurrent();
 
     // Generate adaptive mesh coarsening mask (if any material has coarsening enabled)
     generateCoarseningMask();
@@ -542,8 +545,8 @@ void MagneticFieldAnalyzer::setupCartesianSystem() {
 
     // Get mesh spacing from config
     if (config["mesh"]) {
-        dx = config["mesh"]["dx"].as<double>(1.0);
-        dy = config["mesh"]["dy"].as<double>(1.0);
+        dx = requireScalarAsDouble(config["mesh"]["dx"], 1.0, "mesh.dx");
+        dy = requireScalarAsDouble(config["mesh"]["dy"], 1.0, "mesh.dy");
     } else {
         dx = 1.0;
         dy = 1.0;
@@ -557,15 +560,50 @@ void MagneticFieldAnalyzer::setupCartesianSystem() {
     jz_map = Eigen::MatrixXd::Zero(ny, nx);
 }
 
+// One boundary side: its type must be one the stencils implement (a typo
+// would otherwise run as an unstated natural boundary, or index past the
+// grid), and its numbers are read strictly (expressions allowed).
+void MagneticFieldAnalyzer::parseBoundarySide(const YAML::Node& node, BoundaryCondition& bc_out,
+                                              const std::string& key, bool allow_periodic, bool polar) const {
+    bc_out.type = node["type"].as<std::string>("dirichlet");
+    const bool known = bc_out.type == "dirichlet" || bc_out.type == "neumann" ||
+                       bc_out.type == "robin" || (allow_periodic && bc_out.type == "periodic");
+    if (!known) {
+        throw std::runtime_error(key + ".type '" + bc_out.type + "' is not supported (expected dirichlet, neumann, robin" +
+                                 (allow_periodic ? ", periodic)" : ")"));
+    }
+    bc_out.value = requireScalarAsDouble(node["value"], 0.0, key + ".value");
+    if (bc_out.type == "robin") {
+        bc_out.alpha = requireScalarAsDouble(node["alpha"], 1.0, key + ".alpha");
+        bc_out.beta = requireScalarAsDouble(node["beta"], 0.0, key + ".beta");
+        bc_out.gamma = requireScalarAsDouble(node["gamma"], 0.0, key + ".gamma");
+        // Validate: alpha and beta cannot both be zero
+        if (std::abs(bc_out.alpha) < 1e-15 && std::abs(bc_out.beta) < 1e-15) {
+            throw std::runtime_error("Robin BC: alpha and beta cannot both be zero");
+        }
+        // The polar Robin side is a flux closure (r*nu/dr)*(gamma - alpha*Az)/beta:
+        // beta = 0 (the default) would divide by zero. That side is Dirichlet.
+        if (polar && std::abs(bc_out.beta) < 1e-15) {
+            throw std::runtime_error(key + ": a polar robin side needs beta != 0 (beta defaults to 0); "
+                                     "for alpha*Az = gamma use type: dirichlet with value: gamma/alpha");
+        }
+    }
+    if (bc_out.type == "neumann" && bc_out.value != 0.0) {
+        std::cerr << "WARNING: " << key << ".value = " << bc_out.value
+                  << " is ignored: neumann is the zero-flux side (dAz/dn = 0). For a given "
+                     "flux use type: robin with alpha: 0, beta: 1, gamma: <dAz/dn>." << std::endl;
+    }
+}
+
 void MagneticFieldAnalyzer::setupPolarSystem() {
     // Get polar domain parameters
     if (config["polar_domain"]) {
-        r_start = config["polar_domain"]["r_start"].as<double>(0.01);
-        r_end = config["polar_domain"]["r_end"].as<double>(1.0);
+        r_start = requireScalarAsDouble(config["polar_domain"]["r_start"], 0.01, "polar_domain.r_start");
+        r_end = requireScalarAsDouble(config["polar_domain"]["r_end"], 1.0, "polar_domain.r_end");
         r_orientation = config["polar_domain"]["r_orientation"].as<std::string>("horizontal");
         // v1.6 DD: absolute angle of local theta=0 (radians); lets a theta-sector subdomain
         // place theta-dependent sources (magnetization atan2) at the correct global angle.
-        theta_offset = config["polar_domain"]["theta_offset"].as<double>(0.0);
+        theta_offset = requireScalarAsDouble(config["polar_domain"]["theta_offset"], 0.0, "polar_domain.theta_offset");
 
         // Parse theta_range (supports tinyexpr formula like "2*pi" or "pi/2", or numeric values)
         if (config["polar_domain"]["theta_range"]) {
@@ -668,30 +706,13 @@ void MagneticFieldAnalyzer::setupPolarSystem() {
     if (config["polar_boundary_conditions"]) {
         auto bc_cfg = config["polar_boundary_conditions"];
 
-        // Helper lambda to parse Robin parameters for polar BC
-        auto parsePolarRobinParams = [](const YAML::Node& node, BoundaryCondition& bc_out) {
-            bc_out.type = node["type"].as<std::string>("dirichlet");
-            bc_out.value = node["value"].as<double>(0.0);
-
-            // Parse Robin BC parameters if type is "robin"
-            if (bc_out.type == "robin") {
-                bc_out.alpha = node["alpha"].as<double>(1.0);
-                bc_out.beta = node["beta"].as<double>(0.0);
-                bc_out.gamma = node["gamma"].as<double>(0.0);
-
-                // Validate: alpha and beta cannot both be zero
-                if (std::abs(bc_out.alpha) < 1e-15 && std::abs(bc_out.beta) < 1e-15) {
-                    throw std::runtime_error("Robin BC: alpha and beta cannot both be zero");
-                }
-            }
-        };
-
+        // inner / outer are radial sides: periodic has no meaning there.
         if (bc_cfg["inner"]) {
-            parsePolarRobinParams(bc_cfg["inner"], bc_inner);
+            parseBoundarySide(bc_cfg["inner"], bc_inner, "polar_boundary_conditions.inner", false, true);
         }
 
         if (bc_cfg["outer"]) {
-            parsePolarRobinParams(bc_cfg["outer"], bc_outer);
+            parseBoundarySide(bc_cfg["outer"], bc_outer, "polar_boundary_conditions.outer", false, true);
         }
 
         // r_start == 0 puts the inner boundary ON the rotor axis. The only
@@ -708,11 +729,18 @@ void MagneticFieldAnalyzer::setupPolarSystem() {
 
         // Theta direction boundary conditions (angular boundaries)
         if (bc_cfg["theta_min"]) {
-            parsePolarRobinParams(bc_cfg["theta_min"], bc_theta_min);
+            parseBoundarySide(bc_cfg["theta_min"], bc_theta_min, "polar_boundary_conditions.theta_min", true, true);
         }
 
         if (bc_cfg["theta_max"]) {
-            parsePolarRobinParams(bc_cfg["theta_max"], bc_theta_max);
+            parseBoundarySide(bc_cfg["theta_max"], bc_theta_max, "polar_boundary_conditions.theta_max", true, true);
+        }
+        // Periodicity joins the two theta sides: one periodic side alone
+        // would leave the other side's stencil without a neighbour.
+        if ((bc_theta_min.type == "periodic") != (bc_theta_max.type == "periodic")) {
+            throw std::runtime_error(
+                "polar_boundary_conditions: theta_min and theta_max must both be periodic or neither "
+                "(theta_min: " + bc_theta_min.type + ", theta_max: " + bc_theta_max.type + ")");
         }
 
         // v1.6 DD / optimized Schwarz: load optional per-theta boundary
@@ -797,12 +825,8 @@ void MagneticFieldAnalyzer::setupPolarSystem() {
 // must already have happened (expandUserVariablesGlobally) so the
 // expression seen here only contains numeric tokens, operators, and
 // the three built-ins.
-double MagneticFieldAnalyzer::evaluateScalarAsDouble(const YAML::Node& node,
-                                                    double fallback) const {
-    if (!node || !node.IsScalar()) return fallback;
-    std::string s;
-    try { s = node.as<std::string>(); } catch (...) { return fallback; }
-    if (s.empty()) return fallback;
+bool MagneticFieldAnalyzer::evaluateNumberText(const std::string& s, double& value) {
+    if (s.empty()) return false;
     // Trim leading whitespace for the fast path.
     std::size_t lead = 0;
     while (lead < s.size() && std::isspace(static_cast<unsigned char>(s[lead]))) ++lead;
@@ -811,7 +835,7 @@ double MagneticFieldAnalyzer::evaluateScalarAsDouble(const YAML::Node& node,
         const double v = std::stod(s.substr(lead), &consumed);
         std::size_t tail = lead + consumed;
         while (tail < s.size() && std::isspace(static_cast<unsigned char>(s[tail]))) ++tail;
-        if (tail == s.size()) return v;
+        if (tail == s.size()) { value = v; return std::isfinite(v); }
     } catch (...) { /* fall through to tinyexpr */ }
     te_parser parser;
     {
@@ -819,10 +843,31 @@ double MagneticFieldAnalyzer::evaluateScalarAsDouble(const YAML::Node& node,
         parser.set_variables_and_functions({mu0_var});
     }
     const double v = parser.evaluate(s);
-    if (parser.success() && std::isfinite(v)) return v;
+    if (!parser.success() || !std::isfinite(v)) return false;
+    value = v;
+    return true;
+}
+
+double MagneticFieldAnalyzer::evaluateScalarAsDouble(const YAML::Node& node,
+                                                    double fallback) const {
+    if (!node || !node.IsScalar()) return fallback;
+    std::string s;
+    try { s = node.as<std::string>(); } catch (...) { return fallback; }
+    if (s.empty()) return fallback;
+    double v = 0.0;
+    if (evaluateNumberText(s, v)) return v;
     std::cerr << "Warning: failed to evaluate '" << s
               << "' as a number, using fallback " << fallback << std::endl;
     return fallback;
+}
+
+double MagneticFieldAnalyzer::requireScalarAsDouble(const YAML::Node& node, double fallback,
+                                                   const std::string& key) const {
+    if (!node || node.IsNull()) return fallback;
+    double v = 0.0;
+    if (node.IsScalar() && evaluateNumberText(node.Scalar(), v)) return v;
+    throw std::runtime_error(key + ": '" + (node.IsScalar() ? node.Scalar() : std::string("<not a scalar>")) +
+                             "' is not a number or an expression of numbers");
 }
 
 int MagneticFieldAnalyzer::evaluateScalarAsInt(const YAML::Node& node,
@@ -1047,15 +1092,24 @@ void MagneticFieldAnalyzer::finalizeSlideRegionUnits() {
         i1 = std::max(0, std::min(i1, axis_len - 1));
         if (i0 != i0_raw || i1 != i1_raw) {
             std::cerr << "WARNING: slide region [" << lo << ", " << hi
-                      << "] m exceeds the mesh; clamped to pixel range ["
+                      << "] m exceeds the mesh; clamped to grid nodes ["
                       << i0 << ", " << i1 << "]." << std::endl;
         }
-        sr.region_start = i0;
-        sr.region_end   = i1;
+        // [i0, i1] are the grid nodes nearest the bounds, both included; the
+        // slide loops take image indices with an exclusive end. Grid index 0
+        // is the bottom image row (y and r count upwards, image rows
+        // downwards), so a row range is mirrored.
+        int first = i0, last = i1 + 1;
+        if (!bounds_columns) {
+            first = axis_len - 1 - i1;
+            last  = axis_len - i0;
+        }
+        sr.region_start = first;
+        sr.region_end   = last;
         sr.region_in_metres = false;   // resolved — repeated calls are no-ops
-        std::cout << "  [" << sr.name << "] slide region " << lo << "-" << hi << " m -> "
+        std::cout << "  [" << sr.name << "] slide region " << lo << "-" << hi << " m -> image "
                   << (bounds_columns ? "columns" : "rows")
-                  << " [" << i0 << ", " << i1 << "]" << std::endl;
+                  << " [" << first << ", " << last << ")" << std::endl;
     }
     // Re-mirror slides[0] into the legacy scalar fields the polar transient
     // paths read (the parse-time mirror ran before this resolution).
@@ -1779,6 +1833,11 @@ void MagneticFieldAnalyzer::setupMaterialProperties() {
             }
         }
 
+        // Relative recoil permeability of a magnet: the linear mu_r (a
+        // demagnetisation curve is reduced to its recoil line above).
+        const double magnet_recoil_mu_r =
+            (mu_value.type == MuType::STATIC && mu_r > 0.0) ? mu_r : 1.0;
+
         // Parse permanent magnet magnetization block
         if (props["magnetization"]) {
             const YAML::Node& mag = props["magnetization"];
@@ -1786,16 +1845,20 @@ void MagneticFieldAnalyzer::setupMaterialProperties() {
             mc.enabled = true;
 
             // Accept Br [T], Hc [A/m], or derive from B-H remanence (fallback).
-            // Internally, M0 = Br/mu0 is stored in mc.Hc [A/m].
+            // The solved law is B = mu0*mu_r*(H + M0), M0 stored in mc.Hc [A/m]:
+            // Hc is the coercivity (B = 0 at H = -Hc) and Br the remanence
+            // (B = Br at H = 0), so M0 = Br/(mu0*mu_r) with the linear (recoil)
+            // mu_r. A nonlinear mu_r law has no single recoil slope: there
+            // M0 = Br/mu0.
             if (mag["Br"]) {
-                double Br = mag["Br"].as<double>(0.0);
-                mc.Hc = Br / MU_0;
+                double Br = requireScalarAsDouble(mag["Br"], 0.0, "materials." + name + ".magnetization.Br");
+                mc.Hc = Br / (MU_0 * magnet_recoil_mu_r);
                 std::cout << "  [" << name << "] magnetization: Br=" << Br << " T → M0=" << mc.Hc << " A/m" << std::endl;
             } else if (mag["Hc"]) {
-                mc.Hc = mag["Hc"].as<double>(0.0);
+                mc.Hc = requireScalarAsDouble(mag["Hc"], 0.0, "materials." + name + ".magnetization.Hc");
             } else if (bh_has_remanence) {
                 // No explicit Hc/Br in magnetization block — derive from B-H remanence
-                mc.Hc = bh_remanence_Br / MU_0;
+                mc.Hc = bh_remanence_Br / (MU_0 * magnet_recoil_mu_r);
                 std::cout << "  [" << name << "] magnetization: Hc derived from B-H Br="
                           << bh_remanence_Br << " T → M0=" << mc.Hc << " A/m" << std::endl;
             } else {
@@ -1805,7 +1868,7 @@ void MagneticFieldAnalyzer::setupMaterialProperties() {
             mc.pattern = mag["pattern"].as<std::string>("parallel");
 
             if (mc.pattern == "parallel") {
-                mc.angle_deg = mag["angle"].as<double>(0.0);
+                mc.angle_deg = requireScalarAsDouble(mag["angle"], 0.0, "materials." + name + ".magnetization.angle");
                 double angle_rad = mc.angle_deg * M_PI / 180.0;
                 // Pre-compute constant expressions (no per-cell variables needed)
                 std::ostringstream sx, sy;
@@ -1816,9 +1879,9 @@ void MagneticFieldAnalyzer::setupMaterialProperties() {
                 std::cout << "  [" << name << "] magnetization: parallel angle=" << mc.angle_deg << " deg, Hc=" << mc.Hc << " A/m" << std::endl;
             } else if (mc.pattern == "halbach_continuous") {
                 mc.p = mag["p"].as<int>(2);
-                mc.cx = mag["cx"].as<double>(0.0);
-                mc.cy = mag["cy"].as<double>(0.0);
-                mc.orientation_offset_deg = mag["orientation_offset"].as<double>(0.0);
+                mc.cx = requireScalarAsDouble(mag["cx"], 0.0, "materials." + name + ".magnetization.cx");
+                mc.cy = requireScalarAsDouble(mag["cy"], 0.0, "materials." + name + ".magnetization.cy");
+                mc.orientation_offset_deg = requireScalarAsDouble(mag["orientation_offset"], 0.0, "materials." + name + ".magnetization.orientation_offset");
                 double orient_rad = mc.orientation_offset_deg * M_PI / 180.0;
                 // Phase J: p = number of poles. Halbach formula needs the
                 // pole-pair count (p/2), so we divide here. p=4 → cos(2θ)
@@ -1836,8 +1899,8 @@ void MagneticFieldAnalyzer::setupMaterialProperties() {
                 // Radial magnetization: M points outward (direction=outward,
                 // default) or inward (direction=inward) along r̂ from
                 // (cx, cy). Mx = sign*Hc * cos(theta), My = sign*Hc * sin(theta).
-                mc.cx = mag["cx"].as<double>(0.0);
-                mc.cy = mag["cy"].as<double>(0.0);
+                mc.cx = requireScalarAsDouble(mag["cx"], 0.0, "materials." + name + ".magnetization.cx");
+                mc.cy = requireScalarAsDouble(mag["cy"], 0.0, "materials." + name + ".magnetization.cy");
                 std::string dir = mag["direction"].as<std::string>("outward");
                 mc.direction_sign = (dir == "inward") ? -1.0 : 1.0;
                 double Hc_signed = mc.direction_sign * mc.Hc;
@@ -1851,8 +1914,8 @@ void MagneticFieldAnalyzer::setupMaterialProperties() {
             } else if (mc.pattern == "tangential") {
                 // Tangential magnetization: M points counter-clockwise (default)
                 // or clockwise (direction=inward) along θ̂ from (cx, cy).
-                mc.cx = mag["cx"].as<double>(0.0);
-                mc.cy = mag["cy"].as<double>(0.0);
+                mc.cx = requireScalarAsDouble(mag["cx"], 0.0, "materials." + name + ".magnetization.cx");
+                mc.cy = requireScalarAsDouble(mag["cy"], 0.0, "materials." + name + ".magnetization.cy");
                 std::string dir = mag["direction"].as<std::string>("outward");
                 mc.direction_sign = (dir == "inward") ? -1.0 : 1.0;
                 double Hc_signed = mc.direction_sign * mc.Hc;
@@ -1869,9 +1932,9 @@ void MagneticFieldAnalyzer::setupMaterialProperties() {
                 // θ ∈ [k·2π/p, (k+1)·2π/p] + offset; sign alternates from
                 // `direction` (pole 0).
                 mc.p = mag["p"].as<int>(4);
-                mc.cx = mag["cx"].as<double>(0.0);
-                mc.cy = mag["cy"].as<double>(0.0);
-                mc.orientation_offset_deg = mag["orientation_offset"].as<double>(0.0);
+                mc.cx = requireScalarAsDouble(mag["cx"], 0.0, "materials." + name + ".magnetization.cx");
+                mc.cy = requireScalarAsDouble(mag["cy"], 0.0, "materials." + name + ".magnetization.cy");
+                mc.orientation_offset_deg = requireScalarAsDouble(mag["orientation_offset"], 0.0, "materials." + name + ".magnetization.orientation_offset");
                 std::string dir = mag["direction"].as<std::string>("outward");
                 mc.direction_sign = (dir == "inward") ? -1.0 : 1.0;
                 mc.Mx_expr = "";
@@ -1885,10 +1948,10 @@ void MagneticFieldAnalyzer::setupMaterialProperties() {
                 // d-axis) with sign alternating per pole. Models IPM with
                 // axially-magnetised rectangular magnet blocks. p = poles.
                 mc.p = mag["p"].as<int>(4);
-                mc.cx = mag["cx"].as<double>(0.0);
-                mc.cy = mag["cy"].as<double>(0.0);
-                mc.angle_deg = mag["angle"].as<double>(0.0);  // offset from sector mid-axis
-                mc.orientation_offset_deg = mag["orientation_offset"].as<double>(0.0);
+                mc.cx = requireScalarAsDouble(mag["cx"], 0.0, "materials." + name + ".magnetization.cx");
+                mc.cy = requireScalarAsDouble(mag["cy"], 0.0, "materials." + name + ".magnetization.cy");
+                mc.angle_deg = requireScalarAsDouble(mag["angle"], 0.0, "materials." + name + ".magnetization.angle");  // offset from sector mid-axis
+                mc.orientation_offset_deg = requireScalarAsDouble(mag["orientation_offset"], 0.0, "materials." + name + ".magnetization.orientation_offset");
                 std::string dir = mag["direction"].as<std::string>("outward");
                 mc.direction_sign = (dir == "inward") ? -1.0 : 1.0;
                 mc.Mx_expr = "";
@@ -1902,10 +1965,10 @@ void MagneticFieldAnalyzer::setupMaterialProperties() {
                 // puts one OJ centre per pole on the pitch circle (so p
                 // OJ centres total, alternating sign).
                 mc.p = mag["p"].as<int>(4);
-                mc.R_pc = mag["R_pc"].as<double>(0.05);
-                mc.cx = mag["cx"].as<double>(0.0);
-                mc.cy = mag["cy"].as<double>(0.0);
-                mc.orientation_offset_deg = mag["orientation_offset"].as<double>(0.0);
+                mc.R_pc = requireScalarAsDouble(mag["R_pc"], 0.05, "materials." + name + ".magnetization.R_pc");
+                mc.cx = requireScalarAsDouble(mag["cx"], 0.0, "materials." + name + ".magnetization.cx");
+                mc.cy = requireScalarAsDouble(mag["cy"], 0.0, "materials." + name + ".magnetization.cy");
+                mc.orientation_offset_deg = requireScalarAsDouble(mag["orientation_offset"], 0.0, "materials." + name + ".magnetization.orientation_offset");
                 mc.Mx_expr = "";
                 mc.My_expr = "";
                 std::cout << "  [" << name << "] magnetization: polar_anisotropy p=" << mc.p
@@ -1939,7 +2002,7 @@ void MagneticFieldAnalyzer::setupMaterialProperties() {
                       << "Add a 'magnetization:' block to specify orientation." << std::endl;
             MagnetizationConfig mc;
             mc.enabled   = true;
-            mc.Hc        = bh_remanence_Br / MU_0;
+            mc.Hc        = bh_remanence_Br / (MU_0 * magnet_recoil_mu_r);
             mc.pattern   = "parallel";
             mc.angle_deg = 0.0;
             std::ostringstream sx, sy;
@@ -1970,81 +2033,7 @@ void MagneticFieldAnalyzer::setupMaterialProperties() {
     // PASS 3: Apply anti-aliasing interpolation to gradient pixels
     // Only if at least 2 materials have antialias enabled
     // =========================================================================
-    if (antialias_materials.size() >= 2) {
-        std::cout << "Anti-aliasing: " << antialias_materials.size() << " materials enabled, processing gradient pixels..." << std::endl;
-
-        // Build a set of exact RGB values for quick lookup
-        std::set<uint32_t> exact_rgb_set;
-        for (const auto& material : config["materials"]) {
-            std::vector<int> rgb = material.second["rgb"].as<std::vector<int>>(std::vector<int>{255, 255, 255});
-            uint32_t key = (rgb[0] << 16) | (rgb[1] << 8) | rgb[2];
-            exact_rgb_set.insert(key);
-        }
-
-        int antialias_count = 0;
-
-        if (coordinate_system == "polar") {
-            if (r_orientation == "horizontal") {
-                for (int j = 0; j < ntheta; j++) {
-                    for (int i = 0; i < nr; i++) {
-                        cv::Vec3b pixel = image_flipped.at<cv::Vec3b>(j, i);
-                        uint32_t pixel_key = (pixel[0] << 16) | (pixel[1] << 8) | pixel[2];
-
-                        // Skip if exact match exists
-                        if (exact_rgb_set.count(pixel_key) > 0) {
-                            continue;
-                        }
-
-                        // Try antialias interpolation
-                        double out_mu_r;
-                        double mu_interp = interpolateAntialiasedMu(pixel, out_mu_r);
-                        if (mu_interp > 0) {
-                            mu_map(j, i) = mu_interp;
-                            antialias_count++;
-                        }
-                    }
-                }
-            } else {  // vertical
-                for (int j = 0; j < nr; j++) {
-                    for (int i = 0; i < ntheta; i++) {
-                        cv::Vec3b pixel = image_flipped.at<cv::Vec3b>(j, i);
-                        uint32_t pixel_key = (pixel[0] << 16) | (pixel[1] << 8) | pixel[2];
-
-                        if (exact_rgb_set.count(pixel_key) > 0) {
-                            continue;
-                        }
-
-                        double out_mu_r;
-                        double mu_interp = interpolateAntialiasedMu(pixel, out_mu_r);
-                        if (mu_interp > 0) {
-                            mu_map(j, i) = mu_interp;
-                            antialias_count++;
-                        }
-                    }
-                }
-            }
-        } else {  // Cartesian
-            for (int j = 0; j < ny; j++) {
-                for (int i = 0; i < nx; i++) {
-                    cv::Vec3b pixel = image_flipped.at<cv::Vec3b>(j, i);
-                    uint32_t pixel_key = (pixel[0] << 16) | (pixel[1] << 8) | pixel[2];
-
-                    if (exact_rgb_set.count(pixel_key) > 0) {
-                        continue;
-                    }
-
-                    double out_mu_r;
-                    double mu_interp = interpolateAntialiasedMu(pixel, out_mu_r);
-                    if (mu_interp > 0) {
-                        mu_map(j, i) = mu_interp;
-                        antialias_count++;
-                    }
-                }
-            }
-        }
-
-        std::cout << "Anti-aliasing: " << antialias_count << " gradient pixels interpolated" << std::endl;
-    }
+    applyAntialiasPass(image_flipped, true);
 
     // Build RGB→material lookup table for O(1) access in hot loops (OpenMP-safe)
     rgb_to_material.clear();
@@ -2169,7 +2158,7 @@ void MagneticFieldAnalyzer::computeMagnetizationGrids(int step) {
                     int img_i, img_j;
                     if (is_polar) {
                         if (r_orientation == "horizontal") { img_i = i; img_j = j; }
-                        else { img_i = j; img_j = i; }
+                        else { img_i = i; img_j = j; } // Mx_map has the image shape
                     } else {
                         img_i = i; img_j = j;
                     }
@@ -2285,7 +2274,7 @@ void MagneticFieldAnalyzer::computeMagnetizationGrids(int step) {
                     int img_i, img_j;
                     if (is_polar) {
                         if (r_orientation == "horizontal") { img_i = i; img_j = j; }
-                        else { img_i = j; img_j = i; }
+                        else { img_i = i; img_j = j; } // Mx_map has the image shape
                     } else {
                         img_i = i; img_j = j;
                     }
@@ -2332,7 +2321,7 @@ void MagneticFieldAnalyzer::computeMagnetizationGrids(int step) {
                 int img_i, img_j;
                 if (is_polar) {
                     if (r_orientation == "horizontal") { img_i = i; img_j = j; }
-                    else                                { img_i = j; img_j = i; }
+                    else                                { img_i = i; img_j = j; } // Mx_map has the image shape
                 } else {
                     img_i = i; img_j = j;
                 }
@@ -2423,6 +2412,41 @@ void MagneticFieldAnalyzer::computeMagnetizationCurlPolar() {
         Mx_map, My_map, options);
 }
 
+// Without a Dirichlet, Robin (alpha != 0) or anti-periodic side, A is fixed
+// only up to a constant, and the equations have a solution only when the net
+// current is zero: a net current has no return path. The FEM rejects such a
+// model; the FDM keeps its result and warns.
+void MagneticFieldAnalyzer::warnUnanchoredNetCurrent() const {
+    auto anchors = [](const BoundaryCondition& b) {
+        return b.type == "dirichlet" || (b.type == "robin" && std::abs(b.alpha) > 1e-15) ||
+               (b.type == "periodic" && b.value < 0.0);
+    };
+    const bool polar = coordinate_system == "polar";
+    const bool anchored = polar
+        ? anchors(bc_inner) || anchors(bc_outer) || anchors(bc_theta_min) || anchors(bc_theta_max)
+        : anchors(bc_left) || anchors(bc_right) || anchors(bc_bottom) || anchors(bc_top);
+    if (anchored) return;
+    double net = 0.0, total = 0.0;
+    if (polar) {
+        for (int ir = 0; ir < nr; ++ir)
+            for (int it = 0; it < ntheta; ++it) {
+                const double w = (r_start + ir * dr) * dr * dtheta;
+                const double j = getJzPolar(jz_map, ir, it, r_orientation);
+                net += j * w; total += std::abs(j) * w;
+            }
+    } else {
+        for (int j = 0; j < ny; ++j)
+            for (int i = 0; i < nx; ++i) {
+                net += jz_map(j, i) * dx * dy; total += std::abs(jz_map(j, i)) * dx * dy;
+            }
+    }
+    if (total > 0.0 && std::abs(net) > 1e-6 * total) {
+        std::cerr << "WARNING: net current " << net << " A with no Dirichlet, anti-periodic or Robin (alpha != 0) "
+                     "boundary: it has no return path, so the field is not well defined. Balance the currents "
+                     "or add such a boundary (the FEM engine rejects this model)." << std::endl;
+    }
+}
+
 void MagneticFieldAnalyzer::validateBoundaryConditions() {
     if (!config["boundary_conditions"]) {
         std::cout << "Using default Dirichlet boundary conditions (value=0)" << std::endl;
@@ -2431,42 +2455,19 @@ void MagneticFieldAnalyzer::validateBoundaryConditions() {
 
     auto bc = config["boundary_conditions"];
 
-    // Helper lambda to parse Robin parameters
-    auto parseRobinParams = [](const YAML::Node& node, BoundaryCondition& bc_out) {
-        bc_out.type = node["type"].as<std::string>("dirichlet");
-        bc_out.value = node["value"].as<double>(0.0);
-
-        // Parse Robin BC parameters if type is "robin"
-        if (bc_out.type == "robin") {
-            bc_out.alpha = node["alpha"].as<double>(1.0);
-            bc_out.beta = node["beta"].as<double>(0.0);
-            bc_out.gamma = node["gamma"].as<double>(0.0);
-
-            // Validate: alpha and beta cannot both be zero
-            if (std::abs(bc_out.alpha) < 1e-15 && std::abs(bc_out.beta) < 1e-15) {
-                throw std::runtime_error("Robin BC: alpha and beta cannot both be zero");
-            }
-        }
-    };
-
-    // Left boundary
-    if (bc["left"]) {
-        parseRobinParams(bc["left"], bc_left);
+    if (bc["left"]) parseBoundarySide(bc["left"], bc_left, "boundary_conditions.left", true, false);
+    if (bc["right"]) parseBoundarySide(bc["right"], bc_right, "boundary_conditions.right", true, false);
+    if (bc["bottom"]) parseBoundarySide(bc["bottom"], bc_bottom, "boundary_conditions.bottom", true, false);
+    if (bc["top"]) parseBoundarySide(bc["top"], bc_top, "boundary_conditions.top", true, false);
+    // Periodicity joins opposite sides: one periodic side alone would run
+    // as an unstated zero-flux side.
+    if ((bc_left.type == "periodic") != (bc_right.type == "periodic")) {
+        throw std::runtime_error("boundary_conditions: left and right must both be periodic or neither (left: " +
+                                 bc_left.type + ", right: " + bc_right.type + ")");
     }
-
-    // Right boundary
-    if (bc["right"]) {
-        parseRobinParams(bc["right"], bc_right);
-    }
-
-    // Bottom boundary
-    if (bc["bottom"]) {
-        parseRobinParams(bc["bottom"], bc_bottom);
-    }
-
-    // Top boundary
-    if (bc["top"]) {
-        parseRobinParams(bc["top"], bc_top);
+    if ((bc_bottom.type == "periodic") != (bc_top.type == "periodic")) {
+        throw std::runtime_error("boundary_conditions: bottom and top must both be periodic or neither (bottom: " +
+                                 bc_bottom.type + ", top: " + bc_top.type + ")");
     }
 
     std::cout << "Boundary conditions:" << std::endl;
@@ -2725,6 +2726,43 @@ void MagneticFieldAnalyzer::parseFluxLinkagePaths() {
 double MagneticFieldAnalyzer::interpolateAz(double x_phys, double y_phys) const {
     // Bilinear interpolation of Az at physical coordinates
     // x_phys, y_phys are in meters
+    if (coordinate_system == "polar") {
+        // (x, y) about the polar origin, as the FEM reads a point: radius
+        // |p| and angle atan2(y, x) - theta_offset. Bilinear in the (r, theta)
+        // grid indices; points off the grid take its nearest edge, as below.
+        const bool periodic = bc_theta_min.type == "periodic" && bc_theta_max.type == "periodic";
+        const bool antiperiodic = periodic && (bc_theta_min.value < 0 || bc_theta_max.value < 0);
+        auto at = [&](int ir, int it) { return getMuPolar(Az, ir, it, r_orientation); };
+        const double turn = 2.0 * M_PI / dtheta;   // theta samples per full turn
+        double a = (std::hypot(x_phys, y_phys) - r_start) / dr;
+        a = std::max(0.0, std::min(a, nr - 1.0));
+        const int a0 = std::max(0, std::min(static_cast<int>(std::floor(a)), nr - 2));
+        const double fa = a - a0;
+        double b = (std::atan2(y_phys, x_phys) - theta_offset) / dtheta;
+        b -= turn * std::floor(b / turn);          // [0, turn)
+        int b0 = 0, b1 = 0;
+        double fb = 0.0, s0 = 1.0, s1 = 1.0;
+        if (periodic) {
+            // The domain repeats every ntheta samples; an antiperiodic one
+            // changes sign at each repetition.
+            const double k = std::floor(b / ntheta);
+            b -= k * ntheta;
+            if (antiperiodic && std::fmod(std::fabs(k), 2.0) == 1.0) s0 = s1 = -1.0;
+            b0 = std::min(static_cast<int>(std::floor(b)), ntheta - 1);
+            fb = b - b0;
+            b1 = b0 + 1;
+            if (b1 == ntheta) { b1 = 0; if (antiperiodic) s1 = -s1; }
+        } else {
+            // A sector: an angle past its end nearer the start belongs below it.
+            if (b > 0.5 * (turn + ntheta - 1)) b -= turn;
+            b = std::max(0.0, std::min(b, ntheta - 1.0));
+            b0 = std::max(0, std::min(static_cast<int>(std::floor(b)), ntheta - 2));
+            fb = b - b0;
+            b1 = b0 + 1;
+        }
+        return (1.0 - fa) * (1.0 - fb) * s0 * at(a0, b0) + fa * (1.0 - fb) * s0 * at(a0 + 1, b0)
+             + (1.0 - fa) * fb * s1 * at(a0, b1) + fa * fb * s1 * at(a0 + 1, b1);
+    }
 
     // Convert physical coordinates to grid indices (floating point)
     double i_float = x_phys / dx;
@@ -10178,7 +10216,7 @@ void MagneticFieldAnalyzer::calculateForceDistributedAmperian(int step, double s
             dn(y,x) = (MU_0-mu)/(MU_0*mu);
             jf(y,x) = jz_map(row,col);
             // These are the actual prescribed magnetization sources used in the
-            // field equation (Br/mu0 in this solver), not a reconstructed Br/mu.
+            // field equation (M0 = Br/(mu0*mu_r) or Hc), not reconstructed from B.
             if (Mx_map.rows()==mu_map.rows() && Mx_map.cols()==mu_map.cols()) {
                 mx(y,x) = Mx_map(row,col); my(y,x) = My_map(row,col);
             }
@@ -10190,6 +10228,104 @@ void MagneticFieldAnalyzer::calculateForceDistributedAmperian(int step, double s
         result.force_x=load.fx; result.force_y=load.fy;
         result.force_radial=std::hypot(load.fx,load.fy); // Legacy magnitude column.
         result.torque=result.torque_origin=load.torque; result.torque_center=load.torqueCenter;
+        std::cout << "  " << result.material_name << ": Fx=" << load.fx << " N/m, Fy=" << load.fy
+                  << " N/m, torque=" << load.torque << " N*m/m\n";
+        force_results_amperian.push_back(result);
+    }
+    calculateForceGroupsAmperian(a, b1, b2, g, flipped, transpose);
+}
+
+// "_GROUP:a+b" rows (as the FEM): bodies that touch (8-connected pixels of a
+// current, a magnetization or mu != mu0, periodic sides wrapped) with a
+// calc_force member form one rigid body. Its force is that of all its
+// equivalent currents (anti-aliased pixels included), i.e. the sum of its
+// materials' rows: the touching materials' rows are a decomposition of it.
+void MagneticFieldAnalyzer::calculateForceGroupsAmperian(const Eigen::MatrixXd& a, const Eigen::MatrixXd& b1,
+                                                       const Eigen::MatrixXd& b2,
+                                                       const openmagfdm::detail::AmperianGrid& g,
+                                                       const cv::Mat& flipped, bool transpose) {
+    using namespace openmagfdm::detail;
+    const int rows = static_cast<int>(a.rows()), cols = static_cast<int>(a.cols());
+    struct Mat { std::string name; std::array<int,3> rgb; bool calcForce, currentOfStep; };
+    std::vector<Mat> mats;
+    bool anyForce = false;
+    for (const auto& material : config["materials"]) {
+        const auto& props = material.second;
+        const auto rgb = props["rgb"].as<std::vector<int>>(std::vector<int>{255,255,255});
+        Mat m{material.first.as<std::string>(), {rgb[0], rgb[1], rgb[2]}, props["calc_force"].as<bool>(false), false};
+        // A current given per step (formula or array) makes a body in every step.
+        if (props["jz"]) {
+            try { m.currentOfStep = props["jz"].as<double>() != 0.0; } catch (...) { m.currentOfStep = true; }
+        }
+        anyForce = anyForce || m.calcForce;
+        mats.push_back(m);
+    }
+    if (!anyForce) return;
+    const bool magnetized = Mx_map.rows() == mu_map.rows() && Mx_map.cols() == mu_map.cols();
+    std::vector<int> material(static_cast<size_t>(rows) * cols, -1);
+    std::vector<char> body(material.size(), 0);
+    for (int y = 0; y < rows; ++y) for (int x = 0; x < cols; ++x) {
+        const int row = transpose ? x : y, col = transpose ? y : x;
+        const cv::Vec3b pixel = flipped.at<cv::Vec3b>(row, col);
+        const size_t k = static_cast<size_t>(y) * cols + x;
+        for (size_t m = 0; m < mats.size(); ++m)
+            if (pixel[0] == mats[m].rgb[0] && pixel[1] == mats[m].rgb[1] && pixel[2] == mats[m].rgb[2]) { material[k] = (int)m; break; }
+        const double mu = mu_map(row, col);
+        body[k] = std::fabs(mu / MU_0 - 1.0) > 1e-9 || jz_map(row, col) != 0.0 ||
+                  (magnetized && (Mx_map(row, col) != 0.0 || My_map(row, col) != 0.0)) ||
+                  (material[k] >= 0 && mats[material[k]].currentOfStep);
+    }
+    std::vector<int> parent(material.size());
+    std::iota(parent.begin(), parent.end(), 0);
+    auto find = [&](int i) { while (parent[i] != i) { parent[i] = parent[parent[i]]; i = parent[i]; } return i; };
+    for (int y = 0; y < rows; ++y) for (int x = 0; x < cols; ++x) {
+        const int k = y * cols + x;
+        if (!body[k]) continue;
+        for (int dy = 0; dy <= 1; ++dy) for (int dx = -1; dx <= 1; ++dx) {
+            if (dy == 0 && dx <= 0) continue; // each neighbour pair once
+            int yy = y + dy, xx = x + dx;
+            if (xx < 0 || xx >= cols) { if (!g.periodic1) continue; xx = (xx + cols) % cols; }
+            if (yy >= rows) { if (!g.periodic2) continue; yy %= rows; }
+            const int n = yy * cols + xx;
+            if (body[n]) { const int ra = find(k), rb = find(n); if (ra != rb) parent[ra] = rb; }
+        }
+    }
+    std::map<int, std::vector<int>> clusters; // root -> pixels
+    for (int k = 0; k < rows * cols; ++k) if (body[k]) clusters[find(k)].push_back(k);
+    std::map<std::vector<int>, std::vector<int>> groups; // materials -> pixels
+    for (const auto& kv : clusters) {
+        std::vector<int> names;
+        bool force = false;
+        for (int k : kv.second) if (material[k] >= 0) names.push_back(material[k]);
+        std::sort(names.begin(), names.end());
+        names.erase(std::unique(names.begin(), names.end()), names.end());
+        for (int m : names) force = force || mats[m].calcForce;
+        if (!force || names.size() < 2) continue;
+        auto& px = groups[names];
+        px.insert(px.end(), kv.second.begin(), kv.second.end());
+    }
+    for (const auto& kv : groups) {
+        ForceResult result{};
+        result.material_name = "_GROUP:";
+        for (size_t i = 0; i < kv.first.size(); ++i) result.material_name += (i ? "+" : "") + mats[kv.first[i]].name;
+        for (int m : kv.first)
+            if (mats[m].calcForce) { result.rgb = cv::Scalar(mats[m].rgb[0], mats[m].rgb[1], mats[m].rgb[2]); break; }
+        Eigen::MatrixXd dn = Eigen::MatrixXd::Zero(rows, cols);
+        Eigen::MatrixXd mx = dn, my = dn, jf = dn;
+        for (int k : kv.second) {
+            const int y = k / cols, x = k % cols;
+            const int row = transpose ? x : y, col = transpose ? y : x;
+            const double mu = mu_map(row, col);
+            if (!(mu > 0) || !std::isfinite(mu)) throw std::runtime_error("Invalid permeability in force body");
+            dn(y, x) = (MU_0 - mu) / (MU_0 * mu);
+            jf(y, x) = jz_map(row, col);
+            if (magnetized) { mx(y, x) = Mx_map(row, col); my(y, x) = My_map(row, col); }
+            ++result.pixel_count;
+        }
+        const auto load = integrateAmperianCurrent(amperianCurrent(a, dn, mx, my, jf, g), b1, b2, g);
+        result.force_x = load.fx; result.force_y = load.fy;
+        result.force_radial = std::hypot(load.fx, load.fy);
+        result.torque = result.torque_origin = load.torque; result.torque_center = load.torqueCenter;
         std::cout << "  " << result.material_name << ": Fx=" << load.fx << " N/m, Fy=" << load.fy
                   << " N/m, torque=" << load.torque << " N*m/m\n";
         force_results_amperian.push_back(result);
@@ -10395,6 +10531,8 @@ void MagneticFieldAnalyzer::exportForcesToCSV(const std::string& output_path) co
 
     file << "# Per-material Magnetic_Energy is not evaluated (legacy zero placeholder); use _SYSTEM_TOTAL only\n";
     file << "# Touching-material rows are an additive source decomposition, not contact tractions\n";
+    file << "# _GROUP:a+b: touching bodies with a calc_force member, as one rigid body (the sum of all its equivalent currents)\n";
+    file << "# Rows starting with _ are not bodies of their own: do not add them to the material rows\n";
     file << std::scientific << std::setprecision(15);
 
     // Output body-local Amperian force results (default method)
@@ -11303,8 +11441,10 @@ void MagneticFieldAnalyzer::buildAndSolveCartesianPseudoPolar() {
             int j_next = (j + 1) % ntheta;
 
             if (!is_periodic) {
-                j_prev = j - 1;
-                j_next = j + 1;
+                // The sector sides are not coupled below; clamp so that the
+                // permeability lookups stay inside the grid.
+                j_prev = std::max(j - 1, 0);
+                j_next = std::min(j + 1, ntheta - 1);
             }
 
             double mu_jp = getMuPolar(mu_map, i, j_prev, r_orientation);
@@ -11808,14 +11948,99 @@ double MagneticFieldAnalyzer::evaluateJz(const JzValue& jz_val, int step, const 
         }
 
         case JzType::ARRAY:
+            // One value per step (a static run uses the first). total_steps is
+            // 0 in a static run, so it must not take part in the index.
             if (step < 0 || step >= static_cast<int>(jz_val.array.size())) {
-                throw std::runtime_error("Step index out of range for Jz array");
+                throw std::runtime_error("Step index " + std::to_string(step) +
+                    " out of range for the Jz array of material '" + material_name +
+                    "' (" + std::to_string(jz_val.array.size()) + " values)");
             }
-            return jz_val.array[step % transient_config.total_steps ];
+            return jz_val.array[step];
 
         default:
             return 0.0;
     }
+}
+
+// PASS 3 of the material setup: anti-aliasing interpolation of the gradient
+// (non-exact colour) pixels, when at least 2 materials have it enabled.
+// image_flipped is the y-up image the field grids use. The static setup and
+// every transient step (which resets mu_map) apply it the same way.
+void MagneticFieldAnalyzer::applyAntialiasPass(const cv::Mat& image_flipped, bool verbose) {
+    if (antialias_materials.size() < 2) return;
+    if (verbose) std::cout << "Anti-aliasing: " << antialias_materials.size() << " materials enabled, processing gradient pixels..." << std::endl;
+
+    // Build a set of exact RGB values for quick lookup
+    std::set<uint32_t> exact_rgb_set;
+    for (const auto& material : config["materials"]) {
+        std::vector<int> rgb = material.second["rgb"].as<std::vector<int>>(std::vector<int>{255, 255, 255});
+        uint32_t key = (rgb[0] << 16) | (rgb[1] << 8) | rgb[2];
+        exact_rgb_set.insert(key);
+    }
+
+    int antialias_count = 0;
+
+    if (coordinate_system == "polar") {
+        if (r_orientation == "horizontal") {
+            for (int j = 0; j < ntheta; j++) {
+                for (int i = 0; i < nr; i++) {
+                    cv::Vec3b pixel = image_flipped.at<cv::Vec3b>(j, i);
+                    uint32_t pixel_key = (pixel[0] << 16) | (pixel[1] << 8) | pixel[2];
+
+                    // Skip if exact match exists
+                    if (exact_rgb_set.count(pixel_key) > 0) {
+                        continue;
+                    }
+
+                    // Try antialias interpolation
+                    double out_mu_r;
+                    double mu_interp = interpolateAntialiasedMu(pixel, out_mu_r);
+                    if (mu_interp > 0) {
+                        mu_map(j, i) = mu_interp;
+                        antialias_count++;
+                    }
+                }
+            }
+        } else {  // vertical
+            for (int j = 0; j < nr; j++) {
+                for (int i = 0; i < ntheta; i++) {
+                    cv::Vec3b pixel = image_flipped.at<cv::Vec3b>(j, i);
+                    uint32_t pixel_key = (pixel[0] << 16) | (pixel[1] << 8) | pixel[2];
+
+                    if (exact_rgb_set.count(pixel_key) > 0) {
+                        continue;
+                    }
+
+                    double out_mu_r;
+                    double mu_interp = interpolateAntialiasedMu(pixel, out_mu_r);
+                    if (mu_interp > 0) {
+                        mu_map(j, i) = mu_interp;
+                        antialias_count++;
+                    }
+                }
+            }
+        }
+    } else {  // Cartesian
+        for (int j = 0; j < ny; j++) {
+            for (int i = 0; i < nx; i++) {
+                cv::Vec3b pixel = image_flipped.at<cv::Vec3b>(j, i);
+                uint32_t pixel_key = (pixel[0] << 16) | (pixel[1] << 8) | pixel[2];
+
+                if (exact_rgb_set.count(pixel_key) > 0) {
+                    continue;
+                }
+
+                double out_mu_r;
+                double mu_interp = interpolateAntialiasedMu(pixel, out_mu_r);
+                if (mu_interp > 0) {
+                    mu_map(j, i) = mu_interp;
+                    antialias_count++;
+                }
+            }
+        }
+    }
+
+    if (verbose) std::cout << "Anti-aliasing: " << antialias_count << " gradient pixels interpolated" << std::endl;
 }
 
 void MagneticFieldAnalyzer::setupMaterialPropertiesForStep(int step) {
@@ -12017,6 +12242,10 @@ void MagneticFieldAnalyzer::setupMaterialPropertiesForStep(int step) {
             }
         }
     }
+
+    // Anti-aliased edge pixels, as the static setup (the reset above left
+    // them at vacuum).
+    applyAntialiasPass(image_flipped, step == 0);
 
     // Phase B.5: apply the antiperiodic-wrap sign tracker to jz_map. Cells
     // whose slide_sign_map entry is -1 have wrapped an odd number of
@@ -12308,10 +12537,17 @@ void MagneticFieldAnalyzer::slideImageRegion() {
                 } else {  // periodic or antiperiodic
                     cv::Mat column = image.col(col).clone();
                     cv::Mat sign_col = slide_sign_map.col(col).clone();
+                    // |shift| may exceed H (large angles): reduce it to [0, H).
+                    const int shift_mod = ((shift % H) + H) % H;
                     for (int row = 0; row < H; row++) {
-                        const int src_row = (row + H + shift) % H;
+                        const int src_row = (row + shift_mod) % H;
                         image.at<cv::Vec3b>(row, col) = column.at<cv::Vec3b>(src_row, 0);
                         slide_sign_map.at<schar>(row, col) = sign_col.at<schar>(src_row, 0);
+                    }
+                    if (mode == "antiperiodic" && (std::abs(shift) / H) % 2 == 1) {
+                        // Every cell went once more through the seam per full turn.
+                        for (int row = 0; row < H; row++)
+                            slide_sign_map.at<schar>(row, col) = static_cast<schar>(-slide_sign_map.at<schar>(row, col));
                     }
                     if (mode == "antiperiodic") {
                         // Cells whose src_row went through the (H, 0) seam
@@ -12360,10 +12596,17 @@ void MagneticFieldAnalyzer::slideImageRegion() {
                 } else {  // periodic or antiperiodic
                     cv::Mat row_data = image.row(row).clone();
                     cv::Mat sign_row = slide_sign_map.row(row).clone();
+                    // |shift| may exceed W (large angles): reduce it to [0, W).
+                    const int shift_mod = ((shift % W) + W) % W;
                     for (int col = 0; col < W; col++) {
-                        const int src_col = (col - shift + W) % W;
+                        const int src_col = (col - shift_mod + W) % W;
                         image.at<cv::Vec3b>(row, col) = row_data.at<cv::Vec3b>(0, src_col);
                         slide_sign_map.at<schar>(row, col) = sign_row.at<schar>(0, src_col);
+                    }
+                    if (mode == "antiperiodic" && (std::abs(shift) / W) % 2 == 1) {
+                        // Every cell went once more through the seam per full turn.
+                        for (int col = 0; col < W; col++)
+                            slide_sign_map.at<schar>(row, col) = static_cast<schar>(-slide_sign_map.at<schar>(row, col));
                     }
                     if (mode == "antiperiodic") {
                         if (shift > 0) {

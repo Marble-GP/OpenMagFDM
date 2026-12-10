@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <utility>
 #include <filesystem>
+#include <mutex>
 #include <yaml-cpp/yaml.h>
 #include "json.hpp"
 #include "InputSnapshot.h"
@@ -38,17 +39,29 @@ public:
     TeeBuffer(std::streambuf* sb1, std::streambuf* sb2) : sb1_(sb1), sb2_(sb2) {}
 
 protected:
+    // Transient chunk workers print from several threads at once: every
+    // access to the two target buffers is serialized, so concurrent lines
+    // can interleave but never corrupt the file buffer.
     virtual int overflow(int c) override {
         if (c == EOF) {
             return !EOF;
         }
+        std::lock_guard<std::mutex> lock(mutex_);
         if (sb1_->sputc(c) == EOF || sb2_->sputc(c) == EOF) {
             return EOF;
         }
         return c;
     }
 
+    virtual std::streamsize xsputn(const char* s, std::streamsize n) override {
+        std::lock_guard<std::mutex> lock(mutex_);
+        const std::streamsize n1 = sb1_->sputn(s, n);
+        const std::streamsize n2 = sb2_->sputn(s, n);
+        return (std::min)(n1, n2);  // parenthesized: <windows.h> defines min
+    }
+
     virtual int sync() override {
+        std::lock_guard<std::mutex> lock(mutex_);
         int r1 = sb1_->pubsync();
         int r2 = sb2_->pubsync();
         return (r1 == 0 && r2 == 0) ? 0 : -1;
@@ -57,6 +70,7 @@ protected:
 private:
     std::streambuf* sb1_;
     std::streambuf* sb2_;
+    std::mutex mutex_;
 };
 
 /**
@@ -246,14 +260,14 @@ void exportConditionsJSON(const std::string& output_path,
         double dy = 0.001;
         // Try mesh section first, then fallback to top-level
         if (config["mesh"] && config["mesh"]["dx"]) {
-            dx = config["mesh"]["dx"].as<double>();
+            dx = evalScalarConditions(config["mesh"]["dx"], user_vars, dx);
         } else if (config["dx"]) {
-            dx = config["dx"].as<double>();
+            dx = evalScalarConditions(config["dx"], user_vars, dx);
         }
         if (config["mesh"] && config["mesh"]["dy"]) {
-            dy = config["mesh"]["dy"].as<double>();
+            dy = evalScalarConditions(config["mesh"]["dy"], user_vars, dy);
         } else if (config["dy"]) {
-            dy = config["dy"].as<double>();
+            dy = evalScalarConditions(config["dy"], user_vars, dy);
         }
         j["dx"] = dx;
         j["dy"] = dy;
@@ -266,10 +280,15 @@ void exportConditionsJSON(const std::string& output_path,
             polar_section = config["polar"];
         }
 
-        double r_start = polar_section["r_start"].as<double>();
-        double r_end = polar_section["r_end"].as<double>();
-        int nr = image.cols;
-        int ntheta = image.rows;
+        // Same defaults and $var expressions as the analyzer's setupPolarSystem.
+        double r_start = evalScalarConditions(polar_section["r_start"], user_vars, 0.01);
+        double r_end = evalScalarConditions(polar_section["r_end"], user_vars, 1.0);
+        std::string r_orientation = polar_section["r_orientation"]
+            ? polar_section["r_orientation"].as<std::string>() : "horizontal";
+        // r runs along the columns (horizontal) or the rows (vertical).
+        const bool r_on_columns = (r_orientation != "vertical");
+        int nr = r_on_columns ? image.cols : image.rows;
+        int ntheta = r_on_columns ? image.rows : image.cols;
         double dr = (r_end - r_start) / (nr - 1);
 
         // Parse theta_range (supports tinyexpr formula like "pi/2", "pi/3", or numeric values)
@@ -308,8 +327,6 @@ void exportConditionsJSON(const std::string& output_path,
         j["dtheta"] = dtheta;
 
         // Polar parameters
-        std::string r_orientation = polar_section["r_orientation"]
-            ? polar_section["r_orientation"].as<std::string>() : "horizontal";
         j["polar"] = {
             {"r_start", r_start},
             {"r_end", r_end},
@@ -319,12 +336,12 @@ void exportConditionsJSON(const std::string& output_path,
     }
 
     // Boundary conditions
-    auto getBoundary = [](const YAML::Node& bc_node) -> json {
+    auto getBoundary = [&user_vars](const YAML::Node& bc_node) -> json {
         std::string type = "dirichlet";
         double value = 0.0;
         if (bc_node) {
             if (bc_node["type"]) type = bc_node["type"].as<std::string>();
-            if (bc_node["value"]) value = bc_node["value"].as<double>();
+            if (bc_node["value"]) value = evalScalarConditions(bc_node["value"], user_vars, 0.0);
         }
         return {{"type", type}, {"value", value}};
     };
@@ -639,6 +656,12 @@ int main(int argc, char* argv[]) {
     std::streambuf* cout_original = std::cout.rdbuf();
     TeeBuffer tee_buffer(cout_original, log_file.rdbuf());
     std::cout.rdbuf(&tee_buffer);
+    // Every exit (the FEM branch and errors included) points std::cout back
+    // at the console before tee_buffer and log_file are destroyed.
+    struct RestoreCout {
+        std::streambuf* original;
+        ~RestoreCout() { std::cout.rdbuf(original); }
+    } restore_cout{cout_original};
 
     try {
         omfdm::saveInputSnapshot(base_folder, config_path, image_path, OPENMAGFDM_VERSION);
@@ -661,6 +684,9 @@ int main(int argc, char* argv[]) {
             if (rc == 0) std::cout << "FEM analysis completed successfully!" << std::endl;
             else std::cout << "FEM analysis failed: " << info.error << std::endl;
             std::cout << "========================================" << std::endl;
+            std::cout.rdbuf(cout_original);
+            log_file.close();
+            std::cout << "\nLog file saved to: " << base_folder << "/log.txt" << std::endl;
             return rc;
         }
         // A typo must not silently run the other engine.

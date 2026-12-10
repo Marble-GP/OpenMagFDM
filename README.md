@@ -1,13 +1,28 @@
 # OpenMagFDM
 
 OpenMagFDM is a 2D magnetic field analysis tool. RGB images define material
-regions, a C++17 finite difference solver performs the calculation, and a WebUI
+regions, a C++17 finite difference solver (or, on request, an image-based finite
+element solver) performs the calculation, and a WebUI
 provides configuration editing, image preprocessing and result visualization.
 It supports Cartesian and polar coordinates, nonlinear B-H materials,
 permanent magnets, and transient analyses with prescribed motion.
 
-**Latest release: v1.7.5** · [Release notes](docs/releases/RELEASE_NOTES_v1.7.5.md) ·
+**Latest release: v1.8.0** · [Release notes](docs/releases/RELEASE_NOTES_v1.8.0.md) ·
 [Changelog](CHANGELOG.md) · [Documentation](docs/README.md)
+
+## v1.8.0
+
+The image-based 2D finite element engine (`solver.engine: fem`) now runs the
+same models as the FDM solver: Cartesian and polar coordinates, materials,
+magnetization patterns and B-H curves read through the FDM model, transient
+runs with slides and parallel chunks, and anti-aliased permeability. Body
+forces balance by virtual work, with `_GROUP` rows for touching bodies and
+force-goal mesh refinement. Permanent magnets now reproduce their remanence:
+`Br` gives `B = Br` at `H = 0` for a recoil `mu_r > 1` (previously about
+`mu_r` times too strong). Boundary types, periodic pairs and numeric settings
+are validated strictly, and polar sector sides, metre slide bands and polar
+path flux linkage are corrected.
+See the [v1.8.0 release notes](docs/releases/RELEASE_NOTES_v1.8.0.md).
 
 ## v1.7.5
 

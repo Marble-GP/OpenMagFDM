@@ -3,12 +3,33 @@
     else root.WorkspaceCore = factory(root.OpenMagYaml);
 })(typeof globalThis !== 'undefined' ? globalThis : this, function (assist) {
     'use strict';
-    function femMesh(fem) {
+    // A body for the FEM forces (as MatData::isBody): a current (nonzero or a
+    // formula/array), a magnetization, a B-H curve, mu_r != 1 or a preset (a formula
+    // counts as a body).
+    function forceBody(m) {
+        const nonzero = v => v !== undefined && v !== null && (typeof v !== 'number' || v !== 0) &&
+            !(typeof v === 'string' && Number(v) === 0 && v.trim() !== '');
+        const mu = m.mu_r;
+        const muBody = mu !== undefined && mu !== null && (typeof mu !== 'number' || Math.abs(mu - 1) > 1e-12) &&
+            !(typeof mu === 'string' && mu.trim() !== '' && Number(mu) === 1);
+        return nonzero(m.jz) || m.magnetization !== undefined || m['B-H'] !== undefined || m.preset !== undefined || muBody;
+    }
+    // refinement: true (configured), 'forces' (automatic: a calc_force body,
+    // Forces exported and no refinement.enabled) or false.
+    function femMesh(fem, materials, exportFields) {
         const mesh = fem?.mesh && typeof fem.mesh === 'object' ? fem.mesh : {};
         const num = (v, fallback) => ['number', 'string'].includes(typeof v) ? String(v) : fallback;
+        const enabled = fem?.refinement && typeof fem.refinement === 'object' ? fem.refinement.enabled : undefined;
+        const forcesWritten = !Array.isArray(exportFields) || exportFields.length === 0 || exportFields.includes('Forces');
+        const anyForce = forcesWritten && materials && typeof materials === 'object' &&
+            Object.values(materials).some(m => m && typeof m === 'object' && m.calc_force === true && forceBody(m));
+        const sizes = materials && typeof materials === 'object' ? Object.entries(materials)
+            .filter(([, m]) => m && typeof m === 'object' && ['number', 'string'].includes(typeof m.fem_max_spacing))
+            .map(([name, m]) => `${name} ${m.fem_max_spacing}`) : [];
         return {meshOnly: fem?.mesh_only === true, minSpacing: num(mesh.min_spacing, 'dx (default)'),
             maxSpacing: num(mesh.max_spacing, '10·dx (default)'), minAngle: num(mesh.min_angle_deg, '25 (default)'),
-            refinement: fem?.refinement?.enabled === true};
+            growth: num(mesh.max_growth_ratio, 'none (default)'), materialSizes: sizes.join(', '),
+            refinement: enabled === true ? true : enabled === undefined && anyForce ? 'forces' : false};
     }
     function dirty(current, saved) { return saved !== null && current !== saved; }
     function inspect(content, schema, yaml) {
@@ -25,7 +46,7 @@
         } : object ? {
             kind: 'config',
             engine: scalar(doc.solver?.engine, 'fdm (default)'),
-            femMesh: doc.solver?.engine === 'fem' ? femMesh(doc.solver.fem) : null,
+            femMesh: doc.solver?.engine === 'fem' ? femMesh(doc.solver.fem, doc.materials, doc.transient?.export_fields) : null,
             coordinates: scalar(doc.coordinate_system, 'cartesian (default)'),
             solver: scalar(doc.nonlinear_solver?.solver_type, 'solver default'),
             nonlinear: scalar(doc.nonlinear_solver?.enabled, 'false (default)'),
