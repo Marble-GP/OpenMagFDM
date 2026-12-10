@@ -217,6 +217,7 @@ private:
     double refineForceChange_ = -1.0;
     bool refineForceGoal_ = false; // the forces were measured at least once
     bool noForceBodiesWarned_ = false; // warned once per run: no body to measure
+    mutable bool groupWallWarned_ = false; // warned once per run: a wall group shares materials
     std::vector<Point2D> extraInteriorPoints_;
     int lastIterations_ = 0;
     int lastFixedPointSteps_ = 0;

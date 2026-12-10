@@ -564,7 +564,7 @@ void MagneticFieldAnalyzer::setupCartesianSystem() {
 // would otherwise run as an unstated natural boundary, or index past the
 // grid), and its numbers are read strictly (expressions allowed).
 void MagneticFieldAnalyzer::parseBoundarySide(const YAML::Node& node, BoundaryCondition& bc_out,
-                                              const std::string& key, bool allow_periodic) const {
+                                              const std::string& key, bool allow_periodic, bool polar) const {
     bc_out.type = node["type"].as<std::string>("dirichlet");
     const bool known = bc_out.type == "dirichlet" || bc_out.type == "neumann" ||
                        bc_out.type == "robin" || (allow_periodic && bc_out.type == "periodic");
@@ -580,6 +580,12 @@ void MagneticFieldAnalyzer::parseBoundarySide(const YAML::Node& node, BoundaryCo
         // Validate: alpha and beta cannot both be zero
         if (std::abs(bc_out.alpha) < 1e-15 && std::abs(bc_out.beta) < 1e-15) {
             throw std::runtime_error("Robin BC: alpha and beta cannot both be zero");
+        }
+        // The polar Robin side is a flux closure (r*nu/dr)*(gamma - alpha*Az)/beta:
+        // beta = 0 (the default) would divide by zero. That side is Dirichlet.
+        if (polar && std::abs(bc_out.beta) < 1e-15) {
+            throw std::runtime_error(key + ": a polar robin side needs beta != 0 (beta defaults to 0); "
+                                     "for alpha*Az = gamma use type: dirichlet with value: gamma/alpha");
         }
     }
     if (bc_out.type == "neumann" && bc_out.value != 0.0) {
@@ -702,11 +708,11 @@ void MagneticFieldAnalyzer::setupPolarSystem() {
 
         // inner / outer are radial sides: periodic has no meaning there.
         if (bc_cfg["inner"]) {
-            parseBoundarySide(bc_cfg["inner"], bc_inner, "polar_boundary_conditions.inner", false);
+            parseBoundarySide(bc_cfg["inner"], bc_inner, "polar_boundary_conditions.inner", false, true);
         }
 
         if (bc_cfg["outer"]) {
-            parseBoundarySide(bc_cfg["outer"], bc_outer, "polar_boundary_conditions.outer", false);
+            parseBoundarySide(bc_cfg["outer"], bc_outer, "polar_boundary_conditions.outer", false, true);
         }
 
         // r_start == 0 puts the inner boundary ON the rotor axis. The only
@@ -723,11 +729,11 @@ void MagneticFieldAnalyzer::setupPolarSystem() {
 
         // Theta direction boundary conditions (angular boundaries)
         if (bc_cfg["theta_min"]) {
-            parseBoundarySide(bc_cfg["theta_min"], bc_theta_min, "polar_boundary_conditions.theta_min", true);
+            parseBoundarySide(bc_cfg["theta_min"], bc_theta_min, "polar_boundary_conditions.theta_min", true, true);
         }
 
         if (bc_cfg["theta_max"]) {
-            parseBoundarySide(bc_cfg["theta_max"], bc_theta_max, "polar_boundary_conditions.theta_max", true);
+            parseBoundarySide(bc_cfg["theta_max"], bc_theta_max, "polar_boundary_conditions.theta_max", true, true);
         }
         // Periodicity joins the two theta sides: one periodic side alone
         // would leave the other side's stencil without a neighbour.
@@ -2449,10 +2455,10 @@ void MagneticFieldAnalyzer::validateBoundaryConditions() {
 
     auto bc = config["boundary_conditions"];
 
-    if (bc["left"]) parseBoundarySide(bc["left"], bc_left, "boundary_conditions.left", true);
-    if (bc["right"]) parseBoundarySide(bc["right"], bc_right, "boundary_conditions.right", true);
-    if (bc["bottom"]) parseBoundarySide(bc["bottom"], bc_bottom, "boundary_conditions.bottom", true);
-    if (bc["top"]) parseBoundarySide(bc["top"], bc_top, "boundary_conditions.top", true);
+    if (bc["left"]) parseBoundarySide(bc["left"], bc_left, "boundary_conditions.left", true, false);
+    if (bc["right"]) parseBoundarySide(bc["right"], bc_right, "boundary_conditions.right", true, false);
+    if (bc["bottom"]) parseBoundarySide(bc["bottom"], bc_bottom, "boundary_conditions.bottom", true, false);
+    if (bc["top"]) parseBoundarySide(bc["top"], bc_top, "boundary_conditions.top", true, false);
     // Periodicity joins opposite sides: one periodic side alone would run
     // as an unstated zero-flux side.
     if ((bc_left.type == "periodic") != (bc_right.type == "periodic")) {

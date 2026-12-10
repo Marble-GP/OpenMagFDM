@@ -1300,7 +1300,7 @@ private:
     void finalizeSlideRegionUnits();
     void warnUnanchoredNetCurrent() const;
     void parseBoundarySide(const YAML::Node& node, BoundaryCondition& bc_out,
-                           const std::string& key, bool allow_periodic) const;
+                           const std::string& key, bool allow_periodic, bool polar) const;
     // Tinyexpr-aware scalar evaluation helpers used by parseTransientConfig.
     double evaluateScalarAsDouble(const YAML::Node& node, double fallback) const;
     int    evaluateScalarAsInt   (const YAML::Node& node, int    fallback) const;

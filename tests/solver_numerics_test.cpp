@@ -843,6 +843,10 @@ struct SolverNumericsTest {
         requireThrows([&]{ analyzerFor(dir, "bc_theta", polarHead + air +
                           "polar_boundary_conditions:\n  theta_min: {type: periodic}\n  theta_max: {type: neumann}\n", white); },
                       "theta_min and theta_max must both be periodic", "lone periodic theta side accepted");
+        // A polar robin side divides by beta: beta = 0 (its default) is an error.
+        requireThrows([&]{ analyzerFor(dir, "bc_robin0", polarHead + air +
+                          "polar_boundary_conditions:\n  outer: {type: robin, alpha: 1}\n", white); },
+                      "polar robin side needs beta != 0", "polar robin with beta = 0 accepted");
         // Numbers: expressions are evaluated, text that is not a number is an error.
         {
             cv::Mat img = white.clone();

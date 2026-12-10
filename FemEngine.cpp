@@ -196,6 +196,17 @@ static bool readFiniteDouble(const YAML::Node& n, double& value) {
     return true;
 }
 
+// A numeric setting: the fallback when absent, else a number or an expression
+// of numbers (as the FDM model reads it); other text is an error, never a
+// silent default.
+static double configNumber(const YAML::Node& n, double fallback, const std::string& key) {
+    if (!n.IsDefined() || n.IsNull()) return fallback;
+    double v = 0.0;
+    if (readFiniteDouble(n, v)) return v;
+    throw std::runtime_error(key + ": '" + (n.IsScalar() ? n.Scalar() : std::string("<not a scalar>")) +
+                             "' is not a number or an expression of numbers");
+}
+
 // ofstream reports failures only through its state: check before declaring an
 // output written.
 static void closeChecked(std::ofstream& out, const fs::path& path) {
@@ -312,8 +323,8 @@ bool FemEngine::parseConfig(std::string& err) {
     // mesh
     nx_ = 0; ny_ = 0; dx_ = 1.0; dy_ = 1.0;
     if (config_["mesh"]) {
-        if (config_["mesh"]["dx"]) dx_ = config_["mesh"]["dx"].as<double>();
-        if (config_["mesh"]["dy"]) dy_ = config_["mesh"]["dy"].as<double>();
+        dx_ = configNumber(config_["mesh"]["dx"], dx_, "mesh.dx");
+        dy_ = configNumber(config_["mesh"]["dy"], dy_, "mesh.dy");
     }
     if (!std::isfinite(dx_) || !std::isfinite(dy_) || dx_ <= 0.0 || dy_ <= 0.0) {
         err = "FEM_UNSUPPORTED: mesh dx/dy must be finite and positive";
@@ -460,13 +471,13 @@ bool FemEngine::parseConfig(std::string& err) {
     if (!setupPolar(err)) return false;
     if (config_["solver"] && config_["solver"]["fem"] && config_["solver"]["fem"]["mesh"]) {
         const auto& mm = config_["solver"]["fem"]["mesh"];
-        if (mm["boundary_tolerance"]) meshOpts_.boundaryTolerance = mm["boundary_tolerance"].as<double>();
-        if (mm["min_spacing"]) meshOpts_.minSpacing = mm["min_spacing"].as<double>();
-        if (mm["max_spacing"]) meshOpts_.maxSpacing = mm["max_spacing"].as<double>();
-        if (mm["min_angle_deg"]) meshOpts_.minAngleDeg = mm["min_angle_deg"].as<double>();
+        meshOpts_.boundaryTolerance = configNumber(mm["boundary_tolerance"], meshOpts_.boundaryTolerance, "solver.fem.mesh.boundary_tolerance");
+        meshOpts_.minSpacing = configNumber(mm["min_spacing"], meshOpts_.minSpacing, "solver.fem.mesh.min_spacing");
+        meshOpts_.maxSpacing = configNumber(mm["max_spacing"], meshOpts_.maxSpacing, "solver.fem.mesh.max_spacing");
+        meshOpts_.minAngleDeg = configNumber(mm["min_angle_deg"], meshOpts_.minAngleDeg, "solver.fem.mesh.min_angle_deg");
         if (mm["max_nodes"]) meshOpts_.maxNodes = mm["max_nodes"].as<int>();
         if (mm["max_growth_ratio"]) {
-            meshOpts_.maxGrowthRatio = mm["max_growth_ratio"].as<double>();
+            meshOpts_.maxGrowthRatio = configNumber(mm["max_growth_ratio"], 0.0, "solver.fem.mesh.max_growth_ratio");
             if (!(meshOpts_.maxGrowthRatio > 1.0)) {
                 err = "FEM_UNSUPPORTED: solver.fem.mesh.max_growth_ratio must be greater than 1 (e.g. 1.3)";
                 return false;
@@ -531,10 +542,12 @@ bool FemEngine::parseConfig(std::string& err) {
                 if (!readFiniteDouble(bc[side]["value"], value)) { err = "FEM_UNSUPPORTED: invalid periodic value"; return false; }
             }
             if (type == "robin") {
-                double alpha = 0.0, beta = 0.0, gamma = 0.0;
-                if (!readFiniteDouble(bc[side]["alpha"], alpha) || !readFiniteDouble(bc[side]["beta"], beta) ||
-                    !readFiniteDouble(bc[side]["gamma"], gamma) || std::fabs(beta) < kDegenerate) {
-                    err = "FEM_UNSUPPORTED: robin requires finite alpha,beta,gamma with beta != 0";
+                // Missing parameters take the FDM defaults (alpha 1, beta 0, gamma 0).
+                double alpha = 1.0, beta = 0.0, gamma = 0.0;
+                auto given = [&](const char* k, double& v) { return !bc[side][k] || readFiniteDouble(bc[side][k], v); };
+                if (!given("alpha", alpha) || !given("beta", beta) || !given("gamma", gamma) ||
+                    std::fabs(beta) < kDegenerate) {
+                    err = "FEM_UNSUPPORTED: robin requires finite alpha, beta, gamma (defaults 1, 0, 0) with beta != 0";
                     return false;
                 }
             }
@@ -565,9 +578,9 @@ bool FemEngine::parseConfig(std::string& err) {
         const auto& r = config_["solver"]["fem"]["refinement"];
         if (r["enabled"]) { refinementEnabled_ = r["enabled"].as<bool>(); refinementGiven = true; }
         if (r["max_rounds"]) { refinementMaxRounds_ = r["max_rounds"].as<int>(); roundsGiven = true; }
-        if (r["theta"]) refinementTheta_ = r["theta"].as<double>();
-        if (r["target_relative_error"]) refinementTarget_ = r["target_relative_error"].as<double>();
-        if (r["force_tolerance"]) { forceTolerance_ = r["force_tolerance"].as<double>(); forceRefinement_ = true; }
+        refinementTheta_ = configNumber(r["theta"], refinementTheta_, "solver.fem.refinement.theta");
+        refinementTarget_ = configNumber(r["target_relative_error"], refinementTarget_, "solver.fem.refinement.target_relative_error");
+        if (r["force_tolerance"]) { forceTolerance_ = configNumber(r["force_tolerance"], forceTolerance_, "solver.fem.refinement.force_tolerance"); forceRefinement_ = true; }
     }
     // A calc_force body (a source or a nonunit permeability) refines the mesh
     // for its force unless the configuration decides on refinement itself,
@@ -1069,7 +1082,7 @@ std::map<int,double> FemEngine::dirichletNodes() const {
         if (config_["boundary_conditions"] && config_["boundary_conditions"][side]) {
             const auto& bc = config_["boundary_conditions"][side];
             type = bc["type"] ? bc["type"].as<std::string>() : "dirichlet";
-            if (type == "dirichlet" && bc["value"]) value = bc["value"].as<double>();
+            if (type == "dirichlet") value = configNumber(bc["value"], 0.0, std::string("boundary_conditions.") + side + ".value");
         }
         if (type != "dirichlet") continue;
         for (int vi = 0; vi < (int)mesh_.vertices.size(); ++vi)
@@ -2295,7 +2308,7 @@ std::vector<FemEngine::ForceRow> FemEngine::computeBodyForces() {
     const bool perX = meshOpts_.periodicX, perY = meshOpts_.periodicY;
     auto antiSide = [&](const char* side) {
         const auto& bcs = config_["boundary_conditions"];
-        return bcs && bcs[side] && bcs[side]["value"] && bcs[side]["value"].as<double>() < 0.0;
+        return bcs && bcs[side] && configNumber(bcs[side]["value"], 0.0, std::string("boundary_conditions.") + side + ".value") < 0.0;
     };
     const bool antiX = perX && (antiSide("left") || antiSide("right"));
     const bool antiY = perY && (antiSide("bottom") || antiSide("top"));
@@ -2816,6 +2829,19 @@ std::vector<FemEngine::ForceRow> FemEngine::computeBodyForces() {
         bool onWall = false;
         for (const auto& cl : fc.clusters) onWall = onWall || (cl.names == kv.first && cl.force && cl.wall);
         if (!onWall) continue;
+        // Known limit: the Amperian force of a material covers all of its
+        // elements, so a member material that also lies outside this group
+        // (another body) adds that body's force to the row.
+        int outside = 0;
+        for (const auto& cl : fc.clusters) {
+            if (cl.names == kv.first) continue;
+            for (int n : kv.first)
+                if (std::find(cl.names.begin(), cl.names.end(), n) != cl.names.end()) { ++outside; break; }
+        }
+        if (outside > 0 && !chunkWorker_ && !std::exchange(groupWallWarned_, true))
+            std::cerr << "[WARNING] FEM forces: " << rows[kv.second].name << " touches a wall, so its row is the sum "
+                      << "of its materials' forces, which also include " << outside << " other bod"
+                      << (outside == 1 ? "y" : "ies") << " of the same materials" << std::endl;
         BodyForce& f = rows[kv.second].f;
         f.fx = f.fy = f.tq = 0.0;
         for (int n : kv.first) {
@@ -2924,10 +2950,10 @@ void FemEngine::parseNonlinearConfig() {
         const auto& n = config_["nonlinear_solver"];
         if (n["enabled"]) nonlinearEnabled_ = n["enabled"].as<bool>();
         if (n["max_iterations"]) nonlinearMaxIter_ = n["max_iterations"].as<int>();
-        if (n["tolerance"]) nonlinearTol_ = n["tolerance"].as<double>();
-        if (n["relaxation"]) relaxation_ = n["relaxation"].as<double>();
-        if (n["line_search_c"]) lineSearchC_ = n["line_search_c"].as<double>();
-        if (n["line_search_rho"]) lineSearchRho_ = n["line_search_rho"].as<double>();
+        nonlinearTol_ = configNumber(n["tolerance"], nonlinearTol_, "nonlinear_solver.tolerance");
+        relaxation_ = configNumber(n["relaxation"], relaxation_, "nonlinear_solver.relaxation");
+        lineSearchC_ = configNumber(n["line_search_c"], lineSearchC_, "nonlinear_solver.line_search_c");
+        lineSearchRho_ = configNumber(n["line_search_rho"], lineSearchRho_, "nonlinear_solver.line_search_rho");
         if (n["line_search_max_trials"]) lineSearchMax_ = n["line_search_max_trials"].as<int>();
         if (n["jacobian"]) jacobianMode_ = n["jacobian"].as<std::string>();
     }
@@ -2967,9 +2993,10 @@ bool FemEngine::parseRobinPeriodic(std::string& err) {
         if (side.empty() || !bc[side]) continue;
         std::string type = bc[side]["type"].as<std::string>("dirichlet");
         if (type == "robin") {
-            double alpha = bc[side]["alpha"].as<double>(1.0);
-            double beta = bc[side]["beta"].as<double>(0.0);
-            double gamma = bc[side]["gamma"].as<double>(0.0);
+            const std::string key = "boundary_conditions." + side;
+            double alpha = configNumber(bc[side]["alpha"], 1.0, key + ".alpha");
+            double beta = configNumber(bc[side]["beta"], 0.0, key + ".beta");
+            double gamma = configNumber(bc[side]["gamma"], 0.0, key + ".gamma");
             if (std::fabs(beta) > kDegenerate) robinEdges_.push_back({i,j,alpha,beta,gamma});
         }
     }
@@ -2994,7 +3021,9 @@ bool FemEngine::parseRobinPeriodic(std::string& err) {
         return true;
     };
     // Anti-periodic for any negative value, as in the FDM.
-    auto negative = [&](const char* side) { return bc[side]["value"] && bc[side]["value"].as<double>() < 0.0; };
+    auto negative = [&](const char* side) {
+        return configNumber(bc[side]["value"], 0.0, std::string("boundary_conditions.") + side + ".value") < 0.0;
+    };
     bool matched = true;
     // A full polar turn has no theta sides: the mesh shares the seam nodes.
     const bool seamX = polarFullTurn() && !meshOpts_.polar.rOnColumns;
@@ -4013,7 +4042,10 @@ int FemEngine::run(const std::string& outDir, FemEngineResult* info) {    FemEng
 #endif
                 (void)chunkThreads;
                 try { workerRc[i] = workers[i]->run(outDir, &workerInfo[i]); }
-                catch (const std::exception& e) { workerRc[i] = 1; workerInfo[i].error = e.what(); }
+                catch (const std::exception& e) {
+                    workerRc[i] = 1; workerInfo[i].error = e.what(); workerInfo[i].status = "solve_failed";
+                    if (cancel_) cancel_->store(true);
+                }
             });
     }
     const int firstStep = chunked_ ? chunkBegin_ : 0;
@@ -4022,6 +4054,10 @@ int FemEngine::run(const std::string& outDir, FemEngineResult* info) {    FemEng
     if (transient_ && model_->modelSliding())
         for (int s = 1; s < firstStep; ++s) model_->modelAdvanceSlide();
     bool cancelled = false;
+    // An error thrown inside a step (the model's step setup, the solve or
+    // the post-processing) ends the run like a reported failure: report,
+    // and stop the other chunks.
+    try {
     for (int step = firstStep; step < endStep; ++step) {
         if (cancel_ && cancel_->load()) { cancelled = true; break; } // another chunk failed
         step_ = step;
@@ -4113,6 +4149,10 @@ int FemEngine::run(const std::string& outDir, FemEngineResult* info) {    FemEng
             if (cancel_) cancel_->store(true);
             break;
         }
+    }
+    } catch (const std::exception& e) {
+        err = "FEM_STEP_FAILED: step " + std::to_string(step_ + 1) + ": " + e.what();
+        return failWith("solve_failed", !mesh_.triangles.empty());
     }
     if (cancelled && chunkWorker_) {
         res.exitCode = 1;

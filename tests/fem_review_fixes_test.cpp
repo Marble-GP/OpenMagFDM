@@ -1095,6 +1095,80 @@ static int testThirdReview(const fs::path& root) {
     return 0;
 }
 
+// ---------------------------------------------------------------- review 4
+// Numeric boundary settings accept expressions (as the FDM model reads them),
+// Robin parameters take the FDM defaults, and an error thrown inside a step
+// ends the run with a report.
+static int testFourthReview(const fs::path& root) {
+    const fs::path dir = root / "review4";
+    const int n = 32;
+    cv::Mat img(n, n, CV_8UC3, cv::Scalar(255, 255, 255));
+    fillRect(img, 10, 16, 10, 22, cv::Vec3b(0, 0, 255));   // coil
+    fillRect(img, 18, 24, 8, 24, cv::Vec3b(255, 0, 0));    // iron
+    auto az = [&](const BoundaryCase& bc, std::vector<std::vector<double>>& grid) {
+        if (runBoundaryCase(dir, img, bc) != 0) return false;
+        grid = readGrid(dir / "out" / "Az" / "step_0001.csv");
+        return !grid.empty();
+    };
+    auto same = [](const std::vector<std::vector<double>>& a, const std::vector<std::vector<double>>& b) {
+        if (a.size() != b.size()) return false;
+        double d = 0.0, m = 0.0;
+        for (size_t i = 0; i < a.size(); ++i) {
+            if (a[i].size() != b[i].size()) return false;
+            for (size_t j = 0; j < a[i].size(); ++j) {
+                if (std::isfinite(a[i][j]) != std::isfinite(b[i][j])) return false;
+                if (!std::isfinite(a[i][j])) continue;
+                d = std::max(d, std::fabs(a[i][j] - b[i][j])); m = std::max(m, std::fabs(a[i][j]));
+            }
+        }
+        return d <= 1e-12 * std::max(m, 1e-30);
+    };
+    std::vector<std::vector<double>> plain, expr;
+    BoundaryCase bc;
+    bc.left = "{ type: dirichlet, value: 0.002 }";
+    bc.right = "{ type: robin, alpha: 0, beta: 0.5, gamma: 1.0e-3 }";
+    if (!az(bc, plain)) return fail("review4: numeric boundary run failed");
+    bc.left = "{ type: dirichlet, value: 1e-3*2 }";
+    bc.right = "{ type: robin, alpha: 0, beta: 1/2, gamma: 2*0.5e-3 }";
+    if (!az(bc, expr)) return fail("review4: expression boundary run failed");
+    if (!same(plain, expr)) return fail("review4: boundary expressions differ from their values");
+    // Robin defaults: a missing gamma is 0 (as in the FDM), not an error.
+    bc.left = "{ type: dirichlet, value: 0 }";
+    bc.right = "{ type: robin, alpha: 0, beta: 1, gamma: 0 }";
+    if (!az(bc, plain)) return fail("review4: full robin run failed");
+    bc.right = "{ type: robin, alpha: 0, beta: 1 }";
+    if (!az(bc, expr)) return fail("review4: robin without gamma rejected");
+    if (!same(plain, expr)) return fail("review4: robin default gamma is not 0");
+    // A jz array shorter than the sweep: the step that runs past it fails with
+    // a report, also with parallel chunks.
+    for (int chunks : {1, 2}) {
+        const fs::path tdir = dir / ("steps" + std::to_string(chunks));
+        fs::remove_all(tdir);
+        fs::create_directories(tdir);
+        cv::imwrite((tdir / "model.png").string(), img);
+        std::ofstream c(tdir / "c.yaml");
+        c << "coordinate_system: cartesian\nmesh: { dx: " << kDx << ", dy: " << kDx << " }\n"
+          << "materials:\n  coil: { rgb: [255,0,0], mu_r: 1.0, jz: [1.0e6, 2.0e6] }\n"
+          << "  iron: { rgb: [0,0,255], mu_r: 1000 }\n  air: { rgb: [255,255,255], mu_r: 1.0 }\n"
+          << "boundary_conditions:\n  left: { type: dirichlet }\n  right: { type: dirichlet }\n"
+          << "  bottom: { type: dirichlet }\n  top: { type: dirichlet }\n"
+          << "transient: { enabled: true, enable_sliding: false, total_steps: 4, parallel_chunks: " << chunks << " }\n"
+          << "solver:\n  engine: fem\n  fem:\n    mesh: { min_spacing: " << kDx << ", max_spacing: " << 3 * kDx << " }\n"
+          << "export: { format: csv, async: false }\n";
+        c.close();
+        FemEngine eng((tdir / "c.yaml").string(), (tdir / "model.png").string());
+        FemEngineResult info;
+        int rc = 0;
+        try { rc = eng.run((tdir / "out").string(), &info); }
+        catch (const std::exception& e) { return fail(std::string("review4: step error escaped run(): ") + e.what()); }
+        const std::string report = readFile(tdir / "out" / "fem_report.json");
+        if (rc == 0 || report.find("\"solve_failed\"") == std::string::npos ||
+            report.find("out of range for the Jz array") == std::string::npos)
+            return fail("review4: step failure not reported (chunks " + std::to_string(chunks) + "): " + report);
+    }
+    return 0;
+}
+
 int main() {
     try {
         const fs::path root = fs::temp_directory_path() / "omfdm_fem_review_fixes";
@@ -1113,6 +1187,7 @@ int main() {
         if (int r = testBoundaryReview(root)) return r;
         if (int r = testSecondReview(root)) return r;
         if (int r = testThirdReview(root)) return r;
+        if (int r = testFourthReview(root)) return r;
         std::cout << "All fem_review_fixes checks passed." << std::endl;
         return 0;
     } catch (const std::exception& e) {
