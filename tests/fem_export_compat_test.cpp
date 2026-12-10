@@ -112,13 +112,16 @@ int main() {
         c << "  fem:\n    mesh: { min_spacing: " << dx << ", max_spacing: " << (dx*3) << ", min_angle_deg: 10 }\n";
         c << "export: { format: csv, async: false }\n";
         c.close(); // flush before the engine reads the file
+        // A fresh output folder: files of an earlier run must not pass the checks.
+        fs::remove_all(dir / "out");
         FemEngine eng((dir / "config.yaml").string(), (dir / "model.png").string());
         FemEngineResult info;
         int rc = eng.run((dir / "out").string(), &info);
         if (rc != 0) return fail("export_compat: engine failed");
-        // Expected export files
+        // Expected export files, in the configured format (csv)
         for (const char* sub : {"Az", "Mu", "H", "Jz", "EnergyDensity"}) {
-            if (!fs::exists(dir / "out" / sub / "step_0001.tiff")) return fail(std::string("export_compat: missing ") + sub + " tiff");
+            if (!fs::exists(dir / "out" / sub / "step_0001.csv")) return fail(std::string("export_compat: missing ") + sub + " csv");
+            if (fs::exists(dir / "out" / sub / "step_0001.tiff")) return fail(std::string("export_compat: ") + sub + " tiff written for format csv");
         }
         if (!fs::exists(dir / "out" / "Forces" / "step_0001.csv")) return fail("export_compat: missing forces csv");
         if (!fs::exists(dir / "out" / "conditions.json")) return fail("export_compat: missing conditions.json");
