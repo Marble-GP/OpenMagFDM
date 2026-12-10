@@ -852,10 +852,20 @@ struct SolverNumericsTest {
                 "  magnet: {rgb: [0,0,255], mu_r: 1.05, magnetization: {Br: 1.2*0.5, pattern: parallel, angle: 45+45}}\n", img);
             require(std::fabs(m->dx - 0.001) < 1e-15, "mesh.dx expression not evaluated");
             const auto& mc = m->material_magnetization.at("magnet");
-            require(std::fabs(mc.Hc * 4e-7 * M_PI - 0.6) < 1e-12, "magnetization.Br expression not evaluated");
+            // Remanence: B = Br at H = 0 on the recoil line, so M0 = Br/(mu0*mu_r).
+            require(std::fabs(mc.Hc * 4e-7 * M_PI * 1.05 - 0.6) < 1e-12, "magnetization.Br expression not evaluated");
             require(std::fabs(mc.angle_deg - 90.0) < 1e-12, "magnetization.angle expression not evaluated");
             // A static run takes the first value of a jz array (total_steps is 0).
             require(std::fabs(m->jz_map(0, 0) - 1.0e6) < 1e-6, "static jz array did not use its first value");
+            // A coercivity is M0 itself; a demagnetisation curve gives Br and the recoil mu_r.
+            auto hc = analyzerFor(dir, "num_hc", head + "materials:\n  air: {rgb: [255,255,255], mu_r: 1, jz: 0}\n"
+                "  magnet: {rgb: [0,0,255], mu_r: 1.05, magnetization: {Hc: 9.0e5, pattern: parallel}}\n", img);
+            require(std::fabs(hc->material_magnetization.at("magnet").Hc - 9.0e5) < 1e-6, "magnetization.Hc changed");
+            auto dm = analyzerFor(dir, "num_demag", head + "materials:\n  air: {rgb: [255,255,255], mu_r: 1, jz: 0}\n"
+                "  magnet: {rgb: [0,0,255], B-H: [[-9.0e5, 0.0], [0.0, 1.2]], magnetization: {pattern: parallel}}\n", img);
+            const double recoil = dm->material_mu.at("magnet").static_value;
+            require(recoil > 1.0 && std::fabs(dm->material_magnetization.at("magnet").Hc * 4e-7 * M_PI * recoil - 1.2) < 1e-9,
+                    "demagnetisation-curve remanence not on the recoil line");
             requireThrows([&]{ analyzerFor(dir, "num_bad", head + "materials:\n  air: {rgb: [255,255,255], mu_r: 1, jz: 0}\n"
                               "  magnet: {rgb: [0,0,255], mu_r: 1.05, magnetization: {Br: abc, pattern: parallel}}\n", img); },
                           "materials.magnet.magnetization.Br: 'abc'", "non-numeric Br accepted");

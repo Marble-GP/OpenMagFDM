@@ -101,6 +101,9 @@ private:
         bool hasMagnetization = false;
         bool calcForce = false;  // calc_force: write a Forces row (FDM contract)
         double femMaxSpacing = 0.0; // fem_max_spacing [m]: element size inside; 0: solver.fem.mesh.max_spacing
+        // mu0 * M0 [T] of the law B = mu0*mu_r*(H + M0), as the FDM model:
+        // Hc*mu0 for a coercivity Hc, Br/mu_r for a remanence Br (Br itself
+        // for a nonlinear mu_r law, which has no single recoil slope).
         double Br = 0.0;
         double magAngle = 0.0;
         // jz is a formula or an array of the step (evaluated by the model).
@@ -108,6 +111,7 @@ private:
         // B-H table (optional): pairs (H, B), monotone.
         std::vector<double> bhH, bhB;
         bool hasBH() const { return bhH.size() >= 2 && bhH.size() == bhB.size(); }
+        double recoilMuR() const { return !hasBH() && mu_r > 0.0 ? mu_r : 1.0; }
         // Magnetically active (needs the reduced-potential source or a nonunit
         // permeability); air and pure conductors are not.
         bool isMagnetic() const {

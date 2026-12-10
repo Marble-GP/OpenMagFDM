@@ -93,6 +93,14 @@ solver. Magnetisation patterns include `parallel`, `parallel_array`,
 `halbach_continuous`, `polar_anisotropy`, and `custom`; consult autocomplete
 for the pattern-specific parameters.
 
+A magnet follows `B = mu0 * mu_r * (H + M0)` with its linear (recoil) `mu_r`.
+`Br` is the remanence (`B = Br` at `H = 0`), so `M0 = Br / (mu0 * mu_r)`; `Hc`
+is the coercivity (`B = 0` at `H = -Hc`), so `M0 = Hc`. A demagnetisation
+B-H curve gives `Br` and the recoil `mu_r`. With a nonlinear `mu_r` law there
+is no single recoil slope and `M0 = Br / mu0`. Before 1.8.0 `M0 = Br / mu0`
+was used for every magnet, which made a magnet with `mu_r > 1` about `mu_r`
+times too strong.
+
 ## Nonlinear solver
 
 Recommended v1.7.0 settings:

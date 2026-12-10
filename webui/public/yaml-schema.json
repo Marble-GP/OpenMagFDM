@@ -675,7 +675,7 @@
       "validParents": ["magnetization"]
     },
     "Br": {
-      "description": "Residual flux density [T] for permanent magnets (remanence). Preferred over Hc — directly available from datasheets. Internally converts to M0=Br/μ₀. Can also be derived automatically from B-H: data when H[0]=0",
+      "description": "Residual flux density [T] for permanent magnets (remanence). Preferred over Hc — directly available from datasheets. Internally M0=Br/(μ₀·μr) with the linear (recoil) mu_r, so that B=Br at H=0 (Br/μ₀ for a nonlinear mu_r law). Can also be derived automatically from B-H: data when H[0]=0",
       "type": "number",
       "example": "Br: 1.2",
       "validParents": ["magnetization"]

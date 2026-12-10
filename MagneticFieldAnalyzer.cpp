@@ -1827,6 +1827,11 @@ void MagneticFieldAnalyzer::setupMaterialProperties() {
             }
         }
 
+        // Relative recoil permeability of a magnet: the linear mu_r (a
+        // demagnetisation curve is reduced to its recoil line above).
+        const double magnet_recoil_mu_r =
+            (mu_value.type == MuType::STATIC && mu_r > 0.0) ? mu_r : 1.0;
+
         // Parse permanent magnet magnetization block
         if (props["magnetization"]) {
             const YAML::Node& mag = props["magnetization"];
@@ -1834,16 +1839,20 @@ void MagneticFieldAnalyzer::setupMaterialProperties() {
             mc.enabled = true;
 
             // Accept Br [T], Hc [A/m], or derive from B-H remanence (fallback).
-            // Internally, M0 = Br/mu0 is stored in mc.Hc [A/m].
+            // The solved law is B = mu0*mu_r*(H + M0), M0 stored in mc.Hc [A/m]:
+            // Hc is the coercivity (B = 0 at H = -Hc) and Br the remanence
+            // (B = Br at H = 0), so M0 = Br/(mu0*mu_r) with the linear (recoil)
+            // mu_r. A nonlinear mu_r law has no single recoil slope: there
+            // M0 = Br/mu0.
             if (mag["Br"]) {
                 double Br = requireScalarAsDouble(mag["Br"], 0.0, "materials." + name + ".magnetization.Br");
-                mc.Hc = Br / MU_0;
+                mc.Hc = Br / (MU_0 * magnet_recoil_mu_r);
                 std::cout << "  [" << name << "] magnetization: Br=" << Br << " T → M0=" << mc.Hc << " A/m" << std::endl;
             } else if (mag["Hc"]) {
                 mc.Hc = requireScalarAsDouble(mag["Hc"], 0.0, "materials." + name + ".magnetization.Hc");
             } else if (bh_has_remanence) {
                 // No explicit Hc/Br in magnetization block — derive from B-H remanence
-                mc.Hc = bh_remanence_Br / MU_0;
+                mc.Hc = bh_remanence_Br / (MU_0 * magnet_recoil_mu_r);
                 std::cout << "  [" << name << "] magnetization: Hc derived from B-H Br="
                           << bh_remanence_Br << " T → M0=" << mc.Hc << " A/m" << std::endl;
             } else {
@@ -1987,7 +1996,7 @@ void MagneticFieldAnalyzer::setupMaterialProperties() {
                       << "Add a 'magnetization:' block to specify orientation." << std::endl;
             MagnetizationConfig mc;
             mc.enabled   = true;
-            mc.Hc        = bh_remanence_Br / MU_0;
+            mc.Hc        = bh_remanence_Br / (MU_0 * magnet_recoil_mu_r);
             mc.pattern   = "parallel";
             mc.angle_deg = 0.0;
             std::ostringstream sx, sy;
@@ -10201,7 +10210,7 @@ void MagneticFieldAnalyzer::calculateForceDistributedAmperian(int step, double s
             dn(y,x) = (MU_0-mu)/(MU_0*mu);
             jf(y,x) = jz_map(row,col);
             // These are the actual prescribed magnetization sources used in the
-            // field equation (Br/mu0 in this solver), not a reconstructed Br/mu.
+            // field equation (M0 = Br/(mu0*mu_r) or Hc), not reconstructed from B.
             if (Mx_map.rows()==mu_map.rows() && Mx_map.cols()==mu_map.cols()) {
                 mx(y,x) = Mx_map(row,col); my(y,x) = My_map(row,col);
             }

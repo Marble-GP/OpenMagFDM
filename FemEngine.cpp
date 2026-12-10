@@ -419,7 +419,7 @@ bool FemEngine::parseConfig(std::string& err) {
                     // per element (computeElementMagnetization).
                     md.hasMagnetization = model_->modelMagnetized(md.name);
                     if (pattern == "parallel" && (mg["Br"] || mg["Hc"])) {
-                        if (mg["Br"]) readFiniteDouble(mg["Br"], md.Br);
+                        if (mg["Br"]) { if (readFiniteDouble(mg["Br"], md.Br)) md.Br /= md.recoilMuR(); }
                         else if (readFiniteDouble(mg["Hc"], md.Br)) md.Br *= kMu0;
                         double angleDeg = 0.0;
                         if (mg["angle"]) readFiniteDouble(mg["angle"], angleDeg);
@@ -435,6 +435,7 @@ bool FemEngine::parseConfig(std::string& err) {
                 md.hasMagnetization = true;
                 if (mg["Br"]) {
                     if (!readFiniteDouble(mg["Br"], md.Br)) { err = "FEM_UNSUPPORTED: invalid magnetization Br"; return false; }
+                    md.Br /= md.recoilMuR();
                 } else if (mg["Hc"]) {
                     double hc = 0.0;
                     if (!readFiniteDouble(mg["Hc"], hc)) { err = "FEM_UNSUPPORTED: invalid magnetization Hc"; return false; }
@@ -1200,8 +1201,8 @@ void FemEngine::assemble() {
         }
     }
 
-    // Prescribed permanent-magnet magnetization M = Br/mu0 (the FDM source
-    // convention). Induced magnetization is represented by nu(|B|) above.
+    // Prescribed permanent-magnet magnetization M (the FDM source convention:
+    // M = Br/(mu0*mu_r) for a remanence Br, M = Hc for a coercivity Hc). Induced magnetization is represented by nu(|B|) above.
     // Weak form: integral M . (dv/dy, -dv/dx) over the magnet elements, exact
     // for the element-constant M. By the divergence theorem this equals the
     // surface-current integral of K = M x n on the magnet boundary, without
