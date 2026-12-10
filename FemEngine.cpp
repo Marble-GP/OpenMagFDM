@@ -186,11 +186,14 @@ static YAML::Node mergeYaml(const YAML::Node& base, const YAML::Node& over) {
     return YAML::Clone(over);
 }
 
+// A number, or an expression of numbers as the FDM model reads one (its
+// $variables are already expanded in the configuration the FEM reads).
 static bool readFiniteDouble(const YAML::Node& n, double& value) {
     if (!n.IsDefined() || !n.IsScalar()) return false;
-    try { value = n.as<double>(); }
-    catch (...) { return false; }
-    return std::isfinite(value);
+    double v = 0.0;
+    if (!MagneticFieldAnalyzer::evaluateNumberText(n.Scalar(), v)) return false;
+    value = v;
+    return true;
 }
 
 // ofstream reports failures only through its state: check before declaring an
@@ -3920,6 +3923,12 @@ int FemEngine::run(const std::string& outDir, FemEngineResult* info) {    FemEng
     // yaml-cpp throws on a value of the wrong type.
     try { parsed = parseConfig(err); }
     catch (const std::exception& e) { err = std::string("FEM_UNSUPPORTED: invalid configuration value: ") + e.what(); }
+#ifdef _OPENMP
+    // parseConfig builds the model, whose constructor sets this thread's
+    // OpenMP team size from omp.threads / the core count: a chunk worker
+    // takes its share of the threads back afterwards.
+    if (chunkOmpThreads_ > 0) omp_set_num_threads(chunkOmpThreads_);
+#endif
     // transient.parallel_chunks = K > 1, as the FDM: K contiguous chunks of
     // the sweep run concurrently on independent engines (each with its own
     // model); this engine runs the first one. Each chunk's first step starts
@@ -3995,6 +4004,7 @@ int FemEngine::run(const std::string& outDir, FemEngineResult* info) {    FemEng
 #else
         const int chunkThreads = 1;
 #endif
+        for (auto& w : workers) w->chunkOmpThreads_ = chunkThreads;
         for (size_t i = 0; i < workers.size(); ++i)
             threads.emplace_back([&, i, chunkThreads]() {
 #ifdef _OPENMP

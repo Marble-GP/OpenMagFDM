@@ -187,7 +187,7 @@
       "example": "type: dirichlet"
     },
     "value": {
-      "description": "Boundary condition value. For Dirichlet: fixed Az value. For Neumann: normal derivative. For periodic: >=0 normal periodic, <0 anti-periodic",
+      "description": "Boundary condition value. For Dirichlet: fixed Az value. For Neumann: ignored (zero-flux side; use robin with alpha 0 for a given flux). For periodic: >=0 normal periodic, <0 anti-periodic",
       "type": "number",
       "example": "value: 0.0"
     },

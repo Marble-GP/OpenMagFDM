@@ -47,6 +47,14 @@
 #endif
 
 void MagneticFieldAnalyzer::solveDomainDecomposition() {
+    // The band crops, the sub-analyzers and the assembled Az all assume
+    // theta along the image rows and r along the columns.
+    if (r_orientation != "horizontal") {
+        throw std::runtime_error(
+            "domain_decomposition requires polar_domain.r_orientation: horizontal "
+            "(r along the image columns); rotate the image and use horizontal, "
+            "or disable domain_decomposition");
+    }
     const int    NTH   = ntheta;
     const int    NR    = nr;
     const double DR    = dr;

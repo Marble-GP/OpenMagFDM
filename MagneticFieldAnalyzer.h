@@ -472,6 +472,11 @@ public:
     int modelParallelChunks() const { return transient_config.parallel_chunks; }
     const std::vector<std::string>& modelExportFields() const { return transient_config.export_fields; }
 
+    // A YAML number or an expression of numbers (pi, e, mu0 and the usual
+    // operators/functions; $variables are expanded before). False when the
+    // text is neither or the value is not finite.
+    static bool evaluateNumberText(const std::string& text, double& value);
+
 private:
     // "_GROUP:a+b" Forces rows: touching bodies with a calc_force member as
     // one body (see calculateForceDistributedAmperian; the FEM writes the same).
@@ -874,7 +879,7 @@ private:
 
     // Mesh parameters (Cartesian)
     int nx, ny;        // Number of grid points
-    double dx, dy;     // Mesh spacing
+    double dx = 0.0, dy = 0.0;     // Mesh spacing (Cartesian)
 
     // Polar coordinate parameters
     int nr, ntheta;    // Number of grid points (radial, angular)
@@ -1293,13 +1298,21 @@ private:
     // pixel indices once the mesh spacing (dr / dx / dy) is known. No-op for
     // legacy integer (pixel) bounds.
     void finalizeSlideRegionUnits();
+    void warnUnanchoredNetCurrent() const;
+    void parseBoundarySide(const YAML::Node& node, BoundaryCondition& bc_out,
+                           const std::string& key, bool allow_periodic) const;
     // Tinyexpr-aware scalar evaluation helpers used by parseTransientConfig.
     double evaluateScalarAsDouble(const YAML::Node& node, double fallback) const;
     int    evaluateScalarAsInt   (const YAML::Node& node, int    fallback) const;
+    // As evaluateScalarAsDouble for a physical setting that must not fall
+    // back silently: absent -> fallback, otherwise a number or an expression
+    // of numbers, else an error naming `key`.
+    double requireScalarAsDouble(const YAML::Node& node, double fallback, const std::string& key) const;
 
     // Flux linkage calculation methods
     void parseFluxLinkagePaths();           // Parse flux_linkage section from YAML
     double interpolateAz(double x_phys, double y_phys) const;  // Bilinear interpolation of Az
+    void applyAntialiasPass(const cv::Mat& image_flipped, bool verbose);  // material setup PASS 3
     double calculateFluxLinkage(const FluxLinkagePath& path) const;  // Φ = Az(end) - Az(start)
     void calculateAllFluxLinkages(int step);  // Calculate and store all flux linkages
     void exportFluxLinkageCSV(const std::string& output_dir) const;  // Export to CSV

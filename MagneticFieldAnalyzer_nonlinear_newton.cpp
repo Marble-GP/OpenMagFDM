@@ -688,10 +688,10 @@ void MagneticFieldAnalyzer::solveNonlinearNewtonKrylov() {
                 cv::flip(image, image_to_use, 0);  // Match setupMaterialProperties()
 
                 const double MU_0 = 4.0 * M_PI * 1e-7;
-                YAML::Node polar_config = config["polar_domain"] ? config["polar_domain"] : config["polar"];
-                double r_start_local = polar_config["r_start"].as<double>();
-                double r_end_local = polar_config["r_end"].as<double>();
-                double dr_local = (r_end_local - r_start_local) / (nr - 1);
+                // The geometry setupPolarSystem resolved (defaults and
+                // expressions included), not a second read of the YAML.
+                const double r_start_local = r_start;
+                const double dr_local = dr;
 
                 const int n_dof = static_cast<int>(Az_vec.size());
 

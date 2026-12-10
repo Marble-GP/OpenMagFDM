@@ -154,6 +154,9 @@ private:
     // status, report) to the engine that runs the first chunk.
     bool chunked_ = false, chunkWorker_ = false;
     int chunkBegin_ = 0, chunkEnd_ = -1;
+    // OpenMP team size of a chunk worker's thread (0: unchanged). Applied
+    // after the model is built: its constructor resets the team size.
+    int chunkOmpThreads_ = 0;
     // Shared by the chunks of one sweep: set when one fails, so the others
     // stop at their next step.
     std::shared_ptr<std::atomic<bool>> cancel_;

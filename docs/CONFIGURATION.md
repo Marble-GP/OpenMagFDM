@@ -13,6 +13,9 @@ but only the keys documented here are supported for production use.
   coordinates are metres.
 - Pixel ranges use zero-based image coordinates. Band end values follow the
   existing sliding implementation; verify the resolved range printed at start.
+  Metre band bounds select the grid nodes nearest to both bounds, both
+  included. `y` and `r` count upwards from the bottom image row, so a metre
+  band along the rows is mirrored to image rows.
 - User variables in `variables:` may be referenced as `$name` throughout the
   configuration. Runtime tokens such as `$step` are evaluated at solve time.
 
@@ -56,6 +59,15 @@ polar_boundary_conditions:
 `r_start: 0` includes the axis. It is supported only with a Dirichlet inner
 boundary; Neumann and Robin conditions are singular at the axis and fail fast.
 For a periodic pair use `value: 1.0`; use `value: -1.0` for anti-periodicity.
+
+Boundary `type` is one of `dirichlet`, `neumann`, `robin` and `periodic`; any
+other value is an error. `periodic` must be set on both opposite sides, and
+the radial `inner`/`outer` sides cannot be periodic. `neumann` is the
+zero-flux side (`dAz/dn = 0`) and ignores `value`; for a given flux use
+`robin` with `alpha: 0, beta: 1, gamma: <dAz/dn>`. Numeric values (`value`,
+`alpha`, `beta`, `gamma`, `mesh.dx/dy`, `polar_domain` radii, magnetisation
+`Br`/`Hc`/angles) accept a number or an expression such as `1.2*0.98`; text
+that does not evaluate to a number is an error.
 
 ## Materials, presets and magnetisation
 
@@ -231,7 +243,9 @@ implementations remain research APIs but are not the default export path.
 
 `flux_linkage` supports a point/path form and an area-averaged material form in
 both Cartesian and polar coordinates. In polar coordinates the average uses the
-physical-area Jacobian (`r * dr * dtheta`). A material entry may define both
+physical-area Jacobian (`r * dr * dtheta`), and a path point `[x, y]` is in
+metres about the polar origin (`r = |(x, y)|`, angle `atan2(y, x)` minus
+`theta_offset`), as the FEM engine reads it. A material entry may define both
 sides or only the coil cross-section present in an antiperiodic half-period
 domain:
 

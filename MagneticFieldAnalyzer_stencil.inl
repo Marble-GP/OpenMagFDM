@@ -420,19 +420,26 @@ omfdm::StencilRow<Scalar> MagneticFieldAnalyzer::polarRow(int k, const MuAccesso
                 j_prev_idx = j - 1;
                 j_next_idx = j + 1;
             }
+            // A sector side that is neither Dirichlet nor Robin (neumann) is a
+            // natural, zero-flux side: the boundary node keeps only its interior
+            // theta face (as the coarsened builder does), so the stencil never
+            // reaches past the sector.
+            const bool prev_is_wall = !is_periodic && j == 0;
+            const bool next_is_wall = !is_periodic && j == ntheta - 1;
 
-            // harmonic mean of mu between (i,j) and (i,j_prev)
+            // harmonic mean of mu between (i,j) and (i,j_prev) / (i,j_next)
             Scalar mu_ij = mu(i, j);
-            Scalar mu_prev = mu(i, j_prev_idx);
-            Scalar mu_next = mu(i, j_next_idx);
+            Scalar mu_prev = prev_is_wall ? mu_ij : mu(i, j_prev_idx);
+            Scalar mu_next = next_is_wall ? mu_ij : mu(i, j_next_idx);
             Scalar mu_theta_prev = 2.0 / (1.0 / mu_ij + 1.0 / mu_prev);
-            // harmonic mean of mu between (i,j) and (i,j_next)
             Scalar mu_theta_next = 2.0 / (1.0 / mu_ij + 1.0 / mu_next);
 
             // coeffs for interface flux (symmetric)
             // After r-weighting: (1/r²) term becomes (1/r)
-            Scalar coeff_theta_prev = 1.0 / (r * mu_theta_prev * dtheta * dtheta);
-            Scalar coeff_theta_next = 1.0 / (r * mu_theta_next * dtheta * dtheta);
+            Scalar coeff_theta_prev = prev_is_wall ? Scalar(0.0)
+                : Scalar(1.0 / (r * mu_theta_prev * dtheta * dtheta));
+            Scalar coeff_theta_next = next_is_wall ? Scalar(0.0)
+                : Scalar(1.0 / (r * mu_theta_next * dtheta * dtheta));
 
             // Check if neighbors are theta Dirichlet boundaries
             // For non-periodic domain: j=0 (theta_min) and j=ntheta-1 (theta_max) may have Dirichlet BC
@@ -445,7 +452,9 @@ omfdm::StencilRow<Scalar> MagneticFieldAnalyzer::polarRow(int k, const MuAccesso
             bool prev_crosses_boundary = is_periodic && (j == 0);
             bool next_crosses_boundary = is_periodic && (j == ntheta - 1);
 
-            if (!theta_prev_is_dirichlet) {
+            if (prev_is_wall) {
+                // zero-flux theta_min side: no coupling
+            } else if (!theta_prev_is_dirichlet) {
                 double sign = prev_crosses_boundary ? periodic_sign : 1.0;
                 row.add(i * ntheta + j_prev_idx, sign * coeff_theta_prev);
             } else {
@@ -454,7 +463,9 @@ omfdm::StencilRow<Scalar> MagneticFieldAnalyzer::polarRow(int k, const MuAccesso
                 row.rhs -= coeff_theta_prev * bv;
             }
 
-            if (!theta_next_is_dirichlet) {
+            if (next_is_wall) {
+                // zero-flux theta_max side: no coupling
+            } else if (!theta_next_is_dirichlet) {
                 double sign = next_crosses_boundary ? periodic_sign : 1.0;
                 row.add(i * ntheta + j_next_idx, sign * coeff_theta_next);
             } else {
