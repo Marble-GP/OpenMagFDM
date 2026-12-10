@@ -12,6 +12,7 @@
 #include <climits>
 #include <cstdint>
 #include <cstdlib>
+#include <functional>
 #include <map>
 #include <set>
 #include <unordered_map>
@@ -680,6 +681,176 @@ bool placeGapSeed(const std::vector<std::pair<Point2D,Point2D>>& segs, const Gap
     return true;
 }
 
+// Target element size [m] per pixel: the fem_max_spacing of its material
+// (else maxS), never below minS. With opts.maxGrowthRatio g > 1 it is
+// graded: the interface pixels and those on a wall (walls[] as gapSeeds)
+// get minS, and h(p) <= h(q) + (g - 1) |p - q| between pixels (two chamfer
+// sweeps over the 8 neighbours with the metric of sizeOf, repeated until no
+// value changes). Neighbours wrap across a periodic side (opts.periodicX/Y,
+// also the theta seam of a polar full turn). Empty when the size is maxS
+// everywhere.
+template <class SizeFn>
+std::vector<double> sizeField(const std::vector<int>& mask, int nx, int ny,
+                              const std::vector<MaterialDesc>& materials,
+                              const MeshBuildOptions& opts, SizeFn sizeOf,
+                              double minS, double maxS, const bool walls[4]) {
+    const bool graded = opts.maxGrowthRatio > 1.0;
+    bool sized = false;
+    for (const auto& m : materials) sized = sized || m.maxSpacing > 0.0;
+    if ((!graded && !sized) || nx < 1 || ny < 1) return {};
+    const size_t N = (size_t)nx * ny;
+    std::vector<double> h(N);
+    for (size_t k = 0; k < N; ++k) {
+        const int m = mask[k];
+        const bool own = m >= 0 && m < (int)materials.size() && materials[m].maxSpacing > 0.0;
+        h[k] = std::max(own ? materials[m].maxSpacing : maxS, minS);
+    }
+    if (!graded) return h;
+    // Pixel (a, b), wrapped across a periodic side; false outside the image.
+    auto at = [&](int a, int b, size_t& k) {
+        if (a < 0 || a >= nx) { if (!opts.periodicX) return false; a = (a % nx + nx) % nx; }
+        if (b < 0 || b >= ny) { if (!opts.periodicY) return false; b = (b % ny + ny) % ny; }
+        k = (size_t)b * nx + a;
+        return true;
+    };
+    for (int j = 0; j < ny; ++j)
+        for (int i = 0; i < nx; ++i) {
+            const size_t k = (size_t)j * nx + i;
+            bool edge = (walls[0] && i == 0) || (walls[1] && i == nx - 1) ||
+                        (walls[2] && j == 0) || (walls[3] && j == ny - 1);
+            static const int four[4][2] = {{-1, 0}, {1, 0}, {0, -1}, {0, 1}};
+            for (const auto& o : four) {
+                size_t q = 0;
+                if (!edge && at(i + o[0], j + o[1], q) && mask[q] != mask[k]) edge = true;
+            }
+            if (edge) h[k] = minS;
+        }
+    const double slope = opts.maxGrowthRatio - 1.0;
+    static const int back[4][2] = {{-1, 0}, {-1, -1}, {0, -1}, {1, -1}}; // visited before (i, j)
+    for (int iter = 0; iter < 64; ++iter) {
+        bool changed = false;
+        for (int sgn : {1, -1})
+            for (int jj = 0; jj < ny; ++jj) {
+                const int j = sgn > 0 ? jj : ny - 1 - jj;
+                for (int ii = 0; ii < nx; ++ii) {
+                    const int i = sgn > 0 ? ii : nx - 1 - ii;
+                    double sx = 0.0, sy = 0.0;
+                    sizeOf(i, j, sx, sy);
+                    double& hk = h[(size_t)j * nx + i];
+                    for (const auto& o : back) {
+                        size_t q = 0;
+                        if (!at(i + sgn * o[0], j + sgn * o[1], q)) continue;
+                        const double v = h[q] + slope * std::hypot(o[0] * sx, o[1] * sy);
+                        if (v < hk * (1.0 - 1e-12)) { hk = v; changed = true; }
+                    }
+                }
+            }
+        if (!changed) break;
+    }
+    return h;
+}
+
+// Interior grid points: the cells of the uniform grid at `step` from (x0, y0)
+// (centres up to (x1, y1)), each split while it is larger than the smallest
+// target size in it, so that the node spacing never exceeds the target.
+// cellTargets(cx, cy, c, lo, hi) gives the smallest and largest target in
+// the cell: a cell whose targets differ by less than a factor 2 is split into
+// n x n cells of c / n <= lo (n = ceil(c / lo)), any other into 2 x 2 (to
+// follow a graded size). emit(x, y) gets the leaf centres in the box, in the
+// order of the uniform grid (with a target of `step` everywhere, the points
+// of the uniform grid); it returns false to stop the generation.
+template <class TargetFn, class EmitFn>
+void sizedGrid(double x0, double y0, double x1, double y1, double step, TargetFn cellTargets, EmitFn emit) {
+    bool stop = false;
+    std::function<void(double, double, double)> cell = [&](double cx, double cy, double c) {
+        if (stop) return;
+        double lo = 0.0, hi = 0.0;
+        cellTargets(cx, cy, c, lo, hi);
+        if (c > lo * (1.0 + 1e-9)) {
+            const int n = hi < 2.0 * lo ? std::max(2, (int)std::ceil(c / lo - 1e-9)) : 2;
+            const double sub = c / n;
+            for (int b = 0; b < n; ++b)
+                for (int a = 0; a < n; ++a)
+                    cell(cx - 0.5 * c + (a + 0.5) * sub, cy - 0.5 * c + (b + 0.5) * sub, sub);
+            return;
+        }
+        if (cx >= x0 - 1e-12 && cy >= y0 - 1e-12 && cx <= x1 + 1e-12 && cy <= y1 + 1e-12 && !emit(cx, cy)) stop = true;
+    };
+    for (double y = y0 + step * 0.5; y - 0.5 * step < y1 - 1e-12 && !stop; y += step)
+        for (double x = x0 + step * 0.5; x - 0.5 * step < x1 - 1e-12 && !stop; x += step) cell(x, y, step);
+}
+
+// Smallest and largest value of field h over the pixels i0..i1, j0..j1
+// (clamped to the image).
+void pixelRange(const std::vector<double>& h, int nx, int ny, int i0, int i1, int j0, int j1, double& lo, double& hi) {
+    i0 = std::max(0, i0); j0 = std::max(0, j0); i1 = std::min(nx - 1, i1); j1 = std::min(ny - 1, j1);
+    lo = 1e300; hi = 0.0;
+    for (int j = j0; j <= j1; ++j)
+        for (int i = i0; i <= i1; ++i) {
+            lo = std::min(lo, h[(size_t)j * nx + i]);
+            hi = std::max(hi, h[(size_t)j * nx + i]);
+        }
+}
+
+// Smallest and largest value of field h (per pixel; pixel (i, j) holds the
+// lattice point (i, j)) over the square cell of side c around (cx, cy) [m]
+// of a curved lattice, sampled at most `unit` [m] (the smallest pixel size
+// in the cell) apart, up to 257 x 257 samples; toLattice maps metres to the
+// lattice, and samples outside the domain (inside(lattice) false) are
+// skipped. False when no sample is inside.
+template <class LatticeFn, class InsideFn>
+bool cellRange(const std::vector<double>& h, int nx, int ny, double cx, double cy, double c,
+               double unit, LatticeFn toLattice, InsideFn inside, double& lo, double& hi) {
+    const int k = std::min(257, std::max(2, (int)std::ceil(c / unit) + 1));
+    lo = 1e300; hi = 0.0;
+    bool any = false;
+    for (int b = 0; b < k; ++b)
+        for (int a = 0; a < k; ++a) {
+            const Point2D l = toLattice(Point2D{cx - 0.5 * c + c * a / (k - 1), cy - 0.5 * c + c * b / (k - 1)});
+            if (!inside(l)) continue;
+            const int i = std::min(nx - 1, std::max(0, (int)std::lround(l.x)));
+            const int j = std::min(ny - 1, std::max(0, (int)std::lround(l.y)));
+            lo = std::min(lo, h[(size_t)j * nx + i]);
+            hi = std::max(hi, h[(size_t)j * nx + i]);
+            any = true;
+        }
+    return any;
+}
+
+// Grid points by bucket of side b, to keep gap nodes clear of them.
+struct PointBuckets {
+    double b = 1.0;
+    std::unordered_map<uint64_t, std::vector<Point2D>> cells;
+    static uint64_t key(long long i, long long j) { return ((uint64_t)(uint32_t)i << 32) | (uint32_t)j; }
+    void add(const Point2D& p) { cells[key((long long)std::floor(p.x / b), (long long)std::floor(p.y / b))].push_back(p); }
+    // A point closer than r (<= b) to p.
+    bool near(const Point2D& p, double r) const {
+        const long long i = (long long)std::floor(p.x / b), j = (long long)std::floor(p.y / b);
+        for (long long dj = -1; dj <= 1; ++dj)
+            for (long long di = -1; di <= 1; ++di) {
+                const auto it = cells.find(key(i + di, j + dj));
+                if (it == cells.end()) continue;
+                for (const auto& q : it->second)
+                    if (std::hypot(q.x - p.x, q.y - p.y) < r) return true;
+            }
+        return false;
+    }
+};
+
+// Largest target size: the top grid step.
+double largestSpacing(const std::vector<MaterialDesc>& materials, double minS, double maxS) {
+    double step = std::max(maxS, minS);
+    for (const auto& m : materials) step = std::max(step, m.maxSpacing);
+    return step;
+}
+
+void failTooManyNodes(FemMesh& mesh, int maxNodes) {
+    mesh.quality.passed = false;
+    mesh.quality.tooLarge = true;
+    mesh.quality.failureReason = "the element sizes need more than solver.fem.mesh.max_nodes (" + std::to_string(maxNodes) +
+        ") nodes before the angle refinement; raise max_nodes or coarsen fem_max_spacing / max_growth_ratio";
+}
+
 // One meshing pass; forcedBoundary are extra nodes on the domain rectangle.
 FemMesh buildOnce(const cv::Mat& imageRgb,
                   const std::vector<MaterialDesc>& materials,
@@ -810,16 +981,21 @@ FemMesh buildOnce(const cv::Mat& imageRgb,
         polylineClosed.push_back(1);
     }
 
-    // Interior points: uniform grid at maxSpacing over the whole domain.
+    // Interior points: a grid at the target element size (maxSpacing, the
+    // materials' fem_max_spacing, graded by max_growth_ratio).
     std::vector<Point2D> allPts;
     for (const auto& pl : polylines) allPts.insert(allPts.end(), pl.begin(), pl.end());
     // A grid point much closer to a constraint than the constraint vertex
     // spacing (e.g. on a pixel-edge line) only forces Ruppert to grade the mesh
     // down to that distance, so grid points within 0.5*minS of a constraint
     // segment are skipped.
-    double step = std::max(maxS, minS);
+    // Top grid step: the largest target size, at most the domain size.
+    const double step = std::max(std::max(maxS, minS), std::min(largestSpacing(materials, minS, maxS), std::max(Lx, Ly)));
+    const bool walls[4] = {!opts.periodicX, !opts.periodicX, !opts.periodicY, !opts.periodicY};
+    const auto pixelSize = [&](int, int, double& sx, double& sy) { sx = dx; sy = dy; };
+    const std::vector<double> sizes = sizeField(mask, nx, ny, materials, opts, pixelSize, minS, maxS, walls);
     {
-        const double cell = step;
+        const double cell = std::max(maxS, minS); // constraint buckets
         const int gx = std::max(1, (int)std::ceil(Lx / cell) + 1), gy = std::max(1, (int)std::ceil(Ly / cell) + 1);
         std::vector<std::vector<std::pair<Point2D,Point2D>>> segGrid((size_t)gx * gy);
         for (size_t pi = 0; pi < polylines.size(); ++pi) {
@@ -837,19 +1013,26 @@ FemMesh buildOnce(const cv::Mat& imageRgb,
             }
         }
         const double clearance = 0.5 * minS;
-        for (double y = y0 + step * 0.5; y <= y1 + 1e-12; y += step)
-            for (double x = x0 + step * 0.5; x <= x1 + 1e-12; x += step) {
-                const int cx = std::min(gx - 1, (int)std::floor((x - x0) / cell));
-                const int cy = std::min(gy - 1, (int)std::floor((y - y0) / cell));
-                bool nearConstraint = false;
-                for (const auto& s : segGrid[(size_t)cy * gx + cx])
-                    if (distToSegment({x, y}, s.first, s.second) < clearance) { nearConstraint = true; break; }
-                if (!nearConstraint) allPts.push_back({x, y});
-            }
+        // Every pixel the cell covers (pixel i spans lattice [i - 1/2, i + 1/2]).
+        const auto target = [&](double x, double y, double c, double& lo, double& hi) {
+            if (sizes.empty()) { lo = hi = step; return; } // the uniform grid
+            pixelRange(sizes, nx, ny, (int)std::lround((x - 0.5 * c) / dx), (int)std::lround((x + 0.5 * c) / dx),
+                       (int)std::lround((y - 0.5 * c) / dy), (int)std::lround((y + 0.5 * c) / dy), lo, hi);
+        };
+        PointBuckets grid;
+        grid.b = minS;
+        sizedGrid(x0, y0, x1, y1, step, target, [&](double x, double y) {
+            const int cx = std::max(0, std::min(gx - 1, (int)std::floor((x - x0) / cell)));
+            const int cy = std::max(0, std::min(gy - 1, (int)std::floor((y - y0) / cell)));
+            for (const auto& s : segGrid[(size_t)cy * gx + cx])
+                if (distToSegment({x, y}, s.first, s.second) < clearance) return true;
+            allPts.push_back({x, y});
+            if (!sizes.empty()) grid.add({x, y});
+            return allPts.size() <= (size_t)opts.maxNodes;
+        });
+        if (allPts.size() > (size_t)opts.maxNodes) { failTooManyNodes(mesh, opts.maxNodes); return mesh; }
         const double edgeEps = 1e-9 * std::min(dx, dy);
-        const bool walls[4] = {!opts.periodicX, !opts.periodicX, !opts.periodicY, !opts.periodicY};
-        const auto seeds = gapSeeds(mask, nx, ny, materials, opts,
-                                    [&](int, int, double& sx, double& sy) { sx = dx; sy = dy; }, minS, walls);
+        const auto seeds = gapSeeds(mask, nx, ny, materials, opts, pixelSize, minS, walls);
         for (const auto& s : seeds) {
             const Point2D q{s.lattice.x * dx, s.lattice.y * dy};
             // Interior nodes strictly inside; interface nodes may lie on a side.
@@ -858,7 +1041,11 @@ FemMesh buildOnce(const cv::Mat& imageRgb,
             const int cx = std::max(0, std::min(gx - 1, (int)std::floor((q.x - x0) / cell)));
             const int cy = std::max(0, std::min(gy - 1, (int)std::floor((q.y - y0) / cell)));
             Point2D p = q;
-            if (placeGapSeed(segGrid[(size_t)cy * gx + cx], s, p)) { allPts.push_back(p); ++mesh.gapNodes; }
+            // Not next to a grid point of a sized mesh (a near-zero edge).
+            if (placeGapSeed(segGrid[(size_t)cy * gx + cx], s, p) && !grid.near(p, std::min(kGapSeedClearance * s.h, grid.b))) {
+                allPts.push_back(p);
+                ++mesh.gapNodes;
+            }
         }
     }
     // Extra interior points (from adaptive refinement).
@@ -1410,15 +1597,31 @@ FemMesh buildPolarOnce(const cv::Mat& imageRgb,
         polylineClosed.push_back(1);
     }
 
-    // Interior points: a grid at maxSpacing (metres) inside the domain, away
-    // from the constraints.
+    // Interior points: a grid (metres) at the target element size inside the
+    // domain, away from the constraints.
     std::vector<Point2D> allPts;
     for (const auto& pl : polylines) allPts.insert(allPts.end(), pl.begin(), pl.end());
     double bx0 = 1e300, bx1 = -1e300, by0 = 1e300, by1 = -1e300;
     for (const auto& p : allPts) { bx0 = std::min(bx0, p.x); bx1 = std::max(bx1, p.x); by0 = std::min(by0, p.y); by1 = std::max(by1, p.y); }
-    const double step = std::max(maxS, minS);
+    // Top grid step: the largest target size, at most the domain size.
+    const double step = std::max(std::max(maxS, minS),
+                                 std::min(largestSpacing(materials, minS, maxS), std::max(bx1 - bx0, by1 - by0)));
+    // Pixel (i, j) size [m] along the lattice x and y directions.
+    const auto sizeOf = [&](int i, int j, double& sx, double& sy) {
+        const double r = std::max(F.P.rStart + (F.P.rOnColumns ? i : j) * F.P.dr, 0.5 * F.P.dr);
+        const double sr = F.P.dr, st = r * F.P.dtheta;
+        sx = F.P.rOnColumns ? sr : st;
+        sy = F.P.rOnColumns ? st : sr;
+    };
+    // Walls: the inner side (not the apex), the outer side, and the
+    // theta sides of a sector that is not periodic.
+    const bool thetaWall = !(F.P.rOnColumns ? opts.periodicY : opts.periodicX) && !F.fullTurn;
+    const bool rLow = !F.apex;
+    const bool walls[4] = {F.P.rOnColumns ? rLow : thetaWall, F.P.rOnColumns ? true : thetaWall,
+                           F.P.rOnColumns ? thetaWall : rLow, F.P.rOnColumns ? thetaWall : true};
+    const std::vector<double> sizes = sizeField(mask, nx, ny, materials, opts, sizeOf, minS, maxS, walls);
     {
-        const double cell = step;
+        const double cell = std::max(maxS, minS); // constraint buckets
         const int gx = std::max(1, (int)std::ceil((bx1 - bx0) / cell) + 1), gy = std::max(1, (int)std::ceil((by1 - by0) / cell) + 1);
         std::vector<std::vector<std::pair<Point2D,Point2D>>> segGrid((size_t)gx * gy);
         for (size_t pi = 0; pi < polylines.size(); ++pi) {
@@ -1436,30 +1639,33 @@ FemMesh buildPolarOnce(const cv::Mat& imageRgb,
             }
         }
         const double clearance = 0.5 * minS;
-        for (double y = by0 + step * 0.5; y <= by1 + 1e-12; y += step)
-            for (double x = bx0 + step * 0.5; x <= bx1 + 1e-12; x += step) {
-                if (!F.inside(mesh.lattice({x, y}), -0.5)) continue;
-                const int cx = std::min(gx - 1, (int)std::floor((x - bx0) / cell));
-                const int cy = std::min(gy - 1, (int)std::floor((y - by0) / cell));
-                bool nearConstraint = false;
-                for (const auto& s : segGrid[(size_t)cy * gx + cx])
-                    if (distToSegment({x, y}, s.first, s.second) < clearance) { nearConstraint = true; break; }
-                if (!nearConstraint) allPts.push_back({x, y});
-            }
+        // The sizes over a cell: samples inside the domain, at most the
+        // smallest pixel size in the cell apart (dr, or the arc of dtheta at
+        // the cell's inner radius); a cell wholly outside is not split.
+        const auto target = [&](double x, double y, double c, double& lo, double& hi) {
+            if (sizes.empty()) { lo = hi = step; return; } // the uniform grid
+            // The lattice is about the origin.
+            const double rIn = std::max(std::hypot(x, y) - 0.75 * c, std::max(F.P.rStart, 0.5 * F.P.dr));
+            const double unit = std::min(F.P.dr, rIn * F.P.dtheta);
+            if (!cellRange(sizes, nx, ny, x, y, c, unit, [&](const Point2D& p) { return mesh.lattice(p); },
+                           [&](const Point2D& l) { return F.inside(l, 0.5); }, lo, hi))
+                lo = hi = step;
+        };
+        PointBuckets grid;
+        grid.b = minS;
+        sizedGrid(bx0, by0, bx1, by1, step, target, [&](double x, double y) {
+            if (!F.inside(mesh.lattice({x, y}), -0.5)) return true;
+            const int cx = std::max(0, std::min(gx - 1, (int)std::floor((x - bx0) / cell)));
+            const int cy = std::max(0, std::min(gy - 1, (int)std::floor((y - by0) / cell)));
+            for (const auto& s : segGrid[(size_t)cy * gx + cx])
+                if (distToSegment({x, y}, s.first, s.second) < clearance) return true;
+            allPts.push_back({x, y});
+            if (!sizes.empty()) grid.add({x, y});
+            return allPts.size() <= (size_t)opts.maxNodes;
+        });
+        if (allPts.size() > (size_t)opts.maxNodes) { failTooManyNodes(mesh, opts.maxNodes); return mesh; }
         // Narrow gaps between bodies (an air gap between rotor and stator):
         // nodes on the (r, theta) lattice, metres along r and the arc.
-        const auto sizeOf = [&](int i, int j, double& sx, double& sy) {
-            const double r = std::max(F.P.rStart + (F.P.rOnColumns ? i : j) * F.P.dr, 0.5 * F.P.dr);
-            const double sr = F.P.dr, st = r * F.P.dtheta;
-            sx = F.P.rOnColumns ? sr : st;
-            sy = F.P.rOnColumns ? st : sr;
-        };
-        // Walls: the inner side (not the apex), the outer side, and the
-        // theta sides of a sector that is not periodic.
-        const bool thetaWall = !(F.P.rOnColumns ? opts.periodicY : opts.periodicX) && !F.fullTurn;
-        const bool rLow = !F.apex;
-        const bool walls[4] = {F.P.rOnColumns ? rLow : thetaWall, F.P.rOnColumns ? true : thetaWall,
-                               F.P.rOnColumns ? thetaWall : rLow, F.P.rOnColumns ? thetaWall : true};
         for (const auto& s : gapSeeds(mask, nx, ny, materials, opts, sizeOf, minS, walls)) {
             if (!F.inside(s.lattice, s.onInterface ? 1e-9 : -1e-9)) continue;
             const Point2D q = phys(s.lattice);
@@ -1467,7 +1673,10 @@ FemMesh buildPolarOnce(const cv::Mat& imageRgb,
             const int cx = std::min(gx - 1, (int)std::floor((q.x - bx0) / cell));
             const int cy = std::min(gy - 1, (int)std::floor((q.y - by0) / cell));
             Point2D p = q;
-            if (placeGapSeed(segGrid[(size_t)cy * gx + cx], s, p)) { allPts.push_back(p); ++mesh.gapNodes; }
+            if (placeGapSeed(segGrid[(size_t)cy * gx + cx], s, p) && !grid.near(p, std::min(kGapSeedClearance * s.h, grid.b))) {
+                allPts.push_back(p);
+                ++mesh.gapNodes;
+            }
         }
     }
     for (const auto& p : extraInterior) allPts.push_back(p);

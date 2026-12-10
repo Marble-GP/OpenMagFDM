@@ -460,6 +460,10 @@ test('result_summary reports FEM run reports and mesh checks without claiming co
     const template=require('../automation/tools').template('fem');
     const core=require('../public/workspace-core'),inspection=core.inspect(template,require('../public/yaml-schema.json'),require('js-yaml'));
     assert.equal(inspection.valid,true);assert.deepEqual(inspection.diagnostics,[]);assert.equal(inspection.summary.engine,'fem');assert.equal(inspection.summary.femMesh.meshOnly,true);
+    // The starter names the element-size controls, and yaml_inspect checks them.
+    assert.match(template,/max_growth_ratio/);assert.match(template,/fem_max_spacing/);
+    const sized=await execute('yaml_inspect',{content:template.replace('materials:\n','materials:\n  air2: {rgb: [9,9,9], mu_r: 1, fem_max_spacing: -1}\n')},f.actor,f.runtime);
+    assert.equal(sized.valid,false);assert.ok(sized.diagnostics.some(d=>/fem_max_spacing|positive length/.test(d.text)));
     // The polar FEM starter is a polar model on the FEM engine.
     const polar=require('../automation/tools').template('fem_polar');
     const polarInspection=core.inspect(polar,require('../public/yaml-schema.json'),require('js-yaml'));

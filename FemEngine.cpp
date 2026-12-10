@@ -375,6 +375,11 @@ bool FemEngine::parseConfig(std::string& err) {
                 std::cerr << "[WARNING] FEM: anti_aliasing of material '" << md.name
                           << "' is ignored; pixels are classified by exact RGB" << std::endl;
             if (props["calc_force"]) md.calcForce = props["calc_force"].as<bool>(false);
+            if (props["fem_max_spacing"] &&
+                (!readFiniteDouble(props["fem_max_spacing"], md.femMaxSpacing) || !(md.femMaxSpacing > 0.0))) {
+                err = "FEM_UNSUPPORTED: materials." + md.name + ".fem_max_spacing must be a positive length [m]";
+                return false;
+            }
             // A B-H curve with remanence is a magnet in the model: its
             // recoil permeability and magnetization come from there.
             const bool modelMagnet = model_ && model_->modelMagnetized(md.name);
@@ -454,17 +459,23 @@ bool FemEngine::parseConfig(std::string& err) {
         if (mm["boundary_tolerance"]) meshOpts_.boundaryTolerance = mm["boundary_tolerance"].as<double>();
         if (mm["min_spacing"]) meshOpts_.minSpacing = mm["min_spacing"].as<double>();
         if (mm["max_spacing"]) meshOpts_.maxSpacing = mm["max_spacing"].as<double>();
-        if (mm["boundary_attraction"]) meshOpts_.boundaryAttraction = mm["boundary_attraction"].as<double>();
         if (mm["min_angle_deg"]) meshOpts_.minAngleDeg = mm["min_angle_deg"].as<double>();
         if (mm["max_nodes"]) meshOpts_.maxNodes = mm["max_nodes"].as<int>();
-        if (mm["max_growth_ratio"]) meshOpts_.maxGrowthRatio = mm["max_growth_ratio"].as<double>();
+        if (mm["max_growth_ratio"]) {
+            meshOpts_.maxGrowthRatio = mm["max_growth_ratio"].as<double>();
+            if (!(meshOpts_.maxGrowthRatio > 1.0)) {
+                err = "FEM_UNSUPPORTED: solver.fem.mesh.max_growth_ratio must be greater than 1 (e.g. 1.3)";
+                return false;
+            }
+        }
         if (mm["gap_layers"]) meshOpts_.gapLayers = mm["gap_layers"].as<int>();
-        for (const char* key : {"boundary_attraction", "max_growth_ratio"})
-            if (mm[key]) std::cerr << "[WARNING] FEM: solver.fem.mesh." << key << " has no effect" << std::endl;
+        if (mm["boundary_attraction"])
+            std::cerr << "[WARNING] FEM: solver.fem.mesh.boundary_attraction has no effect; "
+                         "max_growth_ratio grades the mesh from the interfaces" << std::endl;
     }
     // NaN passes every range comparison below, so reject non-finite values first.
     for (double v : {meshOpts_.boundaryTolerance, meshOpts_.minSpacing, meshOpts_.maxSpacing,
-                     meshOpts_.boundaryAttraction, meshOpts_.minAngleDeg, meshOpts_.maxGrowthRatio}) {
+                     meshOpts_.minAngleDeg, meshOpts_.maxGrowthRatio}) {
         if (!std::isfinite(v)) { err = "FEM_UNSUPPORTED: invalid FEM mesh/refinement parameters (not finite)"; return false; }
     }
     if (meshOpts_.minSpacing <= 0) meshOpts_.minSpacing = kDefaultMinSpacingPx * dx_;
@@ -592,11 +603,20 @@ bool FemEngine::parseConfig(std::string& err) {
     if (refinementMaxRounds_ < 0 || refinementTheta_ <= 0.0 || refinementTheta_ > 1.0 || refinementTarget_ < 0.0 ||
         forceTolerance_ <= 0.0 ||
         meshOpts_.maxNodes < 3 || meshOpts_.minAngleDeg < 0.0 ||
-        meshOpts_.maxGrowthRatio < 1.0 || meshOpts_.maxSpacing < meshOpts_.minSpacing ||
+        (meshOpts_.maxGrowthRatio != 0.0 && !(meshOpts_.maxGrowthRatio > 1.0)) ||
+        meshOpts_.maxSpacing < meshOpts_.minSpacing ||
         meshOpts_.gapLayers < 0 || meshOpts_.gapLayers > kMaxGapLayers) {
         err = "FEM_UNSUPPORTED: invalid FEM mesh/refinement parameters";
         return false;
     }
+    for (const auto& md : matData_)
+        if (md.femMaxSpacing > 0.0 && md.femMaxSpacing < meshOpts_.minSpacing) {
+            std::ostringstream os;
+            os << "FEM_UNSUPPORTED: materials." << md.name << ".fem_max_spacing " << md.femMaxSpacing
+               << " m is below solver.fem.mesh.min_spacing " << meshOpts_.minSpacing << " m";
+            err = os.str();
+            return false;
+        }
     if (meshOpts_.minAngleDeg > kMaxMinAngleGateDeg) {
         // Above ~32 deg the Ruppert refinement does not terminate before
         // max_nodes; reject early instead of failing with FEM_MESH_TOO_LARGE.
@@ -739,7 +759,10 @@ void FemEngine::addAntialiasMaterials(const cv::Mat& bgr) {
 }
 
 bool FemEngine::buildMesh(std::string& err) {
-    for (size_t m = 0; m < materials_.size() && m < matData_.size(); ++m) materials_[m].body = matData_[m].isBody();
+    for (size_t m = 0; m < materials_.size() && m < matData_.size(); ++m) {
+        materials_[m].body = matData_[m].isBody();
+        materials_[m].maxSpacing = matData_[m].femMaxSpacing;
+    }
     try {
         mesh_ = MeshBuilder::build(imageRaw_, materials_, dx_, dy_, meshOpts_, extraInteriorPoints_);
     } catch (const std::exception& e) { err = std::string("mesh build failed: ") + e.what(); return false; }
@@ -751,7 +774,8 @@ bool FemEngine::buildMesh(std::string& err) {
             mesh_.quality.nonConformingCount, mesh_.quality.coverageError,
             mesh_.triangles.size(), mesh_.vertices.size(),
             mesh_.quality.failureReason.c_str());
-        err = "FEM_MESH_FAILED: " + mesh_.quality.failureReason; return false;
+        err = (mesh_.quality.tooLarge ? "FEM_MESH_TOO_LARGE: " : "FEM_MESH_FAILED: ") + mesh_.quality.failureReason;
+        return false;
     }
     if (mesh_.vertices.size() > (size_t)meshOpts_.maxNodes) { err = "FEM_MESH_TOO_LARGE"; return false; }
     // mask and vertex incidence (shared by export, forces and refinement)
@@ -1480,9 +1504,23 @@ void FemEngine::exportMeshArtifacts(const std::string& outDir, int missingSample
             const int m = (x + y * nx_ < (int)mask.size()) ? mask[y * nx_ + x] : -1;
             pixelArea[slot(m)] += pixelCellArea(x, y);
         }
+    // Element size per material: the longest triangle edge, the area-weighted
+    // mean edge (the size over the region, not dominated by the many small
+    // triangles at the interfaces), and the smallest angle.
+    std::vector<double> edgeMax(nMat + 1, 0.0), edgeSum(nMat + 1, 0.0), matMinAngle(nMat + 1, 180.0);
     for (int ti = 0; ti < nTri; ++ti) {
-        meshArea[slot(mesh_.triangles[ti].material)] += triArea[ti];
-        ++triCount[slot(mesh_.triangles[ti].material)];
+        const auto& t = mesh_.triangles[ti];
+        const size_t sl = slot(t.material);
+        meshArea[sl] += triArea[ti];
+        ++triCount[sl];
+        matMinAngle[sl] = std::min(matMinAngle[sl], triMinAngle[ti]);
+        for (int k = 0; k < 3; ++k) {
+            const auto& a = mesh_.vertices[t.v[k]].p;
+            const auto& b = mesh_.vertices[t.v[(k + 1) % 3]].p;
+            const double len = std::hypot(b.x - a.x, b.y - a.y);
+            edgeMax[sl] = std::max(edgeMax[sl], len);
+            edgeSum[sl] += triArea[ti] * len / 3.0;
+        }
     }
     std::vector<double> scales = jzScale_.size() == nMat ? jzScale_ : currentScales();
     std::vector<std::string> issues;
@@ -1500,6 +1538,19 @@ void FemEngine::exportMeshArtifacts(const std::string& outDir, int missingSample
         mats << "{\"name\":" << jsonString(name) << ",\"triangles\":" << triCount[m]
              << ",\"mesh_area_m2\":" << jsonNumber(meshArea[m]) << ",\"pixel_area_m2\":" << jsonNumber(pixelArea[m])
              << ",\"area_rel_diff\":" << jsonNumber(areaDiff);
+        if (triCount[m] > 0)
+            mats << ",\"min_angle_deg\":" << jsonNumber(matMinAngle[m]) << ",\"max_edge_m\":" << jsonNumber(edgeMax[m])
+                 << ",\"mean_edge_m\":" << jsonNumber(meshArea[m] > 0.0 ? edgeSum[m] / meshArea[m] : 0.0);
+        if (m < nMat && matData_[m].femMaxSpacing > 0.0) {
+            mats << ",\"fem_max_spacing_m\":" << jsonNumber(matData_[m].femMaxSpacing);
+            const double meanEdge = meshArea[m] > 0.0 ? edgeSum[m] / meshArea[m] : 0.0;
+            if (meanEdge > kSizeCheckFactor * matData_[m].femMaxSpacing) {
+                std::ostringstream os;
+                os << "material '" << name << "': mean element edge " << meanEdge << " m is above "
+                   << kSizeCheckFactor << " x fem_max_spacing (" << matData_[m].femMaxSpacing << " m)";
+                issues.push_back(os.str());
+            }
+        }
         if (jz != 0.0)
             mats << ",\"jz_A_per_m2\":" << jsonNumber(jz) << ",\"current_scale\":" << jsonNumber(sc)
                  << ",\"mesh_current_A\":" << jsonNumber(meshCurrent) << ",\"pixel_current_A\":" << jsonNumber(pixelCurrent);
@@ -1550,6 +1601,10 @@ void FemEngine::exportMeshArtifacts(const std::string& outDir, int missingSample
     mf
        << ",\"grid\":{\"nx\":" << nx_ << ",\"ny\":" << ny_ << ",\"dx\":" << dx_ << ",\"dy\":" << dy_ << "}"
        << ",\"missing_samples\":" << missingSamples
+       << ",\"size_control\":{\"min_spacing_m\":" << jsonNumber(meshOpts_.minSpacing)
+       << ",\"max_spacing_m\":" << jsonNumber(meshOpts_.maxSpacing)
+       << ",\"max_growth_ratio\":" << (meshOpts_.maxGrowthRatio > 1.0 ? jsonNumber(meshOpts_.maxGrowthRatio) : std::string("null"))
+       << ",\"max_nodes\":" << meshOpts_.maxNodes << ",\"gap_layers\":" << meshOpts_.gapLayers << "}"
        << ",\"quality\":{\"passed\":" << (mesh_.quality.passed ? "true" : "false")
        << ",\"failure_reason\":" << jsonString(mesh_.quality.failureReason)
        << ",\"min_angle_deg\":" << jsonNumber(mesh_.quality.minAngleDeg)

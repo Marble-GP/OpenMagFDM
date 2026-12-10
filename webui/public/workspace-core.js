@@ -23,8 +23,12 @@
         const forcesWritten = !Array.isArray(exportFields) || exportFields.length === 0 || exportFields.includes('Forces');
         const anyForce = forcesWritten && materials && typeof materials === 'object' &&
             Object.values(materials).some(m => m && typeof m === 'object' && m.calc_force === true && forceBody(m));
+        const sizes = materials && typeof materials === 'object' ? Object.entries(materials)
+            .filter(([, m]) => m && typeof m === 'object' && ['number', 'string'].includes(typeof m.fem_max_spacing))
+            .map(([name, m]) => `${name} ${m.fem_max_spacing}`) : [];
         return {meshOnly: fem?.mesh_only === true, minSpacing: num(mesh.min_spacing, 'dx (default)'),
             maxSpacing: num(mesh.max_spacing, '10·dx (default)'), minAngle: num(mesh.min_angle_deg, '25 (default)'),
+            growth: num(mesh.max_growth_ratio, 'none (default)'), materialSizes: sizes.join(', '),
             refinement: enabled === true ? true : enabled === undefined && anyForce ? 'forces' : false};
     }
     function dirty(current, saved) { return saved !== null && current !== saved; }

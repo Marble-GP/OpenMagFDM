@@ -50,7 +50,8 @@ test('execution review shows the engine and the FEM mesh settings', () => {
     const s = core.inspect(fem + '  fem:\n    mesh_only: true\n    mesh: {min_spacing: 0.001}\n', schema, yaml).summary;
     assert.equal(s.engine, 'fem');
     assert.deepEqual(s.femMesh, {meshOnly: true, minSpacing: '0.001', maxSpacing: '10·dx (default)',
-        minAngle: '25 (default)', refinement: false});
+        minAngle: '25 (default)',
+        growth: 'none (default)', materialSizes: '', refinement: false});
     assert.equal(core.inspect(fem + '  fem: 3\n', schema, yaml).summary.femMesh.meshOnly, false);
 });
 
@@ -79,6 +80,11 @@ test('FEM mesh summary reports status, quality and issues once', () => {
     const transient = context.femMeshSummary({nodes: 5, triangles: 6, step: 1, remeshed_each_step: true, issues: [],
         quality: {passed: true, min_angle_deg: 26, min_angle_gate_deg: 25}}, {status: 'completed'});
     assert.match(transient.text, /^solved · step 1 mesh \(remeshed each step\): 5 nodes \/ 6 triangles/);
+    // Size control: the grading and each sized material's edge against its target.
+    const sized = context.femMeshSummary({nodes: 5, triangles: 6, issues: [], quality: {passed: true, min_angle_deg: 26, min_angle_gate_deg: 25},
+        size_control: {max_growth_ratio: 1.3}, checks: {materials: [{name: 'air', mean_edge_m: 0.003},
+            {name: 'rotor', mean_edge_m: 0.00048, fem_max_spacing_m: 0.0005}]}}, {status: 'mesh_only'});
+    assert.match(sized.text, / · growth ≤ 1\.3 · rotor edge 0\.480 mm \(target 0\.500 mm\)$/);
     const forces = context.femMeshSummary({issues: [], quality: {passed: true}},
         {status: 'completed', solver: {converged: true, force_not_converged_steps: 2}});
     assert.deepEqual(Array.from(forces.issues), ['forces not converged to force_tolerance in 2 step(s); refine the mesh']);
@@ -108,7 +114,7 @@ test('polar and cartesian YAML templates carry the commented FEM switch', () => 
     vm.runInContext(app.slice(app.indexOf('function femSwitchCommentLines'), app.indexOf('// Build the polar coordinate_system')), context);
     const lines = Array.from(context.femSwitchCommentLines());
     assert.ok(lines.every(l => l.startsWith('#')));
-    for (const key of ['engine: fem', 'mesh_only: true', 'gap_layers: 2', 'force_tolerance: 0.05'])
+    for (const key of ['engine: fem', 'mesh_only: true', 'gap_layers: 2', 'force_tolerance: 0.05', 'max_growth_ratio: 1.3', 'fem_max_spacing'])
         assert.ok(lines.some(l => l.includes(key)), key);
     // Uncommented, the block is a valid FEM configuration.
     const block = lines.slice(1).map(l => l.replace(/^# ?/, '')).join('\n') + '\n';
@@ -116,6 +122,30 @@ test('polar and cartesian YAML templates carry the commented FEM switch', () => 
     const polar = app.slice(app.indexOf('function buildPolarYamlBlock'), app.indexOf('function buildPolarYamlBlock') + 6000);
     assert.match(polar, /lines\.push\(\.\.\.femSwitchCommentLines\(\)\)/);
     assert.equal((app.match(/lines\.push\(\.\.\.femSwitchCommentLines\(\)\)/g) || []).length, 2);
+});
+
+test('FEM element sizes (max_growth_ratio, fem_max_spacing) are checked in the editor and shown in the run review', () => {
+    const errors = text => check(text).filter(d => d.type === 'error').map(d => d.text);
+    const cart = 'mesh: {dx: 0.001, dy: 0.001}\n';
+    const sized = fem + '  fem:\n    mesh:\n      max_growth_ratio: 1.3\n' + cart + 'materials:\n  rotor: {rgb: [1,2,3], mu_r: 1000, fem_max_spacing: 0.002}\n';
+    assert.deepEqual(check(sized), []);
+    assert.match(errors(fem + '  fem:\n    mesh:\n      max_growth_ratio: 1\n')[0], /ratio above 1/);
+    assert.match(errors(fem + '  fem:\n    mesh:\n      max_growth_ratio: fast\n').join(' '), /ratio above 1/);
+    assert.match(errors(fem + cart + 'materials:\n  rotor: {rgb: [1,2,3], fem_max_spacing: -1}\n')[0], /positive length/);
+    assert.match(errors(fem + cart + 'materials:\n  rotor: {rgb: [1,2,3], fem_max_spacing: 0.0005}\n')[0], /Below the FEM min_spacing \(0\.001 m\)/);
+    assert.deepEqual(errors(fem + '  fem:\n    mesh:\n      min_spacing: 0.0002\n' + cart + 'materials:\n  rotor: {rgb: [1,2,3], fem_max_spacing: 0.0005}\n'), []);
+    // min_spacing <= 0 is the default (dx), as in the solver.
+    assert.match(errors(fem + '  fem:\n    mesh:\n      min_spacing: 0\n' + cart + 'materials:\n  rotor: {rgb: [1,2,3], fem_max_spacing: 0.0005}\n')[0], /Below the FEM min_spacing/);
+    // The FDM ignores it: a warning, not an error.
+    const fdm = check(cart + 'materials:\n  rotor: {rgb: [1,2,3], fem_max_spacing: 0.002}\n');
+    assert.deepEqual(fdm.map(d => d.type), ['warning']);
+    assert.match(fdm[0].text, /FEM only/);
+    // Suggested under a material and under solver.fem.mesh.
+    assert.ok(schema.keywords.materials.childrenProperties.includes('fem_max_spacing'));
+    const summary = core.inspect(sized, schema, yaml).summary.femMesh;
+    assert.equal(summary.growth, '1.3');
+    assert.equal(summary.materialSizes, 'rotor 0.002');
+    assert.equal(core.inspect(fem, schema, yaml).summary.femMesh.growth, 'none (default)');
 });
 
 test('FEM gap layers and force tolerance are checked in the editor and shown in the run review', () => {

@@ -100,6 +100,7 @@ private:
         double jz = 0.0;
         bool hasMagnetization = false;
         bool calcForce = false;  // calc_force: write a Forces row (FDM contract)
+        double femMaxSpacing = 0.0; // fem_max_spacing [m]: element size inside; 0: solver.fem.mesh.max_spacing
         double Br = 0.0;
         double magAngle = 0.0;
         // jz is a formula or an array of the step (evaluated by the model).

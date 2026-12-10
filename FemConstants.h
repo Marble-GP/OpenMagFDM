@@ -145,6 +145,11 @@ constexpr int kMaxGapLayers = 16;
 // between rounds stays near 2-3 %, so a tolerance below that never stops).
 constexpr int kDefaultForceRefinementRounds = 6;
 constexpr double kDefaultForceTolerance = 0.05;
+
+// mesh.json issue: a material's area-weighted mean edge above this factor
+// times its fem_max_spacing (the grid spacing never exceeds the target; a
+// triangle's diagonal is up to sqrt(2) times it).
+constexpr double kSizeCheckFactor = 1.5;
 // Next to a 1 px feature the interface stays below this many pixels from
 // the pixel edges, so it cannot reach the pixel centres.
 constexpr double kThinFeatureTolerancePx = 0.499;

@@ -711,6 +711,93 @@ static int testForceRefinementReport(const fs::path& root) {
     return 0;
 }
 
+// Number after "key": in s from position `from` (NaN when missing).
+static double jsonAfter(const std::string& s, size_t from, const std::string& key) {
+    const size_t k = from == std::string::npos ? std::string::npos : s.find("\"" + key + "\":", from);
+    if (k == std::string::npos) return std::nan("");
+    return std::atof(s.c_str() + k + key.size() + 3);
+}
+
+// solver.fem.mesh.max_growth_ratio and materials.<name>.fem_max_spacing
+// through the engine (cartesian and polar, mesh only): the report shows the
+// sizes, the material gets them, and wrong values are refused.
+static int testMeshSizeControl(const fs::path& root) {
+    FemEngineResult info;
+    cv::Mat img(kN, kN, CV_8UC3, cv::Scalar(255,255,255));
+    fillRect(img, 22, 42, 22, 42, cv::Vec3b(255,0,0));
+    const std::string dirichlet =
+        "boundary_conditions:\n  left: { type: dirichlet, value: 0 }\n  right: { type: dirichlet, value: 0 }\n"
+        "  bottom: { type: dirichlet, value: 0 }\n  top: { type: dirichlet, value: 0 }\n";
+    auto mats = [](const std::string& extra) {
+        return "materials:\n  air: { rgb: [255,255,255], mu_r: 1 }\n  iron: { rgb: [0,0,255], mu_r: 1000" + extra + " }\n";
+    };
+    const std::string meshOnly = "  fem:\n    mesh_only: true\n";
+    if (runTransient(root / "size_base", img, mats("") + dirichlet, info, meshOnly) != 0) return fail("sizes: base run: " + info.error);
+    const std::string base = readText(root / "size_base" / "out" / "Mesh" / "mesh.json");
+    std::ostringstream fine;
+    fine << ", fem_max_spacing: " << 2.0 * kDx;
+    if (runTransient(root / "size_fine", img, mats(fine.str()) + dirichlet, info,
+                     meshOnly + "    mesh: { max_growth_ratio: 1.3 }\n") != 0) return fail("sizes: sized run: " + info.error);
+    const std::string sized = readText(root / "size_fine" / "out" / "Mesh" / "mesh.json");
+    const double edgeBase = jsonAfter(base, base.find("{\"name\":\"iron\""), "mean_edge_m");
+    const double edgeFine = jsonAfter(sized, sized.find("{\"name\":\"iron\""), "mean_edge_m");
+    if (!(edgeFine < 0.6 * edgeBase) || !(edgeFine <= 2.0 * kDx))
+        return fail("sizes: fem_max_spacing not applied: mean edge " + std::to_string(edgeFine / kDx) + " px");
+    if (std::fabs(jsonAfter(sized, sized.find("\"size_control\""), "max_growth_ratio") - 1.3) > 1e-12 ||
+        base.find("\"max_growth_ratio\":null") == std::string::npos ||
+        std::fabs(jsonAfter(sized, sized.find("{\"name\":\"iron\""), "fem_max_spacing_m") / (2.0 * kDx) - 1.0) > 1e-6)
+        return fail("sizes: mesh.json does not report the size control");
+    // Polar: a ring conductor with a finer size than the default.
+    double edge[2] = {0.0, 0.0};
+    {
+        const int nr = 24, nth = 64;
+        cv::Mat lat(nth, nr, CV_8UC3, cv::Scalar(255, 255, 255));
+        for (int j = 0; j < nth; ++j)
+            for (int i = 8; i < 14; ++i) lat.at<cv::Vec3b>(j, i) = cv::Vec3b(0, 0, 255);
+        cv::Mat flipped;
+        cv::flip(lat, flipped, 0);
+        for (int sizedRun = 0; sizedRun < 2; ++sizedRun) {
+            const fs::path dir = root / (sizedRun ? "size_polar_fine" : "size_polar");
+            fs::create_directories(dir);
+            cv::imwrite((dir / "model.png").string(), flipped);
+            {
+                std::ofstream c(dir / "config.yaml");
+                c << "coordinate_system: polar\npolar_domain: { r_start: 0.01, r_end: 0.05, r_orientation: horizontal, theta_range: 2*pi }\n"
+                  << "polar_boundary_conditions:\n  inner: { type: neumann }\n  outer: { type: dirichlet, value: 0 }\n"
+                  << "  theta_min: { type: periodic, value: 1 }\n  theta_max: { type: periodic, value: 1 }\n"
+                  << "materials:\n  conductor: { rgb: [255, 0, 0], mu_r: 1, jz: 1e6" << (sizedRun ? ", fem_max_spacing: 0.002" : "") << " }\n"
+                  << "solver:\n  engine: fem\n  fem:\n    mesh_only: true\n" << (sizedRun ? "    mesh: { max_growth_ratio: 1.4 }\n" : "")
+                  << "export: { format: csv, async: false }\n";
+            }
+            FemEngine eng((dir / "config.yaml").string(), (dir / "model.png").string());
+            if (eng.run((dir / "out").string(), &info) != 0) return fail("sizes: polar run: " + info.error);
+            const std::string mj = readText(dir / "out" / "Mesh" / "mesh.json");
+            if (mj.find("\"quality\":{\"passed\":true") == std::string::npos) return fail("sizes: polar mesh quality failed");
+            edge[sizedRun] = jsonAfter(mj, mj.find("{\"name\":\"conductor\""), "mean_edge_m");
+        }
+        if (!(edge[1] < 0.8 * edge[0]) || !(edge[1] <= 0.002))
+            return fail("sizes: polar fem_max_spacing not applied: " + std::to_string(edge[1]) + " m against " + std::to_string(edge[0]));
+    }
+    // Wrong values are refused before meshing.
+    const std::pair<std::string, std::string> wrong[] = {
+        {mats(", fem_max_spacing: -1"), ""},
+        {mats(", fem_max_spacing: 1e-6"), ""},                // below min_spacing (dx)
+        {mats(""), "    mesh: { max_growth_ratio: 1.0 }\n"}};
+    for (const auto& w : wrong)
+        if (runTransient(root / "size_wrong", img, w.first + dirichlet, info, meshOnly + w.second) == 0 ||
+            info.error.find("FEM_UNSUPPORTED") == std::string::npos)
+            return fail("sizes: a wrong size was accepted: " + w.first + w.second);
+    // More nodes than max_nodes: FEM_MESH_TOO_LARGE, before the angle refinement.
+    std::ostringstream tiny;
+    tiny << ", fem_max_spacing: " << kDx;
+    if (runTransient(root / "size_budget", img, mats(tiny.str()) + dirichlet, info, meshOnly + "    mesh: { max_nodes: 300 }\n") == 0 ||
+        info.error.rfind("FEM_MESH_TOO_LARGE", 0) != 0)
+        return fail("sizes: the node budget was not reported as FEM_MESH_TOO_LARGE: " + info.error);
+    std::cout << "mesh size control: OK iron mean edge " << edgeBase / kDx << " -> " << edgeFine / kDx
+              << " px; polar conductor " << edge[0] << " -> " << edge[1] << " m" << std::endl;
+    return 0;
+}
+
 int main() {
     try {
         const fs::path root = fs::temp_directory_path() / "omfdm_fem_model";
@@ -727,6 +814,7 @@ int main() {
         if (int r = testPolarSector(root)) return r;
         if (int r = testForceRows(root)) return r;
         if (int r = testForceRefinementReport(root)) return r;
+        if (int r = testMeshSizeControl(root)) return r;
         std::cout << "All fem_model checks passed." << std::endl;
         return 0;
     } catch (const std::exception& e) {

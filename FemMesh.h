@@ -58,6 +58,8 @@ struct MeshQuality {
     double coverageError = 0.0;
     bool passed = false;
     std::string failureReason;
+    // The element sizes need more than MeshBuildOptions::maxNodes nodes.
+    bool tooLarge = false;
 };
 
 // Rectangle covered by the mesh. Pixel (i, j) is the point (i*dx, j*dy). A
@@ -138,9 +140,12 @@ struct MeshBuildOptions {
     double boundaryTolerance = 0.0; // 0 -> 0.5*min(dx,dy)
     double minSpacing = 0.0;        // 0 -> dx
     double maxSpacing = 0.0;        // 0 -> 10*dx
-    double boundaryAttraction = 0.6;
     double minAngleDeg = 25.0;
-    double maxGrowthRatio = 1.4;
+    // solver.fem.mesh.max_growth_ratio g: the target element size grows by at
+    // most (g - 1) times the distance from the interfaces and the walls (where
+    // it is minSpacing) and from a finer material. 0: no grading (the sizes
+    // change at the interfaces; the angle refinement grades the mesh).
+    double maxGrowthRatio = 0.0;
     int maxNodes = 200000;
     bool subpixelBoundaries = false;
     // Opposite sides get identical node positions (left/right, bottom/top).
@@ -164,6 +169,9 @@ struct MaterialDesc {
     // A body: a current, a magnetization or mu_r != 1 (the gap mesh and the
     // force clusters); air and source-free mu_r = 1 regions are not.
     bool body = false;
+    // materials.<name>.fem_max_spacing [m]: the target element size inside
+    // the material in place of MeshBuildOptions::maxSpacing; 0: that one.
+    double maxSpacing = 0.0;
 };
 
 // Material index used for pixels whose RGB matches no configured material.

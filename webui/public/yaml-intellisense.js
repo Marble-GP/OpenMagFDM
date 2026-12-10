@@ -22,7 +22,7 @@
         'solver': ['engine', 'fem'],
         'solver.fem': ['mesh', 'refinement', 'mesh_only'],
         'solver.fem.mesh': ['boundary_tolerance', 'min_spacing', 'max_spacing',
-            'min_angle_deg', 'max_nodes', 'gap_layers'],
+            'min_angle_deg', 'max_nodes', 'gap_layers', 'max_growth_ratio'],
         'solver.fem.refinement': ['enabled', 'max_rounds', 'theta', 'target_relative_error', 'force_tolerance'],
         'materials.*': ['coarsen', 'coarsen_ratio'],
     };
@@ -208,9 +208,28 @@
             const layers = number(doc.solver.fem?.mesh?.gap_layers);
             if (layers !== null && !(Number.isInteger(layers) && layers >= 0 && layers <= 16))
                 report(['solver', 'fem', 'mesh', 'gap_layers'], 'Use an integer from 0 to 16; the FEM run will be refused.', 'error');
+            const growth = doc.solver.fem?.mesh?.max_growth_ratio;
+            if (growth !== undefined && !(number(growth) > 1))
+                report(['solver', 'fem', 'mesh', 'max_growth_ratio'], 'Use a ratio above 1 (e.g. 1.3); the FEM run will be refused.', 'error');
+            // min_spacing <= 0 (or omitted) is the default, one cell (dx).
+            const configured = number(doc.solver.fem?.mesh?.min_spacing);
+            const minSpacing = configured > 0 ? configured :
+                (doc.coordinate_system === 'polar' ? null : number(doc.mesh?.dx ?? doc.dx));
+            if (map(doc.materials)) for (const [name, m] of Object.entries(doc.materials)) {
+                if (!map(m) || !own(m, 'fem_max_spacing')) continue;
+                const size = number(m.fem_max_spacing);
+                if (!(size > 0))
+                    report(['materials', name, 'fem_max_spacing'], 'Use a positive length [m]; the FEM run will be refused.', 'error');
+                else if (minSpacing !== null && minSpacing > 0 && size < minSpacing)
+                    report(['materials', name, 'fem_max_spacing'], `Below the FEM min_spacing (${minSpacing} m); the FEM run will be refused.`, 'error');
+            }
             const ftol = number(doc.solver.fem?.refinement?.force_tolerance);
             if (ftol !== null && !(ftol > 0))
                 report(['solver', 'fem', 'refinement', 'force_tolerance'], 'Use a positive fraction (e.g. 0.05); the FEM run will be refused.', 'error');
+        } else if (map(doc.materials)) {
+            for (const [name, m] of Object.entries(doc.materials))
+                if (map(m) && own(m, 'fem_max_spacing'))
+                    report(['materials', name, 'fem_max_spacing'], 'FEM only: the FDM engine ignores fem_max_spacing (solver.engine: fem uses it).');
         }
         const materials = materialNames(doc);
         if (Array.isArray(doc.flux_linkage)) doc.flux_linkage.forEach((coil, i) => {

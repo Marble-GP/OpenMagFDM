@@ -1083,12 +1083,12 @@ static int testThirdReview(const fs::path& root) {
     {
         const std::string smooth = "  air: { rgb: [255,255,255], mu_r: 1.0, anti_aliasing: true }\n";
         std::string yaml = yamlCase(smooth, zero, zero, zero, 3 * kDx);
-        yaml.replace(yaml.find("min_angle_deg: 10"), 17, "min_angle_deg: 10, max_growth_ratio: 1.4");
+        yaml.replace(yaml.find("min_angle_deg: 10"), 17, "min_angle_deg: 10, boundary_attraction: 0.6");
         if (runCase(dir / "ignored", blank(32), yaml, &log) != 0) return fail("ignored settings rejected: " + log);
         // anti_aliasing is applied as in the FDM (fem_model_test), not ignored.
-        if (log.find("anti_aliasing") != std::string::npos || log.find("max_growth_ratio has no effect") == std::string::npos)
+        if (log.find("anti_aliasing") != std::string::npos || log.find("boundary_attraction has no effect") == std::string::npos)
             return fail("ignored settings not reported: " + log);
-        yaml.replace(yaml.find("max_growth_ratio: 1.4"), 21, "max_nodes: many");
+        yaml.replace(yaml.find("boundary_attraction: 0.6"), 24, "max_nodes: many");
         if (runCase(dir / "type", blank(32), yaml, &log) != 1 || log.find("invalid configuration value") == std::string::npos)
             return fail("wrong type not reported: " + log);
     }

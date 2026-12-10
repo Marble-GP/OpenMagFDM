@@ -42,7 +42,7 @@ const definitions = [
     ['analysis_get','read','Get owned job progress, convergence/warnings and bounded log tail.',{jobId:z.uuid()}],
     ['analysis_cancel','cancel','Request cancellation of a job in this workspace.',{jobId:z.uuid()}],
     ['analysis_resume','run','Resume held queued jobs in this workspace after a server restart. Interrupted computations are not resumed.',{}],
-    ['result_summary','read','Get conditions, recorded convergence/warnings and available Az steps; for FEM results also the run report (fem_report.json) and mesh checks (Mesh/mesh.json). Unknown convergence is never reported as success.',{id,...page}],
+    ['result_summary','read','Get conditions, recorded convergence/warnings and available Az steps; for FEM results also the run report (fem_report.json) and mesh checks (Mesh/mesh.json: quality, size_control, per-material element edges and angles). Unknown convergence is never reported as success.',{id,...page}],
     ['results_table','read','Read a bounded row/column window of a CSV field or waveform; no full-matrix buffering.',{id,row:page.offset,rows:z.number().int().min(1).max(200).default(50),column:page.offset,columns:z.number().int().min(1).max(200).default(20)}],
     ['result_description','edit','Set a result description without changing calculation data.',{id,content:z.string().max(8192),expectedRevision:expected}]
 ];
@@ -76,6 +76,8 @@ function template(kind) {
     if(kind==='fem'||kind==='fem_polar')return `# Starter FEM model (${kind==='fem'?'cartesian':'polar'}; materials, formulas and transient as for the FDM). mesh_only builds and checks the mesh\n`+
         '# (Mesh/mesh.png, Mesh/mesh.json, fem_report.json) without solving; set it to false to solve. With calc_force\n'+
         '# materials the mesh is refined until the forces change by less than refinement.force_tolerance.\n'+
+        '# Element sizes: mesh.min_spacing / max_spacing [m], mesh.max_growth_ratio (e.g. 1.3, grading from the\n'+
+        '# interfaces) and materials.<name>.fem_max_spacing [m] (finer or coarser inside one material).\n'+
         template(kind==='fem'?'cartesian':'polar').replace(/^#.*\n/,'')+yaml.dump({solver:{engine:'fem',fem:{mesh_only:true,mesh:{min_angle_deg:25}}}});
     return '# Starter model: set RGB materials and physical dimensions before running.\n'+yaml.dump({coordinate_system:kind,mesh:{dx:0.001,dy:0.001},
         ...(kind==='polar'?{polar_domain:{r_start:0.01,r_end:0.1,r_orientation:'horizontal',theta_range:'2*pi'},polar_boundary_conditions:{inner:bc,outer:bc,theta_min:{type:'periodic',value:1},theta_max:{type:'periodic',value:1}}}:{boundary_conditions:{left:bc,right:bc,top:bc,bottom:bc}}),

@@ -210,6 +210,102 @@ int main() {
                       << " minAngle=" << gap.quality.minAngleDeg << std::endl;
         }
 
+        // --- Test 7: element sizes (materials' fem_max_spacing and
+        // max_growth_ratio): finer or coarser inside a material, graded
+        // from the interfaces, deterministic, within max_nodes ---
+        {
+            const double dx = 0.001;
+            const cv::Mat img = makeRectImage(112, 112, 22, 22, 68, 68); // block edges at 21.5 and 89.5 px
+            std::vector<MaterialDesc> m = mats;
+            MeshBuildOptions opts;
+            const FemMesh base = MeshBuilder::build(img, m, dx, dx, opts);
+            // Area-weighted mean edge of the triangles whose centroid lies in material k
+            // (or, with k < 0, in the air at least `away` px from the block).
+            auto meanEdge = [&](const FemMesh& fm, int k, double away) {
+                double sum = 0.0, area = 0.0;
+                for (const auto& t : fm.triangles) {
+                    const auto& a = fm.vertices[t.v[0]].p; const auto& b = fm.vertices[t.v[1]].p; const auto& c = fm.vertices[t.v[2]].p;
+                    if (k >= 0 && t.material != k) continue;
+                    if (k < 0) {
+                        if (t.material == 1) continue;
+                        const double cx = (a.x + b.x + c.x) / (3 * dx), cy = (a.y + b.y + c.y) / (3 * dx);
+                        const double ox = std::max({21.5 - cx, cx - 89.5, 0.0}), oy = std::max({21.5 - cy, cy - 89.5, 0.0});
+                        if (std::hypot(ox, oy) < away || std::hypot(ox, oy) > away + 6.0) continue;
+                    }
+                    const double A = 0.5 * std::fabs((b.x - a.x) * (c.y - a.y) - (c.x - a.x) * (b.y - a.y));
+                    sum += A * (std::hypot(b.x - a.x, b.y - a.y) + std::hypot(c.x - b.x, c.y - b.y) + std::hypot(a.x - c.x, a.y - c.y)) / 3.0;
+                    area += A;
+                }
+                return area > 0.0 ? sum / area : 0.0;
+            };
+            m[1].maxSpacing = 2.0 * dx;
+            const FemMesh fine = MeshBuilder::build(img, m, dx, dx, opts);
+            if (!fine.quality.passed) return fail("sizes: fine material failed: " + fine.quality.failureReason);
+            std::cout << "sizes: mean edge in the block " << meanEdge(base, 1, 0) / dx << " -> " << meanEdge(fine, 1, 0) / dx
+                      << " px; air 4-10 px out " << meanEdge(base, -1, 4.0) / dx << std::endl;
+            if (!(meanEdge(fine, 1, 0) < 0.6 * meanEdge(base, 1, 0)) || meanEdge(fine, 1, 0) > 2.5 * dx)
+                return fail("sizes: fem_max_spacing did not refine the material: " + std::to_string(meanEdge(fine, 1, 0) / dx) +
+                            " px against " + std::to_string(meanEdge(base, 1, 0) / dx));
+            if (MeshBuilder::build(img, m, dx, dx, opts).hash() != fine.hash()) return fail("sizes: non-deterministic");
+            m[1].maxSpacing = 30.0 * dx; // coarser than max_spacing
+            const FemMesh coarse = MeshBuilder::build(img, m, dx, dx, opts);
+            std::cout << "sizes: coarse block " << meanEdge(coarse, 1, 0) / dx << " px, nodes " << coarse.vertices.size()
+                      << " (base " << base.vertices.size() << ")" << std::endl;
+            if (!coarse.quality.passed || !(meanEdge(coarse, 1, 0) > meanEdge(base, 1, 0)))
+                return fail("sizes: a coarse material did not coarsen the block: " + coarse.quality.failureReason);
+            m[1].maxSpacing = 0.0;
+            opts.maxGrowthRatio = 1.2;
+            const FemMesh g12 = MeshBuilder::build(img, m, dx, dx, opts);
+            opts.maxGrowthRatio = 1.5;
+            const FemMesh g15 = MeshBuilder::build(img, m, dx, dx, opts);
+            if (!g12.quality.passed || !g15.quality.passed) return fail("sizes: graded mesh failed the quality gate");
+            if (!(g12.vertices.size() > g15.vertices.size() && g15.vertices.size() > base.vertices.size()))
+                return fail("sizes: growth ratio does not order the node counts");
+            // 4-10 px from the block the graded size is about 1 + 0.2 * d px.
+            if (!(meanEdge(g12, -1, 4.0) < 0.75 * meanEdge(base, -1, 4.0)))
+                return fail("sizes: max_growth_ratio did not grade the air: " + std::to_string(meanEdge(g12, -1, 4.0) / dx) +
+                            " px against " + std::to_string(meanEdge(base, -1, 4.0) / dx));
+            opts.maxGrowthRatio = 0.0;
+            opts.maxNodes = 200;
+            m[1].maxSpacing = dx;
+            const FemMesh big = MeshBuilder::build(img, m, dx, dx, opts);
+            if (big.quality.passed || big.quality.failureReason.find("max_nodes") == std::string::npos)
+                return fail("sizes: the node budget was not enforced: " + big.quality.failureReason);
+            if (!big.quality.tooLarge) return fail("sizes: the node budget failure is not marked too large");
+            // Periodic in x: the iron/air interface on the seam (column 0
+            // iron, the last column air) is graded like any other interface.
+            {
+                cv::Mat seam(48, 64, CV_8UC3, cv::Scalar(255, 255, 255));
+                for (int y = 0; y < 48; ++y)
+                    for (int x = 0; x < 4; ++x) seam.at<cv::Vec3b>(y, x) = cv::Vec3b(0, 0, 255);
+                MeshBuildOptions po;
+                po.periodicX = true;
+                po.periodicY = true; // no walls: the grading starts at the interfaces only
+                po.maxGrowthRatio = 1.2;
+                const FemMesh pm = MeshBuilder::build(seam, mats, dx, dx, po);
+                if (!pm.quality.passed) return fail("sizes: periodic graded mesh failed: " + pm.quality.failureReason);
+                // Air 12-20 px from the seam (x in [44, 52] px): graded from the
+                // seam, about 1 + 0.2 * d px (3.2 measured); from the far interface
+                // only, 40 px away, it would be 5.5 px (measured without the wrap).
+                double sum = 0.0, area = 0.0;
+                for (const auto& t : pm.triangles) {
+                    const auto& a = pm.vertices[t.v[0]].p; const auto& b = pm.vertices[t.v[1]].p; const auto& c = pm.vertices[t.v[2]].p;
+                    const double cx = (a.x + b.x + c.x) / (3 * dx);
+                    if (t.material == 1 || cx < 44.0 || cx > 52.0) continue;
+                    const double A = 0.5 * std::fabs((b.x - a.x) * (c.y - a.y) - (c.x - a.x) * (b.y - a.y));
+                    sum += A * (std::hypot(b.x - a.x, b.y - a.y) + std::hypot(c.x - b.x, c.y - b.y) + std::hypot(a.x - c.x, a.y - c.y)) / 3.0;
+                    area += A;
+                }
+                const double seamEdge = area > 0.0 ? sum / area / dx : 0.0;
+                std::cout << "sizes: periodic seam, air 12-20 px from it: mean edge " << seamEdge << " px" << std::endl;
+                if (!(seamEdge > 0.0 && seamEdge < 4.3))
+                    return fail("sizes: the seam interface is not graded: mean edge " + std::to_string(seamEdge) + " px");
+            }
+            std::cout << "sizes: OK nodes base=" << base.vertices.size() << " fine=" << fine.vertices.size()
+                      << " coarse=" << coarse.vertices.size() << " g1.5=" << g15.vertices.size()
+                      << " g1.2=" << g12.vertices.size() << std::endl;
+        }
+
         std::cout << "All fem_mesh_pipeline checks passed." << std::endl;
         return 0;
     } catch (const std::exception& e) {

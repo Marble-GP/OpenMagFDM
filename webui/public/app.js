@@ -4322,6 +4322,8 @@ function femSwitchCommentLines() {
         '#     mesh:',
         '#       min_angle_deg: 25         # triangle quality gate',
         '#       gap_layers: 2             # element layers across narrow air gaps (needed for forces)',
+        '#       max_growth_ratio: 1.3     # grade the element size away from interfaces (omit: no grading)',
+        '#       # per material: materials.<name>.fem_max_spacing: 0.0005 (element size [m] inside it)',
         '#     refinement:                 # with calc_force the mesh is refined for the forces by default',
         '#       force_tolerance: 0.05     # stop when the forces change by less than 5 % between rounds',
     ];
@@ -10073,6 +10075,12 @@ function femMeshSummary(mesh, report) {
     parts.push(`${stepLabel}${mesh?.nodes ?? '?'} nodes / ${mesh?.triangles ?? '?'} triangles`);
     parts.push(`min angle ${num(q.min_angle_deg)}° (gate ${num(q.min_angle_gate_deg, 0)}°)`);
     if (mesh?.checks?.flagged_triangles > 0) parts.push(`${mesh.checks.flagged_triangles} flagged (orange)`);
+    const growth = mesh?.size_control?.max_growth_ratio;
+    if (Number.isFinite(growth)) parts.push(`growth ≤ ${growth}`);
+    const mm = v => Number.isFinite(v) ? (v * 1e3).toPrecision(3) : '?';
+    for (const m of Array.isArray(mesh?.checks?.materials) ? mesh.checks.materials : [])
+        if (Number.isFinite(m?.fem_max_spacing_m))
+            parts.push(`${m.name} edge ${mm(m.mean_edge_m)} mm (target ${mm(m.fem_max_spacing_m)} mm)`);
     const issues = Array.isArray(mesh?.issues) ? mesh.issues.slice() : [];
     const reason = String(report?.error || '').replace(/^FEM_[A-Z_]+:\s*/, '');
     if (reason && !issues.some(i => i.includes(reason))) issues.unshift(report.error);
