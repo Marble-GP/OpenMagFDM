@@ -1,4 +1,4 @@
-# OpenMagFDM v1.7.2 configuration reference
+# OpenMagFDM v1.8.0 configuration reference
 
 This document is the normative reference for analysis YAML in v1.7.2. The
 WebUI autocomplete file `webui/public/yaml-schema.json` must describe the same
@@ -25,6 +25,7 @@ but only the keys documented here are supported for production use.
 coordinate_system: cartesian  # cartesian | polar
 variables: {}
 omp: { threads: 0 }
+solver: {}
 mesh: {}
 polar_domain: {}
 boundary_conditions: {}
@@ -242,6 +243,56 @@ Bands are `[c0, c1, cf_r, cf_theta]`. They must tile the full radial range.
 Keep air gaps, magnets, coils and saturated teeth at `1,1`, and place band
 interfaces inside iron. Experimental theta patching/coarse-space/gap-link
 knobs remain off by default and are not supported through the WebUI.
+
+## Solver engine (FDM or FEM)
+
+`solver.engine` selects the solver: `fdm` (default) or `fem`, the image-based
+2D finite element engine. Any other value is an error. The FEM reads the same
+configuration and image: Cartesian and polar coordinates, materials, presets,
+magnetisation patterns, B-H curves and formulas, `variables`, transient runs
+with slides and `parallel_chunks`, and anti-aliased permeability. It writes
+the FDM result folders on the same pixel lattice, plus `Energy.txt` (total
+co-energy), `Mesh/` and `fem_report.json` (`fem_steps.csv` for a transient
+run).
+
+```yaml
+solver:
+  engine: fem
+  fem:
+    mesh:
+      min_spacing: 0.0002      # [m] at material interfaces and walls
+      max_spacing: 0.002       # [m] inside regions (default 10*dx)
+      max_growth_ratio: 1.3    # optional size grading (> 1)
+      gap_layers: 2            # element layers across a narrow air gap
+    refinement:
+      enabled: true            # adaptive ZZ refinement
+      max_rounds: 3
+      force_tolerance: 0.05    # force-goal stop (used with calc_force)
+    mesh_only: false           # true: build and check the mesh only
+materials:
+  magnet: { rgb: [255, 0, 0], mu_r: 1.05, fem_max_spacing: 0.0005 }
+```
+
+Other mesh keys are `boundary_tolerance`, `min_angle_deg` and `max_nodes`;
+refinement also takes `theta` and `target_relative_error`. With a
+`calc_force` material the mesh is refined for the forces automatically. A
+`calc_force` body that touches no other body or wall gets the virtual work of
+the field around it; touching bodies are also reported together as a
+`_GROUP:a+b` row. Rows starting with `_` are not bodies of their own.
+
+Known limits:
+
+- A magnetised `calc_force` body that touches the domain boundary is rejected,
+  as in the FDM; enlarge the domain or choose an interior body.
+- `domain_decomposition` is an FDM mode; the FEM warns and solves the whole
+  domain.
+- A net current without a return path (no Dirichlet, Robin or anti-periodic
+  side) is rejected.
+- A `_GROUP` row on a wall sums its Amperian rows; when its materials also form
+  other bodies a warning says their forces are included.
+- Anti-periodic theta over the full turn is not supported.
+- FEM and FDM results differ by their discretisation error, mostly the field
+  mesh; refine both for a comparison.
 
 ## Force, flux and output
 
