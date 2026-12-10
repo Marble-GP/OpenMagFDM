@@ -35,7 +35,7 @@ const Workbench = (() => {
             ['Nonlinear / method', `${s.nonlinear || '—'} / ${s.solver || '—'}`], ['Outer tolerance', s.tolerance || '—'],
             ['Transient / steps', `${s.transient || '—'} / ${s.steps || '—'}`], ['Threads / chunks', `${s.threads || '—'} / ${s.chunks || '—'}`],
         ];
-        if (s.femMesh) values.push(['FEM run', s.femMesh.meshOnly ? 'Mesh only (no solve)' : `Solve${s.femMesh.refinement ? ' + adaptive refinement' : ''}`],
+        if (s.femMesh) values.push(['FEM run', s.femMesh.meshOnly ? 'Mesh only (no solve)' : `Solve${s.femMesh.refinement === 'forces' ? ' + refinement for the forces (automatic)' : s.femMesh.refinement ? ' + adaptive refinement' : ''}`],
             ['FEM spacing min / max [m]', `${s.femMesh.minSpacing} / ${s.femMesh.maxSpacing}`], ['FEM min angle [deg]', s.femMesh.minAngle]);
         const review = el('workspaceReview'); review.replaceChildren();
         for (const [label, value] of values) {

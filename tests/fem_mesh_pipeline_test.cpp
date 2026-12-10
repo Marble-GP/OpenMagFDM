@@ -181,6 +181,35 @@ int main() {
             }
         }
 
+        // --- Test 6: a 1 px air gap between two bodies gets nodes inside it
+        // (gap_layers), without breaking the quality gate ---
+        {
+            cv::Mat img(32, 32, CV_8UC3, cv::Scalar(255, 255, 255));
+            for (int y = 8; y < 24; ++y) {
+                for (int x = 6; x < 15; ++x) img.at<cv::Vec3b>(y, x) = cv::Vec3b(0, 0, 255);
+                for (int x = 16; x < 25; ++x) img.at<cv::Vec3b>(y, x) = cv::Vec3b(0, 0, 255);
+            }
+            std::vector<MaterialDesc> bodies = mats;
+            bodies[1].body = true;
+            MeshBuildOptions opts;
+            opts.gapLayers = 0;
+            const FemMesh plain = MeshBuilder::build(img, bodies, 0.001, 0.001, opts);
+            opts.gapLayers = 2;
+            const FemMesh gap = MeshBuilder::build(img, bodies, 0.001, 0.001, opts);
+            if (!gap.quality.passed) return fail("gap layers: quality failed: " + gap.quality.failureReason);
+            if (plain.gapNodes != 0 || gap.gapNodes <= 0) return fail("gap layers: no nodes in the gap");
+            // Nodes strictly inside the gap (lattice x in (14, 15) here: pixel
+            // edges at 14.5 and 15.5 bound the gap pixel 15).
+            int inside = 0;
+            for (const auto& v : gap.vertices) {
+                const double x = v.p.x / 0.001, y = v.p.y / 0.001;
+                if (x > 14.5 + 1e-6 && x < 15.5 - 1e-6 && y > 8.0 && y < 23.0) ++inside;
+            }
+            if (inside == 0) return fail("gap layers: no node strictly inside the gap");
+            std::cout << "gap layers: OK gapNodes=" << gap.gapNodes << " inside=" << inside
+                      << " minAngle=" << gap.quality.minAngleDeg << std::endl;
+        }
+
         std::cout << "All fem_mesh_pipeline checks passed." << std::endl;
         return 0;
     } catch (const std::exception& e) {

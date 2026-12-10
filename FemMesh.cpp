@@ -10,6 +10,7 @@
 #include <cmath>
 #include <cstdio>
 #include <climits>
+#include <cstdint>
 #include <cstdlib>
 #include <map>
 #include <set>
@@ -485,6 +486,200 @@ std::vector<Point2D> MeshBuilder::simplifyContour(const std::vector<Point2D>& in
 
 // ---------- build ----------
 namespace {
+// Extra interior node of a narrow gap: its lattice position (pixel units, y
+// up) and the gap's target node spacing h [m].
+// onInterface: on a body's interface (a pixel edge), to subdivide it.
+struct GapSeed { Point2D lattice; double h; bool onInterface; };
+
+// Nodes for air gaps between two different bodies (8-connected regions of
+// MaterialDesc::body pixels, across periodic seams) that are narrower than
+// opts.gapLayers * minS [m]: such a gap would otherwise be crossed by one or
+// two elements, and the field (and the force on the bodies, which is read
+// from the gap) loses its accuracy there. Each gap pixel gets a regular
+// sub-grid of spacing h = width / gapLayers along both lattice directions,
+// so that a gap of width w has gapLayers element layers across. The nodes lie
+// on the lattice, independent of where a body moves, so a slide of whole
+// pixels leaves the gap nodes in place. sizeOf(i, j, sx, sy) gives the
+// physical size [m] of pixel (i, j) along the lattice x and y directions.
+// The domain sides in walls[] (low x, high x, low y, high y; a nonperiodic
+// side, which also holds the reaction of the boundary condition) count as one
+// more body, with its face on the side (lattice 0 or n - 1).
+template <class SizeFn>
+std::vector<GapSeed> gapSeeds(const std::vector<int>& mask, int nx, int ny,
+                              const std::vector<MaterialDesc>& materials,
+                              const MeshBuildOptions& opts, SizeFn sizeOf, double minS,
+                              const bool walls[4]) {
+    std::vector<GapSeed> out;
+    if (opts.gapLayers <= 0 || nx < 2 || ny < 2 || !(minS > 0.0)) return out;
+    const size_t N = (size_t)nx * ny;
+    auto isBody = [&](size_t k) {
+        const int m = mask[k];
+        return m >= 0 && m < (int)materials.size() && materials[m].body;
+    };
+    // Neighbour (i + di, j + dj), wrapped across a periodic side.
+    auto neighbour = [&](int i, int j, int di, int dj, size_t& k) {
+        int a = i + di, b = j + dj;
+        if (a < 0 || a >= nx) { if (!opts.periodicX) return false; a = (a % nx + nx) % nx; }
+        if (b < 0 || b >= ny) { if (!opts.periodicY) return false; b = (b % ny + ny) % ny; }
+        k = (size_t)b * nx + a;
+        return true;
+    };
+    // Bodies: union-find over 8-connected body pixels.
+    std::vector<size_t> parent(N);
+    for (size_t k = 0; k < N; ++k) parent[k] = k;
+    auto find = [&](size_t k) {
+        while (parent[k] != k) { parent[k] = parent[parent[k]]; k = parent[k]; }
+        return k;
+    };
+    bool anyBody = false;
+    for (int j = 0; j < ny; ++j)
+        for (int i = 0; i < nx; ++i) {
+            const size_t k = (size_t)j * nx + i;
+            if (!isBody(k)) continue;
+            anyBody = true;
+            static const int dirs[4][2] = {{1, 0}, {0, 1}, {1, 1}, {1, -1}};
+            for (const auto& d : dirs) {
+                size_t q;
+                if (neighbour(i, j, d[0], d[1], q) && isBody(q)) parent[find(k)] = find(q);
+            }
+        }
+    if (!anyBody) return out;
+    const double gapMax = opts.gapLayers * minS;
+    // Window half-widths (pixels) and a chessboard distance to the nearest
+    // body, so that pixels far from every body are skipped.
+    constexpr int kMaxWindowPx = 64;
+    std::vector<int> cheb(N, INT_MAX);
+    std::vector<size_t> queue;
+    queue.reserve(N);
+    for (size_t k = 0; k < N; ++k) if (isBody(k)) { cheb[k] = 0; queue.push_back(k); }
+    for (size_t head = 0; head < queue.size(); ++head) {
+        const size_t k = queue[head];
+        if (cheb[k] >= kMaxWindowPx) continue;
+        const int i = (int)(k % nx), j = (int)(k / nx);
+        for (int dj = -1; dj <= 1; ++dj)
+            for (int di = -1; di <= 1; ++di) {
+                size_t q;
+                if ((di || dj) && neighbour(i, j, di, dj, q) && cheb[q] == INT_MAX) {
+                    cheb[q] = cheb[k] + 1;
+                    queue.push_back(q);
+                }
+            }
+    }
+    // On a wall (the side through an edge pixel's centre): an interface
+    // node; beyond it: none.
+    auto place = [&](double u, double v, double h, bool onIface) {
+        const double eps = 1e-9;
+        if ((walls[0] && u < -eps) || (walls[1] && u > nx - 1 + eps) ||
+            (walls[2] && v < -eps) || (walls[3] && v > ny - 1 + eps)) return;
+        const bool onWall = (walls[0] && std::fabs(u) <= eps) || (walls[1] && std::fabs(u - (nx - 1)) <= eps) ||
+                            (walls[2] && std::fabs(v) <= eps) || (walls[3] && std::fabs(v - (ny - 1)) <= eps);
+        out.push_back({{u, v}, h, onIface || onWall});
+    };
+    for (int j = 0; j < ny; ++j)
+        for (int i = 0; i < nx; ++i) {
+            const size_t k = (size_t)j * nx + i;
+            if (isBody(k)) continue;
+            double sx = 0.0, sy = 0.0;
+            sizeOf(i, j, sx, sy);
+            if (!(sx > 0.0) || !(sy > 0.0)) continue;
+            const int rx = std::min(kMaxWindowPx, (int)std::ceil(gapMax / sx) + 1);
+            const int ry = std::min(kMaxWindowPx, (int)std::ceil(gapMax / sy) + 1);
+            // Distances to the walls' faces (the sides themselves).
+            const double wallFace[4] = {i * sx, (nx - 1 - i) * sx, j * sy, (ny - 1 - j) * sy};
+            double wallD = 1e300;
+            for (int w = 0; w < 4; ++w) if (walls[w]) wallD = std::min(wallD, wallFace[w]);
+            if (cheb[k] > std::max(rx, ry) && wallD >= gapMax) continue;
+            // The nearest body (face distance d1) and the nearest other body
+            // or wall (d2): the gap's width is d1 + d2.
+            double d1 = 1e300, d2 = 1e300;
+            size_t l1 = SIZE_MAX, l2 = SIZE_MAX;
+            auto offer = [&](double d, size_t l) {
+                if (l == l1) { d1 = std::min(d1, d); return; }
+                if (l == l2) {
+                    d2 = std::min(d2, d);
+                    if (d2 < d1) { std::swap(d1, d2); std::swap(l1, l2); }
+                    return;
+                }
+                if (d < d1) { d2 = d1; l2 = l1; d1 = d; l1 = l; }
+                else if (d < d2) { d2 = d; l2 = l; }
+            };
+            if (cheb[k] <= std::max(rx, ry))
+                for (int dj = -ry; dj <= ry; ++dj)
+                    for (int di = -rx; di <= rx; ++di) {
+                        size_t q;
+                        if (!neighbour(i, j, di, dj, q) || !isBody(q)) continue;
+                        // Centre distance less half the pixel along the main direction.
+                        const double ax = std::fabs(di * sx), ay = std::fabs(dj * sy);
+                        offer(std::max(0.0, std::hypot(ax, ay) - 0.5 * (ax >= ay ? sx : sy)), find(q));
+                    }
+            const size_t kWall = SIZE_MAX - 1;
+            if (wallD < gapMax) offer(wallD, kWall);
+            if (l2 == SIZE_MAX || (l1 == kWall && l2 == kWall)) continue;
+            const double width = d1 + d2;
+            if (!(width > 0.0) || width >= gapMax) continue;
+            const double h = width / opts.gapLayers;
+            const int kx = std::max(1, (int)std::ceil(sx / h - 1e-9));
+            const int ky = std::max(1, (int)std::ceil(sy / h - 1e-9));
+            // Interior nodes; a node on a pixel edge that is a body's
+            // interface goes onto the interface (subdividing it, so that the
+            // elements next to the body are not stretched along it).
+            size_t q;
+            const bool bodyLowX = neighbour(i, j, -1, 0, q) && isBody(q);
+            const bool bodyLowY = neighbour(i, j, 0, -1, q) && isBody(q);
+            const bool bodyHighX = neighbour(i, j, 1, 0, q) && isBody(q);
+            const bool bodyHighY = neighbour(i, j, 0, 1, q) && isBody(q);
+            for (int b = 0; b < ky; ++b)
+                for (int a = 0; a < kx; ++a) {
+                    const bool onX = a == 0 && bodyLowX, onY = b == 0 && bodyLowY;
+                    if (onX && onY) continue; // a body's corner
+                    place(i - 0.5 + (double)a / kx, j - 0.5 + (double)b / ky, h, onX || onY);
+                }
+            for (int b = 1; b < ky && bodyHighX; ++b) place(i + 0.5, j - 0.5 + (double)b / ky, h, true);
+            for (int a = 1; a < kx && bodyHighY; ++a) place(i - 0.5 + (double)a / kx, j + 0.5, h, true);
+        }
+    return out;
+}
+
+// Gap nodes kept clear of the constraint segments (an interface simplified
+// across a pixel, or a source-free material's interface on a pixel edge).
+constexpr double kGapSeedClearance = 0.3; // of the gap's node spacing
+// An interface node is moved onto the nearest constraint segment within this
+// fraction of the node spacing (a polar arc is meshed as chords), else dropped.
+constexpr double kGapSeedSnap = 0.25;
+
+double nearestOnSegment(const Point2D& p, const Point2D& a, const Point2D& b, Point2D& onSeg) {
+    const double ex = b.x - a.x, ey = b.y - a.y, l2 = ex * ex + ey * ey;
+    double t = l2 > 0.0 ? ((p.x - a.x) * ex + (p.y - a.y) * ey) / l2 : 0.0;
+    t = std::max(0.0, std::min(1.0, t));
+    onSeg = {a.x + t * ex, a.y + t * ey};
+    return std::hypot(p.x - onSeg.x, p.y - onSeg.y);
+}
+
+// Position of gap node s (p in metres on input) against the constraint
+// segments near it: an interior node must keep clear of them, an interface
+// node goes onto the nearest one (not next to its ends, which are nodes
+// already). False drops the node.
+bool placeGapSeed(const std::vector<std::pair<Point2D,Point2D>>& segs, const GapSeed& s, Point2D& p) {
+    if (!s.onInterface) {
+        for (const auto& sg : segs)
+            if (distToSegment(p, sg.first, sg.second) < kGapSeedClearance * s.h) return false;
+        return true;
+    }
+    double best = 1e300;
+    Point2D bestP = p;
+    const std::pair<Point2D,Point2D>* bestSeg = nullptr;
+    for (const auto& sg : segs) {
+        Point2D on;
+        const double d = nearestOnSegment(p, sg.first, sg.second, on);
+        if (d < best) { best = d; bestP = on; bestSeg = &sg; }
+    }
+    if (!bestSeg || best > kGapSeedSnap * s.h) return false;
+    if (std::hypot(bestP.x - bestSeg->first.x, bestP.y - bestSeg->first.y) < kGapSeedClearance * s.h ||
+        std::hypot(bestP.x - bestSeg->second.x, bestP.y - bestSeg->second.y) < kGapSeedClearance * s.h) return false;
+    p = bestP;
+    return true;
+}
+
 // One meshing pass; forcedBoundary are extra nodes on the domain rectangle.
 FemMesh buildOnce(const cv::Mat& imageRgb,
                   const std::vector<MaterialDesc>& materials,
@@ -651,6 +846,20 @@ FemMesh buildOnce(const cv::Mat& imageRgb,
                     if (distToSegment({x, y}, s.first, s.second) < clearance) { nearConstraint = true; break; }
                 if (!nearConstraint) allPts.push_back({x, y});
             }
+        const double edgeEps = 1e-9 * std::min(dx, dy);
+        const bool walls[4] = {!opts.periodicX, !opts.periodicX, !opts.periodicY, !opts.periodicY};
+        const auto seeds = gapSeeds(mask, nx, ny, materials, opts,
+                                    [&](int, int, double& sx, double& sy) { sx = dx; sy = dy; }, minS, walls);
+        for (const auto& s : seeds) {
+            const Point2D q{s.lattice.x * dx, s.lattice.y * dy};
+            // Interior nodes strictly inside; interface nodes may lie on a side.
+            const double in = s.onInterface ? -edgeEps : edgeEps;
+            if (q.x < x0 + in || q.x > x1 - in || q.y < y0 + in || q.y > y1 - in) continue;
+            const int cx = std::max(0, std::min(gx - 1, (int)std::floor((q.x - x0) / cell)));
+            const int cy = std::max(0, std::min(gy - 1, (int)std::floor((q.y - y0) / cell)));
+            Point2D p = q;
+            if (placeGapSeed(segGrid[(size_t)cy * gx + cx], s, p)) { allPts.push_back(p); ++mesh.gapNodes; }
+        }
     }
     // Extra interior points (from adaptive refinement).
     for (const auto& p : extraInterior) allPts.push_back(p);
@@ -1237,6 +1446,29 @@ FemMesh buildPolarOnce(const cv::Mat& imageRgb,
                     if (distToSegment({x, y}, s.first, s.second) < clearance) { nearConstraint = true; break; }
                 if (!nearConstraint) allPts.push_back({x, y});
             }
+        // Narrow gaps between bodies (an air gap between rotor and stator):
+        // nodes on the (r, theta) lattice, metres along r and the arc.
+        const auto sizeOf = [&](int i, int j, double& sx, double& sy) {
+            const double r = std::max(F.P.rStart + (F.P.rOnColumns ? i : j) * F.P.dr, 0.5 * F.P.dr);
+            const double sr = F.P.dr, st = r * F.P.dtheta;
+            sx = F.P.rOnColumns ? sr : st;
+            sy = F.P.rOnColumns ? st : sr;
+        };
+        // Walls: the inner side (not the apex), the outer side, and the
+        // theta sides of a sector that is not periodic.
+        const bool thetaWall = !(F.P.rOnColumns ? opts.periodicY : opts.periodicX) && !F.fullTurn;
+        const bool rLow = !F.apex;
+        const bool walls[4] = {F.P.rOnColumns ? rLow : thetaWall, F.P.rOnColumns ? true : thetaWall,
+                               F.P.rOnColumns ? thetaWall : rLow, F.P.rOnColumns ? thetaWall : true};
+        for (const auto& s : gapSeeds(mask, nx, ny, materials, opts, sizeOf, minS, walls)) {
+            if (!F.inside(s.lattice, s.onInterface ? 1e-9 : -1e-9)) continue;
+            const Point2D q = phys(s.lattice);
+            if (q.x < bx0 || q.x > bx1 || q.y < by0 || q.y > by1) continue;
+            const int cx = std::min(gx - 1, (int)std::floor((q.x - bx0) / cell));
+            const int cy = std::min(gy - 1, (int)std::floor((q.y - by0) / cell));
+            Point2D p = q;
+            if (placeGapSeed(segGrid[(size_t)cy * gx + cx], s, p)) { allPts.push_back(p); ++mesh.gapNodes; }
+        }
     }
     for (const auto& p : extraInterior) allPts.push_back(p);
 

@@ -124,6 +124,8 @@ struct FemMesh {
     // Polar lattice: vertices are in metres, dx = dy = 1 (lattice units).
     PolarLattice polar;
     MeshQuality quality;
+    // Interior nodes added for narrow gaps between bodies (gap_layers).
+    int gapNodes = 0;
     std::string hash() const;
     // Lattice coordinates (pixel units) of a point in metres.
     Point2D lattice(const Point2D& p) const {
@@ -147,6 +149,11 @@ struct MeshBuildOptions {
     bool periodicY = false;
     // Polar image lattice; the lengths above stay in metres.
     PolarLattice polar;
+    // solver.fem.mesh.gap_layers: an air gap between two different bodies
+    // (connected regions of MaterialDesc::body pixels) narrower than
+    // gapLayers * minSpacing gets extra interior nodes, about gapLayers
+    // element layers across. 0 disables.
+    int gapLayers = 0;
 };
 
 // Material descriptor used by the mask builder.
@@ -154,6 +161,9 @@ struct MaterialDesc {
     std::string name;
     std::array<uint8_t, 3> rgb = {255, 255, 255};
     bool antiAliasing = false;
+    // A body: a current, a magnetization or mu_r != 1 (the gap mesh and the
+    // force clusters); air and source-free mu_r = 1 regions are not.
+    bool body = false;
 };
 
 // Material index used for pixels whose RGB matches no configured material.

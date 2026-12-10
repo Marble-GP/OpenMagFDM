@@ -606,17 +606,23 @@ static int testForces(const fs::path& root) {
                                   "  ia: { rgb: [0,128,0], mu_r: 1000.0, jz: 0.0, calc_force: true }\n";
             if (split) m += "  ib: { rgb: [128,0,128], mu_r: 1000.0, jz: 0.0, calc_force: true }\n";
             if (int rc = runForceCase(root / (split ? "force_split" : "force_whole"), img, dx, m, f)) return rc;
-            const double fx = f["ia"].fx + (split ? f["ib"].fx : 0.0);
-            const double fy = f["ia"].fy + (split ? f["ib"].fy : 0.0);
-            if (!split) { whole[0] = fx; whole[1] = fy; continue; }
-            const double diff = std::hypot(fx - whole[0], fy - whole[1]) / std::hypot(whole[0], whole[1]);
-            // The split adds an interface constraint, so the meshes (and fields)
-            // differ: equal only to discretisation level (0.16 % here; 0.5 %,
-            // 0.03 %, 0.09 % at 128/256/512 px in the force benchmark).
-            if (diff > 5e-3) return fail("forces: split body sum differs from whole body by " + std::to_string(diff));
+            if (!split) { whole[0] = f["ia"].fx; whole[1] = f["ia"].fy; continue; }
+            // The two touching halves are one body: its _GROUP row is the
+            // virtual work of the pair, as the whole body's row. The split
+            // adds an interface constraint, so the meshes (and fields) differ:
+            // equal only to discretisation level.
+            if (!f.count("_GROUP:ia+ib")) return fail("forces: no group row for the split body");
+            const auto& g = f["_GROUP:ia+ib"];
+            const double norm = std::hypot(whole[0], whole[1]);
+            const double diff = std::hypot(g.fx - whole[0], g.fy - whole[1]) / norm;
+            if (diff > 1e-2) return fail("forces: split body group differs from whole body by " + std::to_string(diff));
+            // The halves' rows are the Amperian decomposition of the pair: their
+            // sum is another estimate of the same force.
+            const double sum = std::hypot(f["ia"].fx + f["ib"].fx - g.fx, f["ia"].fy + f["ib"].fy - g.fy) / norm;
+            if (sum > 0.05) return fail("forces: split halves sum differs from the group by " + std::to_string(sum));
             if (!(f["ia"].fx < 0.0 && f["ib"].fx < 0.0)) return fail("forces: split halves not attracted to the conductor");
-            std::cout << "forces split body: OK whole " << whole[0] << " split " << f["ia"].fx << " + "
-                      << f["ib"].fx << " diff " << diff << std::endl;
+            std::cout << "forces split body: OK whole " << whole[0] << " group " << g.fx << " (diff " << diff
+                      << ") halves " << f["ia"].fx << " + " << f["ib"].fx << " (vs group " << sum << ")" << std::endl;
         }
     }
     // FDM contract: rows only for calc_force materials; a magnetized

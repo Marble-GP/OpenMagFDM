@@ -460,4 +460,34 @@ test('result_summary reports FEM run reports and mesh checks without claiming co
     const template=require('../automation/tools').template('fem');
     const core=require('../public/workspace-core'),inspection=core.inspect(template,require('../public/yaml-schema.json'),require('js-yaml'));
     assert.equal(inspection.valid,true);assert.deepEqual(inspection.diagnostics,[]);assert.equal(inspection.summary.engine,'fem');assert.equal(inspection.summary.femMesh.meshOnly,true);
+    // The polar FEM starter is a polar model on the FEM engine.
+    const polar=require('../automation/tools').template('fem_polar');
+    const polarInspection=core.inspect(polar,require('../public/yaml-schema.json'),require('js-yaml'));
+    assert.equal(polarInspection.valid,true);assert.deepEqual(polarInspection.diagnostics,[]);
+    assert.equal(polarInspection.summary.engine,'fem');assert.equal(require('js-yaml').load(polar).coordinate_system,'polar');
+    assert.ok(require('../automation/tools').definitions.find(d=>d[0]==='yaml_template')[3].kind.options.includes('fem_polar'));
+});
+test('result_summary survives FEM report files that are too large or not JSON',async t=>{
+    const f=await fixture(t);
+    const {femSummary,outputs}=require('../automation/tools');
+    const report={engine:'fem',status:'completed',exit_code:0,error:'',mesh:{step:1,nodes:10,triangles:12},
+        solver:{converged:true,force_not_converged_steps:1},transient:{total_steps:2000,details:'fem_steps.csv'}};
+    await f.wa.write('results/big/fem_report.json',Buffer.from(JSON.stringify(report)),null);
+    await f.wa.write('results/big/Mesh/mesh.json',Buffer.from(JSON.stringify({nodes:10,pad:'x'.repeat(4096)})),null);
+    const small=await femSummary(f.wa,'results/big',1024);
+    assert.equal(small.report.status,'completed');assert.equal(small.mesh,null);
+    assert.deepEqual(small.problems,['Mesh/mesh.json exceeds 1 KiB and was not read']);
+    await f.wa.write('results/big/Mesh/mesh.json',Buffer.from('{"nodes":'),(await f.wa.describe('results/big/Mesh/mesh.json')).revision);
+    f.runtime.jobs.records.push({jobId:'k',user:'user_a',status:'completed',converged:true,resultId:'results/big'});
+    const r=await execute('result_summary',{id:'results/big',offset:0,limit:10},f.actor,f.runtime);
+    assert.equal(outputs.result_summary.safeParse(r).success,true);
+    assert.equal(r.fem.report.status,'completed');
+    assert.ok(r.warnings.includes('FEM: Mesh/mesh.json is not valid JSON'));
+    assert.ok(!r.warnings.some(w=>/mesh checks \(Mesh\/mesh\.json\) are missing/.test(w)));
+    assert.ok(r.warnings.some(w=>/forces did not converge to force_tolerance in 1 step/.test(w)));
+});
+test('the MCP server reports the package version',()=>{
+    const src=require('node:fs').readFileSync(require.resolve('../automation/tools'),'utf8');
+    assert.match(src,/new McpServer\(\{name:'OpenMagFDM',version:PACKAGE_VERSION\}/);
+    assert.match(src,/return require\('\.\.\/package\.json'\)\.version/);
 });

@@ -22,8 +22,8 @@
         'solver': ['engine', 'fem'],
         'solver.fem': ['mesh', 'refinement', 'mesh_only'],
         'solver.fem.mesh': ['boundary_tolerance', 'min_spacing', 'max_spacing',
-            'min_angle_deg', 'max_nodes'],
-        'solver.fem.refinement': ['enabled', 'max_rounds', 'theta', 'target_relative_error'],
+            'min_angle_deg', 'max_nodes', 'gap_layers'],
+        'solver.fem.refinement': ['enabled', 'max_rounds', 'theta', 'target_relative_error', 'force_tolerance'],
         'materials.*': ['coarsen', 'coarsen_ratio'],
     };
     const fields = {
@@ -205,6 +205,12 @@
             const gate = number(doc.solver.fem?.mesh?.min_angle_deg);
             if (gate !== null && !(gate >= 0 && gate <= 30))
                 report(['solver', 'fem', 'mesh', 'min_angle_deg'], 'Use 0 to 30 degrees; larger gates do not terminate and are refused.', 'error');
+            const layers = number(doc.solver.fem?.mesh?.gap_layers);
+            if (layers !== null && !(Number.isInteger(layers) && layers >= 0 && layers <= 16))
+                report(['solver', 'fem', 'mesh', 'gap_layers'], 'Use an integer from 0 to 16; the FEM run will be refused.', 'error');
+            const ftol = number(doc.solver.fem?.refinement?.force_tolerance);
+            if (ftol !== null && !(ftol > 0))
+                report(['solver', 'fem', 'refinement', 'force_tolerance'], 'Use a positive fraction (e.g. 0.05); the FEM run will be refused.', 'error');
         }
         const materials = materialNames(doc);
         if (Array.isArray(doc.flux_linkage)) doc.flux_linkage.forEach((coil, i) => {

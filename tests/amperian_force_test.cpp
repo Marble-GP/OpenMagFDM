@@ -92,9 +92,18 @@ void cartesian(const fs::path& root) {
             splitA=loads.at("body"); splitB=loads.at("part");
             near((a.getAz()-joinedAz).norm(),0,1e-14,"Material recolouring changed field");
             for (const int k : {3,4,7,8}) near(splitA[k]+splitB[k],joined[k],1e-12,"Overlapping current ownership");
+            // The touching halves are one body: its _GROUP row is the whole body.
+            check(loads.count("_GROUP:body+part")==1,"Missing group row of touching bodies");
+            const Row& group=loads.at("_GROUP:body+part");
+            for (const int k : {3,4,7,8}) near(group[k],joined[k],1e-12,"Group row differs from the whole body");
+            near(group[6],group[5],0,"Group Force_Radial is not the magnitude");
+            check(!loads.count("_GROUP:coil+body+part") && !loads.count("_GROUP:body+part+coil"),"Separate coil joined the group");
         }
-        if (name=="marker") for (const int k : {3,4,7,8})
-            near(loads.at("part")[k],0,0,"Inert marker ghost force");
+        if (name=="joined") check(loads.size()==3,"A body alone got a group row");
+        if (name=="marker") {
+            for (const int k : {3,4,7,8}) near(loads.at("part")[k],0,0,"Inert marker ghost force");
+            check(!loads.count("_GROUP:body+part"),"A source-free marker formed a group");
+        }
     }
 }
 

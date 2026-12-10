@@ -11,6 +11,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <iterator>
 #include <map>
 #include <sstream>
 #include <string>
@@ -215,7 +216,14 @@ static int testAntialias(const fs::path& root) {
       << "  iron: { rgb: [0,0,255], mu_r: 1000, calc_force: true }\n"
       << "  edge: { rgb: [128,128,255], mu_r: " << 1.0 / ((1.0 - r) / 1000.0 + r / 1.0) << " }\n" << coil;
     if (int rc = runCase(root / "aa_explicit", img, m.str(), "", b)) return rc;
-    if (!close(a["iron"], b["iron"], 1e-9)) return fail("anti_aliasing: " + show(a["iron"]) + " vs explicit " + show(b["iron"]));
+    // Anti-aliased pixels belong to the body they border (no colour of their
+    // own in the Forces rows); the explicit edge material is a body of its
+    // own, so the same body is the group of iron and edge there.
+    if (!b.count("_GROUP:iron+edge")) return fail("anti_aliasing: explicit edge material does not group with iron");
+    if (a.count("_GROUP:iron+edge") || a.size() + 1 != b.size())
+        return fail("anti_aliasing: anti-aliased pixels got rows of their own");
+    if (!close(a["iron"], b["_GROUP:iron+edge"], 1e-9))
+        return fail("anti_aliasing: " + show(a["iron"]) + " vs explicit " + show(b["_GROUP:iron+edge"]));
     std::map<std::string, ForceRow> c;
     if (int rc = runCase(root / "aa_off", img,
             "  air: { rgb: [255,255,255], mu_r: 1 }\n  iron: { rgb: [0,0,255], mu_r: 1000, calc_force: true }\n" + coil, "", c)) return rc;
@@ -345,6 +353,24 @@ static int testTransientPeriodic(const fs::path& root) {
     if (lines != 4) return fail("transient: chunked status history has " + std::to_string(lines - 1) + " steps");
     if (!fs::exists(oc / "Energy.txt") || !fs::exists(oc / "fem_report.json"))
         return fail("transient: chunked run lacks Energy.txt or fem_report.json");
+    // The report: the mesh block is the first step's (as Mesh/mesh.json),
+    // the step history is in fem_steps.csv (one row per step, workers' too).
+    for (const fs::path& o : {out, oc}) {
+        std::ifstream rf(o / "fem_report.json");
+        const std::string report((std::istreambuf_iterator<char>(rf)), std::istreambuf_iterator<char>());
+        if (report.find("\"mesh\":{\"step\":1,") == std::string::npos || report.find("\"steps_solved\":3") == std::string::npos ||
+            report.find("\"details\":\"fem_steps.csv\"") == std::string::npos || report.find("\"steps\":[") != std::string::npos)
+            return fail("transient: fem_report.json summary " + report);
+        std::ifstream mj(o / "Mesh" / "mesh.json");
+        const std::string mesh((std::istreambuf_iterator<char>(mj)), std::istreambuf_iterator<char>());
+        if (mesh.find("\"step\":1,\"remeshed_each_step\":true") == std::string::npos)
+            return fail("transient: mesh.json does not name its step");
+        std::ifstream sf(o / "fem_steps.csv");
+        std::vector<std::string> rows;
+        for (std::string line; std::getline(sf, line);) rows.push_back(line);
+        if (rows.size() != 4 || rows[0].rfind("step,converged,", 0) != 0 || rows[3].rfind("3,1,", 0) != 0)
+            return fail("transient: fem_steps.csv has " + std::to_string(rows.size()) + " lines");
+    }
     std::cout << "transient parallel_chunks: OK (2 chunks equal the sequential sweep)" << std::endl;
     return 0;
 }
@@ -530,6 +556,161 @@ static int testPolarSector(const fs::path& root) {
     return 0;
 }
 
+// The Forces rows in file order (all columns).
+static std::vector<std::vector<std::string>> readForceTable(const fs::path& csv) {
+    std::vector<std::vector<std::string>> rows;
+    std::ifstream f(csv);
+    std::string line;
+    std::getline(f, line);
+    while (std::getline(f, line)) {
+        if (line.empty() || line[0] == '#') continue;
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        std::vector<std::string> cols;
+        std::stringstream ss(line);
+        for (std::string c; std::getline(ss, c, ',');) cols.push_back(c);
+        rows.push_back(cols);
+    }
+    return rows;
+}
+
+// Forces rows: calc_force materials in configuration order, then a _GROUP
+// row per set of touching bodies, Force_Radial = |F|. In a doubly periodic
+// domain (no walls) the virtual work of the bodies balances exactly (the
+// weights are a partition of unity) and a lone magnet feels no force; the
+// gauge node is off the bodies; export_fields gates Forces and Energy.txt.
+static int testForceRows(const fs::path& root) {
+    cv::Mat img(kN, kN, CV_8UC3, cv::Scalar(255,255,255));
+    fillRect(img, 10, 20, 24, 40, cv::Vec3b(0,200,0));   // pm
+    fillRect(img, 20, 30, 24, 40, cv::Vec3b(255,0,0));   // core, touching pm
+    fillRect(img, 40, 50, 24, 40, cv::Vec3b(200,0,0));   // yoke, apart
+    const std::string periodic =
+        "boundary_conditions:\n  left: { type: periodic }\n  right: { type: periodic }\n"
+        "  bottom: { type: periodic }\n  top: { type: periodic }\n";
+    const std::string pm = "  pm: { rgb: [0,200,0], mu_r: 1.05, calc_force: true, magnetization: { Br: 1.2, angle: 30 } }\n";
+    auto run = [&](const fs::path& dir, const cv::Mat& image, const std::string& body, int* gaugeOnAir) {
+        fs::create_directories(dir);
+        cv::imwrite((dir / "model.png").string(), image);
+        {
+            std::ofstream c(dir / "config.yaml");
+            c << "coordinate_system: cartesian\nmesh: { dx: " << kDx << ", dy: " << kDx << " }\n" << body
+              << "solver:\n  engine: fem\nexport: { format: csv, async: false }\n";
+        }
+        FemEngine eng((dir / "config.yaml").string(), (dir / "model.png").string());
+        FemEngineResult info;
+        const int rc = eng.run((dir / "out").string(), &info);
+        if (gaugeOnAir) {
+            *gaugeOnAir = 1;
+            const auto& m = eng.mesh();
+            for (const auto& t : m.triangles)
+                for (int a = 0; a < 3; ++a)
+                    if (t.v[a] == eng.gaugeNode() && t.material > 0) *gaugeOnAir = 0; // material 0: air
+        }
+        if (rc != 0) std::cerr << info.error << std::endl;
+        return rc;
+    };
+    // Configuration order is not alphabetical: yoke, pm, core.
+    const std::string mats = "materials:\n  air: { rgb: [255,255,255], mu_r: 1 }\n"
+                             "  yoke: { rgb: [0,0,200], mu_r: 1000, calc_force: true }\n" + pm +
+                             "  core: { rgb: [0,0,255], mu_r: 1000, calc_force: true }\n";
+    int gaugeOnAir = 0;
+    if (run(root / "rows_periodic", img, mats + periodic, &gaugeOnAir) != 0) return fail("force rows: run failed");
+    if (!gaugeOnAir) return fail("force rows: the gauge node is on a body");
+    const auto rows = readForceTable(root / "rows_periodic" / "out" / "Forces" / "step_0001.csv");
+    const char* order[] = {"yoke", "pm", "core", "_GROUP:pm+core", "_SYSTEM_TOTAL"};
+    if (rows.size() != 5) return fail("force rows: " + std::to_string(rows.size()) + " rows");
+    for (int k = 0; k < 5; ++k)
+        if (rows[k][0] != order[k]) return fail(std::string("force rows: row ") + std::to_string(k) + " is " + rows[k][0] + ", expected " + order[k]);
+    for (int k = 0; k < 4; ++k)
+        if (std::stod(rows[k][7]) != std::stod(rows[k][6])) return fail("force rows: Force_Radial is not |F| for " + rows[k][0]);
+    const double gx = std::stod(rows[3][4]), gy = std::stod(rows[3][5]), gt = std::stod(rows[3][8]);
+    const double yx = std::stod(rows[0][4]), yy = std::stod(rows[0][5]), yt = std::stod(rows[0][8]);
+    const double scale = std::hypot(gx, gy);
+    if (!(scale > 0.0)) return fail("force rows: the group feels no force from the yoke");
+    if (std::hypot(gx + yx, gy + yy) > 1e-9 * scale || std::fabs(gt + yt) > 1e-9 * (std::fabs(gt) + scale * kDx * kN))
+        return fail("force rows: group and yoke do not balance");
+    if (!(gx > 0.0)) return fail("force rows: the group is not pulled towards the yoke");
+    std::cout << "force rows: OK group (" << gx << ", " << gy << ") yoke (" << yx << ", " << yy << "), gauge in air" << std::endl;
+
+    // A lone magnet in a doubly periodic domain: no force at all.
+    cv::Mat lone(kN, kN, CV_8UC3, cv::Scalar(255,255,255));
+    fillRect(lone, 10, 20, 24, 40, cv::Vec3b(0,200,0));
+    if (run(root / "rows_lone", lone, "materials:\n  air: { rgb: [255,255,255], mu_r: 1 }\n" + pm + periodic, nullptr) != 0)
+        return fail("force rows: lone magnet run failed");
+    const auto lr = readForceTable(root / "rows_lone" / "out" / "Forces" / "step_0001.csv");
+    if (lr.size() != 2 || lr[0][0] != "pm" || std::stod(lr[0][4]) != 0.0 || std::stod(lr[0][5]) != 0.0 || std::stod(lr[0][8]) != 0.0)
+        return fail("force rows: a lone periodic magnet feels a force");
+
+    // export_fields without Forces: neither Forces/ rows nor Energy.txt.
+    const std::string tr = "transient:\n  enabled: true\n  total_steps: 1\n  export_fields: [Az]\n";
+    if (run(root / "rows_fields", img, mats + periodic + tr, nullptr) != 0) return fail("force rows: export_fields run failed");
+    const fs::path fo = root / "rows_fields" / "out";
+    if (fs::exists(fo / "Forces" / "step_0001.csv") || fs::exists(fo / "Energy.txt") || !fs::exists(fo / "Az" / "step_0001.csv"))
+        return fail("force rows: export_fields [Az] still wrote Forces or Energy.txt");
+    std::cout << "force rows: OK lone magnet F = 0, export_fields gates Forces/Energy.txt" << std::endl;
+    return 0;
+}
+
+static std::string readText(const fs::path& p) {
+    std::ifstream f(p);
+    return std::string((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+}
+
+// Force-goal refinement in the report: one measurement is not convergence,
+// bodies that all touch a wall skip the automatic refinement, a run that
+// writes no Forces does not refine for them, and a failing chunk of a
+// parallel sweep stops the sweep with its own status.
+static int testForceRefinementReport(const fs::path& root) {
+    const std::string dirichlet =
+        "boundary_conditions:\n  left: { type: dirichlet, value: 0 }\n  right: { type: dirichlet, value: 0 }\n"
+        "  bottom: { type: dirichlet, value: 0 }\n  top: { type: dirichlet, value: 0 }\n";
+    FemEngineResult info;
+    {
+        cv::Mat img(kN, kN, CV_8UC3, cv::Scalar(255,255,255));
+        fillRect(img, 20, 30, 24, 40, cv::Vec3b(0,200,0));
+        fillRect(img, 34, 44, 24, 40, cv::Vec3b(255,0,0));
+        const std::string mats = "materials:\n  air: { rgb: [255,255,255], mu_r: 1 }\n"
+            "  pm: { rgb: [0,200,0], mu_r: 1.05, calc_force: true, magnetization: { Br: 1.2, angle: 0 } }\n"
+            "  iron: { rgb: [0,0,255], mu_r: 1000, calc_force: true }\n";
+        if (runTransient(root / "fr_once", img, mats + dirichlet, info, "  fem:\n    refinement:\n      max_rounds: 0\n") != 0)
+            return fail("force refinement: max_rounds 0 run failed: " + info.error);
+        const std::string r = readText(root / "fr_once" / "out" / "fem_report.json");
+        if (r.find("\"refinement_goal\":\"force\"") == std::string::npos || r.find("\"force_not_converged_steps\":1") == std::string::npos)
+            return fail("force refinement: one force measurement reported as converged: " + r);
+    }
+    {
+        cv::Mat img(kN, kN, CV_8UC3, cv::Scalar(255,255,255));
+        fillRect(img, 0, 8, 24, 40, cv::Vec3b(255,0,0)); // a coil on the left side
+        const std::string mats = "materials:\n  air: { rgb: [255,255,255], mu_r: 1 }\n"
+            "  coil: { rgb: [0,0,255], jz: 1e6, calc_force: true }\n";
+        if (runTransient(root / "fr_wall", img, mats + dirichlet, info) != 0) return fail("force refinement: wall run failed: " + info.error);
+        const std::string r = readText(root / "fr_wall" / "out" / "fem_report.json");
+        if (r.find("\"refinement_goal\":\"none\"") == std::string::npos ||
+            r.find("\"refinement_status\":\"no_force_bodies\",\"refinement_rounds\":1") == std::string::npos ||
+            r.find("\"force_not_converged_steps\":0") == std::string::npos)
+            return fail("force refinement: bodies on a wall still refined: " + r);
+        const std::string t = mats + dirichlet + "transient:\n  enabled: true\n  total_steps: 1\n  export_fields: [Az]\n";
+        if (runTransient(root / "fr_noforces", img, t, info) != 0) return fail("force refinement: export_fields run failed: " + info.error);
+        if (readText(root / "fr_noforces" / "out" / "fem_report.json").find("\"refinement\":null") == std::string::npos)
+            return fail("force refinement: refined for forces that are not written");
+    }
+    {
+        // Steps 5 and 6 (of the second chunk) cannot evaluate their current;
+        // the result carries that chunk's failure, not "cancelled".
+        cv::Mat img(kN, kN, CV_8UC3, cv::Scalar(255,255,255));
+        fillRect(img, 20, 30, 24, 40, cv::Vec3b(255,0,0));
+        const std::string body = "materials:\n  air: { rgb: [255,255,255], mu_r: 1 }\n"
+            "  coil: { rgb: [0,0,255], jz: \"1e6*sqrt(3.5-$step)\" }\n" + dirichlet +
+            "transient:\n  enabled: true\n  total_steps: 6\n  parallel_chunks: 2\n";
+        if (runTransient(root / "fr_chunks", img, body, info) == 0) return fail("parallel chunks: a failing chunk was not reported");
+        if (info.status != "solve_failed" || info.error.find("Jz formula") == std::string::npos)
+            return fail("parallel chunks: failure reported as '" + info.status + "': " + info.error);
+        if (readText(root / "fr_chunks" / "out" / "fem_report.json").find("\"status\":\"solve_failed\"") == std::string::npos)
+            return fail("parallel chunks: report does not carry the chunk's status");
+    }
+    std::cout << "force refinement report: OK (one measurement, wall bodies, no Forces, chunk failure)" << std::endl;
+    return 0;
+}
+
 int main() {
     try {
         const fs::path root = fs::temp_directory_path() / "omfdm_fem_model";
@@ -544,6 +725,8 @@ int main() {
         if (int r = testTransientAntiperiodic(root)) return r;
         if (int r = testPolarCoax(root)) return r;
         if (int r = testPolarSector(root)) return r;
+        if (int r = testForceRows(root)) return r;
+        if (int r = testForceRefinementReport(root)) return r;
         std::cout << "All fem_model checks passed." << std::endl;
         return 0;
     } catch (const std::exception& e) {

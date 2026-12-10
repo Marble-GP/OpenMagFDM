@@ -29,12 +29,14 @@
 #include <limits>
 #include <map>
 #include <numeric>
+#include <queue>
 #include <set>
 #include <sstream>
 #include <stdexcept>
 #include <string>
 #include <thread>
 #include <tuple>
+#include <utility>
 #ifdef _OPENMP
 #include <omp.h>
 #endif
@@ -445,6 +447,7 @@ bool FemEngine::parseConfig(std::string& err) {
 
     // mesh opts
     meshOpts_ = MeshBuildOptions();
+    meshOpts_.gapLayers = kDefaultGapLayers;
     if (!setupPolar(err)) return false;
     if (config_["solver"] && config_["solver"]["fem"] && config_["solver"]["fem"]["mesh"]) {
         const auto& mm = config_["solver"]["fem"]["mesh"];
@@ -455,6 +458,7 @@ bool FemEngine::parseConfig(std::string& err) {
         if (mm["min_angle_deg"]) meshOpts_.minAngleDeg = mm["min_angle_deg"].as<double>();
         if (mm["max_nodes"]) meshOpts_.maxNodes = mm["max_nodes"].as<int>();
         if (mm["max_growth_ratio"]) meshOpts_.maxGrowthRatio = mm["max_growth_ratio"].as<double>();
+        if (mm["gap_layers"]) meshOpts_.gapLayers = mm["gap_layers"].as<int>();
         for (const char* key : {"boundary_attraction", "max_growth_ratio"})
             if (mm[key]) std::cerr << "[WARNING] FEM: solver.fem.mesh." << key << " has no effect" << std::endl;
     }
@@ -540,17 +544,32 @@ bool FemEngine::parseConfig(std::string& err) {
     // refinement config
     refinementEnabled_ = false; refinementMaxRounds_ = kDefaultRefinementRounds;
     refinementTheta_ = kDefaultRefinementTheta; refinementTarget_ = kDefaultRefinementTarget;
+    forceRefinement_ = forceRefinementAuto_ = false; forceTolerance_ = kDefaultForceTolerance;
+    bool refinementGiven = false, roundsGiven = false;
     if (config_["solver"] && config_["solver"]["fem"] && config_["solver"]["fem"]["refinement"]) {
         const auto& r = config_["solver"]["fem"]["refinement"];
-        if (r["enabled"]) refinementEnabled_ = r["enabled"].as<bool>();
-        if (r["max_rounds"]) refinementMaxRounds_ = r["max_rounds"].as<int>();
+        if (r["enabled"]) { refinementEnabled_ = r["enabled"].as<bool>(); refinementGiven = true; }
+        if (r["max_rounds"]) { refinementMaxRounds_ = r["max_rounds"].as<int>(); roundsGiven = true; }
         if (r["theta"]) refinementTheta_ = r["theta"].as<double>();
         if (r["target_relative_error"]) refinementTarget_ = r["target_relative_error"].as<double>();
+        if (r["force_tolerance"]) { forceTolerance_ = r["force_tolerance"].as<double>(); forceRefinement_ = true; }
+    }
+    // A calc_force body (a source or a nonunit permeability) refines the mesh
+    // for its force unless the configuration decides on refinement itself,
+    // or the forces are not written (export_fields without Forces).
+    bool anyForce = false;
+    for (const auto& md : matData_) anyForce = anyForce || (md.calcForce && md.isBody());
+    if (!exportEnabled("Forces")) anyForce = false;
+    if (!anyForce) forceRefinement_ = false;
+    if (anyForce && !refinementGiven) {
+        refinementEnabled_ = true;
+        forceRefinement_ = forceRefinementAuto_ = true;
+        if (!roundsGiven) refinementMaxRounds_ = kDefaultForceRefinementRounds;
     }
     for (double v : {nonlinearTol_, relaxation_, lineSearchC_, lineSearchRho_}) {
         if (!std::isfinite(v)) { err = "FEM_UNSUPPORTED: invalid nonlinear solver parameters (not finite)"; return false; }
     }
-    if (!std::isfinite(refinementTheta_) || !std::isfinite(refinementTarget_)) {
+    if (!std::isfinite(refinementTheta_) || !std::isfinite(refinementTarget_) || !std::isfinite(forceTolerance_)) {
         err = "FEM_UNSUPPORTED: invalid FEM mesh/refinement parameters (not finite)";
         return false;
     }
@@ -571,8 +590,10 @@ bool FemEngine::parseConfig(std::string& err) {
         return false;
     }
     if (refinementMaxRounds_ < 0 || refinementTheta_ <= 0.0 || refinementTheta_ > 1.0 || refinementTarget_ < 0.0 ||
+        forceTolerance_ <= 0.0 ||
         meshOpts_.maxNodes < 3 || meshOpts_.minAngleDeg < 0.0 ||
-        meshOpts_.maxGrowthRatio < 1.0 || meshOpts_.maxSpacing < meshOpts_.minSpacing) {
+        meshOpts_.maxGrowthRatio < 1.0 || meshOpts_.maxSpacing < meshOpts_.minSpacing ||
+        meshOpts_.gapLayers < 0 || meshOpts_.gapLayers > kMaxGapLayers) {
         err = "FEM_UNSUPPORTED: invalid FEM mesh/refinement parameters";
         return false;
     }
@@ -710,6 +731,7 @@ void FemEngine::addAntialiasMaterials(const cv::Mat& bgr) {
                       std::to_string(p[0]) + ")";
             md.rgb = {p[2], p[1], p[0]};
             md.mu_r = muR;
+            md.antiAliased = true;
             matData_.push_back(md);
             MaterialDesc d; d.name = md.name; d.rgb = md.rgb; d.antiAliasing = false;
             materials_.push_back(d);
@@ -717,6 +739,7 @@ void FemEngine::addAntialiasMaterials(const cv::Mat& bgr) {
 }
 
 bool FemEngine::buildMesh(std::string& err) {
+    for (size_t m = 0; m < materials_.size() && m < matData_.size(); ++m) materials_[m].body = matData_[m].isBody();
     try {
         mesh_ = MeshBuilder::build(imageRaw_, materials_, dx_, dy_, meshOpts_, extraInteriorPoints_);
     } catch (const std::exception& e) { err = std::string("mesh build failed: ") + e.what(); return false; }
@@ -737,6 +760,32 @@ bool FemEngine::buildMesh(std::string& err) {
     for (int ti = 0; ti < (int)mesh_.triangles.size(); ++ti) {
         for (int k = 0; k < 3; ++k)
             vertexTriangles_[mesh_.triangles[ti].v[k]].push_back(ti);
+    }
+    // Gauge node: among the nodes off every body, the one most edges away
+    // from the bodies (node 0 when every node touches a body).
+    {
+        const int nV = (int)mesh_.vertices.size();
+        std::vector<int> hops(nV, -1);
+        std::vector<int> queue;
+        for (int vi = 0; vi < nV; ++vi)
+            for (int ti : vertexTriangles_[vi]) {
+                const int mid = mesh_.triangles[ti].material;
+                if (mid >= 0 && mid < (int)matData_.size() && matData_[mid].isBody()) { hops[vi] = 0; queue.push_back(vi); break; }
+            }
+        gaugeNode_ = 0;
+        int best = 0;
+        for (size_t q = 0; q < queue.size(); ++q) {
+            const int u = queue[q];
+            for (int ti : vertexTriangles_[u])
+                for (int k = 0; k < 3; ++k) {
+                    const int v = mesh_.triangles[ti].v[k];
+                    if (hops[v] >= 0) continue;
+                    hops[v] = hops[u] + 1;
+                    if (hops[v] > best) { best = hops[v]; gaugeNode_ = v; }
+                    queue.push_back(v);
+                }
+        }
+        if (queue.empty()) gaugeNode_ = 0; // no bodies
     }
     buildTriangleIndex();
     computeElementMagnetization();
@@ -1005,7 +1054,8 @@ std::map<int,double> FemEngine::dirichletNodes() const {
     bool constantFree = true;
     for (int sign : periodicSigns_) if (sign < 0) constantFree = false;
     for (const auto& re : robinEdges_) if (re.alpha != 0.0) constantFree = false;
-    if (fixed.empty() && constantFree) fixed[0] = 0.0;
+    gaugePinned_ = fixed.empty() && constantFree;
+    if (gaugePinned_) fixed[gaugeNode_] = 0.0;
     // A value on one periodic partner holds for the others; where two disagree,
     // the left/bottom node's wins.
     std::vector<int> root, sign;
@@ -1480,10 +1530,13 @@ void FemEngine::exportMeshArtifacts(const std::string& outDir, int missingSample
     if (!mesh_.quality.passed) issues.insert(issues.begin(), "mesh quality gate failed: " + mesh_.quality.failureReason);
     if (missingSamples > 0) issues.push_back(std::to_string(missingSamples) + " output pixels are outside every triangle");
 
+    reportMesh_ = {true, step_ + 1, (int)mesh_.vertices.size(), nTri, mesh_.quality.passed, mesh_.quality.minAngleDeg};
     std::ofstream mf(meshDir / "mesh.json");
     mf.precision(12);
     mf << "{\"nodes\":" << mesh_.vertices.size()
        << ",\"triangles\":" << nTri
+       << ",\"step\":" << step_ + 1
+       << ",\"remeshed_each_step\":" << (transient_ ? "true" : "false")
        << ",\"hash\":\"" << mesh_.hash() << "\""
        << ",\"bounds\":{\"xmin\":" << physicalBox().x0 << ",\"xmax\":" << physicalBox().x1
        << ",\"ymin\":" << physicalBox().y0 << ",\"ymax\":" << physicalBox().y1 << "}"
@@ -1538,29 +1591,91 @@ void FemEngine::writeReport(const std::string& outDir, const std::string& status
     rf.precision(12);
     rf << "{\"engine\":\"fem\",\"status\":" << jsonString(status) << ",\"exit_code\":" << exitCode
        << ",\"error\":" << jsonString(error);
-    if (!mesh_.triangles.empty())
-        rf << ",\"mesh\":{\"nodes\":" << mesh_.vertices.size() << ",\"triangles\":" << mesh_.triangles.size()
+    // The mesh of Mesh/mesh.json (a transient run remeshes every step:
+    // fem_steps.csv has each step's size).
+    if (reportMesh_.valid)
+        rf << ",\"mesh\":{\"step\":" << reportMesh_.step << ",\"nodes\":" << reportMesh_.nodes
+           << ",\"triangles\":" << reportMesh_.triangles
+           << ",\"quality_passed\":" << (reportMesh_.passed ? "true" : "false")
+           << ",\"min_angle_deg\":" << jsonNumber(reportMesh_.minAngle)
+           << ",\"remeshed_each_step\":" << (transient_ ? "true" : "false")
+           << ",\"details\":\"Mesh/mesh.json\"}";
+    else if (!mesh_.triangles.empty())
+        rf << ",\"mesh\":{\"step\":" << step_ + 1 << ",\"nodes\":" << mesh_.vertices.size() << ",\"triangles\":" << mesh_.triangles.size()
            << ",\"quality_passed\":" << (mesh_.quality.passed ? "true" : "false")
            << ",\"min_angle_deg\":" << jsonNumber(mesh_.quality.minAngleDeg)
-           << ",\"details\":\"Mesh/mesh.json\"}";
-    if (status != "mesh_only" && status != "mesh_failed" && status != "config_error")
+           << ",\"remeshed_each_step\":" << (transient_ ? "true" : "false") << "}";
+    // Solver statistics over all solved steps: converged in every step, the
+    // largest iteration count and residual.
+    bool converged = lastConverged_;
+    int iterations = lastIterations_;
+    double residual = lastResidual_;
+    if (!stepStatus_.empty()) {
+        converged = true; iterations = 0; residual = 0.0;
+        for (const auto& st : stepStatus_) {
+            converged = converged && st.converged;
+            iterations = std::max(iterations, st.iterations);
+            residual = std::max(residual, st.residual);
+        }
+    }
+    if (status != "mesh_only" && status != "mesh_failed" && status != "config_error") {
         rf << ",\"solver\":{\"nonlinear\":" << (anyNonlinear() && nonlinearEnabled_ ? "true" : "false")
-           << ",\"converged\":" << (lastConverged_ ? "true" : "false")
-           << ",\"iterations\":" << lastIterations_
-           << ",\"residual\":" << jsonNumber(lastResidual_)
+           << ",\"converged\":" << (converged ? "true" : "false")
+           << ",\"iterations\":" << iterations
+           << ",\"residual\":" << jsonNumber(residual)
            << ",\"fixed_point_steps\":" << lastFixedPointSteps_
            << ",\"fixed_point_contraction\":" << jsonNumber(fixedPointContraction_)
-           << ",\"refinement\":" << (refinementEnabled_ ? "\"Mesh/refinement.json\"" : "null") << "}";
+           << ",\"refinement\":" << (refinementEnabled_ ? "\"Mesh/refinement.json\"" : "null");
+        if (refinementEnabled_) {
+            // The goal and the outcome: the first step's (fem_steps.csv has each step's).
+            const StepStatus* first = stepStatus_.empty() ? nullptr : &stepStatus_.front();
+            // The goal the steps used: force (measured), energy (ZZ target),
+            // or none (automatic force refinement skipped: no body to measure).
+            bool anyForce = false, anyEnergy = false;
+            for (const auto& st : stepStatus_) {
+                if (st.forceGoal) anyForce = true;
+                else if (!st.refinement.empty() && st.refinement != "no_force_bodies") anyEnergy = true;
+            }
+            const char* goal = stepStatus_.empty() ? (forceRefinement_ ? "force" : "energy")
+                             : anyForce ? (anyEnergy ? "force+energy" : "force") : anyEnergy ? "energy" : "none";
+            rf << ",\"refinement_goal\":\"" << goal << "\"";
+            if (forceRefinement_)
+                rf << ",\"force_tolerance\":" << jsonNumber(forceTolerance_)
+                   << ",\"force_refinement_auto\":" << (forceRefinementAuto_ ? "true" : "false");
+            if (first) {
+                rf << ",\"refinement_status\":" << jsonString(first->refinement) << ",\"refinement_rounds\":" << first->rounds;
+                if (first->forceChange >= 0.0) rf << ",\"force_change\":" << jsonNumber(first->forceChange);
+            }
+            if (forceRefinement_) {
+                int notConverged = 0;
+                for (const auto& st : stepStatus_) if (st.forceGoal && st.refinement != "force_converged") ++notConverged;
+                rf << ",\"force_not_converged_steps\":" << notConverged;
+            }
+        }
+        rf << "}";
+    }
     if (transient_) {
-        rf << ",\"transient\":{\"total_steps\":" << totalSteps_ << ",\"steps\":[";
+        // Per-step history in fem_steps.csv (a long sweep would make this
+        // file large).
+        int convergedSteps = 0, minNodes = 0, maxNodes = 0;
         for (size_t k = 0; k < stepStatus_.size(); ++k) {
             const auto& st = stepStatus_[k];
-            rf << (k ? "," : "") << "{\"step\":" << st.step + 1
-               << ",\"converged\":" << (st.converged ? "true" : "false")
-               << ",\"iterations\":" << st.iterations << ",\"residual\":" << jsonNumber(st.residual)
-               << ",\"nodes\":" << st.nodes << ",\"triangles\":" << st.triangles << "}";
+            convergedSteps += st.converged ? 1 : 0;
+            minNodes = k ? std::min(minNodes, st.nodes) : st.nodes;
+            maxNodes = std::max(maxNodes, st.nodes);
         }
-        rf << "]}";
+        rf << ",\"transient\":{\"total_steps\":" << totalSteps_ << ",\"steps_solved\":" << stepStatus_.size()
+           << ",\"steps_converged\":" << convergedSteps << ",\"min_nodes\":" << minNodes << ",\"max_nodes\":" << maxNodes
+           << ",\"details\":\"fem_steps.csv\"}";
+        std::ofstream sf(fs::path(outDir) / "fem_steps.csv");
+        sf << "step,converged,iterations,residual,nodes,triangles,refinement,refinement_rounds,force_change\n";
+        sf.precision(10);
+        for (const auto& st : stepStatus_) {
+            sf << st.step + 1 << "," << (st.converged ? 1 : 0) << "," << st.iterations << "," << st.residual << ","
+               << st.nodes << "," << st.triangles << "," << st.refinement << "," << st.rounds << ",";
+            if (st.forceChange >= 0.0) sf << st.forceChange;
+            sf << "\n";
+        }
     }
     rf << "}";
     rf.close();
@@ -1608,9 +1723,12 @@ void FemEngine::exportResults(const std::string& outDir) {
                 for (int gy = std::max(0, cy - 1); gy <= std::min(gridNy_-1, cy + 1); ++gy)
                     for (int gx = std::max(0, cx - 1); gx <= std::min(gridNx_-1, cx + 1); ++gx)
                         for (int cand : triangleGrid_[(size_t)gy * gridNx_ + gx]) {
-                            double m0, m1, m2;
+                            // pointInTri leaves the coordinates of a degenerate
+                            // triangle unset: it is never the nearest.
+                            double m0 = -std::numeric_limits<double>::infinity(), m1 = m0, m2 = m0;
                             pointInTri(x, y, mesh_, cand, m0, m1, m2);
                             const double worst = std::min({m0, m1, m2});
+                            if (!std::isfinite(worst)) continue;
                             if (worst > best) { best = worst; ti = cand; }
                         }
                 if (best < -0.5) ti = -1; // not next to the boundary
@@ -1710,7 +1828,14 @@ void FemEngine::exportResults(const std::string& outDir) {
         closeChecked(cf, conditionsPath);
     }
 
-    const std::map<std::string, BodyForce> frc = computeBodyForces();
+    // Forces/ and Energy.txt (the total co-energy, an FEM output also given
+    // as the _SYSTEM_TOTAL row) follow export_fields: Forces.
+    if (!exportEnabled("Forces")) {
+        updateFluxLinkage(Az, outDir);
+        mark("postprocess");
+        return;
+    }
+    const std::vector<ForceRow> rows = computeBodyForces();
     // Total co-energy, consistent with the nonlinear B-H constitutive law.
     double E = 0.0;
     for (const auto& t : mesh_.triangles) {
@@ -1737,29 +1862,24 @@ void FemEngine::exportResults(const std::string& outDir) {
     ff << "# Note: Forces and energies are per unit depth (2D analysis)\n";
     ff << "# Torque_Origin: torque about coordinate origin; multiply by axial depth [m] for N*m\n";
     ff << "# Torque_Center: Cartesian nodal-grid midpoint, or polar origin\n";
+    ff << "# Force_Radial: legacy column, equal to Force_Magnitude\n";
     ff << "# _SYSTEM_TOTAL: Existing co-energy diagnostic; derivatives require fixed excitation and consistent PM energy\n";
     ff << "# Boundary_Pixels: FEM: number of material triangles (legacy column name)\n";
-    ff << "# Force calculation method: Amperian, J = J_free + curl(M_source) + div((nu_body-nu0_body) grad(Az)), F = integral(J x B)\n";
-    ff << "# FEM: F_X = integral (J_X + curl M_X) x (B - B_X), B_X the open-space field of body X's own currents; mutual forces between bodies antisymmetrized (single field state)\n";
+    ff << "# FEM: a calc_force material that is a body of its own (touching no other body or wall) gets the virtual work of the field around it (partition of unity; all bodies and walls balance exactly)\n";
+    ff << "# _GROUP:a+b: touching bodies with a calc_force member, as one rigid body (virtual work; on a wall the sum of its Amperian rows)\n";
+    ff << "# Rows of touching materials: Amperian, F_X = integral (J_X + curl M_X) x (B - B_X), B_X the open-space field of X's own currents, mutual forces antisymmetrized; an additive source decomposition, not contact tractions\n";
+    ff << "# Rows starting with _ are not bodies of their own: do not add them to the material rows\n";
     ff << "# Per-material Magnetic_Energy is not evaluated (legacy zero placeholder); use _SYSTEM_TOTAL only\n";
-    ff << "# Touching-material rows are an additive source decomposition, not contact tractions\n";
     ff << std::scientific << std::setprecision(15);
-    std::map<std::string, const MatData*> materialByName;
-    for (const auto& md : matData_) materialByName.emplace(md.name, &md); // not a sign twin's colour
     // Polar: about the origin, as the FDM.
     const double centerX = polar() ? 0.0 : 0.5*(nx_-1)*dx_, centerY = polar() ? 0.0 : 0.5*(ny_-1)*dy_;
-    double tFx = 0.0, tFy = 0.0, tTq = 0.0;
-    for (const auto& kv : frc) {
-        const auto& r = kv.second;
-        int cr = 255, cg = 255, cb = 255;
-        auto it = materialByName.find(kv.first);
-        if (it != materialByName.end()) { cr = it->second->rgb[0]; cg = it->second->rgb[1]; cb = it->second->rgb[2]; }
+    for (const auto& row : rows) {
+        const auto& r = row.f;
         const double fmag = std::hypot(r.fx, r.fy);
         const double tqCenter = r.tq - (centerX*r.fy - centerY*r.fx);
-        ff << kv.first << "," << cr << "," << cg << "," << cb << ","
-           << r.fx << "," << r.fy << "," << fmag << ",0,"
+        ff << row.name << "," << (int)row.rgb[0] << "," << (int)row.rgb[1] << "," << (int)row.rgb[2] << ","
+           << r.fx << "," << r.fy << "," << fmag << "," << fmag << ","
            << r.tq << "," << tqCenter << ",0," << r.count << "\n";
-        tFx += r.fx; tFy += r.fy; tTq += r.tq;
     }
     ff << "_SYSTEM_TOTAL,0,0,0,0,0,0,0,0,0," << E << ",0\n";
     closeChecked(ff, forcesPath);
@@ -1769,18 +1889,201 @@ void FemEngine::exportResults(const std::string& outDir) {
     mark("postprocess");
 }
 
-// Amperian force and torque of each calc_force material in the current
-// field state (see the derivation below); count is its triangle count.
-std::map<std::string, FemEngine::BodyForce> FemEngine::computeBodyForces() {
-    // Amperian forces per body (material), the FEM form of the FDM contract
-    // (AmperianForce.h): body X carries its free current J_X and its
-    // magnetization M_X = (nu0 - nu(|B|)) B + M_source (zero outside X), i.e.
-    // the equivalent currents J_X + curl M_X, and
-    //   F_X = integral (J_X + curl M_X) x (B - B_X),
-    // B_X the field of X's own currents. Everything comes from the current
-    // field state; nothing is differenced between steps or positions.
-    //
-    // Two discrete errors are removed by construction.
+int FemEngine::baseMaterialOf(int mid) const {
+    if (mid < 0 || mid >= (int)matData_.size() || matData_[mid].antiAliased) return -1;
+    if (mid < (int)baseMaterials_) return mid;
+    for (int m = 0; m < (int)baseMaterials_ && m < (int)matData_.size(); ++m)
+        if (matData_[m].name == matData_[mid].name) return m; // a sign twin
+    return -1;
+}
+
+std::vector<char> FemEngine::wallNodeFlags() const {
+    const int nVert = (int)mesh_.vertices.size();
+    std::vector<char> wall(nVert, 0);
+    const DomainRect dom = domain();
+    const bool perX = meshOpts_.periodicX, perY = meshOpts_.periodicY;
+    const double tol = kSideTolerance * std::max({std::fabs(dx_), std::fabs(dy_), kBarycentricTolerance});
+    const bool apex = polar() && meshOpts_.polar.rStart <= 0.0;
+    for (int vi = 0; vi < nVert; ++vi) {
+        const Point2D& q = mesh_.vertices[vi].p;
+        if (apex && std::hypot(q.x, q.y) < tol) continue; // the origin is no side
+        const Point2D p = sideCoord(q);
+        const bool onX = std::fabs(p.x - dom.x0) < tol || std::fabs(p.x - dom.x1) < tol;
+        const bool onY = std::fabs(p.y - dom.y0) < tol || std::fabs(p.y - dom.y1) < tol;
+        if ((onX && !perX) || (onY && !perY)) wall[vi] = 1;
+    }
+    return wall;
+}
+
+FemEngine::ForceClusters FemEngine::forceClusters() const {
+    ForceClusters fc;
+    const int nVert = (int)mesh_.vertices.size();
+    const int nTri = (int)mesh_.triangles.size();
+    std::vector<int> sign;
+    periodicClasses(fc.root, sign);
+    const std::vector<char> wallV = wallNodeFlags();
+    fc.wall.assign(nVert, 0);
+    for (int vi = 0; vi < nVert; ++vi)
+        if (wallV[vi]) fc.wall[fc.root[vi]] = 1;
+    auto isBodyTri = [&](int ti) {
+        const int mid = mesh_.triangles[ti].material;
+        return mid >= 0 && mid < (int)matData_.size() && matData_[mid].isBody();
+    };
+    std::vector<int> uf(nVert);
+    std::iota(uf.begin(), uf.end(), 0);
+    auto find = [&](int i) {
+        while (uf[i] != i) { uf[i] = uf[uf[i]]; i = uf[i]; }
+        return i;
+    };
+    for (int ti = 0; ti < nTri; ++ti) {
+        if (!isBodyTri(ti)) continue;
+        const auto& t = mesh_.triangles[ti];
+        const int r0 = find(fc.root[t.v[0]]);
+        for (int a = 1; a < 3; ++a) {
+            const int ra = find(fc.root[t.v[a]]);
+            if (ra != r0) uf[ra] = r0;
+        }
+    }
+    fc.nodeCluster.assign(nVert, -1);
+    std::map<int,int> idOf;
+    for (int ti = 0; ti < nTri; ++ti) {
+        if (!isBodyTri(ti)) continue;
+        const auto& t = mesh_.triangles[ti];
+        const auto ins = idOf.emplace(find(fc.root[t.v[0]]), (int)fc.clusters.size());
+        if (ins.second) fc.clusters.emplace_back();
+        const int id = ins.first->second;
+        auto& cl = fc.clusters[id];
+        ++cl.triangles;
+        const int base = baseMaterialOf(t.material);
+        if (base >= 0) cl.names.push_back(base);
+        for (int a = 0; a < 3; ++a) {
+            const int r = fc.root[t.v[a]];
+            fc.nodeCluster[r] = id;
+            if (fc.wall[r]) cl.wall = true;
+        }
+    }
+    for (auto& cl : fc.clusters) {
+        std::sort(cl.names.begin(), cl.names.end());
+        cl.names.erase(std::unique(cl.names.begin(), cl.names.end()), cl.names.end());
+        for (int n : cl.names) cl.force = cl.force || matData_[n].calcForce;
+    }
+    return fc;
+}
+
+std::vector<FemEngine::BodyForce> FemEngine::virtualWorkForces(const ForceClusters& fc) const {
+    // Virtual work of a rigid motion of cluster C: move every node with the
+    // weight g_C (1 on C, 0 on the other bodies and the walls) and take the
+    // change of the field energy at fixed flux. Only air elements deform, so
+    //   F_C = -sum over air elements of area * T(B) grad g_C,
+    //   T = (B B - |B|^2 I / 2) / mu0,
+    // and the torque is the sum of c x dF at element centroids (T is constant
+    // on an element). g_C = (1/d_C) / sum_D (1/d_D) with d_D the graph
+    // distance from body D, a partition of unity: the forces of all bodies
+    // and the walls ("rest", everything that is not a calc_force cluster)
+    // add up to zero exactly, and a lone body (g = 1) feels no force.
+    const int nC = (int)fc.clusters.size();
+    std::vector<BodyForce> out(nC);
+    const int nVert = (int)mesh_.vertices.size();
+    const int nTri = (int)mesh_.triangles.size();
+    std::vector<int> seedOf(nC, -1);
+    int nSeeds = 0;
+    for (int c = 0; c < nC; ++c)
+        if (fc.clusters[c].force && !fc.clusters[c].wall) seedOf[c] = nSeeds++;
+    if (nSeeds == 0) return out;
+    const int rest = nSeeds;
+    std::vector<int> nodeSeed(nVert, -1);
+    bool anyRest = false;
+    for (int vi = 0; vi < nVert; ++vi) {
+        if (fc.root[vi] != vi) continue;
+        const int c = fc.nodeCluster[vi];
+        if (c >= 0 && seedOf[c] >= 0) nodeSeed[vi] = seedOf[c];
+        else if (c >= 0 || fc.wall[vi]) { nodeSeed[vi] = rest; anyRest = true; }
+    }
+    const int nS = nSeeds + (anyRest ? 1 : 0);
+    if (nS < 2) return out;
+    std::vector<std::vector<std::pair<int,double>>> adj(nVert);
+    for (const auto& t : mesh_.triangles)
+        for (int k = 0; k < 3; ++k) {
+            const int a = fc.root[t.v[k]], b = fc.root[t.v[(k+1)%3]];
+            const auto& pa = mesh_.vertices[t.v[k]].p;
+            const auto& pb = mesh_.vertices[t.v[(k+1)%3]].p;
+            const double l = std::hypot(pa.x - pb.x, pa.y - pb.y);
+            adj[a].push_back({b, l});
+            adj[b].push_back({a, l});
+        }
+    const double inf = std::numeric_limits<double>::infinity();
+    std::vector<std::vector<double>> dist(nS, std::vector<double>(nVert, inf));
+    #pragma omp parallel for schedule(dynamic, 1)
+    for (int s = 0; s < nS; ++s) {
+        auto& d = dist[s];
+        std::priority_queue<std::pair<double,int>, std::vector<std::pair<double,int>>, std::greater<>> pq;
+        for (int vi = 0; vi < nVert; ++vi)
+            if (nodeSeed[vi] == s) { d[vi] = 0.0; pq.push({0.0, vi}); }
+        while (!pq.empty()) {
+            const auto [du, u] = pq.top();
+            pq.pop();
+            if (du > d[u]) continue;
+            for (const auto& [v, l] : adj[u])
+                if (du + l < d[v]) { d[v] = du + l; pq.push({du + l, v}); }
+        }
+    }
+    auto weight = [&](int s, int node) {
+        const int n = fc.root[node];
+        if (nodeSeed[n] >= 0) return nodeSeed[n] == s ? 1.0 : 0.0;
+        double sum = 0.0;
+        for (int d = 0; d < nS; ++d) sum += 1.0 / dist[d][n];
+        return sum > 0.0 ? (1.0 / dist[s][n]) / sum : 0.0;
+    };
+    for (int ti = 0; ti < nTri; ++ti) {
+        const auto& t = mesh_.triangles[ti];
+        if (t.material >= 0 && t.material < (int)matData_.size() && matData_[t.material].isBody()) continue;
+        double g[3][2], area = 0.0, signedArea = 0.0;
+        const auto& p0 = mesh_.vertices[t.v[0]].p;
+        const auto& p1 = mesh_.vertices[t.v[1]].p;
+        const auto& p2 = mesh_.vertices[t.v[2]].p;
+        triangleGradients(p0, p1, p2, g, area, signedArea);
+        if (area < kDegenerate) continue;
+        double bx = 0.0, by = 0.0;
+        elementFluxDensity(A_, t.v, g, bx, by);
+        const double b2 = 0.5 * (bx*bx + by*by);
+        const double Txx = (bx*bx - b2) / kMu0, Tyy = (by*by - b2) / kMu0, Txy = bx*by / kMu0;
+        const double cx = (p0.x + p1.x + p2.x) / 3.0, cy = (p0.y + p1.y + p2.y) / 3.0;
+        for (int c = 0; c < nC; ++c) {
+            const int s = seedOf[c];
+            if (s < 0) continue;
+            const double w[3] = {weight(s, t.v[0]), weight(s, t.v[1]), weight(s, t.v[2])};
+            if (w[0] == w[1] && w[1] == w[2]) continue;
+            const double gx = w[0]*g[0][0] + w[1]*g[1][0] + w[2]*g[2][0];
+            const double gy = w[0]*g[0][1] + w[1]*g[1][1] + w[2]*g[2][1];
+            const double fx = -(Txx*gx + Txy*gy) * area, fy = -(Txy*gx + Tyy*gy) * area;
+            out[c].fx += fx; out[c].fy += fy; out[c].tq += cx*fy - cy*fx;
+        }
+    }
+    return out;
+}
+
+// Forces rows of the current field state.
+//
+// A calc_force material that forms bodies of its own (contact clusters of
+// that material alone, off the walls) gets the partition-of-unity virtual
+// work of its clusters (virtualWorkForces): it is evaluated in the air
+// around the body only, balances exactly against all other bodies and the
+// walls, and converges with the field. A group of touching bodies with a
+// calc_force member gets a "_GROUP:a+b" row, the virtual work of the group.
+//
+// Inside a group, and on a wall, there is no air around a single material,
+// and the per-material rows are the Amperian decomposition (below; the FDM
+// contract): body X carries its free current J_X and its magnetization
+// M_X = (nu0 - nu(|B|)) B + M_source (zero outside X), i.e. the equivalent
+// currents J_X + curl M_X, and
+//   F_X = integral (J_X + curl M_X) x (B - B_X),
+// B_X the field of X's own currents. Everything comes from the current field
+// state; nothing is differenced between steps or positions. Its rows of
+// touching materials are a source decomposition, not contact tractions, and
+// converge slowly with the mesh; the group row is the reliable quantity.
+std::vector<FemEngine::ForceRow> FemEngine::computeBodyForces() {
+    // Two discrete errors of the Amperian decomposition are removed by
+    // construction.
     // 1. Self force. A rigid body exerts no net force on itself, but on an
     //    unstructured mesh X's large self field does not cancel exactly (a
     //    lone magnet got a force of first order in h). The field splits
@@ -1798,13 +2101,28 @@ std::map<std::string, FemEngine::BodyForce> FemEngine::computeBodyForces() {
     //      F_X = F_X[W] + sum_{Y != X} (F_{X<-Y} - F_{Y<-X}) / 2.
     //    Internal forces of an assembly cancel exactly; the force of the
     //    walls (W, X's own images included) is kept.
+    // The bodies of the decomposition are the materials that need it (the
+    // "atoms") and one body of all other sources: the other sources act on
+    // the atoms through their field only, so they need one solve, not one
+    // each (an anti-aliased rim has a colour per shade).
     //
     // Discrete currents: J_X per element, and on each edge the sheet current
     // K = M_X x n of the element(s) of X beside it, against the mean field of
     // the two elements. Source-free materials (mu_r = 1, no current, no
     // magnetization) and implicit air carry no current and get no force.
     using ForceAccum = BodyForce;
-    std::map<std::string, ForceAccum> frc;
+    const ForceClusters fc = forceClusters();
+    const std::vector<BodyForce> vw = virtualWorkForces(fc);
+    // Atoms: calc_force materials in a group, and every material of a
+    // calc_force cluster on a wall (no air separates it from the wall).
+    std::vector<char> atomFlag(baseMaterials_, 0);
+    for (const auto& cl : fc.clusters) {
+        if (!cl.force) continue;
+        for (int n : cl.names)
+            if (n < (int)baseMaterials_ && (cl.wall || (cl.names.size() > 1 && matData_[n].calcForce))) atomFlag[n] = 1;
+    }
+    std::vector<int> atoms;
+    for (int n = 0; n < (int)baseMaterials_; ++n) if (atomFlag[n]) atoms.push_back(n);
     const int nTri = (int)mesh_.triangles.size();
     const int nVert = (int)mesh_.vertices.size();
     const double nu0 = 1.0 / kMu0;
@@ -1829,7 +2147,6 @@ std::map<std::string, FemEngine::BodyForce> FemEngine::computeBodyForces() {
         triBx[ti] = bx; triBy[ti] = by;
         const int mid = t.material;
         if (mid < 0 || mid >= (int)matData_.size()) continue; // implicit air: M = 0
-        if (matData_[mid].calcForce) ++frc[matData_[mid].name].count;
         const double chiTerm = nu0 - evalNu(std::hypot(bx, by), mid);
         triMx[ti] = chiTerm * bx; triMy[ti] = chiTerm * by;
         triMx[ti] += elemMx_[ti];
@@ -2079,20 +2396,51 @@ std::map<std::string, FemEngine::BodyForce> FemEngine::computeBodyForces() {
         return area * v;
     };
 
+    // The force bodies of the Amperian decomposition ("atoms": calc_force
+    // materials whose cluster has other bodies or touches a wall, and every
+    // material of a calc_force cluster on a wall) and, as one more body, all
+    // other sources together: the wall field W needs every source's open-space
+    // field removed, and the other sources only act as one field.
+    std::vector<char> present(matData_.size(), 0);
+    for (const auto& t : mesh_.triangles)
+        if (t.material >= 0 && t.material < (int)matData_.size()) present[t.material] = 1;
+    std::vector<std::vector<char>> bodies; // material membership
+    std::vector<int> atomBase;             // base material of each atom
+    for (int n : atoms) {
+        std::vector<char> member(matData_.size(), 0);
+        bool any = false;
+        for (int mid = 0; mid < (int)matData_.size(); ++mid)
+            if (baseMaterialOf(mid) == n && present[mid] && isSourceMaterial(mid)) member[mid] = 1, any = true;
+        if (!any) continue; // no source in this step: no force
+        bodies.push_back(member);
+        atomBase.push_back(n);
+    }
+    const int nAtoms = (int)bodies.size();
+    {
+        std::vector<char> rest(matData_.size(), 0);
+        bool any = false;
+        for (int mid = 0; mid < (int)matData_.size(); ++mid) {
+            bool inAtom = false;
+            for (const auto& b : bodies) inAtom = inAtom || b[mid];
+            if (!inAtom && present[mid] && isSourceMaterial(mid)) { rest[mid] = 1; any = true; }
+        }
+        if (any) bodies.push_back(rest);
+    }
+    auto inBody = [&](const std::vector<char>& member, int mid) {
+        return mid >= 0 && mid < (int)member.size() && member[mid];
+    };
+
     // K0 = K(nu0) on the unknowns of the self solve, factorized once.
     const auto fixedNodes = openSpace ? openFixed : dirichletNodes();
     std::vector<int> freeNodes, dofSigns;
     const std::vector<int> roots = periodicDofRoots(fixedNodes, freeNodes, dofSigns);
     const int nFree = (int)freeNodes.size();
     const bool returnPath = openSpace || hasCurrentReturn();
-    std::vector<int> forceBodies;
-    for (int mid = 0; mid < (int)matData_.size(); ++mid)
-        if (isSourceMaterial(mid) && matData_[mid].calcForce) forceBodies.push_back(mid);
     SpMat K0ff;
     Eigen::SimplicialLDLT<SpMat> k0ldlt;
     // Couplings of unknowns to fixed nodes, for the Dirichlet lift.
     std::vector<std::tuple<int,int,double>> lift;
-    if (!forceBodies.empty() && nFree > 0) {
+    if (nAtoms > 0 && nFree > 0) {
         std::vector<Eigen::Triplet<double>> trips;
         trips.reserve((size_t)nTri * 9);
         for (int ti = 0; ti < nTri; ++ti) {
@@ -2130,10 +2478,10 @@ std::map<std::string, FemEngine::BodyForce> FemEngine::computeBodyForces() {
                 const int r = roots[mesh_.triangles[ti].v[a]];
                 if (r >= 0) lumped[r] += triArea[ti] / 3.0;
             }
-    // Sheet current of body X on edge e: K = M_X x n of X's side(s).
-    auto sheetCurrent = [&](const EdgeInfo& e, int body) {
-        const bool in0 = mesh_.triangles[e.t0].material == body;
-        const bool in1 = e.t1 >= 0 && mesh_.triangles[e.t1].material == body;
+    // Sheet current of a body on edge e: K = M x n of the body's side(s).
+    auto sheetCurrent = [&](const EdgeInfo& e, const std::vector<char>& member) {
+        const bool in0 = inBody(member, mesh_.triangles[e.t0].material);
+        const bool in1 = e.t1 >= 0 && inBody(member, mesh_.triangles[e.t1].material);
         double k = 0.0;
         if (in0) k += triMx[e.t0]*e.ny - triMy[e.t0]*e.nx;
         if (in1) {
@@ -2145,26 +2493,29 @@ std::map<std::string, FemEngine::BodyForce> FemEngine::computeBodyForces() {
         }
         return k;
     };
-    // Field B_Y of the currents of body Y, per triangle (see above).
+    // Field of the currents of a body, per triangle (see above).
     bool selfFieldOk = true;
-    auto jzOf = [&](int mid) { return appliedJz(mid); };
-    auto bodyField = [&](int body, std::vector<double>& fx, std::vector<double>& fy) {
+    auto bodyField = [&](const std::vector<char>& member, std::vector<double>& fx, std::vector<double>& fy) {
         Eigen::VectorXd rf = Eigen::VectorXd::Zero(nFree);
-        const double jz = jzOf(body);
+        double netLoad = 0.0; // over every node, fixed ones included
         for (int ti = 0; ti < nTri; ++ti) {
             const auto& t = mesh_.triangles[ti];
-            if (t.material != body || triArea[ti] <= 0.0) continue;
+            if (!inBody(member, t.material) || triArea[ti] <= 0.0) continue;
+            const double jz = appliedJz(t.material);
             const auto& g = triGrad[ti];
             for (int a = 0; a < 3; ++a) {
-                const int r = roots[t.v[a]];
-                if (r < 0) continue;
                 const double load = jz * triArea[ti] / 3.0 +
                                     triArea[ti] * (triMx[ti] * g[2*a+1] - triMy[ti] * g[2*a]);
-                rf[r] += dofSigns[t.v[a]] * load;
+                netLoad += load;
+                const int r = roots[t.v[a]];
+                if (r >= 0) rf[r] += dofSigns[t.v[a]] * load;
             }
         }
-        if (!returnPath && lumped.sum() > 0.0) rf -= (rf.sum() / lumped.sum()) * lumped;
-        std::map<int,double> wall; // free-space potential of Y on the walls
+        // Without a return path the net current of the body (zero for a
+        // magnetization) is balanced by a uniform background. It is summed
+        // over all nodes: a fixed (gauge) node's load is part of it too.
+        if (!returnPath && lumped.sum() > 0.0) rf -= (netLoad / lumped.sum()) * lumped;
+        std::map<int,double> wall; // free-space potential of the body on the walls
         if (openSpace) {
             // Sources: sheet segments and current-carrying elements, binned
             // in cells. A cell far from a wall node (free kernel) acts by its
@@ -2173,15 +2524,17 @@ std::map<std::string, FemEngine::BodyForce> FemEngine::computeBodyForces() {
             struct Item { double ax, ay, bx, by, cx, cy, q; int tri; }; // tri < 0: sheet
             std::vector<Item> items;
             for (const auto& e : edges) {
-                const double k = sheetCurrent(e, body);
+                const double k = sheetCurrent(e, member);
                 if (k == 0.0) continue;
                 const double hx = 0.5 * e.len * e.ny, hy = -0.5 * e.len * e.nx; // half tangent
                 items.push_back({e.mx - hx, e.my - hy, e.mx + hx, e.my + hy, 0.0, 0.0, k, -1});
             }
-            if (jz != 0.0)
-                for (int ti = 0; ti < nTri; ++ti)
-                    if (mesh_.triangles[ti].material == body && triArea[ti] > 0.0)
-                        items.push_back({0.0, 0.0, 0.0, 0.0, 0.0, 0.0, jz, ti});
+            for (int ti = 0; ti < nTri; ++ti) {
+                const int mid = mesh_.triangles[ti].material;
+                if (!inBody(member, mid) || triArea[ti] <= 0.0) continue;
+                const double jz = appliedJz(mid);
+                if (jz != 0.0) items.push_back({0.0, 0.0, 0.0, 0.0, 0.0, 0.0, jz, ti});
+            }
             const int nc = kForceCells;
             const DomainRect cbox = physicalBox();
             const double cw = (cbox.x1 - cbox.x0) / nc, ch = (cbox.y1 - cbox.y0) / nc;
@@ -2287,27 +2640,27 @@ std::map<std::string, FemEngine::BodyForce> FemEngine::computeBodyForces() {
             }
         }
     };
-    // Force and torque of the currents of body Z in the field (fx, fy):
-    // J_Z x B at element centroids, and the sheet currents of Z against the
-    // mean field of the two elements of each edge.
-    auto forceIn = [&](int body, const std::vector<double>& fx, const std::vector<double>& fy) {
+    // Force and torque of the currents of a body in the field (fx, fy):
+    // J x B at element centroids, and the sheet currents against the mean
+    // field of the two elements of each edge.
+    auto forceIn = [&](const std::vector<char>& member, const std::vector<double>& fx, const std::vector<double>& fy) {
         ForceAccum acc;
         auto add = [&](double gx, double gy, double px, double py) {
             acc.fx += gx; acc.fy += gy; acc.tq += px*gy - py*gx;
         };
-        const double jz = jzOf(body);
-        if (jz != 0.0)
-            for (int ti = 0; ti < nTri; ++ti) {
-                const auto& t = mesh_.triangles[ti];
-                if (t.material != body || triArea[ti] <= 0.0) continue;
-                const auto& p0 = mesh_.vertices[t.v[0]].p;
-                const auto& p1 = mesh_.vertices[t.v[1]].p;
-                const auto& p2 = mesh_.vertices[t.v[2]].p;
-                const double I = jz * triArea[ti];
-                add(-I * fy[ti], I * fx[ti], (p0.x+p1.x+p2.x)/3.0, (p0.y+p1.y+p2.y)/3.0);
-            }
+        for (int ti = 0; ti < nTri; ++ti) {
+            const auto& t = mesh_.triangles[ti];
+            if (!inBody(member, t.material) || triArea[ti] <= 0.0) continue;
+            const double jz = appliedJz(t.material);
+            if (jz == 0.0) continue;
+            const auto& p0 = mesh_.vertices[t.v[0]].p;
+            const auto& p1 = mesh_.vertices[t.v[1]].p;
+            const auto& p2 = mesh_.vertices[t.v[2]].p;
+            const double I = jz * triArea[ti];
+            add(-I * fy[ti], I * fx[ti], (p0.x+p1.x+p2.x)/3.0, (p0.y+p1.y+p2.y)/3.0);
+        }
         for (const auto& e : edges) {
-            const double k = sheetCurrent(e, body);
+            const double k = sheetCurrent(e, member);
             if (k == 0.0) continue;
             double bx = fx[e.t0], by = fy[e.t0];
             if (e.t1 >= 0) {
@@ -2319,41 +2672,100 @@ std::map<std::string, FemEngine::BodyForce> FemEngine::computeBodyForces() {
         }
         return acc;
     };
-    // Pair forces P[Z][Y] (Z in the field of Y) for every pair with a force
-    // body, and the wall field W = B - sum_Y B_Y.
-    std::vector<int> sources;
-    {
-        std::vector<char> present(matData_.size(), 0);
-        for (const auto& t : mesh_.triangles)
-            if (t.material >= 0 && t.material < (int)matData_.size()) present[t.material] = 1;
-        for (int mid = 0; mid < (int)matData_.size(); ++mid)
-            if (present[mid] && isSourceMaterial(mid)) sources.push_back(mid);
-    }
-    std::vector<char> isForce(matData_.size(), 0);
-    for (int mid : forceBodies) isForce[mid] = 1;
-    std::map<std::pair<int,int>, ForceAccum> pair;
+    // Pair forces P[Z][Y] (Z in the field of Y) for every pair with an atom,
+    // and the wall field W = B - sum_Y B_Y.
+    const int nBodies = (int)bodies.size();
+    std::vector<std::vector<ForceAccum>> pair(nBodies, std::vector<ForceAccum>(nBodies));
     std::vector<double> wallBx = triBx, wallBy = triBy, fx, fy;
-    if (!forceBodies.empty())
-        for (const int y : sources) {
-            bodyField(y, fx, fy);
+    std::vector<ForceAccum> atomForce(nAtoms);
+    if (nAtoms > 0) {
+        for (int y = 0; y < nBodies; ++y) {
+            bodyField(bodies[y], fx, fy);
             for (int ti = 0; ti < nTri; ++ti) { wallBx[ti] -= fx[ti]; wallBy[ti] -= fy[ti]; }
-            for (const int z : sources)
-                if (z != y && (isForce[y] || isForce[z])) pair[{z, y}] = forceIn(z, fx, fy);
+            for (int z = 0; z < nBodies; ++z)
+                if (z != y && (z < nAtoms || y < nAtoms)) pair[z][y] = forceIn(bodies[z], fx, fy);
         }
-    if (!selfFieldOk)
-        std::cerr << "[WARNING] FEM forces: a body-field solve failed; forces include its self term" << std::endl;
-    for (const int x : forceBodies) {
-        ForceAccum f = forceIn(x, wallBx, wallBy);
-        for (const int y : sources) {
-            if (y == x) continue;
-            const ForceAccum& a = pair[{x, y}];
-            const ForceAccum& b = pair[{y, x}];
-            f.fx += 0.5 * (a.fx - b.fx); f.fy += 0.5 * (a.fy - b.fy); f.tq += 0.5 * (a.tq - b.tq);
+        if (!selfFieldOk)
+            std::cerr << "[WARNING] FEM forces: a body-field solve failed; forces include its self term" << std::endl;
+        for (int x = 0; x < nAtoms; ++x) {
+            ForceAccum f = forceIn(bodies[x], wallBx, wallBy);
+            for (int y = 0; y < nBodies; ++y) {
+                if (y == x) continue;
+                f.fx += 0.5 * (pair[x][y].fx - pair[y][x].fx);
+                f.fy += 0.5 * (pair[x][y].fy - pair[y][x].fy);
+                f.tq += 0.5 * (pair[x][y].tq - pair[y][x].tq);
+            }
+            atomForce[x] = f;
         }
-        auto& acc = frc[matData_[x].name];
-        acc.fx += f.fx; acc.fy += f.fy; acc.tq += f.tq;
     }
-    return frc;
+    auto atomOf = [&](int base) {
+        for (int x = 0; x < nAtoms; ++x) if (atomBase[x] == base) return x;
+        return -1;
+    };
+
+    // Rows: every calc_force material in configuration order, then the groups.
+    std::vector<ForceRow> rows;
+    for (int m = 0; m < (int)baseMaterials_ && m < (int)matData_.size(); ++m) {
+        const auto& md = matData_[m];
+        if (!md.calcForce || md.antiAliased) continue;
+        ForceRow row;
+        row.name = md.name;
+        row.rgb = md.rgb;
+        row.group = false;
+        for (int ti = 0; ti < nTri; ++ti)
+            if (baseMaterialOf(mesh_.triangles[ti].material) == m) ++row.f.count;
+        if (atomFlag[m]) {
+            const int x = atomOf(m);
+            if (x >= 0) { row.f.fx = atomForce[x].fx; row.f.fy = atomForce[x].fy; row.f.tq = atomForce[x].tq; }
+        } else {
+            for (size_t c = 0; c < fc.clusters.size(); ++c) {
+                const auto& cl = fc.clusters[c];
+                if (cl.names.size() == 1 && cl.names[0] == m && cl.force && !cl.wall) {
+                    row.f.fx += vw[c].fx; row.f.fy += vw[c].fy; row.f.tq += vw[c].tq;
+                }
+            }
+        }
+        rows.push_back(row);
+    }
+    // Groups: touching bodies with a calc_force material, keyed by their
+    // materials (clusters of the same materials add up), in configuration
+    // order of their materials.
+    std::map<std::vector<int>, size_t> groupRow;
+    for (const auto& cl : fc.clusters)
+        if (cl.force && cl.names.size() >= 2) groupRow.emplace(cl.names, 0);
+    for (auto& kv : groupRow) {
+        ForceRow row;
+        row.name = "_GROUP:";
+        for (size_t k = 0; k < kv.first.size(); ++k)
+            row.name += (k ? "+" : "") + matData_[kv.first[k]].name;
+        row.group = true;
+        for (int n : kv.first)
+            if (matData_[n].calcForce) { row.rgb = matData_[n].rgb; break; }
+        kv.second = rows.size();
+        rows.push_back(row);
+    }
+    for (size_t c = 0; c < fc.clusters.size(); ++c) {
+        const auto& cl = fc.clusters[c];
+        if (!cl.force || cl.names.size() < 2) continue;
+        BodyForce& f = rows[groupRow.at(cl.names)].f;
+        f.count += cl.triangles;
+        if (!cl.wall) { f.fx += vw[c].fx; f.fy += vw[c].fy; f.tq += vw[c].tq; }
+    }
+    // A group on a wall: the sum of its materials' Amperian forces (their
+    // mutual forces cancel exactly), once per group.
+    for (const auto& kv : groupRow) {
+        bool onWall = false;
+        for (const auto& cl : fc.clusters) onWall = onWall || (cl.names == kv.first && cl.force && cl.wall);
+        if (!onWall) continue;
+        BodyForce& f = rows[kv.second].f;
+        f.fx = f.fy = f.tq = 0.0;
+        for (int n : kv.first) {
+            const int x = atomOf(n);
+            if (x < 0) continue;
+            f.fx += atomForce[x].fx; f.fy += atomForce[x].fy; f.tq += atomForce[x].tq;
+        }
+    }
+    return rows;
 }
 
 // Flux linkage of the configured paths (material-pair averages or
@@ -2766,6 +3178,17 @@ void FemEngine::assembleFixedPointMatrix(Eigen::SparseMatrix<double,Eigen::RowMa
 }
 
 int FemEngine::solve() {
+    const int rc = solveField();
+    // The level of a gauge-pinned potential is arbitrary; keep A = 0 at
+    // node 0, as the exported fields had it before the pin left the bodies.
+    if (gaugePinned_ && rc != 1 && A_.size() > 0) {
+        const double a0 = A_[0];
+        A_.array() -= a0;
+    }
+    return rc;
+}
+
+int FemEngine::solveField() {
     const int N = (int)mesh_.vertices.size();
     // Keep a caller-provided initial guess (e.g. the solution interpolated
     // from the previous adaptive mesh) as the Newton starting point; it only
@@ -3008,13 +3431,57 @@ int FemEngine::refine(const std::string& outDir, std::string& err) {
     std::ostringstream records;
     records << "{\"rounds\":[";
     bool firstRecord = true;
-    // refinement.status: rounds_exhausted | target_reached |
+    // refinement.status: rounds_exhausted | target_reached | force_converged |
     // no_new_points | solve_failed | remesh_failed | rollback_failed
     std::string stopReason = "rounds_exhausted";
     std::string stopMessage;
     int rc = 0;
+    int rounds = 0;
     bool solved = false; // true when A_ is the solution on the current mesh_
+    // Force goal: the virtual-work forces and torques of the calc_force
+    // bodies, as (Fx R, Fy R, T) with R the largest body radius about the
+    // origin (forces and torques on one scale), keyed by the bodies' materials.
+    std::map<std::vector<int>, std::array<double,3>> lastForces;
+    double forceChange = -1.0;
+    auto bodyForces = [&]() {
+        std::map<std::vector<int>, std::array<double,3>> q;
+        const ForceClusters fc = forceClusters();
+        const std::vector<BodyForce> vw = virtualWorkForces(fc);
+        double R = 0.0;
+        for (int vi = 0; vi < (int)mesh_.vertices.size(); ++vi) {
+            const int c = fc.nodeCluster[fc.root[vi]];
+            if (c >= 0 && fc.clusters[c].force && !fc.clusters[c].wall)
+                R = std::max(R, std::hypot(mesh_.vertices[vi].p.x, mesh_.vertices[vi].p.y));
+        }
+        for (size_t c = 0; c < fc.clusters.size(); ++c) {
+            const auto& cl = fc.clusters[c];
+            if (!cl.force || cl.wall) continue;
+            auto& v = q[cl.names];
+            v[0] += vw[c].fx * R; v[1] += vw[c].fy * R; v[2] += vw[c].tq;
+        }
+        return q;
+    };
+    auto relativeChange = [](const std::map<std::vector<int>, std::array<double,3>>& a,
+                             const std::map<std::vector<int>, std::array<double,3>>& b) {
+        // Scale: the largest value of either round (a force that drops to
+        // zero is a change, not convergence).
+        double scale = 0.0, diff = 0.0;
+        for (const auto* m : {&a, &b})
+            for (const auto& kv : *m) for (double v : kv.second) scale = std::max(scale, std::fabs(v));
+        for (const auto& kv : a) {
+            const auto it = b.find(kv.first);
+            for (int k = 0; k < 3; ++k)
+                diff = std::max(diff, std::fabs(kv.second[k] - (it == b.end() ? 0.0 : it->second[k])));
+        }
+        for (const auto& kv : b)
+            if (!a.count(kv.first)) for (double v : kv.second) diff = std::max(diff, std::fabs(v));
+        return scale > 0.0 ? diff / scale : 0.0;
+    };
     auto writeRecords = [&]() {
+        refineForceGoal_ = !lastForces.empty();
+        refineStatus_ = stopReason;
+        refineRounds_ = rounds;
+        refineForceChange_ = forceChange;
         std::string msg;
         for (char ch : stopMessage) {
             if (ch == '"' || ch == '\\') msg += '\\';
@@ -3024,8 +3491,23 @@ int FemEngine::refine(const std::string& outDir, std::string& err) {
         records << "],\"status\":\"" << stopReason << "\"";
         if (!msg.empty()) records << ",\"message\":\"" << msg << "\"";
         records << "}";
-        if (stopReason == "rounds_exhausted")
+        if (forceRefinement_ && !lastForces.empty() && stopReason != "force_converged") {
+            // Measured once or more without converging (one measurement:
+            // max_rounds 0, or the refinement stopped after round 0).
+            std::ostringstream os;
+            os << "[WARNING] FEM forces: not converged to force_tolerance " << forceTolerance_;
+            if (transient_) os << " in step " << step_ + 1;
+            os << " (refinement " << stopReason;
+            if (forceChange >= 0.0) os << ", last change " << forceChange;
+            os << "); refine the mesh (solver.fem.refinement.max_rounds, solver.fem.mesh.max_nodes) for accurate forces";
+            std::cerr << os.str() << std::endl;
+        } else if (stopReason == "rounds_exhausted" && lastForces.empty()) {
             std::cerr << "[WARNING] FEM refinement: max_rounds exhausted before target_relative_error" << std::endl;
+        }
+        // One file per run: the first step's (a transient run refines every
+        // step; fem_report.json lists each step's outcome). Chunk workers
+        // never write it.
+        if (chunkWorker_ || step_ != 0) return;
         fs::create_directories(fs::path(outDir) / "Mesh");
         std::ofstream rf(fs::path(outDir) / "Mesh" / "refinement.json");
         rf << records.str();
@@ -3034,7 +3516,36 @@ int FemEngine::refine(const std::string& outDir, std::string& err) {
     for (int round = 0; round < refinementMaxRounds_; ++round) {
         rc = solve();
         solved = true;
+        rounds = round + 1;
         if (rc != 0) { stopReason = "solve_failed"; break; }
+        // The force goal (when there are bodies to measure; else the
+        // energy-norm target below).
+        bool forceGoal = false, forceDone = false;
+        if (forceRefinement_) {
+            auto q = bodyForces();
+            forceGoal = !q.empty();
+            if (forceGoal && !lastForces.empty()) {
+                forceChange = relativeChange(q, lastForces);
+                forceDone = forceChange < forceTolerance_;
+            }
+            if (forceGoal) lastForces = std::move(q);
+            if (!forceGoal && round == 0) {
+                // Every calc_force body touches a nonperiodic side: no body
+                // has air all around it, so there is no virtual work to
+                // converge (its rows are Amperian only).
+                if (forceRefinementAuto_) {
+                    if (!std::exchange(noForceBodiesWarned_, true))
+                        std::cerr << "[WARNING] FEM forces: every calc_force body touches a nonperiodic side; the "
+                                     "automatic force refinement is skipped (its rows are Amperian only; set "
+                                     "solver.fem.refinement to refine the mesh)" << std::endl;
+                    stopReason = "no_force_bodies";
+                    break;
+                }
+                if (!std::exchange(noForceBodiesWarned_, true))
+                    std::cerr << "[WARNING] FEM forces: every calc_force body touches a nonperiodic side; "
+                                 "force_tolerance cannot be measured, refining to target_relative_error" << std::endl;
+            }
+        }
         const int ne = (int)mesh_.triangles.size();
         const int N = (int)mesh_.vertices.size();
         std::vector<double> eta(ne, 0.0);
@@ -3090,8 +3601,11 @@ int FemEngine::refine(const std::string& outDir, std::string& err) {
         if (!firstRecord) records << ",";
         firstRecord = false;
         records << "{\"round\":" << round << ",\"nodes\":" << N << ",\"elements\":" << ne
-                << ",\"eta\":" << std::sqrt(total) << ",\"eta_rel\":" << etaRel << "}";
-        if (etaRel <= refinementTarget_ || total < kTinyNorm) { stopReason = "target_reached"; break; }
+                << ",\"eta\":" << std::sqrt(total) << ",\"eta_rel\":" << etaRel;
+        if (forceGoal && round > 0) records << ",\"force_change\":" << forceChange;
+        records << "}";
+        if (forceDone) { stopReason = "force_converged"; break; }
+        if (!forceGoal && (etaRel <= refinementTarget_ || total < kTinyNorm)) { stopReason = "target_reached"; break; }
 
         std::vector<int> order(ne);
         std::iota(order.begin(), order.end(), 0);
@@ -3288,7 +3802,19 @@ int FemEngine::refine(const std::string& outDir, std::string& err) {
         solved = false;
     }
     // The last remesh (max_rounds reached) has not been solved yet.
-    if (!solved) rc = solve();
+    if (!solved) {
+        rc = solve();
+        rounds = refinementMaxRounds_ + 1;
+        if (rc == 0 && forceRefinement_) {
+            auto q = bodyForces();
+            if (!q.empty() && !lastForces.empty()) {
+                forceChange = relativeChange(q, lastForces);
+                if (forceChange < forceTolerance_) stopReason = "force_converged";
+            }
+            // max_rounds 0: one measurement, not converged.
+            if (!q.empty()) lastForces = std::move(q);
+        }
+    }
     writeRecords();
     return rc;
 }
@@ -3339,15 +3865,44 @@ int FemEngine::run(const std::string& outDir, FemEngineResult* info) {    FemEng
     // yaml-cpp throws on a value of the wrong type.
     try { parsed = parseConfig(err); }
     catch (const std::exception& e) { err = std::string("FEM_UNSUPPORTED: invalid configuration value: ") + e.what(); }
+    // transient.parallel_chunks = K > 1, as the FDM: K contiguous chunks of
+    // the sweep run concurrently on independent engines (each with its own
+    // model); this engine runs the first one. Each chunk's first step starts
+    // from zero instead of the previous step's field.
+    std::vector<std::unique_ptr<FemEngine>> workers;
+    std::vector<FemEngineResult> workerInfo;
+    std::vector<int> workerRc;
+    std::vector<std::thread> threads;
+    // Every exit (early returns included) joins the chunk threads and
+    // restores the OpenMP thread count.
+    struct JoinChunks {
+        std::vector<std::thread>& threads;
+        int ompThreadsBefore = 0;
+        void finish() {
+            for (auto& t : threads) if (t.joinable()) t.join();
+#ifdef _OPENMP
+            if (ompThreadsBefore > 0) omp_set_num_threads(ompThreadsBefore);
+#endif
+            ompThreadsBefore = 0;
+        }
+        ~JoinChunks() { finish(); }
+    } joinChunks{threads};
     // Every exit writes fem_report.json; once a mesh exists, its inspection
-    // artifacts are written too (also when it failed the quality gate).
-    auto failWith = [&](const char* status, bool withMesh) {
-        if (withMesh && !mesh_.triangles.empty()) {
+    // artifacts are written too (also when it failed the quality gate). A
+    // failure stops the other chunks of a parallel sweep (they check the
+    // shared flag between steps) and waits for them, so that no chunk writes
+    // results after the report.
+    auto failWith = [&](const std::string& status, bool withMesh) {
+        if (cancel_) cancel_->store(true);
+        joinChunks.finish();
+        // A chunk worker leaves the shared files (Mesh/, the report) to the
+        // first chunk's engine, which reports the worker's status.
+        if (withMesh && !chunkWorker_ && !mesh_.triangles.empty()) {
             try { exportMeshArtifacts(outDir, 0); }
             catch (const std::exception& e) { std::cerr << "[WARNING] FEM: mesh artifacts not written: " << e.what() << std::endl; }
         }
         if (!chunkWorker_) try { writeReport(outDir, status, err, 1); } catch (...) {}
-        res.exitCode = 1; res.error = err; if (info) *info = res;
+        res.exitCode = 1; res.status = status; res.error = err; if (info) *info = res;
         std::cerr << err << std::endl;
         return 1;
     };
@@ -3362,19 +3917,6 @@ int FemEngine::run(const std::string& outDir, FemEngineResult* info) {    FemEng
     stepStatus_.clear();
     bool nonconverged = false;
     int rc = 0;
-    // transient.parallel_chunks = K > 1, as the FDM: K contiguous chunks of
-    // the sweep run concurrently on independent engines (each with its own
-    // model); this engine runs the first one. Each chunk's first step starts
-    // from zero instead of the previous step's field.
-    std::vector<std::unique_ptr<FemEngine>> workers;
-    std::vector<FemEngineResult> workerInfo;
-    std::vector<int> workerRc;
-    std::vector<std::thread> threads;
-    int ompThreadsBefore = 0;
-    struct JoinChunks {
-        std::vector<std::thread>& threads;
-        ~JoinChunks() { for (auto& t : threads) if (t.joinable()) t.join(); }
-    } joinChunks{threads};
     if (transient_ && !meshOnly_ && !chunked_ && model_ && std::min(model_->modelParallelChunks(), steps) > 1) {
         const int K = std::min(model_->modelParallelChunks(), steps);
         std::vector<int> bounds(K + 1);
@@ -3386,12 +3928,14 @@ int FemEngine::run(const std::string& outDir, FemEngineResult* info) {    FemEng
             w->chunkBegin_ = bounds[k]; w->chunkEnd_ = bounds[k + 1];
             workers.push_back(std::move(w));
         }
+        cancel_ = std::make_shared<std::atomic<bool>>(false);
+        for (auto& w : workers) w->cancel_ = cancel_;
         chunked_ = true; chunkBegin_ = 0; chunkEnd_ = bounds[1];
         workerInfo.resize(workers.size());
         workerRc.assign(workers.size(), 0);
 #ifdef _OPENMP
         const int chunkThreads = std::max(1, omp_get_max_threads() / K);
-        ompThreadsBefore = omp_get_max_threads();
+        joinChunks.ompThreadsBefore = omp_get_max_threads();
         omp_set_num_threads(chunkThreads);
 #else
         const int chunkThreads = 1;
@@ -3411,7 +3955,9 @@ int FemEngine::run(const std::string& outDir, FemEngineResult* info) {    FemEng
     // A chunk starts mid-sweep: slide to its first step (the loop applies the last slide).
     if (transient_ && model_->modelSliding())
         for (int s = 1; s < firstStep; ++s) model_->modelAdvanceSlide();
+    bool cancelled = false;
     for (int step = firstStep; step < endStep; ++step) {
+        if (cancel_ && cancel_->load()) { cancelled = true; break; } // another chunk failed
         step_ = step;
         if (transient_) {
             // Same header as the FDM: the WebUI reads it for progress.
@@ -3440,6 +3986,7 @@ int FemEngine::run(const std::string& outDir, FemEngineResult* info) {    FemEng
                 err = std::string("FEM_EXPORT_FAILED: ") + e.what();
                 return failWith("export_failed", false);
             }
+            res.status = "mesh_only";
             if (info) *info = res;
             std::cout << "FEM mesh generated (mesh_only, no solve). nodes=" << res.nodes
                       << " triangles=" << res.triangles << std::endl;
@@ -3453,14 +4000,18 @@ int FemEngine::run(const std::string& outDir, FemEngineResult* info) {    FemEng
                 const Point2D lv = latticeOf(mesh_.vertices[v].p);
                 const double fx = std::max(0.0, std::min(nx_ - 1.0, lv.x));
                 const double fy = std::max(0.0, std::min(ny_ - 1.0, lv.y));
-                const int i0 = std::min(nx_ - 2, (int)fx), j0 = std::min(ny_ - 2, (int)fy);
-                const double tx = fx - i0, ty = fy - j0;
-                const double a = (1-tx)*(1-ty)*prevAz_(i0, j0) + tx*(1-ty)*prevAz_(i0+1, j0) +
-                                 (1-tx)*ty*prevAz_(i0, j0+1) + tx*ty*prevAz_(i0+1, j0+1);
+                // Bilinear on the cell (i0, j0)-(i1, j1); a lattice one pixel
+                // wide has a single column (row).
+                const int i0 = std::max(0, std::min(nx_ - 2, (int)fx)), j0 = std::max(0, std::min(ny_ - 2, (int)fy));
+                const int i1 = std::min(nx_ - 1, i0 + 1), j1 = std::min(ny_ - 1, j0 + 1);
+                const double tx = i1 > i0 ? fx - i0 : 0.0, ty = j1 > j0 ? fy - j0 : 0.0;
+                const double a = (1-tx)*(1-ty)*prevAz_(i0, j0) + tx*(1-ty)*prevAz_(i1, j0) +
+                                 (1-tx)*ty*prevAz_(i0, j1) + tx*ty*prevAz_(i1, j1);
                 A_[v] = std::isfinite(a) ? a : 0.0;
             }
         }
         int src = 0;
+        refineStatus_.clear(); refineRounds_ = 0; refineForceChange_ = -1.0; refineForceGoal_ = false;
         if (refinementEnabled_) {
             // refine() leaves A_ solved on the final mesh (no extra solve here).
             try {
@@ -3478,7 +4029,8 @@ int FemEngine::run(const std::string& outDir, FemEngineResult* info) {    FemEng
         res.nodes = (int)mesh_.vertices.size();
         res.triangles = (int)mesh_.triangles.size();
         stepStatus_.push_back({step, anyNonlinear() && nonlinearEnabled_, src == 0, lastIterations_,
-                               lastResidual_, res.nodes, res.triangles});
+                               lastResidual_, res.nodes, res.triangles,
+                               refineStatus_, refineRounds_, refineForceChange_, refineForceGoal_});
         if (src == 2) nonconverged = true;
         try {
             exportResults(outDir);
@@ -3490,17 +4042,30 @@ int FemEngine::run(const std::string& outDir, FemEngineResult* info) {    FemEng
         if (transient_)
             std::cout << "FEM step " << step + 1 << "/" << steps << ": nodes=" << res.nodes
                       << (src == 0 ? " converged" : src == 2 ? " NOT converged" : " solve failed") << std::endl;
-        if (src == 1) { rc = 1; break; } // a failed solve leaves no state to continue from
+        if (src == 1) { // a failed solve leaves no state to continue from
+            rc = 1;
+            if (cancel_) cancel_->store(true);
+            break;
+        }
+    }
+    if (cancelled && chunkWorker_) {
+        res.exitCode = 1;
+        res.status = "cancelled";
+        res.error = "FEM: chunk stopped after another chunk failed";
+        if (info) *info = res;
+        return 1;
     }
     if (!workers.empty()) {
-        for (auto& t : threads) t.join();
-#ifdef _OPENMP
-        if (ompThreadsBefore > 0) omp_set_num_threads(ompThreadsBefore);
-#endif
+        joinChunks.finish();
         bool workerFailed = false;
+        std::string workerStatus;
         for (size_t i = 0; i < workers.size(); ++i) {
             const FemEngine& w = *workers[i];
-            if (workerRc[i] == 1 && rc != 1 && !workerFailed) { workerFailed = true; err = workerInfo[i].error; }
+            if (workerRc[i] == 1 && rc != 1 && !workerFailed && workerInfo[i].status != "cancelled") {
+                workerFailed = true;
+                err = workerInfo[i].error;
+                workerStatus = workerInfo[i].status.empty() ? "solve_failed" : workerInfo[i].status;
+            }
             if (workerRc[i] == 2) nonconverged = true;
             stepStatus_.insert(stepStatus_.end(), w.stepStatus_.begin(), w.stepStatus_.end());
             if (fluxNames_.empty()) fluxNames_ = w.fluxNames_;
@@ -3514,15 +4079,16 @@ int FemEngine::run(const std::string& outDir, FemEngineResult* info) {    FemEng
             err = std::string("FEM_EXPORT_FAILED: ") + e.what();
             return failWith("export_failed", false);
         }
-        if (workerFailed) return failWith("solve_failed", false);
+        if (workerFailed) return failWith(workerStatus, false);
     }
     if (rc == 0 && nonconverged) rc = 2;
     res.exitCode = rc;
+    res.status = rc == 0 ? "completed" : rc == 2 ? "nonconverged" : "solve_failed";
     if (rc == 1) res.error = "FEM_SOLVE_FAILED: factorization or solve failure";
     else if (rc == 2) res.error = transient_ ? "FEM_NONCONVERGED: the nonlinear solver did not reach tolerance in at least one step"
                                              : "FEM_NONCONVERGED: nonlinear solver did not reach tolerance";
     if (!chunkWorker_) try {
-        writeReport(outDir, rc == 0 ? "completed" : rc == 2 ? "nonconverged" : "solve_failed", res.error, rc);
+        writeReport(outDir, res.status, res.error, rc);
     } catch (...) {}
     if (info) *info = res;
     if (rc == 0)

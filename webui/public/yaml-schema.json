@@ -17,7 +17,7 @@
       "validParents": ["solver"]
     },
     "fem": {
-      "description": "Image-based 2D FEM options (cartesian or polar coordinates; spacings in metres).",
+      "description": "Image-based 2D FEM options (cartesian or polar coordinates; spacings in metres). The FEM writes the FDM result folders (Az, Mu, H, Jz, EnergyDensity, Forces, FluxLinkage) on the same pixel lattice, plus FEM-only outputs: Energy.txt (total co-energy, also the _SYSTEM_TOTAL row; written with Forces), Mesh/ and fem_report.json (fem_steps.csv for a transient run). Forces rows: calc_force materials in configuration order, then _GROUP:a+b rows for touching bodies.",
       "children": ["mesh", "refinement", "mesh_only"],
       "example": "fem:\n  mesh:\n    min_spacing: 0.001\n  refinement:\n    enabled: true",
       "validParents": ["solver"]
@@ -52,6 +52,12 @@
       "example": "min_angle_deg: 20",
       "validParents": ["mesh"]
     },
+    "gap_layers": {
+      "description": "FEM element layers across a narrow air gap between two bodies (0 disables, at most 16). The force on a body is read from the field in the air around it, which needs nodes inside the gap.",
+      "type": "integer",
+      "example": "gap_layers: 2",
+      "validParents": ["mesh"]
+    },
     "max_nodes": {
       "description": "FEM mesh node budget.",
       "type": "integer",
@@ -59,8 +65,8 @@
       "validParents": ["mesh"]
     },
     "refinement": {
-      "description": "FEM adaptive ZZ refinement options.",
-      "children": ["enabled", "max_rounds", "theta", "target_relative_error"],
+      "description": "FEM adaptive ZZ refinement options. With a calc_force material and no enabled key, the mesh is refined for the forces automatically (stopped by force_tolerance).",
+      "children": ["enabled", "max_rounds", "theta", "target_relative_error", "force_tolerance"],
       "example": "refinement:\n  enabled: true\n  max_rounds: 8\n  theta: 0.5",
       "validParents": ["fem"]
     },
@@ -80,6 +86,12 @@
       "description": "Relative ZZ error target for stopping FEM refinement.",
       "type": "number",
       "example": "target_relative_error: 0.001",
+      "validParents": ["refinement"]
+    },
+    "force_tolerance": {
+      "description": "FEM force-goal refinement: stop when the forces and torques of the calc_force bodies change by less than this fraction between rounds (default 0.05; used automatically with calc_force materials).",
+      "type": "number",
+      "example": "force_tolerance: 0.05",
       "validParents": ["refinement"]
     },
     "variables": {

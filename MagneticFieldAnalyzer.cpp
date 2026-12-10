@@ -19,6 +19,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <algorithm>
+#include <array>
+#include <numeric>
 #include <filesystem>
 #include <thread>
 #include <exception>
@@ -10194,6 +10196,104 @@ void MagneticFieldAnalyzer::calculateForceDistributedAmperian(int step, double s
                   << " N/m, torque=" << load.torque << " N*m/m\n";
         force_results_amperian.push_back(result);
     }
+    calculateForceGroupsAmperian(a, b1, b2, g, flipped, transpose);
+}
+
+// "_GROUP:a+b" rows (as the FEM): bodies that touch (8-connected pixels of a
+// current, a magnetization or mu != mu0, periodic sides wrapped) with a
+// calc_force member form one rigid body. Its force is that of all its
+// equivalent currents (anti-aliased pixels included), i.e. the sum of its
+// materials' rows: the touching materials' rows are a decomposition of it.
+void MagneticFieldAnalyzer::calculateForceGroupsAmperian(const Eigen::MatrixXd& a, const Eigen::MatrixXd& b1,
+                                                       const Eigen::MatrixXd& b2,
+                                                       const openmagfdm::detail::AmperianGrid& g,
+                                                       const cv::Mat& flipped, bool transpose) {
+    using namespace openmagfdm::detail;
+    const int rows = static_cast<int>(a.rows()), cols = static_cast<int>(a.cols());
+    struct Mat { std::string name; std::array<int,3> rgb; bool calcForce, currentOfStep; };
+    std::vector<Mat> mats;
+    bool anyForce = false;
+    for (const auto& material : config["materials"]) {
+        const auto& props = material.second;
+        const auto rgb = props["rgb"].as<std::vector<int>>(std::vector<int>{255,255,255});
+        Mat m{material.first.as<std::string>(), {rgb[0], rgb[1], rgb[2]}, props["calc_force"].as<bool>(false), false};
+        // A current given per step (formula or array) makes a body in every step.
+        if (props["jz"]) {
+            try { m.currentOfStep = props["jz"].as<double>() != 0.0; } catch (...) { m.currentOfStep = true; }
+        }
+        anyForce = anyForce || m.calcForce;
+        mats.push_back(m);
+    }
+    if (!anyForce) return;
+    const bool magnetized = Mx_map.rows() == mu_map.rows() && Mx_map.cols() == mu_map.cols();
+    std::vector<int> material(static_cast<size_t>(rows) * cols, -1);
+    std::vector<char> body(material.size(), 0);
+    for (int y = 0; y < rows; ++y) for (int x = 0; x < cols; ++x) {
+        const int row = transpose ? x : y, col = transpose ? y : x;
+        const cv::Vec3b pixel = flipped.at<cv::Vec3b>(row, col);
+        const size_t k = static_cast<size_t>(y) * cols + x;
+        for (size_t m = 0; m < mats.size(); ++m)
+            if (pixel[0] == mats[m].rgb[0] && pixel[1] == mats[m].rgb[1] && pixel[2] == mats[m].rgb[2]) { material[k] = (int)m; break; }
+        const double mu = mu_map(row, col);
+        body[k] = std::fabs(mu / MU_0 - 1.0) > 1e-9 || jz_map(row, col) != 0.0 ||
+                  (magnetized && (Mx_map(row, col) != 0.0 || My_map(row, col) != 0.0)) ||
+                  (material[k] >= 0 && mats[material[k]].currentOfStep);
+    }
+    std::vector<int> parent(material.size());
+    std::iota(parent.begin(), parent.end(), 0);
+    auto find = [&](int i) { while (parent[i] != i) { parent[i] = parent[parent[i]]; i = parent[i]; } return i; };
+    for (int y = 0; y < rows; ++y) for (int x = 0; x < cols; ++x) {
+        const int k = y * cols + x;
+        if (!body[k]) continue;
+        for (int dy = 0; dy <= 1; ++dy) for (int dx = -1; dx <= 1; ++dx) {
+            if (dy == 0 && dx <= 0) continue; // each neighbour pair once
+            int yy = y + dy, xx = x + dx;
+            if (xx < 0 || xx >= cols) { if (!g.periodic1) continue; xx = (xx + cols) % cols; }
+            if (yy >= rows) { if (!g.periodic2) continue; yy %= rows; }
+            const int n = yy * cols + xx;
+            if (body[n]) { const int ra = find(k), rb = find(n); if (ra != rb) parent[ra] = rb; }
+        }
+    }
+    std::map<int, std::vector<int>> clusters; // root -> pixels
+    for (int k = 0; k < rows * cols; ++k) if (body[k]) clusters[find(k)].push_back(k);
+    std::map<std::vector<int>, std::vector<int>> groups; // materials -> pixels
+    for (const auto& kv : clusters) {
+        std::vector<int> names;
+        bool force = false;
+        for (int k : kv.second) if (material[k] >= 0) names.push_back(material[k]);
+        std::sort(names.begin(), names.end());
+        names.erase(std::unique(names.begin(), names.end()), names.end());
+        for (int m : names) force = force || mats[m].calcForce;
+        if (!force || names.size() < 2) continue;
+        auto& px = groups[names];
+        px.insert(px.end(), kv.second.begin(), kv.second.end());
+    }
+    for (const auto& kv : groups) {
+        ForceResult result{};
+        result.material_name = "_GROUP:";
+        for (size_t i = 0; i < kv.first.size(); ++i) result.material_name += (i ? "+" : "") + mats[kv.first[i]].name;
+        for (int m : kv.first)
+            if (mats[m].calcForce) { result.rgb = cv::Scalar(mats[m].rgb[0], mats[m].rgb[1], mats[m].rgb[2]); break; }
+        Eigen::MatrixXd dn = Eigen::MatrixXd::Zero(rows, cols);
+        Eigen::MatrixXd mx = dn, my = dn, jf = dn;
+        for (int k : kv.second) {
+            const int y = k / cols, x = k % cols;
+            const int row = transpose ? x : y, col = transpose ? y : x;
+            const double mu = mu_map(row, col);
+            if (!(mu > 0) || !std::isfinite(mu)) throw std::runtime_error("Invalid permeability in force body");
+            dn(y, x) = (MU_0 - mu) / (MU_0 * mu);
+            jf(y, x) = jz_map(row, col);
+            if (magnetized) { mx(y, x) = Mx_map(row, col); my(y, x) = My_map(row, col); }
+            ++result.pixel_count;
+        }
+        const auto load = integrateAmperianCurrent(amperianCurrent(a, dn, mx, my, jf, g), b1, b2, g);
+        result.force_x = load.fx; result.force_y = load.fy;
+        result.force_radial = std::hypot(load.fx, load.fy);
+        result.torque = result.torque_origin = load.torque; result.torque_center = load.torqueCenter;
+        std::cout << "  " << result.material_name << ": Fx=" << load.fx << " N/m, Fy=" << load.fy
+                  << " N/m, torque=" << load.torque << " N*m/m\n";
+        force_results_amperian.push_back(result);
+    }
 }
 
 double MagneticFieldAnalyzer::calculateTotalMagneticEnergy(int step) {
@@ -10395,6 +10495,8 @@ void MagneticFieldAnalyzer::exportForcesToCSV(const std::string& output_path) co
 
     file << "# Per-material Magnetic_Energy is not evaluated (legacy zero placeholder); use _SYSTEM_TOTAL only\n";
     file << "# Touching-material rows are an additive source decomposition, not contact tractions\n";
+    file << "# _GROUP:a+b: touching bodies with a calc_force member, as one rigid body (the sum of all its equivalent currents)\n";
+    file << "# Rows starting with _ are not bodies of their own: do not add them to the material rows\n";
     file << std::scientific << std::setprecision(15);
 
     // Output body-local Amperian force results (default method)

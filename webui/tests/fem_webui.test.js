@@ -75,6 +75,67 @@ test('FEM mesh summary reports status, quality and issues once', () => {
     const nonconverged = context.femMeshSummary({issues: [], quality: {passed: true}},
         {status: 'nonconverged', solver: {converged: false}});
     assert.deepEqual(Array.from(nonconverged.issues), ['nonlinear solve did not converge']);
+    // A transient run remeshes every step: the plot names the step of its mesh.
+    const transient = context.femMeshSummary({nodes: 5, triangles: 6, step: 1, remeshed_each_step: true, issues: [],
+        quality: {passed: true, min_angle_deg: 26, min_angle_gate_deg: 25}}, {status: 'completed'});
+    assert.match(transient.text, /^solved · step 1 mesh \(remeshed each step\): 5 nodes \/ 6 triangles/);
+    const forces = context.femMeshSummary({issues: [], quality: {passed: true}},
+        {status: 'completed', solver: {converged: true, force_not_converged_steps: 2}});
+    assert.deepEqual(Array.from(forces.issues), ['forces not converged to force_tolerance in 2 step(s); refine the mesh']);
+});
+
+test('force rows: _GROUP rows are drawn dashed and stay out of the totals', () => {
+    const context = vm.createContext({});
+    vm.runInContext(app.slice(app.indexOf('function parseForcesCsv'), app.indexOf('async function loadForceData')), context);
+    const csv = 'Material,RGB_R,RGB_G,RGB_B,Force_X[N/m],Force_Y[N/m],Force_Magnitude[N/m],Force_Radial[N/m],Torque_Origin[N*m/m],Torque_Center[N*m/m],Magnetic_Energy[J/m],Boundary_Pixels\r\n' +
+        '# _GROUP:a+b: touching bodies\r\n' +
+        'rotor,100,100,100,1,2,0,0,3,3,0,10\r\nmagnet,255,0,0,4,5,0,0,6,6,0,10\r\n' +
+        '_GROUP:rotor+magnet,100,100,100,5,7,0,0,9,9,0,20\r\n_SYSTEM_TOTAL,0,0,0,0,0,0,0,0,0,42,0\r\n';
+    const parsed = context.parseForcesCsv(csv);
+    assert.deepEqual(Array.from(parsed.materials, m => m.name), ['rotor', 'magnet', '_GROUP:rotor+magnet']);
+    assert.deepEqual({...parsed.total}, {force_x: 5, force_y: 7, torque: 9});
+    assert.equal(parsed.system_total_energy, 42);
+    assert.equal(parsed.materials[2].group, true);
+    assert.deepEqual({...context.forceRowStyle('_GROUP:rotor+magnet')}, {label: 'rotor+magnet (group)', dash: 'dash'});
+    assert.deepEqual({...context.forceRowStyle('rotor')}, {label: 'rotor', dash: 'solid'});
+    assert.equal(context.parseForcesCsv('no header'), null);
+    // Every force-vs-step trace uses the row style.
+    assert.equal((app.match(/name: forceRowStyle\(matName\)\.label/g) || []).length, 4);
+});
+
+test('polar and cartesian YAML templates carry the commented FEM switch', () => {
+    const context = vm.createContext({});
+    vm.runInContext(app.slice(app.indexOf('function femSwitchCommentLines'), app.indexOf('// Build the polar coordinate_system')), context);
+    const lines = Array.from(context.femSwitchCommentLines());
+    assert.ok(lines.every(l => l.startsWith('#')));
+    for (const key of ['engine: fem', 'mesh_only: true', 'gap_layers: 2', 'force_tolerance: 0.05'])
+        assert.ok(lines.some(l => l.includes(key)), key);
+    // Uncommented, the block is a valid FEM configuration.
+    const block = lines.slice(1).map(l => l.replace(/^# ?/, '')).join('\n') + '\n';
+    assert.deepEqual(check(block).filter(d => d.type === 'error'), []);
+    const polar = app.slice(app.indexOf('function buildPolarYamlBlock'), app.indexOf('function buildPolarYamlBlock') + 6000);
+    assert.match(polar, /lines\.push\(\.\.\.femSwitchCommentLines\(\)\)/);
+    assert.equal((app.match(/lines\.push\(\.\.\.femSwitchCommentLines\(\)\)/g) || []).length, 2);
+});
+
+test('FEM gap layers and force tolerance are checked in the editor and shown in the run review', () => {
+    const errors = text => check(text).filter(d => d.type === 'error').map(d => d.text);
+    assert.deepEqual(check(fem + '  fem:\n    mesh:\n      gap_layers: 3\n    refinement:\n      force_tolerance: 0.02\n'), []);
+    assert.match(errors(fem + '  fem:\n    mesh:\n      gap_layers: 17\n')[0], /0 to 16/);
+    assert.ok(errors(fem + '  fem:\n    mesh:\n      gap_layers: 1.5\n').length > 0);
+    assert.match(errors(fem + '  fem:\n    refinement:\n      force_tolerance: 0\n')[0], /positive fraction/);
+    const forceModel = fem + 'materials:\n  rotor: {rgb: [1,2,3], mu_r: 1000, calc_force: true}\n';
+    assert.equal(core.inspect(forceModel, schema, yaml).summary.femMesh.refinement, 'forces');
+    assert.equal(core.inspect(fem + '  fem:\n    refinement:\n      enabled: false\n' + 'materials:\n  rotor: {rgb: [1,2,3], calc_force: true}\n', schema, yaml).summary.femMesh.refinement, false);
+    assert.equal(core.inspect(fem + '  fem:\n    refinement:\n      enabled: true\n', schema, yaml).summary.femMesh.refinement, true);
+    // Only a calc_force body (as the solver's MatData::isBody) whose forces are written.
+    const review = text => core.inspect(fem + text, schema, yaml).summary.femMesh.refinement;
+    assert.equal(review('materials:\n  marker: {rgb: [1,2,3], mu_r: 1, calc_force: true}\n'), false);
+    assert.equal(review('materials:\n  coil: {rgb: [1,2,3], jz: "$I*2", calc_force: true}\n'), 'forces');
+    assert.equal(review('materials:\n  pm: {rgb: [1,2,3], magnetization: {Br: 1.2}, calc_force: true}\n'), 'forces');
+    assert.equal(review('materials:\n  coil: {rgb: [1,2,3], jz: 0, calc_force: true}\n'), false);
+    assert.equal(review('materials:\n  rotor: {rgb: [1,2,3], mu_r: 1000, calc_force: true}\ntransient:\n  enabled: true\n  export_fields: [Az]\n'), false);
+    assert.equal(review('materials:\n  rotor: {rgb: [1,2,3], mu_r: 1000, calc_force: true}\ntransient:\n  enabled: true\n  export_fields: [Az, Forces]\n'), 'forces');
 });
 
 test('FEM Mesh plot is registered and its artifacts are served from the result folder', () => {

@@ -25,6 +25,8 @@
 #include "SolverDiagnostics.h"
 #include "DiscreteStencil.h"
 
+namespace openmagfdm { namespace detail { struct AmperianGrid; } }
+
 // AMGCL headers for advanced iterative solvers
 // The `builtin` backend supports OpenMP-parallel SpMV / vector operations
 // inside CG and AMG smoothing. We switched from `backend::eigen` because the
@@ -471,6 +473,11 @@ public:
     const std::vector<std::string>& modelExportFields() const { return transient_config.export_fields; }
 
 private:
+    // "_GROUP:a+b" Forces rows: touching bodies with a calc_force member as
+    // one body (see calculateForceDistributedAmperian; the FEM writes the same).
+    void calculateForceGroupsAmperian(const Eigen::MatrixXd& a, const Eigen::MatrixXd& b1,
+                                      const Eigen::MatrixXd& b2, const openmagfdm::detail::AmperianGrid& g,
+                                      const cv::Mat& flipped, bool transpose);
     omfdm::LinearSolveCounters linear_profile_;
     std::vector<int> last_chunk_openmp_teams_;
     using RowMatrix = Eigen::SparseMatrix<double, Eigen::RowMajor>;

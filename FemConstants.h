@@ -128,6 +128,23 @@ constexpr double kDefaultRefinementTarget = 1e-3;    // solver.fem.refinement.ta
 constexpr double kDefaultMinSpacingPx = 1.0;         // solver.fem.mesh.min_spacing
 constexpr double kDefaultMaxSpacingPx = 10.0;        // solver.fem.mesh.max_spacing
 constexpr double kDefaultBoundaryTolerancePx = 0.5;  // solver.fem.mesh.boundary_tolerance
+// Element layers across a narrow air gap between two bodies
+// (solver.fem.mesh.gap_layers; 0 disables). The force on a body is read from
+// the field in the air around it (virtual work), which needs nodes inside
+// the gap; at least two layers keep a node off both faces. More layers alone
+// do not make the force accurate: that is the force-goal refinement's job.
+constexpr int kDefaultGapLayers = 2;
+constexpr int kMaxGapLayers = 16;
+// Force-goal refinement: with a calc_force material and no
+// solver.fem.refinement.enabled, the mesh is refined (ZZ marking) until the
+// virtual-work forces of the bodies change by less than this fraction of
+// the largest one between two rounds (solver.fem.refinement.force_tolerance),
+// in at most this many rounds. The forces of an unrefined image mesh were off
+// by up to an order of magnitude; on a motor section the torque settled to
+// +-3 % after two rounds and the net forces after four or five (the change
+// between rounds stays near 2-3 %, so a tolerance below that never stops).
+constexpr int kDefaultForceRefinementRounds = 6;
+constexpr double kDefaultForceTolerance = 0.05;
 // Next to a 1 px feature the interface stays below this many pixels from
 // the pixel edges, so it cannot reach the pixel centres.
 constexpr double kThinFeatureTolerancePx = 0.499;

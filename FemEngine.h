@@ -14,6 +14,7 @@
 #include <vector>
 #include <map>
 #include <memory>
+#include <atomic>
 
 class MagneticFieldAnalyzer;
 
@@ -27,6 +28,9 @@ bool normalizeBHTable(std::vector<double>& H, std::vector<double>& B,
 
 struct FemEngineResult {
     int exitCode = 0;
+    // fem_report.json status: completed | nonconverged | solve_failed |
+    // config_error | mesh_failed | rejected | export_failed | ...
+    std::string status;
     std::string error;
     int nodes = 0;
     int triangles = 0;
@@ -42,6 +46,8 @@ public:
 
     // Solve (linear or nonlinear depending on materials). Returns 0 on success.
     int solve();
+    // Node fixing the level of A_z when nothing else does (see buildMesh).
+    int gaugeNode() const { return gaugeNode_; }
 
     // Accessors for tests.
     const FemMesh& mesh() const { return mesh_; }
@@ -106,6 +112,11 @@ private:
         bool isMagnetic() const {
             return hasMagnetization || hasBH() || std::fabs(mu_r - 1.0) > kUnityMuTolerance;
         }
+        // A body of the force clusters and the gap mesh: a current (in any
+        // step), a magnetization or a nonunit permeability.
+        bool isBody() const { return jzOfStep || jz != 0.0 || isMagnetic(); }
+        // An anti-aliased colour of no configured material (not reported).
+        bool antiAliased = false;
     };
     std::vector<MatData> matData_;
     std::vector<double> nodeMu_;   // per-vertex mu (for export)
@@ -129,15 +140,30 @@ private:
     std::vector<std::string> fluxNames_;
     std::vector<std::vector<double>> fluxRows_;
     struct StepStatus { int step; bool nonlinear, converged; int iterations; double residual;
-                        int nodes, triangles; };
+                        int nodes, triangles;
+                        std::string refinement; int rounds; double forceChange;
+                        bool forceGoal; }; // forceGoal: the forces were measured
     std::vector<StepStatus> stepStatus_;
+    // The mesh of Mesh/mesh.json (the first step's; a transient run remeshes
+    // every step), for the mesh block of fem_report.json.
+    struct ReportMesh { bool valid = false; int step = 0, nodes = 0, triangles = 0; bool passed = false; double minAngle = 0.0; };
+    mutable ReportMesh reportMesh_;
     // transient.parallel_chunks: this engine solves steps [chunkBegin_,
     // chunkEnd_) of the sweep; workers leave the shared files (flux linkage,
     // status, report) to the engine that runs the first chunk.
     bool chunked_ = false, chunkWorker_ = false;
     int chunkBegin_ = 0, chunkEnd_ = -1;
+    // Shared by the chunks of one sweep: set when one fails, so the others
+    // stop at their next step.
+    std::shared_ptr<std::atomic<bool>> cancel_;
     void writeFluxFiles(const std::string& outDir) const;
     std::vector<std::vector<int>> vertexTriangles_; // vertex -> incident elements
+    // Gauge node of a domain without a Dirichlet side: in the air farthest
+    // from the bodies (a pin inside a body takes its node's source load out
+    // of the problem). gaugePinned_: the last dirichletNodes() used it.
+    int gaugeNode_ = 0;
+    mutable bool gaugePinned_ = false;
+    int solveField();
     std::vector<std::vector<int>> triangleGrid_;    // uniform point-location grid
     double triangleCell_ = 0.0;
     int gridNx_ = 0, gridNy_ = 0;
@@ -171,6 +197,18 @@ private:
     int refinementMaxRounds_ = kDefaultRefinementRounds;
     double refinementTheta_ = kDefaultRefinementTheta;
     double refinementTarget_ = kDefaultRefinementTarget;
+    // Force-goal refinement (see kDefaultForceTolerance): stop when the
+    // virtual-work forces converge; forceRefinementAuto_ when it was enabled
+    // by a calc_force material rather than by solver.fem.refinement.
+    bool forceRefinement_ = false, forceRefinementAuto_ = false;
+    double forceTolerance_ = kDefaultForceTolerance;
+    // Outcome of the last refine(): status, rounds and the last relative
+    // force change (-1: not measured).
+    std::string refineStatus_;
+    int refineRounds_ = 0;
+    double refineForceChange_ = -1.0;
+    bool refineForceGoal_ = false; // the forces were measured at least once
+    bool noForceBodiesWarned_ = false; // warned once per run: no body to measure
     std::vector<Point2D> extraInteriorPoints_;
     int lastIterations_ = 0;
     int lastFixedPointSteps_ = 0;
@@ -282,9 +320,37 @@ private:
     // A failed remesh rolls back to the previous valid mesh and stops.
     int refine(const std::string& outDir, std::string& err);
     void exportResults(const std::string& outDir);
-    // Amperian force, torque and triangle count of a calc_force material.
+    // Force, torque about the origin and triangle count of a body.
     struct BodyForce { double fx = 0.0, fy = 0.0, tq = 0.0; int count = 0; };
-    std::map<std::string, BodyForce> computeBodyForces();
+    // A Forces row: a calc_force material, or a group of touching bodies
+    // ("_GROUP:a+b") with a calc_force member.
+    struct ForceRow { std::string name; std::array<uint8_t,3> rgb = {255,255,255}; bool group = false; BodyForce f; };
+    // Contact clusters: maximal sets of body elements (MatData::isBody)
+    // joined through shared nodes (periodic partners are one node).
+    struct ForceClusters {
+        struct Cluster {
+            std::vector<int> names; // base materials, sorted (anti-aliased colours left out)
+            bool force = false;     // a calc_force material is a member
+            bool wall = false;      // touches a nonperiodic side
+            int triangles = 0;
+        };
+        std::vector<int> root;        // node -> periodic class
+        std::vector<int> nodeCluster; // class -> cluster, -1 off the bodies
+        std::vector<char> wall;       // class on a nonperiodic side
+        std::vector<Cluster> clusters;
+    };
+    ForceClusters forceClusters() const;
+    // Partition-of-unity virtual work of each calc_force cluster off the
+    // walls (zero for the others): F_C = -integral over air of T(B) grad g_C.
+    std::vector<BodyForce> virtualWorkForces(const ForceClusters& fc) const;
+    // The configured material of element material mid (a sign twin's base),
+    // -1 for an anti-aliased colour or implicit air.
+    int baseMaterialOf(int mid) const;
+    // Nodes on a nonperiodic side (the polar apex is not one).
+    std::vector<char> wallNodeFlags() const;
+    // Forces rows of the current field state: calc_force materials in
+    // configuration order, then the groups.
+    std::vector<ForceRow> computeBodyForces();
     void updateFluxLinkage(const Eigen::MatrixXd& Az, const std::string& outDir);
     // Model image, sources and sign twins of a transient step: pixels of a
     // source material that crossed an antiperiodic seam an odd number of
