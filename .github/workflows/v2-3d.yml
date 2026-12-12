@@ -92,6 +92,9 @@ jobs:
       shell: pwsh
       run: |
         New-Item -ItemType Directory -Force -Path $env:VCPKG_DEFAULT_BINARY_CACHE | Out-Null
+        # The repository root has a vcpkg.json (manifest mode would reject package
+        # names), so run the classic-mode install from a directory outside the tree.
+        Set-Location $env:RUNNER_TEMP
         & "$env:VCPKG_INSTALLATION_ROOT\vcpkg.exe" install eigen3:x64-windows yaml-cpp:x64-windows opencascade:x64-windows --clean-after-build
 
     - name: Build and test solver3d
