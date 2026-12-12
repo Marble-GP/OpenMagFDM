@@ -1,0 +1,364 @@
+#include "magneto.h"
+#include <Eigen/Sparse>
+#include <amgcl/adapter/crs_tuple.hpp>
+#include <amgcl/amg.hpp>
+#include <amgcl/backend/builtin.hpp>
+#include <amgcl/coarsening/smoothed_aggregation.hpp>
+#include <amgcl/make_solver.hpp>
+#include <amgcl/relaxation/spai0.hpp>
+#include <amgcl/solver/cg.hpp>
+#include <chrono>
+#include <cmath>
+#include <memory>
+
+namespace omfdm::d3 {
+const char* name(Preconditioner p) {
+    switch (p) {
+    case Preconditioner::None: return "none";
+    case Preconditioner::Jacobi: return "jacobi";
+    case Preconditioner::SymmetricGaussSeidel: return "symmetric-gauss-seidel";
+    case Preconditioner::HiptmairXu: return "hiptmair-xu";
+    }
+    return "?";
+}
+
+namespace {
+using Sparse = Eigen::SparseMatrix<double, Eigen::RowMajor>;
+using Vector = Eigen::VectorXd;
+using Triplet = Eigen::Triplet<double>;
+using Clock = std::chrono::steady_clock;
+double seconds(Clock::time_point t) { return std::chrono::duration<double>(Clock::now() - t).count(); }
+
+// Global numbering: edges and faces of axis 0, then 1, then 2 (x fastest), nodes x fastest.
+struct Layout {
+    CubicalComplex cx;
+    std::array<size_t, 4> edgeOffset{}, faceOffset{};
+    size_t nodes = 0;
+    explicit Layout(const Index& cells) {
+        cx.cells = cells;
+        for (int a = 0; a < 3; ++a) {
+            edgeOffset[a + 1] = edgeOffset[a] + CubicalComplex::count(cx.edges(a));
+            faceOffset[a + 1] = faceOffset[a] + CubicalComplex::count(cx.faces(a));
+        }
+        nodes = CubicalComplex::count(cx.nodes());
+    }
+    size_t edges() const { return edgeOffset[3]; }
+    size_t faces() const { return faceOffset[3]; }
+    size_t edge(int a, const Index& p) const { return edgeOffset[a] + CubicalComplex::index(p, cx.edges(a)); }
+    size_t face(int a, const Index& p) const { return faceOffset[a] + CubicalComplex::index(p, cx.faces(a)); }
+    size_t node(const Index& p) const { return CubicalComplex::index(p, cx.nodes()); }
+    size_t cell(const Index& p) const { return CubicalComplex::index(p, cx.cells); }
+    bool boundaryEdge(int a, const Index& p) const {
+        for (int b = 0; b < 3; ++b)
+            if (b != a && (p[b] == 0 || p[b] == cx.cells[b])) return true;
+        return false;
+    }
+    bool interiorNode(const Index& p) const {
+        for (int b = 0; b < 3; ++b)
+            if (p[b] <= 0 || p[b] >= cx.cells[b]) return false;
+        return true;
+    }
+};
+Index shifted(Index p, int axis, int d) { p[axis] += d; return p; }
+
+// Weighted nodal Laplacian on interior nodes (Dirichlet on the outer nodes).
+// Weight of the link in direction a: coefficient * dual area / length, with the
+// coefficient the mean of the (up to four) cells around the link.
+Sparse nodalLaplacian(const Layout& L, const MagnetoModel& m, const std::vector<int>& nodeRed, int count, bool unitWeights) {
+    std::vector<Triplet> t;
+    t.reserve(size_t(count) * 7);
+    for (int a = 0; a < 3; ++a) {
+        const int u = (a + 1) % 3, w = (a + 2) % 3;
+        const auto n = L.cx.edges(a);
+        CubicalComplex::each(n, [&](Index p) {
+            const Index q = shifted(p, a, 1);
+            const int i = nodeRed[L.node(p)], j = nodeRed[L.node(q)];
+            if (i < 0 && j < 0) return;
+            double sum = 0;
+            int c = 0;
+            for (int du = -1; du <= 0; ++du)
+                for (int dw = -1; dw <= 0; ++dw) {
+                    Index cp = p;
+                    cp[u] += du;
+                    cp[w] += dw;
+                    if (cp[u] < 0 || cp[w] < 0 || cp[u] >= L.cx.cells[u] || cp[w] >= L.cx.cells[w]) continue;
+                    sum += m.nu[L.cell(cp)];
+                    ++c;
+                }
+            const double weight = unitWeights ? 1.0 : sum / c * m.spacing[u] * m.spacing[w] / m.spacing[a];
+            if (i >= 0) t.emplace_back(i, i, weight);
+            if (j >= 0) t.emplace_back(j, j, weight);
+            if (i >= 0 && j >= 0) {
+                t.emplace_back(i, j, -weight);
+                t.emplace_back(j, i, -weight);
+            }
+        });
+    }
+    Sparse A(count, count);
+    A.setFromTriplets(t.begin(), t.end());
+    A.makeCompressed();
+    return A;
+}
+
+using AmgPrecond = amgcl::amg<amgcl::backend::builtin<double>, amgcl::coarsening::smoothed_aggregation, amgcl::relaxation::spai0>;
+struct Amg {
+    Sparse A; // keeps the CRS arrays alive for the hierarchy build
+    std::vector<int> ptr, col;
+    std::vector<double> val;
+    std::unique_ptr<AmgPrecond> precond;
+    explicit Amg(Sparse matrix) : A(std::move(matrix)) {
+        const int n = int(A.rows());
+        ptr.assign(A.outerIndexPtr(), A.outerIndexPtr() + n + 1);
+        col.assign(A.innerIndexPtr(), A.innerIndexPtr() + A.nonZeros());
+        val.assign(A.valuePtr(), A.valuePtr() + A.nonZeros());
+        precond = std::make_unique<AmgPrecond>(std::tie(n, ptr, col, val));
+    }
+    // One V-cycle from a zero guess: a fixed symmetric operator, safe inside CG.
+    void apply(const Vector& rhs, Vector& x) const {
+        std::vector<double> r(rhs.data(), rhs.data() + rhs.size()), y(rhs.size(), 0.0);
+        precond->apply(r, y);
+        x = Eigen::Map<Vector>(y.data(), long(y.size()));
+    }
+};
+
+// Solves L x = b to a tight tolerance (used to clean the source).
+Vector solveLaplacian(const Sparse& A, const Vector& b) {
+    using Solver = amgcl::make_solver<AmgPrecond, amgcl::solver::cg<amgcl::backend::builtin<double>>>;
+    const int n = int(A.rows());
+    std::vector<int> ptr(A.outerIndexPtr(), A.outerIndexPtr() + n + 1), col(A.innerIndexPtr(), A.innerIndexPtr() + A.nonZeros());
+    std::vector<double> val(A.valuePtr(), A.valuePtr() + A.nonZeros());
+    Solver::params prm;
+    prm.solver.tol = 1e-13;
+    prm.solver.maxiter = 2000;
+    Solver solver(std::tie(n, ptr, col, val), prm);
+    std::vector<double> rhs(b.data(), b.data() + n), x(n, 0.0);
+    solver(rhs, x);
+    return Eigen::Map<Vector>(x.data(), n);
+}
+
+// In-place Gauss-Seidel sweep on a CSR matrix with sorted columns.
+void gaussSeidel(const Sparse& K, const Vector& diag, const Vector& rhs, Vector& x, bool forward) {
+    const int n = int(K.rows());
+    const int* outer = K.outerIndexPtr();
+    const int* inner = K.innerIndexPtr();
+    const double* value = K.valuePtr();
+    auto row = [&](int i) {
+        double s = rhs[i];
+        for (int k = outer[i]; k < outer[i + 1]; ++k)
+            if (inner[k] != i) s -= value[k] * x[inner[k]];
+        x[i] = s / diag[i];
+    };
+    if (forward)
+        for (int i = 0; i < n; ++i) row(i);
+    else
+        for (int i = n - 1; i >= 0; --i) row(i);
+}
+} // namespace
+
+MagnetoResult solveMagnetostatic(const MagnetoModel& model, const MagnetoOptions& options) {
+    const auto setupStart = Clock::now();
+    const Index cells = model.cells;
+    for (int a = 0; a < 3; ++a) require(cells[a] >= 2 && model.spacing[a] > 0, "Invalid grid");
+    require(model.nu.size() == CubicalComplex::count(cells), "Reluctivity size mismatch");
+    for (double v : model.nu) require(v > 0 && std::isfinite(v), "Reluctivity must be positive and finite");
+    require(model.magnetization.empty() || model.magnetization.size() == model.nu.size(), "Magnetisation size mismatch");
+    Layout L(cells);
+    if (!model.current.empty() && !model.current[0].empty())
+        for (int a = 0; a < 3; ++a) require(model.current[a].size() == CubicalComplex::count(L.cx.edges(a)), "Current size mismatch");
+    const Vec h = model.spacing;
+
+    // Curl matrix C (faces x edges) and the face reluctance M.
+    std::vector<Triplet> ct;
+    ct.reserve(L.faces() * 4);
+    Vector M(long(L.faces())), mag = Vector::Zero(long(L.faces()));
+    for (int a = 0; a < 3; ++a) {
+        const int u = (a + 1) % 3, w = (a + 2) % 3;
+        const auto n = L.cx.faces(a);
+        CubicalComplex::each(n, [&](Index p) {
+            const size_t f = L.face(a, p);
+            const Index pu = shifted(p, u, 1), pw = shifted(p, w, 1);
+            ct.emplace_back(long(f), long(L.edge(w, pu)), 1.0);
+            ct.emplace_back(long(f), long(L.edge(w, p)), -1.0);
+            ct.emplace_back(long(f), long(L.edge(u, pw)), -1.0);
+            ct.emplace_back(long(f), long(L.edge(u, p)), 1.0);
+            double reluctance = 0, magnet = 0;
+            for (int side = -1; side <= 0; ++side) {
+                Index cp = p;
+                cp[a] += side;
+                if (cp[a] < 0 || cp[a] >= cells[a]) continue;
+                const size_t c = L.cell(cp);
+                reluctance += model.nu[c] * h[a] * .5;
+                if (!model.magnetization.empty()) magnet += model.magnetization[c][a] * h[a] * .5;
+            }
+            M[long(f)] = reluctance / (h[u] * h[w]);
+            mag[long(f)] = magnet;
+        });
+    }
+    Sparse C(long(L.faces()), long(L.edges()));
+    C.setFromTriplets(ct.begin(), ct.end());
+    C.makeCompressed();
+    Sparse Ct = C.transpose();
+    Sparse K = Ct * (M.asDiagonal() * C);
+    K.makeCompressed();
+
+    // Reduced numbering (interior edges / nodes only).
+    std::vector<int> edgeRed(L.edges(), -1), nodeRed(L.nodes, -1);
+    Vector aBoundary = Vector::Zero(long(L.edges()));
+    int ne = 0, nn = 0;
+    for (int a = 0; a < 3; ++a)
+        CubicalComplex::each(L.cx.edges(a), [&](Index p) {
+            const size_t e = L.edge(a, p);
+            if (!L.boundaryEdge(a, p)) edgeRed[e] = ne++;
+            else if (model.boundaryValue) aBoundary[long(e)] = model.boundaryValue(a, p);
+        });
+    CubicalComplex::each(L.cx.nodes(), [&](Index p) {
+        if (L.interiorNode(p)) nodeRed[L.node(p)] = nn++;
+    });
+
+    // Source: current through dual faces plus magnet term, minus the known boundary part.
+    Vector f = Vector::Zero(long(L.edges()));
+    if (!model.current.empty() && !model.current[0].empty())
+        for (int a = 0; a < 3; ++a)
+            for (size_t i = 0; i < model.current[a].size(); ++i) f[long(L.edgeOffset[a] + i)] += model.current[a][i];
+    if (!model.magnetization.empty()) f += Ct * mag;
+    f -= K * aBoundary;
+    Vector rhs(ne);
+    for (size_t e = 0; e < L.edges(); ++e)
+        if (edgeRed[e] >= 0) rhs[edgeRed[e]] = f[long(e)];
+
+    std::vector<Triplet> kt;
+    kt.reserve(size_t(K.nonZeros()));
+    for (int i = 0; i < K.outerSize(); ++i) {
+        if (edgeRed[i] < 0) continue;
+        for (Sparse::InnerIterator it(K, i); it; ++it)
+            if (edgeRed[it.col()] >= 0) kt.emplace_back(edgeRed[i], edgeRed[it.col()], it.value());
+    }
+    Sparse Kr(ne, ne);
+    Kr.setFromTriplets(kt.begin(), kt.end());
+    Kr.makeCompressed();
+    Vector diag = Kr.diagonal();
+    for (int i = 0; i < ne; ++i) require(diag[i] > 0, "Singular edge row");
+
+    // Gradient G (edges x nodes) and vector interpolation Pi (edges x 3 nodes), interior only.
+    std::vector<Triplet> gt, pt;
+    for (int a = 0; a < 3; ++a)
+        CubicalComplex::each(L.cx.edges(a), [&](Index p) {
+            const int e = edgeRed[L.edge(a, p)];
+            if (e < 0) return;
+            const int i0 = nodeRed[L.node(p)], i1 = nodeRed[L.node(shifted(p, a, 1))];
+            if (i0 >= 0) { gt.emplace_back(e, i0, -1.0); pt.emplace_back(e, a * nn + i0, h[a] * .5); }
+            if (i1 >= 0) { gt.emplace_back(e, i1, 1.0); pt.emplace_back(e, a * nn + i1, h[a] * .5); }
+        });
+    Sparse G(ne, nn), Pi(ne, 3 * nn);
+    G.setFromTriplets(gt.begin(), gt.end());
+    Pi.setFromTriplets(pt.begin(), pt.end());
+    Sparse Gt = G.transpose(), Pit = Pi.transpose();
+
+    MagnetoResult result;
+    result.unknowns = size_t(ne);
+    result.nonzeros = size_t(Kr.nonZeros());
+    const double sourceScale = std::max(rhs.cwiseAbs().maxCoeff(), 1e-300);
+    {
+        Vector divergence = Gt * rhs;
+        result.sourceDivergence = divergence.size() ? divergence.cwiseAbs().maxCoeff() / sourceScale : 0;
+        if (options.projectSource && result.sourceDivergence > 1e-14) {
+            const Sparse unit = nodalLaplacian(L, model, nodeRed, nn, true);
+            rhs -= G * solveLaplacian(unit, divergence);
+        }
+    }
+
+    // Preconditioner.
+    std::unique_ptr<Amg> amg;
+    if (options.preconditioner == Preconditioner::HiptmairXu)
+        amg = std::make_unique<Amg>(nodalLaplacian(L, model, nodeRed, nn, false));
+    Vector scratchR(ne), scratchX(ne), nodal(nn), nodal3(3 * nn);
+    auto apply = [&](const Vector& r, Vector& z) {
+        switch (options.preconditioner) {
+        case Preconditioner::None: z = r; break;
+        case Preconditioner::Jacobi: z = r.cwiseQuotient(diag); break;
+        case Preconditioner::SymmetricGaussSeidel:
+            z.setZero(ne);
+            gaussSeidel(Kr, diag, r, z, true);
+            gaussSeidel(Kr, diag, r, z, false);
+            break;
+        case Preconditioner::HiptmairXu: {
+            // Forward GS, auxiliary-space corrections on the new residual, backward GS.
+            z.setZero(ne);
+            gaussSeidel(Kr, diag, r, z, true);
+            scratchR = r - Kr * z;
+            Vector gr = Gt * scratchR;
+            amg->apply(gr, nodal);
+            z += G * nodal;
+            Vector pr = Pit * scratchR;
+            for (int a = 0; a < 3; ++a) {
+                Vector part = pr.segment(a * nn, nn), sol;
+                amg->apply(part, sol);
+                nodal3.segment(a * nn, nn) = sol;
+            }
+            z += Pi * nodal3;
+            gaussSeidel(Kr, diag, r, z, false);
+            break;
+        }
+        }
+    };
+    result.setupSeconds = seconds(setupStart);
+
+    // Preconditioned CG on the singular (consistent) reduced system.
+    const auto solveStart = Clock::now();
+    Vector x = Vector::Zero(ne), r = rhs, z(ne), p(ne), Kp(ne);
+    const double bnorm = rhs.norm();
+    if (bnorm > 0) {
+        apply(r, z);
+        p = z;
+        double rz = r.dot(z);
+        result.relativeResidual = 1;
+        for (int it = 0; it < options.maxIterations; ++it) {
+            Kp = Kr * p;
+            const double alpha = rz / p.dot(Kp);
+            x += alpha * p;
+            r -= alpha * Kp;
+            result.iterations = it + 1;
+            result.relativeResidual = r.norm() / bnorm;
+            if (result.relativeResidual <= options.tolerance) { result.converged = true; break; }
+            apply(r, z);
+            const double rzNew = r.dot(z);
+            p = z + (rzNew / rz) * p;
+            rz = rzNew;
+        }
+    } else {
+        result.converged = true;
+    }
+    result.solveSeconds = seconds(solveStart);
+
+    // Fields: scatter, b = C a, cell-centred B, energy, div b.
+    Vector aFull = aBoundary;
+    for (size_t e = 0; e < L.edges(); ++e)
+        if (edgeRed[e] >= 0) aFull[long(e)] = x[edgeRed[e]];
+    Vector bFull = C * aFull;
+    for (int a = 0; a < 3; ++a) {
+        result.a[a].assign(aFull.data() + L.edgeOffset[a], aFull.data() + L.edgeOffset[a + 1]);
+        result.b[a].assign(bFull.data() + L.faceOffset[a], bFull.data() + L.faceOffset[a + 1]);
+    }
+    result.cellB.assign(CubicalComplex::count(cells), Vec{});
+    const double volume = h[0] * h[1] * h[2];
+    CubicalComplex::each(cells, [&](Index p) {
+        Vec B{};
+        double e = 0;
+        for (int a = 0; a < 3; ++a) {
+            const int u = (a + 1) % 3, w = (a + 2) % 3;
+            B[a] = (bFull[long(L.face(a, p))] + bFull[long(L.face(a, shifted(p, a, 1)))]) * .5 / (h[u] * h[w]);
+            e += B[a] * B[a];
+        }
+        const size_t c = L.cell(p);
+        result.cellB[c] = B;
+        result.energy += .5 * model.nu[c] * e * volume;
+    });
+    const auto div = L.cx.divergence(result.b);
+    double maxDiv = 0, maxB = 0;
+    for (double v : div) maxDiv = std::max(maxDiv, std::abs(v));
+    for (int a = 0; a < 3; ++a)
+        for (double v : result.b[a]) maxB = std::max(maxB, std::abs(v));
+    result.divergenceB = maxB > 0 ? maxDiv / maxB : 0;
+    return result;
+}
+} // namespace omfdm::d3
