@@ -1,0 +1,114 @@
+name: v2 3D build and test
+
+# Builds the experimental 3D solver (solver3d/) and the STEP voxelizer
+# (tools/voxelizer/) on all three platforms. The release workflow does not
+# build them (OMFDM_BUILD_3D is OFF by default), so 2D packages are unchanged.
+
+on:
+  push:
+    branches: ['feature/v2-3d*']
+    paths:
+      - 'solver3d/**'
+      - 'tools/voxelizer/**'
+      - 'CMakeLists.txt'
+      - '.github/workflows/v2-3d.yml'
+  pull_request:
+    paths:
+      - 'solver3d/**'
+      - 'tools/voxelizer/**'
+      - 'CMakeLists.txt'
+      - '.github/workflows/v2-3d.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  BUILD_TYPE: Release
+
+jobs:
+  linux:
+    # Integrated build: the whole tree with OMFDM_BUILD_3D=ON, so the same ctest
+    # run covers every 2D test and the 3D tests.
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v7
+
+    - name: Install dependencies
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y cmake g++ libeigen3-dev libopencv-dev \
+          libyaml-cpp-dev libtiff-dev \
+          libocct-foundation-dev libocct-modeling-data-dev \
+          libocct-modeling-algorithms-dev libocct-visualization-dev \
+          libocct-ocaf-dev libocct-data-exchange-dev
+        dpkg -l | grep -i 'libocct-foundation' || true
+
+    - name: Configure
+      run: cmake -B build -DCMAKE_BUILD_TYPE=${{env.BUILD_TYPE}} -DOMFDM_BUILD_3D=ON
+
+    - name: Build
+      run: cmake --build build -j$(nproc)
+
+    - name: Test (2D and 3D)
+      run: ctest --test-dir build --output-on-failure
+
+  macos:
+    runs-on: macos-latest
+    steps:
+    - uses: actions/checkout@v7
+
+    - name: Install dependencies
+      run: brew install cmake eigen yaml-cpp opencascade
+
+    - name: Build and test solver3d
+      run: |
+        cmake -S solver3d -B build_solver3d -DCMAKE_BUILD_TYPE=${{env.BUILD_TYPE}} \
+          -DCMAKE_PREFIX_PATH="$(brew --prefix)"
+        cmake --build build_solver3d -j$(sysctl -n hw.ncpu)
+        ctest --test-dir build_solver3d --output-on-failure
+
+    - name: Build and test voxelizer
+      run: |
+        cmake -S tools/voxelizer -B build_voxelizer -DCMAKE_BUILD_TYPE=${{env.BUILD_TYPE}} \
+          -DCMAKE_PREFIX_PATH="$(brew --prefix)"
+        cmake --build build_voxelizer -j$(sysctl -n hw.ncpu)
+        ctest --test-dir build_voxelizer --output-on-failure
+
+  windows:
+    runs-on: windows-latest
+    env:
+      VCPKG_DEFAULT_BINARY_CACHE: ${{ github.workspace }}\vcpkg-archives
+    steps:
+    - uses: actions/checkout@v7
+
+    - name: Cache vcpkg binaries (Open CASCADE takes a long time to build)
+      uses: actions/cache@v6
+      with:
+        path: vcpkg-archives
+        key: ${{ runner.os }}-vcpkg-3d-eigen3-yaml-cpp-opencascade-v1
+
+    - name: Install dependencies
+      shell: pwsh
+      run: |
+        New-Item -ItemType Directory -Force -Path $env:VCPKG_DEFAULT_BINARY_CACHE | Out-Null
+        & "$env:VCPKG_INSTALLATION_ROOT\vcpkg.exe" install eigen3:x64-windows yaml-cpp:x64-windows opencascade:x64-windows --clean-after-build
+
+    - name: Build and test solver3d
+      shell: pwsh
+      run: |
+        $tc = "$env:VCPKG_INSTALLATION_ROOT\scripts\buildsystems\vcpkg.cmake"
+        cmake -S solver3d -B build_solver3d -DCMAKE_TOOLCHAIN_FILE="$tc" -DVCPKG_MANIFEST_MODE=OFF
+        cmake --build build_solver3d --config ${{env.BUILD_TYPE}} -j 4
+        $env:PATH = "$env:VCPKG_INSTALLATION_ROOT\installed\x64-windows\bin;$env:PATH"
+        ctest --test-dir build_solver3d -C ${{env.BUILD_TYPE}} --output-on-failure
+
+    - name: Build and test voxelizer
+      shell: pwsh
+      run: |
+        $tc = "$env:VCPKG_INSTALLATION_ROOT\scripts\buildsystems\vcpkg.cmake"
+        cmake -S tools/voxelizer -B build_voxelizer -DCMAKE_TOOLCHAIN_FILE="$tc" -DVCPKG_MANIFEST_MODE=OFF
+        cmake --build build_voxelizer --config ${{env.BUILD_TYPE}} -j 4
+        $bin = "$env:VCPKG_INSTALLATION_ROOT\installed\x64-windows\bin"
+        $env:PATH = "$bin;$env:PATH"
+        ctest --test-dir build_voxelizer -C ${{env.BUILD_TYPE}} --output-on-failure

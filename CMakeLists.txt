@@ -212,3 +212,15 @@ if(BUILD_TESTING)
     target_link_libraries(fem_model_test PRIVATE omfdm_core)
     add_test(NAME fem_model COMMAND fem_model_test)
 endif()
+
+# --- v2 3D (experimental) -------------------------------------------------
+# Off by default: the 2D solver and its release packages are unaffected.
+# MagFEM3D and its tests live in solver3d/; the STEP voxelizer needs Open CASCADE.
+option(OMFDM_BUILD_3D "Build the experimental 3D solver (solver3d/)" OFF)
+if(OMFDM_BUILD_3D)
+    add_subdirectory(solver3d)
+    option(OMFDM_BUILD_VOXELIZER "Build MagVoxelizer (needs Open CASCADE 7.6+)" ON)
+    if(OMFDM_BUILD_VOXELIZER)
+        add_subdirectory(tools/voxelizer)
+    endif()
+endif()
