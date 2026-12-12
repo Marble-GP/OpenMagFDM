@@ -56,4 +56,34 @@ struct MagnetoResult {
 };
 
 MagnetoResult solveMagnetostatic(const MagnetoModel& model, const MagnetoOptions& options = {});
+
+// Current through the dual face of every edge from a cell-centred current density
+// [A/m^2] (for example MagFDM3D prepare-current output). The dual face of an edge
+// covers a quarter of each of the four cells around it, so the value is the mean
+// of their J components times the dual area. It is divergence free only to the
+// accuracy of the density; solveMagnetostatic's source projection removes the rest.
+EdgeField edgeCurrentFromCellDensity(const Index& cells, const Vec& spacing, const std::vector<Vec>& density);
+
+// Nonlinear materials, prototype: Picard (successive substitution) with damping.
+// nu(cell, |B|^2) returns the reluctivity of a cell. A Newton iteration with the
+// differential reluctivity is the production plan (design P2).
+struct NonlinearOptions {
+    MagnetoOptions linear;
+    std::function<double(size_t cell, double b2)> nu;
+    int maxIterations = 200;
+    double tolerance = 1e-6;   // max relative change of the cell reluctivity
+    double damping = 0.7;      // nu_new = (1 - damping) nu_old + damping nu(B)
+};
+struct NonlinearResult {
+    MagnetoResult field;
+    bool converged = false;
+    int iterations = 0, linearIterations = 0;
+    double change = 0;
+    std::vector<double> reluctivity;
+};
+NonlinearResult solveNonlinear(MagnetoModel model, const NonlinearOptions& options);
+
+// Net force on everything inside the cell box [lo, hi) from the Maxwell stress on
+// its surface. The surface must lie in uniform air (reluctivity nuAir).
+Vec maxwellForce(const MagnetoModel& model, const MagnetoResult& result, const Index& lo, const Index& hi, double nuAir, double* absoluteScale = nullptr);
 } // namespace omfdm::d3

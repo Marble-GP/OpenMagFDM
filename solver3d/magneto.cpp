@@ -361,4 +361,90 @@ MagnetoResult solveMagnetostatic(const MagnetoModel& model, const MagnetoOptions
     result.divergenceB = maxB > 0 ? maxDiv / maxB : 0;
     return result;
 }
+
+EdgeField edgeCurrentFromCellDensity(const Index& cells, const Vec& h, const std::vector<Vec>& density) {
+    require(density.size() == CubicalComplex::count(cells), "Current density size mismatch");
+    CubicalComplex cx;
+    cx.cells = cells;
+    EdgeField out;
+    for (int a = 0; a < 3; ++a) {
+        const int u = (a + 1) % 3, w = (a + 2) % 3;
+        out[a].assign(CubicalComplex::count(cx.edges(a)), 0.0);
+        CubicalComplex::each(cx.edges(a), [&](Index p) {
+            double sum = 0;
+            for (int du = -1; du <= 0; ++du)
+                for (int dw = -1; dw <= 0; ++dw) {
+                    Index c = p;
+                    c[u] += du;
+                    c[w] += dw;
+                    if (c[u] < 0 || c[w] < 0 || c[u] >= cells[u] || c[w] >= cells[w]) continue;
+                    sum += density[CubicalComplex::index(c, cells)][a];
+                }
+            out[a][CubicalComplex::index(p, cx.edges(a))] = sum * .25 * h[u] * h[w];
+        });
+    }
+    return out;
+}
+
+NonlinearResult solveNonlinear(MagnetoModel model, const NonlinearOptions& options) {
+    require(bool(options.nu), "Nonlinear reluctivity law missing");
+    NonlinearResult out;
+    const size_t cells = model.nu.size();
+    for (int it = 0; it < options.maxIterations; ++it) {
+        out.field = solveMagnetostatic(model, options.linear);
+        require(out.field.converged, "Linear solve inside the nonlinear iteration did not converge");
+        out.linearIterations += out.field.iterations;
+        double change = 0;
+        for (size_t c = 0; c < cells; ++c) {
+            const Vec& B = out.field.cellB[c];
+            const double target = options.nu(c, B[0] * B[0] + B[1] * B[1] + B[2] * B[2]);
+            const double next = (1 - options.damping) * model.nu[c] + options.damping * target;
+            change = std::max(change, std::abs(next - model.nu[c]) / model.nu[c]);
+            model.nu[c] = next;
+        }
+        out.iterations = it + 1;
+        out.change = change;
+        if (change <= options.tolerance) { out.converged = true; break; }
+    }
+    out.reluctivity = model.nu;
+    return out;
+}
+
+Vec maxwellForce(const MagnetoModel& model, const MagnetoResult& r, const Index& lo, const Index& hi, double nuAir, double* absoluteScale) {
+    Layout L(model.cells);
+    const Vec h = model.spacing;
+    Vec force{};
+    double scale = 0;
+    for (int a = 0; a < 3; ++a) {
+        const int u = (a + 1) % 3, w = (a + 2) % 3;
+        const double area = h[u] * h[w];
+        for (int side = 0; side < 2; ++side) {
+            // Face plane between cell layers (plane-1 | plane); outward normal sign.
+            const int plane = side == 0 ? lo[a] : hi[a];
+            const double sign = side == 0 ? -1 : 1;
+            for (int j = lo[u]; j < hi[u]; ++j)
+                for (int k = lo[w]; k < hi[w]; ++k) {
+                    Index inside{}, outside{};
+                    inside[a] = plane + (side == 0 ? 0 : -1);
+                    outside[a] = plane + (side == 0 ? -1 : 0);
+                    inside[u] = outside[u] = j;
+                    inside[w] = outside[w] = k;
+                    Index face = inside;
+                    face[a] = plane;
+                    const Vec& bi = r.cellB[L.cell(inside)];
+                    const Vec& bo = r.cellB[L.cell(outside)];
+                    Vec B{};
+                    B[a] = r.b[a][CubicalComplex::index(face, L.cx.faces(a))] / area; // exact normal component
+                    B[u] = .5 * (bi[u] + bo[u]);
+                    B[w] = .5 * (bi[w] + bo[w]);
+                    const double b2 = B[0] * B[0] + B[1] * B[1] + B[2] * B[2];
+                    // F_i = nu (B_i B_n - 1/2 B^2 n_i) dA, n = sign e_a
+                    for (int i = 0; i < 3; ++i) force[i] += nuAir * (B[i] * B[a] * sign - .5 * b2 * (i == a ? sign : 0)) * area;
+                    scale += nuAir * (std::abs(B[a]) * std::sqrt(b2) + .5 * b2) * area;
+                }
+        }
+    }
+    if (absoluteScale) *absoluteScale = scale;
+    return force;
+}
 } // namespace omfdm::d3

@@ -173,6 +173,130 @@ double loopCenterError(int n, int side) {
     std::cout << "    n=" << n << " side=" << side << " B_center=" << bz << " exact=" << exact << " rel=" << (bz - exact) / exact << '\n';
     return std::abs(bz - exact) / exact;
 }
+// ---- P2-type: saturating iron core in a current loop ------------------------
+// mu(B) = mu0 (1 + (muR - 1) / (1 + (B/Bs)^2)): high permeability that decays to mu0 in saturation.
+void saturation() {
+    const int n = 32;
+    const double h = 1e-3, muR = 2000, Bs = 0.8;
+    auto make = [&](double amps) {
+        auto m = uniform({n, n, n}, {h, h, h}, 1 / mu0);
+        CubicalComplex cx;
+        cx.cells = m.cells;
+        for (int a = 0; a < 3; ++a) m.current[a].assign(CubicalComplex::count(cx.edges(a)), 0.0);
+        const int i1 = n / 8, i2 = n - n / 8, k0 = n / 2;
+        for (int i = i1; i < i2; ++i) {
+            m.current[0][CubicalComplex::index({i, i1, k0}, cx.edges(0))] += amps;
+            m.current[0][CubicalComplex::index({i, i2, k0}, cx.edges(0))] -= amps;
+            m.current[1][CubicalComplex::index({i2, i, k0}, cx.edges(1))] += amps;
+            m.current[1][CubicalComplex::index({i1, i, k0}, cx.edges(1))] -= amps;
+        }
+        return m;
+    };
+    std::vector<char> iron(CubicalComplex::count(Index{n, n, n}), 0);
+    CubicalComplex::each({n, n, n}, [&](Index p) {
+        if (p[0] >= n / 4 && p[0] < n - n / 4 && p[1] >= n / 4 && p[1] < n - n / 4 && p[2] >= n / 4 && p[2] < n - n / 4) iron[CubicalComplex::index(p, {n, n, n})] = 1;
+    });
+    auto meanIronB = [&](const std::vector<Vec>& B) {
+        double s = 0; size_t c = 0;
+        for (size_t i = 0; i < B.size(); ++i) if (iron[i]) { s += std::sqrt(B[i][0] * B[i][0] + B[i][1] * B[i][1] + B[i][2] * B[i][2]); ++c; }
+        return s / c;
+    };
+    NonlinearOptions o;
+    o.linear.tolerance = 1e-10;
+    o.nu = [&](size_t c, double b2) { return iron[c] ? 1 / (mu0 * (1 + (muR - 1) / (1 + b2 / (Bs * Bs)))) : 1 / mu0; };
+    double previous = 0;
+    for (double amps : {2.0, 200.0, 4000.0}) {
+        auto m = make(amps);
+        CubicalComplex::each({n, n, n}, [&](Index p) { auto i = CubicalComplex::index(p, {n, n, n}); if (iron[i]) m.nu[i] = 1 / (mu0 * muR); });
+        auto r = solveNonlinear(m, o);
+        double fixed = 0; // distance from the fixed point nu = nu(|B|)
+        for (size_t c = 0; c < r.reluctivity.size(); ++c) {
+            const Vec& B = r.field.cellB[c];
+            fixed = std::max(fixed, std::abs(r.reluctivity[c] - o.nu(c, B[0] * B[0] + B[1] * B[1] + B[2] * B[2])) / r.reluctivity[c]);
+        }
+        const double bi = meanIronB(r.field.cellB);
+        std::cout << "    I=" << amps << " A: iron <|B|>=" << bi << " T, " << r.iterations << " Picard iterations, " << r.linearIterations << " CG iterations, fixed-point defect " << fixed << '\n';
+        check(r.converged, "Picard converges at " + std::to_string(int(amps)) + " A");
+        check(fixed < 1e-4, "fixed point nu = nu(|B|) holds", fixed, 1e-4);
+        check(r.field.divergenceB < 1e-12, "div B = 0 with nonlinear nu", r.field.divergenceB, 1e-12);
+        if (previous > 0) check(bi > previous, "iron B grows with current");
+        previous = bi;
+    }
+}
+
+// ---- P3-type: Maxwell-stress force between two magnetised cubes --------------
+void magnetPairForce() {
+    const int n = 72, a = 6, gap = 18; // same cube/box ratios as a=8 in 96^3
+    const double h = 1e-3, M = 1e6;
+    auto m = uniform({n, n, n}, {h, h, h}, 1 / mu0);
+    m.magnetization.assign(m.nu.size(), Vec{});
+    const int x0 = (n - a) / 2, z1 = 18, z2 = z1 + a + gap;
+    for (int z : {z1, z2})
+        CubicalComplex::each({a, a, a}, [&](Index p) { m.magnetization[CubicalComplex::index({x0 + p[0], x0 + p[1], z + p[2]}, m.cells)] = {0, 0, M}; });
+    MagnetoOptions o;
+    o.tolerance = 1e-10;
+    auto r = solveMagnetostatic(m, o);
+    require(r.converged, "pair did not converge");
+    double scale1 = 0, scale2 = 0, scaleSelf = 0;
+    const int margin = 3;
+    auto box = [&](int z, Index* lo, Index* hi) { *lo = {x0 - margin, x0 - margin, z - margin}; *hi = {x0 + a + margin, x0 + a + margin, z + a + margin}; };
+    Index lo1, hi1, lo2, hi2;
+    box(z1, &lo1, &hi1);
+    box(z2, &lo2, &hi2);
+    const Vec f1 = maxwellForce(m, r, lo1, hi1, 1 / mu0, &scale1), f2 = maxwellForce(m, r, lo2, hi2, 1 / mu0, &scale2);
+    const double mom = M * std::pow(a * h, 3), dist = (a + gap) * h;
+    const double dipole = 3 * mu0 * mom * mom / (2 * pi * std::pow(dist, 4));
+    std::cout << "    F on upper cube (z) = " << f2[2] << " N, on lower = " << f1[2] << " N, dipole-dipole estimate = " << dipole << " N\n";
+    std::cout << "    transverse |Fx|,|Fy| on upper = " << std::abs(f2[0]) << ", " << std::abs(f2[1]) << " N; stress scale " << scale2 << " N\n";
+    // The walls (B_n = 0) act as mirror images, so the pair is not force free: the lower cube,
+    // nearer to its wall, is pushed harder. Measured 7 % here; it shrinks with a larger box.
+    check(std::abs(f1[2] + f2[2]) < 0.12 * std::abs(f2[2]), "action = reaction up to the wall images", std::abs(f1[2] + f2[2]) / std::abs(f2[2]), 0.12);
+    check(f2[2] < 0 && f1[2] > 0, "same-direction magnets attract along the axis");
+    check(std::abs(f2[2] - (-dipole)) < 0.15 * dipole, "agrees with the dipole-dipole estimate within 15 % (r = 4a)", std::abs(-f2[2] - dipole) / dipole, 0.15);
+    check(std::abs(f2[0]) + std::abs(f2[1]) < 1e-3 * std::abs(f2[2]), "no transverse force by symmetry", (std::abs(f2[0]) + std::abs(f2[1])) / std::abs(f2[2]), 1e-3);
+    // A single body feels no net force from its own field.
+    auto single = m;
+    for (int z = z2; z < z2 + a; ++z) CubicalComplex::each({a, a, 1}, [&](Index p) { single.magnetization[CubicalComplex::index({x0 + p[0], x0 + p[1], z}, m.cells)] = {0, 0, 0}; });
+    auto rs = solveMagnetostatic(single, o);
+    const Vec self = maxwellForce(single, rs, lo1, hi1, 1 / mu0, &scaleSelf);
+    const double selfRatio = std::sqrt(self[0] * self[0] + self[1] * self[1] + self[2] * self[2]) / scaleSelf;
+    check(selfRatio < 0.01, "self-force of an isolated magnet vanishes (net force / stress scale)", selfRatio, 0.01);
+}
+// ---- bridge from cell-centred current density (prepare-current output) -------
+// A square ring of 2x2-cell section with uniform J carries I; compare with the filament formula
+// on its centre line. Corner cells get no overlap rule: the source projection repairs the divergence.
+void thickRing() {
+    const int n = 48, side = 16, t = 2; // centre line side = side cells, ring section t x t cells
+    const double h = 1e-3, I = 100, J = I / (t * t * h * h);
+    auto m = uniform({n, n, n}, {h, h, h}, 1 / mu0);
+    std::vector<Vec> density(m.nu.size(), Vec{});
+    const int lo = n / 2 - side / 2 - t / 2, hi = lo + side + t, k0 = n / 2 - t / 2;
+    for (int q = 0; q < t; ++q)
+        for (int z = 0; z < t; ++z) {
+            for (int i = lo; i < hi; ++i) { // bottom (+x) and top (-x) bars
+                density[CubicalComplex::index({i, lo + q, k0 + z}, m.cells)][0] = J;
+                density[CubicalComplex::index({i, hi - t + q, k0 + z}, m.cells)][0] = -J;
+            }
+            for (int j = lo + t; j < hi - t; ++j) { // side bars between the corners
+                density[CubicalComplex::index({hi - t + q, j, k0 + z}, m.cells)][1] = J;
+                density[CubicalComplex::index({lo + q, j, k0 + z}, m.cells)][1] = -J;
+            }
+        }
+    m.current = edgeCurrentFromCellDensity(m.cells, m.spacing, density);
+    MagnetoOptions o;
+    o.tolerance = 1e-10;
+    auto r = solveMagnetostatic(m, o);
+    require(r.converged, "ring did not converge");
+    const int c = n / 2;
+    double bz = 0;
+    for (int dj : {-1, 0})
+        for (int di : {-1, 0}) bz += r.cellB[CubicalComplex::index({c + di, c + dj, k0}, m.cells)][2] / 4 / 2 + r.cellB[CubicalComplex::index({c + di, c + dj, k0 + 1}, m.cells)][2] / 4 / 2;
+    const double exact = 2 * std::sqrt(2.0) * mu0 * I / (pi * side * h); // bar centre lines are `side` cells apart
+    std::cout << "    B_center=" << bz << " filament on the centre line=" << exact << " rel=" << (bz - exact) / exact << "  raw source divergence=" << r.sourceDivergence << '\n';
+    check(r.sourceDivergence > 1e-3, "cell-density source is not divergence free before projection", r.sourceDivergence);
+    check(std::abs(bz - exact) < 0.06 * exact, "thick ring within 6 % of the filament formula", std::abs(bz - exact) / exact, 0.06);
+    check(r.divergenceB < 1e-12, "div B = 0", r.divergenceB, 1e-12);
+}
 } // namespace
 
 int main(int argc, char** argv) {
@@ -229,6 +353,12 @@ int main(int argc, char** argv) {
             check(w96 < 0.03, "on-axis B within 3 % in an 8-cube-size box", w96, 0.03);
             check(div < 1e-12, "div B = 0 for the magnet", div, 1e-12);
         }
+        std::cout << "Current bridge: cell-centred density to edge currents\n";
+        thickRing();
+        std::cout << "P2-type: saturating iron core (Picard prototype)\n";
+        saturation();
+        std::cout << "P3-type: Maxwell stress force between magnets\n";
+        magnetPairForce();
         std::cout << "V1-type: square loop centre field (Biot-Savart closed form)\n";
         {
             const double e = loopCenterError(48, 16);
