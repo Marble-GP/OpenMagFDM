@@ -87,11 +87,26 @@ void writeVti(const std::filesystem::path& path, const Grid& g) {
     out << "\">\n<PointData/>\n<CellData Scalars=\"material_id\">\n";
     array(out, "UInt32", "material_id", 0);
     array(out, "UInt32", "solid_id", bytes + 8);
+    const bool mix = !g.mixSolid.empty();
+    if (mix) {
+        array(out, "UInt32", "mix_solid_id", 2 * (bytes + 8));
+        array(out, "Float32", "mix_fraction", 3 * (bytes + 8));
+        array(out, "Float32", "mix_normal", 4 * (bytes + 8), 3);
+    }
     out << "</CellData>\n</Piece>\n</ImageData>\n<AppendedData encoding=\"raw\">\n_";
     u64(out, bytes);
     for (auto value : g.material) u32(out, value);
     u64(out, bytes);
     for (auto value : g.solid) u32(out, value);
+    if (mix) {
+        auto f32 = [&](float v) { std::uint32_t bits; std::memcpy(&bits, &v, 4); u32(out, bits); };
+        u64(out, bytes);
+        for (auto value : g.mixSolid) u32(out, value);
+        u64(out, bytes);
+        for (auto value : g.mixFraction) f32(value);
+        u64(out, bytes * 3);
+        for (const auto& v : g.mixNormal) for (float x : v) f32(x);
+    }
     out << "\n</AppendedData>\n</VTKFile>\n";
     out.close();
 }

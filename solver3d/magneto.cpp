@@ -210,6 +210,12 @@ MagnetoResult solveMagnetostatic(const MagnetoModel& model, const MagnetoOptions
     require(model.nu.size() == CubicalComplex::count(cells), "Reluctivity size mismatch");
     for (double v : model.nu) require(v > 0 && std::isfinite(v), "Reluctivity must be positive and finite");
     require(model.magnetization.empty() || model.magnetization.size() == model.nu.size(), "Magnetisation size mismatch");
+    require(model.nuAxis.empty() || model.nuAxis.size() == model.nu.size(), "Reluctivity tensor size mismatch");
+    for (int a = 0; a < 3; ++a)
+        require(model.faceReluctance[a].empty() || model.faceReluctance[a].size() == CubicalComplex::count(Layout(cells).cx.faces(a)), "Face reluctance size mismatch");
+    for (const Vec& v : model.nuAxis)
+        for (double x : v) require(x > 0 && std::isfinite(x), "Reluctivity must be positive and finite");
+    auto nuAt = [&](size_t c, int a) { return model.nuAxis.empty() ? model.nu[c] : model.nuAxis[c][a]; };
     Layout L(cells);
     if (!model.current.empty() && !model.current[0].empty())
         for (int a = 0; a < 3; ++a) require(model.current[a].size() == CubicalComplex::count(L.cx.edges(a)), "Current size mismatch");
@@ -234,10 +240,14 @@ MagnetoResult solveMagnetostatic(const MagnetoModel& model, const MagnetoOptions
                 cp[a] += side;
                 if (cp[a] < 0 || cp[a] >= cells[a]) continue;
                 const size_t c = L.cell(cp);
-                reluctance += model.nu[c] * geo.cell(a, cp[a]) * .5;
+                reluctance += nuAt(c, a) * geo.cell(a, cp[a]) * .5;
                 if (!model.magnetization.empty()) magnet += model.magnetization[c][a] * geo.cell(a, cp[a]) * .5;
             }
             M[long(f)] = reluctance / geo.area(a, p);
+            if (!model.faceReluctance[a].empty()) {
+                const double over = model.faceReluctance[a][CubicalComplex::index(p, n)];
+                if (over > 0) M[long(f)] = over;
+            }
             mag[long(f)] = magnet;
         });
     }
@@ -246,6 +256,30 @@ MagnetoResult solveMagnetostatic(const MagnetoModel& model, const MagnetoOptions
     C.makeCompressed();
     Sparse Ct = C.transpose();
     Sparse K = Ct * (M.asDiagonal() * C);
+    if (!model.nuOffDiagonal.empty()) {
+        require(model.nuOffDiagonal.size() == model.nu.size() && !model.nuAxis.empty(), "Off-diagonal reluctivity needs nuAxis of the same size");
+        std::vector<Triplet> mt;
+        CubicalComplex::each(cells, [&](Index p) {
+            const size_t c = L.cell(p);
+            const Vec& o = model.nuOffDiagonal[c];
+            const double V = geo.volume(p);
+            const int pa[3][2] = {{0, 1}, {1, 2}, {2, 0}};
+            for (int k = 0; k < 3; ++k) {
+                if (o[k] == 0) continue;
+                const int a = pa[k][0], b = pa[k][1];
+                const double v = V * o[k] / (4 * geo.area(a, p) * geo.area(b, p));
+                for (int sa = 0; sa < 2; ++sa)
+                    for (int sb = 0; sb < 2; ++sb) {
+                        const long fa = long(L.face(a, shifted(p, a, sa))), fb = long(L.face(b, shifted(p, b, sb)));
+                        mt.emplace_back(fa, fb, v);
+                        mt.emplace_back(fb, fa, v);
+                    }
+            }
+        });
+        Sparse Moff(long(L.faces()), long(L.faces()));
+        Moff.setFromTriplets(mt.begin(), mt.end());
+        K += Ct * (Moff * C);
+    }
     K.makeCompressed();
 
     // Reduced numbering (interior edges / nodes only).
@@ -393,11 +427,15 @@ MagnetoResult solveMagnetostatic(const MagnetoModel& model, const MagnetoOptions
         double e = 0;
         for (int a = 0; a < 3; ++a) {
             B[a] = (bFull[long(L.face(a, p))] + bFull[long(L.face(a, shifted(p, a, 1)))]) * .5 / geo.area(a, p);
-            e += B[a] * B[a];
+            e += nuAt(L.cell(p), a) * B[a] * B[a];
         }
         const size_t c = L.cell(p);
+        if (!model.nuOffDiagonal.empty()) {
+            const Vec& o = model.nuOffDiagonal[c];
+            e += 2 * (o[0] * B[0] * B[1] + o[1] * B[1] * B[2] + o[2] * B[2] * B[0]);
+        }
         result.cellB[c] = B;
-        result.energy += .5 * model.nu[c] * e * volume;
+        result.energy += .5 * e * volume;
     });
     const auto div = L.cx.divergence(result.b);
     double maxDiv = 0, maxB = 0;
@@ -406,6 +444,86 @@ MagnetoResult solveMagnetostatic(const MagnetoModel& model, const MagnetoOptions
         for (double v : result.b[a]) maxB = std::max(maxB, std::abs(v));
     result.divergenceB = maxB > 0 ? maxDiv / maxB : 0;
     return result;
+}
+
+Vec laminateReluctivity(double nuA, double nuB, double f, const Vec& normal) {
+    require(f >= 0 && f <= 1 && nuA > 0 && nuB > 0, "Invalid laminate");
+    const double series = (1 - f) * nuA + f * nuB;
+    const double parallel = 1 / ((1 - f) / nuA + f / nuB);
+    const double n2 = normal[0] * normal[0] + normal[1] * normal[1] + normal[2] * normal[2];
+    if (!(n2 > 0)) { const double iso = 1 / ((1 - f) / nuA + f / nuB); return {iso, iso, iso}; }
+    Vec out{};
+    for (int a = 0; a < 3; ++a) {
+        const double c2 = normal[a] * normal[a] / n2;
+        out[a] = c2 * series + (1 - c2) * parallel;
+    }
+    return out;
+}
+
+void faceReluctanceFromSampler(MagnetoModel& model, const std::function<double(double, double, double)>& mu, int slices, int samples) {
+    const GridGeometry g = model.geometry();
+    CubicalComplex cx;
+    cx.cells = model.cells;
+    for (int a = 0; a < 3; ++a) {
+        const int u = (a + 1) % 3, w = (a + 2) % 3;
+        const auto n = cx.faces(a);
+        model.faceReluctance[a].assign(CubicalComplex::count(n), 0.0);
+        CubicalComplex::each(n, [&](Index p) {
+            // dual edge along a: from the centre of cell p[a]-1 to the centre of cell p[a] (half cells at the box)
+            const double lo = p[a] > 0 ? g.centre(a, p[a] - 1) : g.node[a][0];
+            const double hi = p[a] < model.cells[a] ? g.centre(a, p[a]) : g.node[a].back();
+            const double u0 = g.node[u][size_t(p[u])], du = g.cell(u, p[u]);
+            const double w0 = g.node[w][size_t(p[w])], dw = g.cell(w, p[w]);
+            double sum = 0, first = -1;
+            bool mixed = false;
+            for (int k = 0; k < slices; ++k) {
+                double meanMu = 0;
+                for (int j = 0; j < samples; ++j)
+                    for (int i = 0; i < samples; ++i) {
+                        double x[3];
+                        x[a] = lo + (k + .5) / slices * (hi - lo);
+                        x[u] = u0 + (i + .5) / samples * du;
+                        x[w] = w0 + (j + .5) / samples * dw;
+                        const double m = mu(x[0], x[1], x[2]);
+                        if (first < 0) first = m;
+                        else if (m != first) mixed = true;
+                        meanMu += m;
+                    }
+                meanMu /= samples * samples;
+                sum += (hi - lo) / slices / meanMu;
+            }
+            if (mixed) model.faceReluctance[a][CubicalComplex::index(p, n)] = sum / (du * dw);
+        });
+    }
+}
+
+void laminateTensor(double nuA, double nuB, double f, const Vec& normal, Vec& diagonal, Vec& offDiagonal) {
+    require(f >= 0 && f <= 1 && nuA > 0 && nuB > 0, "Invalid laminate");
+    const double series = (1 - f) * nuA + f * nuB, parallel = 1 / ((1 - f) / nuA + f / nuB);
+    const double n2 = normal[0] * normal[0] + normal[1] * normal[1] + normal[2] * normal[2];
+    if (!(n2 > 0)) { diagonal = {parallel, parallel, parallel}; offDiagonal = {0, 0, 0}; return; }
+    Vec n{};
+    for (int a = 0; a < 3; ++a) n[a] = normal[a] / std::sqrt(n2);
+    // nu = P series + (I - P) parallel, P = n n^T
+    for (int a = 0; a < 3; ++a) diagonal[a] = parallel + (series - parallel) * n[a] * n[a];
+    offDiagonal = {(series - parallel) * n[0] * n[1], (series - parallel) * n[1] * n[2], (series - parallel) * n[2] * n[0]};
+}
+
+Vec laminateMagnetization(double nuA, const Vec& mA, double nuB, const Vec& mB, double f, const Vec& normal) {
+    require(f >= 0 && f <= 1 && nuA > 0 && nuB > 0, "Invalid laminate");
+    const double parallel = 1 / ((1 - f) / nuA + f / nuB);
+    Vec series{}, tangential{};
+    for (int a = 0; a < 3; ++a) {
+        series[a] = (1 - f) * mA[a] + f * mB[a];
+        tangential[a] = parallel * ((1 - f) * mA[a] / nuA + f * mB[a] / nuB);
+    }
+    const double n2 = normal[0] * normal[0] + normal[1] * normal[1] + normal[2] * normal[2];
+    if (!(n2 > 0)) return tangential;
+    double sn = 0, tn = 0;
+    for (int a = 0; a < 3; ++a) { sn += series[a] * normal[a]; tn += tangential[a] * normal[a]; }
+    Vec out{};
+    for (int a = 0; a < 3; ++a) out[a] = tangential[a] + (sn - tn) * normal[a] / n2; // P series + (I - P) tangential
+    return out;
 }
 
 EdgeField edgeCurrentFromCellDensity(const Index& cells, const Vec& spacing, const std::vector<Vec>& density) {
@@ -439,6 +557,8 @@ EdgeField edgeCurrentFromCellDensity(const GridGeometry& g, const std::vector<Ve
 
 NonlinearResult solveNonlinear(MagnetoModel model, const NonlinearOptions& options) {
     require(bool(options.nu), "Nonlinear reluctivity law missing");
+    require(model.nuAxis.empty() && model.nuOffDiagonal.empty(), "Nonlinear solve with a reluctivity tensor is not supported yet");
+    for (int a = 0; a < 3; ++a) require(model.faceReluctance[a].empty(), "Nonlinear solve with face reluctance overrides is not supported yet");
     NonlinearResult out;
     const size_t cells = model.nu.size();
     for (int it = 0; it < options.maxIterations; ++it) {

@@ -34,6 +34,8 @@ Options:
   --max-cells N             Allocation guard (default 20000000, about 180 MB grid arrays)
   --max-surface-faces N     Surface output guard (default 2000000)
   --no-surface              Write volume only, omit exterior quad surface
+  --subsample NX NY NZ      Partial volumes: sample interface cells on an NX x NY x NZ lattice
+                            (writes mix_solid_id, mix_fraction, mix_normal; 1 on an extruded axis)
   --inspect                 Print solid IDs, bounds, and CAD volumes as JSON; no output files
   --help                    Show this help
   --version                 Show tool version
@@ -98,6 +100,13 @@ int run(const std::vector<std::string>& args) {
         else if (key == "--max-cells") options.maxCells = integer(next());
         else if (key == "--max-surface-faces") options.maxSurfaceFaces = integer(next());
         else if (key == "--no-surface") options.surface = false;
+        else if (key == "--subsample") {
+            for (int a = 0; a < 3; ++a) {
+                const auto v = integer(next());
+                if (v < 1 || v > 64) throw std::runtime_error("--subsample counts must be in [1, 64]");
+                options.subsample[a] = int(v);
+            }
+        }
         else if (key == "--inspect") inspect = true;
         else throw std::runtime_error("Unknown option: " + key);
     }
@@ -107,7 +116,7 @@ int run(const std::vector<std::string>& args) {
     if (options.hasDomain && seen.count("--padding"))
         throw std::runtime_error("--bounds-mm and --padding are mutually exclusive");
     if (inspect && (spacing || !output.empty() || seen.count("--padding") || seen.count("--bounds-mm") ||
-        seen.count("--max-cells") || seen.count("--no-surface") || seen.count("--max-surface-faces")))
+        seen.count("--max-cells") || seen.count("--no-surface") || seen.count("--max-surface-faces") || seen.count("--subsample")))
         throw std::runtime_error("--inspect accepts only --input and optional --material-map");
     if (!inspect && fs::exists(output))
         throw std::runtime_error("Output path already exists; choose a new directory");

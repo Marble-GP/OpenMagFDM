@@ -23,6 +23,10 @@ target_include_directories(omfdm_voxel_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}
     ${CMAKE_CURRENT_SOURCE_DIR}/../..)
 target_link_libraries(omfdm_voxel_core PUBLIC ${OMFDM_STEP_LIBRARY}
     TKXSBase TKPrim TKTopAlgo TKBRep TKGeomBase TKG3d TKG2d TKMath TKernel)
+find_package(OpenMP)
+if(OpenMP_CXX_FOUND)
+    target_link_libraries(omfdm_voxel_core PUBLIC OpenMP::OpenMP_CXX)
+endif()
 if(MSVC)
     target_compile_options(omfdm_voxel_core PRIVATE /W4 /utf-8 /fp:precise $<$<CONFIG:Release>:/O2>)
 else()

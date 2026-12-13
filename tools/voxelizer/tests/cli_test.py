@@ -36,7 +36,7 @@ def vtk(path):
     for item in tree.iter("DataArray"):
         start = int(item.attrib["offset"])
         size = struct.unpack_from("<Q", data, start)[0]
-        fmt = {"UInt32": "I", "Int64": "q", "Float64": "d"}[item.attrib["type"]]
+        fmt = {"UInt32": "I", "Int64": "q", "Float64": "d", "Float32": "f"}[item.attrib["type"]]
         unit = struct.calcsize(fmt)
         assert size % unit == 0
         arrays[item.attrib["Name"]] = struct.unpack_from("<" + fmt * (size // unit), data, start + 8)
@@ -102,6 +102,32 @@ for bad in (("--bounds-mm", 0, 0, 0, 2.5, 3, 2),             # not a whole numbe
             ("--bounds-mm", 0, 0, 0, 2, 3, 2, "--padding", 1)):
     run("--input", box, "--output", work / "bounds_bad", "--pitch-mm", 1, *bad, ok=False)
     assert not (work / "bounds_bad").exists()
+
+# Partial volumes: the box (x 0..2 mm) on a grid shifted by half a cell in x cuts the two
+# x-end cell layers in half; centres on the faces classify as the solid (ON).
+mixed = work / "mixed"
+run("--input", box, "--output", mixed, "--pitch-mm", 1, "--bounds-mm", -1.5, -1, -1, 3.5, 4, 5, "--no-surface",
+    "--subsample", 4, 4, 4)
+mm = json.loads((mixed / "manifest.json").read_text())
+assert mm["dimensions_cells"] == [5, 5, 6], mm["dimensions_cells"]
+assert mm["partial_volumes"]["mixed_cells"] == 24, mm["partial_volumes"]
+_, ma = vtk(mixed / "model.vti")
+nx, ny = 5, 5
+def at(name, x, y, z, comps=1):
+    i = x + nx * (y + ny * z)
+    return ma[name][i * comps:(i + 1) * comps]
+for x, sign in ((1, -1.0), (3, 1.0)):
+    for y in range(1, 4):
+        for z in range(1, 5):
+            assert at("solid_id", x, y, z) == (1,)
+            assert at("mix_solid_id", x, y, z) == (0,)
+            assert abs(at("mix_fraction", x, y, z)[0] - 0.5) < 1e-6
+            n = at("mix_normal", x, y, z, 3)
+            assert abs(n[0] - sign) < 1e-6 and abs(n[1]) < 1e-6 and abs(n[2]) < 1e-6, n
+assert at("mix_fraction", 2, 2, 2) == (0.0,)   # interior cell: no second material
+run("--input", box, "--inspect", "--subsample", 2, 2, 2, ok=False)
+run("--input", box, "--output", work / "sub_bad", "--pitch-mm", 1, "--subsample", 0, 2, 2, ok=False)
+assert not (work / "sub_bad").exists()
 
 # Existing outputs are immutable, including on failure.
 before = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in out.iterdir()}

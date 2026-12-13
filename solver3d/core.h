@@ -21,6 +21,10 @@ struct Grid {
     Index size{};
     Vec origin{}, spacing{};
     std::vector<uint32_t> material, solid;
+    // Optional partial volumes (MagVoxelizer --subsample): second solid, its fraction, normal towards it.
+    std::vector<uint32_t> mixSolid;
+    std::vector<float> mixFraction;
+    std::vector<std::array<float, 3>> mixNormal;
     std::string hash;
     size_t index(int x, int y, int z) const;
     Index position(size_t i) const;

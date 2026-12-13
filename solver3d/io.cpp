@@ -1,4 +1,5 @@
 #include "core.h"
+#include <cstring>
 #include <fstream>
 #include <sstream>
 #include <regex>
@@ -34,6 +35,24 @@ Grid readGrid(const fs::path& path,size_t maxCells){
         for(auto& value:values){in.read(reinterpret_cast<char*>(bytes),4);require(bool(in),"Truncated VTI payload");value=0;for(int b=0;b<4;++b)value|=uint32_t(bytes[b])<<(b*8);}return values;
     };
     g.material=readArray("material_id");g.solid=readArray("solid_id");
+    // Optional partial-volume arrays: read raw 4-byte words of a named array, or nothing if absent.
+    auto readWords=[&](const std::string& name,const char* type,int components)->std::vector<uint32_t>{
+        std::regex re("<DataArray[^>]*>");std::string tag;
+        for(auto it=std::sregex_iterator(section.begin(),section.end(),re);it!=std::sregex_iterator();++it)if(attribute(it->str(),"Name")==name){require(tag.empty(),"Duplicate VTI array");tag=it->str();}
+        if(tag.empty())return {};
+        require(attribute(tag,"type")==type&&attribute(tag,"format")=="appended"&&(components==1?tag.find("NumberOfComponents=")==std::string::npos||attribute(tag,"NumberOfComponents")=="1":attribute(tag,"NumberOfComponents")==std::to_string(components)),"Invalid VTI array "+name);
+        uint64_t offset=std::stoull(attribute(tag,"offset"));require(offset<=uint64_t(std::numeric_limits<std::streamoff>::max())-uint64_t(start),"Invalid VTI offset");
+        in.clear();in.seekg(start+std::streamoff(offset));unsigned char bytes[8]{};in.read(reinterpret_cast<char*>(bytes),8);require(bool(in),"Truncated VTI header");
+        uint64_t length=0;for(int b=0;b<8;++b)length|=uint64_t(bytes[b])<<(b*8);require(length==cells*4*uint64_t(components),"VTI array length mismatch: "+name);
+        std::vector<uint32_t> words(cells*size_t(components));for(auto& w:words){in.read(reinterpret_cast<char*>(bytes),4);require(bool(in),"Truncated VTI payload");w=0;for(int b=0;b<4;++b)w|=uint32_t(bytes[b])<<(b*8);}return words;
+    };
+    auto asFloat=[](uint32_t w){float f;std::memcpy(&f,&w,4);return f;};
+    g.mixSolid=readWords("mix_solid_id","UInt32",1);
+    if(!g.mixSolid.empty()){
+        auto f=readWords("mix_fraction","Float32",1),n=readWords("mix_normal","Float32",3);require(!f.empty()&&!n.empty(),"Incomplete partial-volume arrays");
+        g.mixFraction.resize(cells);g.mixNormal.resize(cells);
+        for(size_t i=0;i<cells;++i){g.mixFraction[i]=asFloat(f[i]);for(int a=0;a<3;++a)g.mixNormal[i][a]=asFloat(n[3*i+size_t(a)]);require(g.mixFraction[i]>=0&&g.mixFraction[i]<=1,"Invalid mix_fraction");}
+    }
     for(size_t i=0;i<cells;++i)require((g.material[i]==0)==(g.solid[i]==0),"Air/material/solid IDs disagree");
     g.hash=digest(path);return g;
 }

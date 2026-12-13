@@ -33,6 +33,8 @@ struct Options {
     // Optional explicit grid box in mm (replaces model bounds + padding when set).
     bool hasDomain = false;
     Vec3 domainMinMm{}, domainMaxMm{};
+    // Partial volumes: sub-sample cells at material interfaces (0 = off).
+    std::array<int, 3> subsample{0, 0, 0};
 };
 struct Grid {
     Vec3 originMm{}, spacingMm{};
@@ -40,6 +42,13 @@ struct Grid {
     std::vector<std::uint32_t> material, solid;
     std::vector<std::uint64_t> solidCellCounts;
     std::uint64_t boundarySamples = 0;
+    // Partial volumes (only with Options::subsample): the second solid of a cell (0 = air),
+    // its volume fraction, and the unit normal pointing from the cell's own solid (solid_id,
+    // centre sample) towards the second one. Cells without a second solid have fraction 0.
+    std::vector<std::uint32_t> mixSolid;
+    std::vector<float> mixFraction;
+    std::vector<std::array<float, 3>> mixNormal;
+    std::uint64_t mixedCells = 0, subsampledCells = 0;
     std::uint64_t index(std::uint64_t x, std::uint64_t y, std::uint64_t z) const {
         return x + size[0] * (y + size[1] * z);
     }

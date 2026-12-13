@@ -3,6 +3,8 @@
 #include <BRepBndLib.hxx>
 #include <BRepCheck_Analyzer.hxx>
 #include <BRepClass3d_SolidClassifier.hxx>
+#include <map>
+#include <memory>
 #include <BRepGProp.hxx>
 #include <BRep_Tool.hxx>
 #include <Bnd_Box.hxx>
@@ -144,6 +146,106 @@ void applyMaterialMap(Model& model, const std::filesystem::path& path) {
     }
 }
 
+namespace {
+// Partial volumes at interfaces: every cell whose 26 neighbours do not all carry its own solid is
+// sampled on an n0 x n1 x n2 lattice against the solids found in its 3x3x3 neighbourhood.
+void subsample(const Model& model, const Options& o, Grid& g) {
+    const auto n = g.size;
+    const std::size_t count = g.material.size();
+    for (int a = 0; a < 3; ++a)
+        if (o.subsample[a] < 1 || o.subsample[a] > 64) throw std::runtime_error("--subsample counts must be in [1, 64]");
+    g.mixSolid.assign(count, 0);
+    g.mixFraction.assign(count, 0.f);
+    g.mixNormal.assign(count, {0.f, 0.f, 0.f});
+    std::vector<std::uint64_t> cells;
+    for (std::uint64_t z = 0; z < n[2]; ++z)
+        for (std::uint64_t y = 0; y < n[1]; ++y)
+            for (std::uint64_t x = 0; x < n[0]; ++x) {
+                const auto c = g.index(x, y, z);
+                bool edge = false;
+                for (int dz = -1; dz <= 1 && !edge; ++dz)
+                    for (int dy = -1; dy <= 1 && !edge; ++dy)
+                        for (int dx = -1; dx <= 1 && !edge; ++dx) {
+                            const auto X = std::int64_t(x) + dx, Y = std::int64_t(y) + dy, Z = std::int64_t(z) + dz;
+                            if (X < 0 || Y < 0 || Z < 0 || X >= std::int64_t(n[0]) || Y >= std::int64_t(n[1]) || Z >= std::int64_t(n[2])) continue;
+                            if (g.solid[g.index(std::uint64_t(X), std::uint64_t(Y), std::uint64_t(Z))] != g.solid[c]) edge = true;
+                        }
+                if (edge) cells.push_back(c);
+            }
+    g.subsampledCells = cells.size();
+    const int total = o.subsample[0] * o.subsample[1] * o.subsample[2];
+    std::uint64_t mixed = 0;
+#pragma omp parallel reduction(+ : mixed)
+    {
+        // One classifier per solid and thread (OCCT classifiers keep state).
+        std::vector<std::unique_ptr<BRepClass3d_SolidClassifier>> classifiers(model.solids.size());
+#pragma omp for schedule(dynamic, 64)
+        for (std::int64_t k = 0; k < std::int64_t(cells.size()); ++k) {
+            const auto c = cells[std::size_t(k)];
+            const std::uint64_t x = c % n[0], y = (c / n[0]) % n[1], z = c / (n[0] * n[1]);
+            std::vector<std::uint32_t> candidates;
+            for (int dz = -1; dz <= 1; ++dz)
+                for (int dy = -1; dy <= 1; ++dy)
+                    for (int dx = -1; dx <= 1; ++dx) {
+                        const auto X = std::int64_t(x) + dx, Y = std::int64_t(y) + dy, Z = std::int64_t(z) + dz;
+                        if (X < 0 || Y < 0 || Z < 0 || X >= std::int64_t(n[0]) || Y >= std::int64_t(n[1]) || Z >= std::int64_t(n[2])) continue;
+                        const auto id = g.solid[g.index(std::uint64_t(X), std::uint64_t(Y), std::uint64_t(Z))];
+                        if (id && std::find(candidates.begin(), candidates.end(), id) == candidates.end()) candidates.push_back(id);
+                    }
+            std::map<std::uint32_t, std::pair<int, std::array<double, 3>>> tally; // solid -> samples, position sum
+            for (int k2 = 0; k2 < o.subsample[2]; ++k2)
+                for (int k1 = 0; k1 < o.subsample[1]; ++k1)
+                    for (int k0 = 0; k0 < o.subsample[0]; ++k0) {
+                        const double off[3] = {(k0 + .5) / o.subsample[0], (k1 + .5) / o.subsample[1], (k2 + .5) / o.subsample[2]};
+                        const double p[3] = {g.originMm[0] + (double(x) + off[0]) * g.spacingMm[0], g.originMm[1] + (double(y) + off[1]) * g.spacingMm[1],
+                                             g.originMm[2] + (double(z) + off[2]) * g.spacingMm[2]};
+                        std::uint32_t found = 0;
+                        for (auto id : candidates) {
+                            const auto& body = model.solids[id - 1];
+                            bool inBox = true;
+                            for (int a = 0; a < 3; ++a)
+                                if (p[a] < body.bounds.min[a] - o.toleranceMm || p[a] > body.bounds.max[a] + o.toleranceMm) inBox = false;
+                            if (!inBox) continue;
+                            auto& cl = classifiers[id - 1];
+                            if (!cl) cl = std::make_unique<BRepClass3d_SolidClassifier>(body.shape);
+                            cl->Perform(gp_Pnt(p[0], p[1], p[2]), o.toleranceMm);
+                            const auto state = cl->State();
+                            // Same policy as the centre samples: interior wins over ON.
+                            if (state == TopAbs_IN) { found = id; break; }
+                            if (state == TopAbs_ON && !found) found = id;
+                        }
+                        auto& t = tally[found];
+                        ++t.first;
+                        for (int a = 0; a < 3; ++a) t.second[a] += off[a] * g.spacingMm[a];
+                    }
+            const auto own = g.solid[c];
+            std::uint32_t other = own;
+            int best = 0;
+            for (const auto& [id, t] : tally)
+                if (id != own && t.first > best) { best = t.first; other = id; }
+            if (other == own) continue;
+            const auto& to = tally[other];
+            std::array<double, 3> centreOther{}, centreOwn{};
+            const auto ownIt = tally.find(own);
+            for (int a = 0; a < 3; ++a) {
+                centreOther[a] = to.second[a] / to.first;
+                centreOwn[a] = ownIt != tally.end() ? ownIt->second.second[a] / ownIt->second.first : .5 * g.spacingMm[a];
+            }
+            double len = 0;
+            std::array<double, 3> normal{};
+            for (int a = 0; a < 3; ++a) { normal[a] = centreOther[a] - centreOwn[a]; len += normal[a] * normal[a]; }
+            len = std::sqrt(len);
+            g.mixSolid[c] = other;
+            g.mixFraction[c] = float(double(best) / total);
+            if (len > 0)
+                for (int a = 0; a < 3; ++a) g.mixNormal[c][a] = float(normal[a] / len);
+            ++mixed;
+        }
+    }
+    g.mixedCells = mixed;
+}
+} // namespace
+
 Grid voxelize(const Model& model, const Options& o,
               const std::function<void(std::size_t, std::size_t)>& progress) {
     if (model.solids.empty()) throw std::runtime_error("Cannot voxelize an empty model");
@@ -228,6 +330,7 @@ Grid voxelize(const Model& model, const Options& o,
                 }
         if (progress) progress(s + 1, model.solids.size());
     }
+    if (o.subsample[0] > 0) subsample(model, o, g);
     for (auto id : g.solid)
         if (id) ++g.solidCellCounts[id - 1];
     if (std::all_of(g.solidCellCounts.begin(), g.solidCellCounts.end(),
@@ -267,6 +370,10 @@ nlohmann::json describeGrid(const Model& model, const Grid& g, const Options& o)
     j["padding_cells"] = o.padding;
     j["classification_tolerance_m"] = o.toleranceMm * .001;
     j["boundary_sample_hits"] = g.boundarySamples;
+    if (!g.mixSolid.empty()) {
+        j["partial_volumes"] = {{"subsample", o.subsample}, {"subsampled_cells", g.subsampledCells}, {"mixed_cells", g.mixedCells},
+            {"arrays", {"mix_solid_id", "mix_fraction", "mix_normal"}}};
+    }
     j["air_material_id"] = 0;
     j["overlap_policy"] = "reject sampled IN/IN; IN wins over ON; first solid wins ON/ON";
     j["warnings"] = nlohmann::json::array({

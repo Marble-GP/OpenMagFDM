@@ -14,6 +14,7 @@
 //       zgrade=fine_mm,ratio  re-cut an extruded model into z layers growing from the end faces
 //       (a non-uniform z grid: fine xy and a long air column at an affordable cell count)
 //       dz=mm (override z cell width), vw=1 (partition-of-unity virtual work force, default on)
+//       mix=off|diag|full  partial volumes from MagVoxelizer --subsample (laminate reluctivity)
 #include "force.h"
 #include "magneto.h"
 #include <algorithm>
@@ -155,6 +156,21 @@ int main(int argc, char** argv) {
                     std::copy(grid.material.begin() + layer * size_t(source[k]), grid.material.begin() + layer * size_t(source[k] + 1), material.begin() + layer * k);
                     std::copy(grid.solid.begin() + layer * size_t(source[k]), grid.solid.begin() + layer * size_t(source[k] + 1), solid.begin() + layer * k);
                 }
+            if (!grid.mixSolid.empty()) {
+                std::vector<uint32_t> mixSolid(material.size(), 0);
+                std::vector<float> mixFraction(material.size(), 0.f);
+                std::vector<std::array<float, 3>> mixNormal(material.size(), {0.f, 0.f, 0.f});
+                for (size_t k = 0; k < width.size(); ++k)
+                    if (source[k] >= 0) {
+                        const size_t from = layer * size_t(source[k]), to = layer * k;
+                        std::copy(grid.mixSolid.begin() + from, grid.mixSolid.begin() + from + layer, mixSolid.begin() + to);
+                        std::copy(grid.mixFraction.begin() + from, grid.mixFraction.begin() + from + layer, mixFraction.begin() + to);
+                        std::copy(grid.mixNormal.begin() + from, grid.mixNormal.begin() + from + layer, mixNormal.begin() + to);
+                    }
+                grid.mixSolid = std::move(mixSolid);
+                grid.mixFraction = std::move(mixFraction);
+                grid.mixNormal = std::move(mixNormal);
+            }
             grid.material = std::move(material);
             grid.solid = std::move(solid);
             nodes[2].assign(1, 0.0);
@@ -187,30 +203,70 @@ int main(int argc, char** argv) {
         std::vector<Vec> density(cells, Vec{0, 0, 0});
         std::vector<char> iron(cells, 0);
         std::vector<int> group(cells, -1);   // coil group 0..5 = A+ A- B+ B- C+ C-
-        for (size_t n = 0; n < cells; ++n) {
-            const uint32_t id = grid.solid[n];
-            if (!id) continue;
+        struct Props { double nu; Vec m0; Vec j; int group; bool iron; };
+        auto props = [&](uint32_t id) {
+            Props pr{1 / mu0, {0, 0, 0}, {0, 0, 0}, -1, false};
+            if (!id) return pr;
             const auto& part = parts.at(id - 1);
             const std::string role = part.at("role");
             if (role == "stator" || role == "rotor") {
-                model.nu[n] = 1 / (mu0 * muIron);
-                iron[n] = 1;
+                pr.nu = 1 / (mu0 * muIron);
+                pr.iron = true;
             } else if (role == "magnet") {
-                model.nu[n] = 1 / (mu0 * murMag);
+                pr.nu = 1 / (mu0 * murMag);
                 const double ang = double(part.at("ang")) * kPi / 180;
                 // 4-pole flat magnets: magnetised along the radial direction; the two at
                 // 90/270 degrees point outward, the two at 0/180 inward (as in the 2D model).
                 const double s = std::abs(std::sin(ang)) > 0.5 ? 1.0 : -1.0;
                 const double m0 = br / (mu0 * murMag);
-                model.magnetization[n] = {s * m0 * std::cos(ang), s * m0 * std::sin(ang), 0};
+                pr.m0 = {s * m0 * std::cos(ang), s * m0 * std::sin(ang), 0};
             } else if (role == "coil") {
-                model.nu[n] = 1 / mu0;
                 const std::string ph = part.at("phase");
                 const int p = ph[0] - 'A';
                 const double sign = ph[1] == '+' ? 1.0 : -1.0;
-                density[n] = {0, 0, sign * jPhase[p]};
-                group[n] = 2 * p + (sign > 0 ? 0 : 1);
+                pr.j = {0, 0, sign * jPhase[p]};
+                pr.group = 2 * p + (sign > 0 ? 0 : 1);
             }
+            return pr;
+        };
+        for (size_t n = 0; n < cells; ++n) {
+            const Props pr = props(grid.solid[n]);
+            model.nu[n] = pr.nu;
+            model.magnetization[n] = pr.m0;
+            density[n] = pr.j;
+            group[n] = pr.group;
+            iron[n] = pr.iron;
+        }
+        // Partial volumes (mix=diag|full, needs MagVoxelizer --subsample): a cell cut by an interface
+        // gets the laminate reluctivity of its two materials (full = with the off-diagonal terms), and
+        // its magnetisation and current density in proportion to the volumes.
+        const std::string mix = args.str("mix", "off");
+        size_t mixedCells = 0;
+        require(mix == "off" || mix == "diag" || mix == "full", "mix= must be off, diag or full");
+        if (mix != "off") {
+            require(!grid.mixSolid.empty(), "mix= needs a voxel model written with --subsample");
+            require(!nonlinear, "mix= is linear only for now");
+            model.nuAxis.assign(cells, Vec{0, 0, 0});
+            if (mix == "full") model.nuOffDiagonal.assign(cells, Vec{0, 0, 0});
+            for (size_t n = 0; n < cells; ++n) {
+                model.nuAxis[n] = {model.nu[n], model.nu[n], model.nu[n]};
+                const double f = grid.mixFraction[n];
+                if (f <= 0) continue;
+                const Props own = props(grid.solid[n]), other = props(grid.mixSolid[n]);
+                const Vec normal{grid.mixNormal[n][0], grid.mixNormal[n][1], grid.mixNormal[n][2]};
+                for (int a = 0; a < 3; ++a) density[n][a] = (1 - f) * own.j[a] + f * other.j[a];
+                if (group[n] < 0 && other.group >= 0) group[n] = other.group; // coil closure must extend partial coil cells too
+                model.magnetization[n] = laminateMagnetization(own.nu, own.m0, other.nu, other.m0, f, normal);
+                if (own.nu == other.nu) continue;
+                Vec diag{}, off{};
+                laminateTensor(own.nu, other.nu, f, normal, diag, off);
+                model.nuAxis[n] = diag;
+                if (mix == "full") model.nuOffDiagonal[n] = off;
+                else model.nuAxis[n] = laminateReluctivity(own.nu, other.nu, f, normal);
+                model.nu[n] = (diag[0] + diag[1] + diag[2]) / 3;
+                ++mixedCells;
+            }
+            std::cout << "partial volumes: " << mix << ", " << mixedCells << " cells with two reluctivities\n";
         }
         // Coil closure. The CAD has no end windings, so a coil that ends inside the domain
         // cannot carry a divergence free current. "extend" (default) continues every coil
@@ -426,10 +482,16 @@ int main(int argc, char** argv) {
         // one body; every other solid (stator, coils) is the rest; stress is integrated in the air only.
         if (args.num("vw", 1) != 0) {
             std::vector<int> cls(cells, 0);
+            auto classOf = [&](uint32_t id) {
+                if (!id) return 0;
+                const std::string role = parts.at(id - 1).at("role");
+                return (role == "rotor" || role == "magnet") ? 2 : 1;
+            };
             for (size_t c = 0; c < cells; ++c) {
-                if (!grid.solid[c]) continue;
-                const std::string role = parts.at(grid.solid[c] - 1).at("role");
-                cls[c] = (role == "rotor" || role == "magnet") ? 2 : 1;
+                cls[c] = classOf(grid.solid[c]);
+                // With partial volumes a cell that holds any solid is not air: the stress is integrated in
+                // pure air cells only (their nu is nu0); a mixed rotor/rest cell counts as the rotor.
+                if (mix != "off" && grid.mixFraction[c] > 0) cls[c] = std::max(cls[c], classOf(grid.mixSolid[c]));
             }
             VirtualWorkOptions vo;
             vo.origin = grid.origin;

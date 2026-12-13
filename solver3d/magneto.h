@@ -58,7 +58,16 @@ struct MagnetoModel {
     std::array<std::vector<double>, 3> nodes; // optional rectilinear node coordinates (cells[a] + 1 per axis)
     GridGeometry geometry() const { return nodes[0].empty() ? GridGeometry(cells, spacing) : GridGeometry(cells, nodes); }
     std::vector<double> nu;          // reluctivity per cell [m/H], index x + nx*(y + ny*z)
+    std::vector<Vec> nuAxis;         // optional diagonal reluctivity tensor per cell (mixed cells); overrides nu in the
+                                     // face reluctance and the energy, nu then only weights the preconditioner
     std::vector<Vec> magnetization;  // optional M0 per cell [A/m] (B = mu (H + M0))
+    // optional face reluctance M_f [1/H] per face of each axis (CubicalComplex::faces order); a value > 0
+    // replaces the series combination of the two cells (partially filled cells, see faceReluctanceFromSampler)
+    std::array<std::vector<double>, 3> faceReluctance;
+    // optional off-diagonal reluctivity per cell (xy, yz, zx), with nuAxis the full symmetric tensor. It couples
+    // the cell-mean flux densities, energy V (nu_xy Bx By + nu_yz By Bz + nu_zx Bz Bx), so K stays SPD
+    // whenever the tensor is positive definite (the face terms hold the mean of the squares, which is larger).
+    std::vector<Vec> nuOffDiagonal;
     EdgeField current;               // optional: current through the dual face of each edge [A]
     std::function<double(int axis, const Index& edge)> boundaryValue; // optional A line integral on boundary edges [Wb]
 };
@@ -88,6 +97,29 @@ struct MagnetoResult {
 };
 
 MagnetoResult solveMagnetostatic(const MagnetoModel& model, const MagnetoOptions& options = {});
+
+// Reluctivity of a cell cut by a plane interface (a laminate of two materials): the field
+// normal to the interface sees the series value (B_n continuous: volume mean of nu), the
+// tangential field the parallel value (H_t continuous: volume mean of mu). The diagonal of
+// the laminate tensor in grid axes, nu_aa = n_a^2 nu_series + (1 - n_a^2) nu_parallel.
+// fractionB is the volume fraction of material B, normal any vector across the interface.
+Vec laminateReluctivity(double nuA, double nuB, double fractionB, const Vec& normal);
+// Full laminate tensor: diagonal in `diagonal`, (xy, yz, zx) in `offDiagonal`.
+void laminateTensor(double nuA, double nuB, double fractionB, const Vec& normal, Vec& diagonal, Vec& offDiagonal);
+// Magnetisation source M0 (H = nu B - M0) of the same laminate. Normal to the layers the MMFs add
+// (series): M_n = (1-f) M_A + f M_B. Along the layers the remanent fluxes add (parallel):
+// M_t = nu_parallel ((1-f) M_A / nu_A + f M_B / nu_B). A plain volume mean of M0 would overstate a
+// magnet layer next to iron by up to nu_magnet / nu_iron.
+Vec laminateMagnetization(double nuA, const Vec& mA, double nuB, const Vec& mB, double fractionB, const Vec& normal);
+
+// Face reluctance of partially filled cells: the dual edge of a face (half of each neighbouring
+// cell along the face normal) is cut into `slices` slabs; each slab gets the area mean of the
+// permeability over the face (parallel), and the slabs add in series along the normal:
+//   M_f = sum_k (dl_k / A_f) / <mu>_k.
+// mu(x, y, z) gives the permeability at a point (in the coordinates of model.geometry() nodes); only faces
+// whose dual volume is not uniform are written (others stay 0 = use the cell values).
+void faceReluctanceFromSampler(MagnetoModel& model, const std::function<double(double, double, double)>& mu,
+                               int slices = 8, int samples = 8);
 
 // Current through the dual face of every edge from a cell-centred current density
 // [A/m^2] (for example MagFDM3D prepare-current output). The dual face of an edge
