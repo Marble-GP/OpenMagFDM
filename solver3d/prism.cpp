@@ -435,10 +435,18 @@ PrismResult solvePrism(const PrismModel& model, const MagnetoOptions& options) {
     result.setupSeconds = seconds(setupStart);
     const auto solveStart = Clock::now();
     Vector x;
+    if (model.initial) {
+        require(model.initial->size() == NE, "Initial guess size mismatch");
+        x.resize(ne);
+        for (size_t e = 0; e < NE; ++e)
+            if (edgeRed[e] >= 0) x[edgeRed[e]] = (*model.initial)[e];
+    }
     const krylov::Stats stats = system.solve(rhs, x, options.tolerance, options.maxIterations);
     result.converged = stats.converged;
     result.iterations = stats.iterations;
     result.relativeResidual = stats.relativeResidual;
+    result.coenergy = .5 * rhs.dot(x);
+    if (options.gaugeSolution && nn > 0) x -= G * krylov::solveLaplacian(Gt * G, Gt * x);
     result.solveSeconds = seconds(solveStart);
 
     for (size_t e = 0; e < NE; ++e)

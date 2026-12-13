@@ -82,6 +82,9 @@ struct MagnetoOptions {
     bool projectSource = true;   // remove the discrete divergence of the source
     bool layerSubspace = true;   // prism solver: per-layer vertical-edge subspace in Hiptmair-Xu
     bool gradientCorrection = false; // Hiptmair-Xu gradient correction (see krylov::EdgeSystem; off for these singular systems)
+    // prism solver: remove the gradient part of the solution (discrete Coulomb gauge with unit weights).
+    // B does not change; warm starts of a sequence of solves then do not accumulate null-space components.
+    bool gaugeSolution = false;
 };
 
 struct MagnetoResult {

@@ -54,11 +54,17 @@ prism_motor_bench arrangement.json sectors=1440 layers=4 nz=2 theta_e=0         
 prism_motor_bench arrangement.json sectors=720 layers=2 theta_e=180 ends=real ^
   zgrade=2,1.5 zpad=4,1.5 padlen=20 zextra=-4.25,63.25                            # 空気層と回転子の突き出し
 prism_motor_bench arrangement.json je=0 steps=20                                  # 回転子を 20 ステップ回す(コギング)
+prism_motor_bench arrangement.json je=0 sweep=-60,121,1 vw=1 tol=1e-10 csv=cogging.csv   # コギング(0.25° ごと)
+prism_motor_bench arrangement.json theta_e=180 sweep=0,361,2 csv=load.csv         # 同期運転の 1 電気周期(準静的)
 MAGFDM2D=...\MagFDMsolver.exe ./run2d_section.sh 0.0625 sx0625_t0 5e6 0 fem       # 2D 画像の参照(画素中心で塗る)
 ```
 
 - `export_arrangement.py` は各部品の断面・空気の箱・ギャップの円環を `generalFuse` で分割する。共有境界は 1 本の辺になる。
 - 出力: Arkkio トルク(帯全体・帯の層ごと)、z 層ごとのギャップ B_r とトルク、部品ごとの面積の CAD との差(メッシュ検査)。
   `section_vtu=` で断面、`vtu=` で三角柱と B を VTU に書く。
+- `sweep=first,count,stride` は回転子の位置(帯のステップ)を順に解く準静的な過渡。相電流は
+  `J_k = je cos(theta_e + sync * pole_pairs * theta_m - 2 pi k / 3)`(`sync=1` が同期運転、`pole_pairs=2`)。
+  各ステップは前のステップの解から始める(解はゲージを固定して持ち越す)。`vw=1` は ±1 ステップの共エネルギーの
+  差分から仮想仕事のトルクも出す(Arkkio との照合)。`csv=` にステップごとのトルク・共エネルギー・ギャップの B_r を書く。
 - 押し出しモデルのトルクは、帯の分割 720〜5760 で 0.5 % 以内に収束する。同じ断面の画像からの 2D FEM は、ギャップの
   階段近似のため解像度で数 N·m/m 動く。

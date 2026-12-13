@@ -63,6 +63,9 @@ struct PrismModel {
     // Tangential A = 0 on the bottom and top level (flux parallel to them); false leaves them natural
     // (H x n = 0). The section's outer boundary is always Dirichlet.
     bool dirichletEnds = true;
+    // Optional initial guess for the edge unknowns (all edges, mesh numbering): warm start of a sequence
+    // of nearby problems. Dirichlet edges keep their boundary values.
+    const std::vector<double>* initial = nullptr;
 };
 
 struct PrismResult {
@@ -73,6 +76,10 @@ struct PrismResult {
     double relativeResidual = 0;
     double sourceDivergence = 0; // max |G^T f| / max |f| before the projection
     double energy = 0;           // 1/2 int nu |B|^2 [J]
+    // 1/2 f.a with the (projected) source vector f: the magnetic co-energy up to a constant that does not
+    // depend on the rotor position or the currents (for zero boundary data). Torque = dW'/dtheta at fixed
+    // currents.
+    double coenergy = 0;
     double setupSeconds = 0, solveSeconds = 0;
     size_t unknowns = 0, nonzeros = 0;
 };

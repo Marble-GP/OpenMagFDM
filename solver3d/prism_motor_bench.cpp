@@ -13,9 +13,15 @@
 //     je=5e6 theta_e=0 steps=0             current density [A/m^2], electrical angle [deg], rotor steps
 //     mu_iron=1000 br=1.27 mur_mag=1.05 pc=hx|jacobi tol=1e-8 maxit=3000
 //     section_vtu=path vtu=path
-#include "section_mesh.h"
+//   quasi-static sweep (R1): rotor positions first + i*stride band steps, i < count; phase currents
+//     J_k = je cos(theta_e + sync * pole_pairs * theta_m - 2 pi k / 3)
+//     sweep=first,count,stride pole_pairs=2 sync=1 warm=1 csv=path
+//     vw=1                                 also solve at +-1 step with the same currents: virtual-work torque
+//                                          dW'/dtheta from the co-energy, against Arkkio
+#include "machine.h"
 #include <chrono>
 #include <cmath>
+#include <fstream>
 #include <iostream>
 #include <map>
 #include <sstream>
@@ -100,9 +106,7 @@ int main(int argc, char** argv) {
             std::cout << ", total " << std::abs(total / exact - 1) << "\n";
         }
         const int steps = int(args.num("steps", 0));
-        TriMesh2D section = rotatedSection(sm, steps);
-        const double phi = 2 * kPi / band.sectors * steps;
-        if (!args.str("section_vtu").empty()) writeSectionVtu(args.str("section_vtu"), section);
+        if (!args.str("section_vtu").empty()) writeSectionVtu(args.str("section_vtu"), rotatedSection(sm, steps));
 
         // z levels: the stack, then optional graded air layers on both ends.
         const auto stack = args.list("stack", {0, 60});
@@ -151,86 +155,130 @@ int main(int argc, char** argv) {
             require(best != size_t(np) && best != size_t(np) + stackLevels.size() - 1, "zextra would move a stack end level");
             z[best] = ze;
         }
-        PrismMesh mesh(section, z);
-        std::cout << "prism mesh: " << mesh.layers() << " layers, " << mesh.prisms() << " prisms, " << mesh.edges() << " edges\n";
-
-        // Materials per prism.
+        // Materials per face of the section.
         const double muIron = args.num("mu_iron", 1000), br = args.num("br", 1.27), murMag = args.num("mur_mag", 1.05);
-        const double je = args.num("je", 5e6), thetaE = args.num("theta_e", 0) * kPi / 180;
-        const double jPhase[3] = {je * std::cos(thetaE), je * std::cos(thetaE - 2 * kPi / 3), je * std::cos(thetaE + 2 * kPi / 3)};
         const bool real = args.str("ends", "ext") == "real";
         require(real || args.str("ends", "ext") == "ext", "ends=ext|real");
-        PrismModel model;
-        model.mesh = &mesh;
-        const size_t T = mesh.sectionTriangles(), P = mesh.prisms();
-        model.nu.assign(P, 1 / mu0);
-        model.magnetization.assign(P, Vec{0, 0, 0});
-        model.current.assign(P, Vec{0, 0, 0});
-        for (size_t p = 0; p < P; ++p) {
-            const auto& face = arr.faces[size_t(section.region[p % T])];
+        MachineModel model;
+        model.section = &sm;
+        model.levels = z;
+        model.materials.resize(arr.faces.size());
+        for (size_t f = 0; f < arr.faces.size(); ++f) {
+            const auto& face = arr.faces[f];
             if (face.part < 0) continue;
             const Json& part = arr.parts.at(size_t(face.part));
             const std::string role = part.at("role");
-            const double zc = mesh.centroid(p)[2];
-            bool inside = true;
-            if (real && role != "coil") inside = zc > double(part.at("z0")) * mm && zc < double(part.at("z1")) * mm;
-            if (!real) inside = zc > stack[0] * mm && zc < stack[1] * mm;
-            if (!inside && role != "coil") continue;
+            MachineMaterial& m = model.materials[f];
+            m.z0 = real ? double(part.at("z0")) * mm : stack[0] * mm;
+            m.z1 = real ? double(part.at("z1")) * mm : stack[1] * mm;
             if (role == "stator" || role == "rotor") {
-                model.nu[p] = 1 / (mu0 * muIron);
+                m.mur = muIron;
             } else if (role == "magnet") {
-                model.nu[p] = 1 / (mu0 * murMag);
+                m.mur = murMag;
+                m.br = br;
                 const double ang = double(part.at("ang")) * kPi / 180;
-                const double s = std::abs(std::sin(ang)) > .5 ? 1.0 : -1.0, m0 = br / (mu0 * murMag);
-                model.magnetization[p] = {s * m0 * std::cos(ang + phi), s * m0 * std::sin(ang + phi), 0};
+                m.magnetAngle = std::abs(std::sin(ang)) > .5 ? ang : ang + kPi; // N/S alternate (parts.json convention)
             } else if (role == "coil") {
                 const std::string ph = part.at("phase");
-                model.current[p] = {0, 0, (ph[1] == '+' ? 1.0 : -1.0) * jPhase[ph[0] - 'A']};
+                m.phase = ph[0] - 'A';
+                m.phaseSign = ph[1] == '+' ? 1.0 : -1.0;
             }
         }
-
         MagnetoOptions opt;
         const std::string pc = args.str("pc", "hx");
         require(pc == "hx" || pc == "jacobi", "pc=hx|jacobi");
         opt.preconditioner = pc == "jacobi" ? Preconditioner::Jacobi : Preconditioner::HiptmairXu;
         opt.tolerance = args.num("tol", 1e-8);
         opt.maxIterations = int(args.num("maxit", 3000));
-        const auto r = solvePrism(model, opt);
-        std::cout << "solve: " << (r.converged ? "converged" : "NOT converged") << ", iterations " << r.iterations << ", residual "
-                  << r.relativeResidual << ", unknowns " << r.unknowns << ", nonzeros " << r.nonzeros << ", setup " << r.setupSeconds
-                  << " s, solve " << r.solveSeconds << " s, energy " << r.energy << " J, source div " << r.sourceDivergence << "\n";
+        QuasiStaticMachine machine(model, opt);
 
-        // Arkkio torque over the band and per band layer; z profile of the gap flux density.
-        const double width = band.rOuter - band.rInner, length = (stack[1] - stack[0]) * mm;
-        std::vector<double> perLayer(size_t(band.layers), 0.0);
-        std::vector<double> brz(mesh.layers(), 0.0), vz(mesh.layers(), 0.0), tz(mesh.layers(), 0.0);
-        double torque = 0;
-        forEachQuadraturePoint(mesh, r.a, [&](size_t p) { return section.region[p % T] == sm.bandFace; },
-                               [&](size_t p, const Vec& x, double w, const Vec& B) {
-                                   const double rr = std::hypot(x[0], x[1]), c = x[0] / rr, s = x[1] / rr;
-                                   const double Br = c * B[0] + s * B[1], Bt = -s * B[0] + c * B[1];
-                                   const double dT = w * rr * Br * Bt / (mu0 * width);
-                                   torque += dT;
-                                   tz[p / T] += dT;
-                                   // band layer of the triangle (centroid): quadrature points on a chord of a band
-                                   // circle lie just inside it and would fall into the layer below
-                                   const Vec cp = mesh.centroid(p);
-                                   const double rc = std::hypot(cp[0], cp[1]);
-                                   const int layer = std::clamp(int((rc - band.rInner) / width * band.layers), 0, band.layers - 1);
-                                   perLayer[size_t(layer)] += dT * band.layers;
-                                   brz[p / T] += w * Br * Br;
-                                   vz[p / T] += w;
-                               });
-        std::cout << "torque (Arkkio, band " << bandMm[0] << ".." << bandMm[1] << " mm) " << torque << " N*m = " << torque / length
-                  << " N*m/m of stack\n  per band layer [N*m/m]:";
-        for (double v : perLayer) std::cout << ' ' << v / length;
-        std::cout << "\n  z layer [mm]: centre, gap rms Br [T], Arkkio torque per length [N*m/m]\n";
-        for (size_t l = 0; l < mesh.layers(); ++l)
-            std::cout << "    " << .5 * (mesh.z[l] + mesh.z[l + 1]) / mm << "  " << std::sqrt(brz[l] / vz[l]) << "  "
-                      << tz[l] / (mesh.z[l + 1] - mesh.z[l]) << "\n";
-        if (!args.str("vtu").empty()) writePrismVtu(args.str("vtu"), mesh, {{"B", &r.B}});
-        std::cout << "total " << since(t0) << " s\n";
-        return r.converged ? 0 : 1;
+        const double je = args.num("je", 5e6), thetaE0 = args.num("theta_e", 0) * kPi / 180;
+        const double polePairs = args.num("pole_pairs", 2), sync = args.num("sync", 1);
+        const double length = (stack[1] - stack[0]) * mm, dphi = 2 * kPi / band.sectors;
+        auto state = [&](int st) {
+            const double te = thetaE0 + sync * polePairs * dphi * st;
+            return MachineState{st, {je * std::cos(te), je * std::cos(te - 2 * kPi / 3), je * std::cos(te + 2 * kPi / 3)}};
+        };
+        const auto sweep = args.list("sweep", {});
+        const bool warm = args.num("warm", 1) != 0, vw = args.num("vw", 0) != 0;
+        if (sweep.empty()) {
+            const MachineSolution r = machine.solve(state(steps));
+            const PrismMesh& mesh = machine.mesh();
+            std::cout << "prism mesh: " << mesh.layers() << " layers, " << mesh.prisms() << " prisms, " << mesh.edges() << " edges\n";
+            const PrismResult& f = machine.field();
+            std::cout << "solve: " << (r.converged ? "converged" : "NOT converged") << ", iterations " << r.iterations << ", residual "
+                      << r.relativeResidual << ", unknowns " << f.unknowns << ", nonzeros " << f.nonzeros << ", setup " << f.setupSeconds
+                      << " s, solve " << f.solveSeconds << " s, energy " << r.energy << " J, co-energy " << r.coenergy
+                      << " J, source div " << f.sourceDivergence << "\n";
+            std::cout << "torque (Arkkio, band " << bandMm[0] << ".." << bandMm[1] << " mm) " << r.torque.total << " N*m = "
+                      << r.torque.total / length << " N*m/m of stack\n  per band layer [N*m/m]:";
+            for (double v : r.torque.perBandLayer) std::cout << ' ' << v / length;
+            std::cout << "\n  z layer [mm]: centre, gap rms Br [T], Arkkio torque per length [N*m/m]\n";
+            for (size_t l = 0; l < mesh.layers(); ++l)
+                std::cout << "    " << .5 * (mesh.z[l] + mesh.z[l + 1]) / mm << "  " << std::sqrt(r.torque.gapBrSquared[l]) << "  "
+                          << r.torque.perZLayer[l] / (mesh.z[l + 1] - mesh.z[l]) << "\n";
+            if (!args.str("vtu").empty()) writePrismVtu(args.str("vtu"), mesh, {{"B", &f.B}});
+            std::cout << "total " << since(t0) << " s\n";
+            return r.converged ? 0 : 1;
+        }
+
+        require(sweep.size() == 3 && sweep[1] >= 1 && sweep[2] != 0, "sweep=first,count,stride");
+        std::ofstream csv;
+        if (!args.str("csv").empty()) {
+            csv.open(args.str("csv"));
+            require(bool(csv), "Cannot write " + args.str("csv"));
+            csv << "step,theta_m_deg,theta_e_deg,J_A,J_B,J_C,torque_Nm,torque_Nm_per_m,coenergy_J,energy_J,gap_rms_Br_T" << (vw ? ",vw_torque_Nm" : "")
+                << ",iterations,seconds\n";
+            csv.precision(12);
+        }
+        std::cout << "sweep: " << sweep[1] << " positions from step " << sweep[0] << " by " << sweep[2] << " (" << sweep[2] * 360. / band.sectors
+                  << " deg), pole pairs " << polePairs << ", sync " << sync << (warm ? ", warm start" : ", cold start") << (vw ? ", virtual work" : "") << "\n";
+        std::cout << "  step  theta_m  theta_e  torque[N*m/m]" << (vw ? "  vw[N*m/m]" : "") << "  co-energy[J]  its  s\n";
+        double sum = 0, tmin = 1e300, tmax = -1e300, vwErr = 0, vwScale = 0;
+        int totalIts = 0;
+        bool allConverged = true;
+        for (int i = 0; i < int(sweep[1]); ++i) {
+            const int st = int(sweep[0]) + i * int(sweep[2]);
+            const MachineState ms = state(st);
+            const MachineSolution r = machine.solve(ms, warm);
+            allConverged = allConverged && r.converged;
+            totalIts += r.iterations;
+            double tv = NAN;
+            if (vw) {
+                MachineState plus = ms, minus = ms;
+                plus.steps = st + 1;
+                minus.steps = st - 1;
+                const double wp = machine.solve(plus, warm).coenergy, wm = machine.solve(minus, warm).coenergy;
+                tv = (wp - wm) / (2 * dphi);
+                vwErr = std::max(vwErr, std::abs(tv - r.torque.total));
+                vwScale = std::max(vwScale, std::abs(r.torque.total));
+            }
+            const double tm = r.torque.total / length;
+            double br2 = 0, hz = 0; // gap rms Br over all z layers (band volume per layer is proportional to its height)
+            for (size_t l = 0; l < z.size() - 1; ++l) {
+                br2 += r.torque.gapBrSquared[l] * (z[l + 1] - z[l]);
+                hz += z[l + 1] - z[l];
+            }
+            const double gapRms = std::sqrt(br2 / hz);
+            sum += tm;
+            tmin = std::min(tmin, tm);
+            tmax = std::max(tmax, tm);
+            const double thm = dphi * st * 180 / kPi, the = (thetaE0 + sync * polePairs * dphi * st) * 180 / kPi;
+            std::cout << "  " << st << "  " << thm << "  " << the << "  " << tm;
+            if (vw) std::cout << "  " << tv / length;
+            std::cout << "  " << r.coenergy << "  " << r.iterations << "  " << r.seconds << (r.converged ? "" : "  NOT converged") << "\n";
+            if (csv.is_open()) {
+                csv << st << ',' << thm << ',' << the << ',' << ms.phaseCurrentDensity[0] << ',' << ms.phaseCurrentDensity[1] << ','
+                    << ms.phaseCurrentDensity[2] << ',' << r.torque.total << ',' << tm << ',' << r.coenergy << ',' << r.energy << ',' << gapRms;
+                if (vw) csv << ',' << tv;
+                csv << ',' << r.iterations << ',' << r.seconds << '\n';
+            }
+        }
+        std::cout << "summary: mean torque " << sum / sweep[1] << " N*m/m, min " << tmin << ", max " << tmax << ", ripple (max - min) "
+                  << tmax - tmin << ", iterations " << totalIts << " (" << double(totalIts) / sweep[1] << " per step)";
+        if (vw) std::cout << ", max |vw - Arkkio| " << vwErr / length << " N*m/m (" << vwErr / std::max(vwScale, 1e-300) << " of max |T|)";
+        std::cout << ", total " << since(t0) << " s\n";
+        return allConverged ? 0 : 1;
     } catch (const std::exception& e) {
         std::cerr << "error: " << e.what() << "\n";
         return 1;
