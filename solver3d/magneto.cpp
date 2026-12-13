@@ -1,12 +1,5 @@
 #include "magneto.h"
-#include <Eigen/Sparse>
-#include <amgcl/adapter/crs_tuple.hpp>
-#include <amgcl/amg.hpp>
-#include <amgcl/backend/builtin.hpp>
-#include <amgcl/coarsening/smoothed_aggregation.hpp>
-#include <amgcl/make_solver.hpp>
-#include <amgcl/relaxation/spai0.hpp>
-#include <amgcl/solver/cg.hpp>
+#include "krylov.h"
 #include <chrono>
 #include <cmath>
 #include <memory>
@@ -23,8 +16,8 @@ const char* name(Preconditioner p) {
 }
 
 namespace {
-using Sparse = Eigen::SparseMatrix<double, Eigen::RowMajor>;
-using Vector = Eigen::VectorXd;
+using krylov::Sparse;
+using krylov::Vector;
 using Triplet = Eigen::Triplet<double>;
 using Clock = std::chrono::steady_clock;
 double seconds(Clock::time_point t) { return std::chrono::duration<double>(Clock::now() - t).count(); }
@@ -100,59 +93,6 @@ Sparse nodalLaplacian(const Layout& L, const MagnetoModel& m, const GridGeometry
     return A;
 }
 
-using AmgPrecond = amgcl::amg<amgcl::backend::builtin<double>, amgcl::coarsening::smoothed_aggregation, amgcl::relaxation::spai0>;
-struct Amg {
-    Sparse A; // keeps the CRS arrays alive for the hierarchy build
-    std::vector<int> ptr, col;
-    std::vector<double> val;
-    std::unique_ptr<AmgPrecond> precond;
-    explicit Amg(Sparse matrix) : A(std::move(matrix)) {
-        const int n = int(A.rows());
-        ptr.assign(A.outerIndexPtr(), A.outerIndexPtr() + n + 1);
-        col.assign(A.innerIndexPtr(), A.innerIndexPtr() + A.nonZeros());
-        val.assign(A.valuePtr(), A.valuePtr() + A.nonZeros());
-        precond = std::make_unique<AmgPrecond>(std::tie(n, ptr, col, val));
-    }
-    // One V-cycle from a zero guess: a fixed symmetric operator, safe inside CG.
-    void apply(const Vector& rhs, Vector& x) const {
-        std::vector<double> r(rhs.data(), rhs.data() + rhs.size()), y(rhs.size(), 0.0);
-        precond->apply(r, y);
-        x = Eigen::Map<Vector>(y.data(), long(y.size()));
-    }
-};
-
-// Solves L x = b to a tight tolerance (used to clean the source).
-Vector solveLaplacian(const Sparse& A, const Vector& b) {
-    using Solver = amgcl::make_solver<AmgPrecond, amgcl::solver::cg<amgcl::backend::builtin<double>>>;
-    const int n = int(A.rows());
-    std::vector<int> ptr(A.outerIndexPtr(), A.outerIndexPtr() + n + 1), col(A.innerIndexPtr(), A.innerIndexPtr() + A.nonZeros());
-    std::vector<double> val(A.valuePtr(), A.valuePtr() + A.nonZeros());
-    Solver::params prm;
-    prm.solver.tol = 1e-13;
-    prm.solver.maxiter = 2000;
-    Solver solver(std::tie(n, ptr, col, val), prm);
-    std::vector<double> rhs(b.data(), b.data() + n), x(n, 0.0);
-    solver(rhs, x);
-    return Eigen::Map<Vector>(x.data(), n);
-}
-
-// In-place Gauss-Seidel sweep on a CSR matrix with sorted columns.
-void gaussSeidel(const Sparse& K, const Vector& diag, const Vector& rhs, Vector& x, bool forward) {
-    const int n = int(K.rows());
-    const int* outer = K.outerIndexPtr();
-    const int* inner = K.innerIndexPtr();
-    const double* value = K.valuePtr();
-    auto row = [&](int i) {
-        double s = rhs[i];
-        for (int k = outer[i]; k < outer[i + 1]; ++k)
-            if (inner[k] != i) s -= value[k] * x[inner[k]];
-        x[i] = s / diag[i];
-    };
-    if (forward)
-        for (int i = 0; i < n; ++i) row(i);
-    else
-        for (int i = n - 1; i >= 0; --i) row(i);
-}
 } // namespace
 
 GridGeometry::GridGeometry(const Index& cellCount, const Vec& spacing) : cells(cellCount) {
@@ -317,8 +257,6 @@ MagnetoResult solveMagnetostatic(const MagnetoModel& model, const MagnetoOptions
     Sparse Kr(ne, ne);
     Kr.setFromTriplets(kt.begin(), kt.end());
     Kr.makeCompressed();
-    Vector diag = Kr.diagonal();
-    for (int i = 0; i < ne; ++i) require(diag[i] > 0, "Singular edge row");
 
     // Gradient G (edges x nodes) and vector interpolation Pi (edges x 3 nodes), interior only.
     std::vector<Triplet> gt, pt;
@@ -333,7 +271,7 @@ MagnetoResult solveMagnetostatic(const MagnetoModel& model, const MagnetoOptions
     Sparse G(ne, nn), Pi(ne, 3 * nn);
     G.setFromTriplets(gt.begin(), gt.end());
     Pi.setFromTriplets(pt.begin(), pt.end());
-    Sparse Gt = G.transpose(), Pit = Pi.transpose();
+    const Sparse Gt = G.transpose();
 
     MagnetoResult result;
     result.unknowns = size_t(ne);
@@ -344,71 +282,21 @@ MagnetoResult solveMagnetostatic(const MagnetoModel& model, const MagnetoOptions
         result.sourceDivergence = divergence.size() ? divergence.cwiseAbs().maxCoeff() / sourceScale : 0;
         if (options.projectSource && result.sourceDivergence > 1e-14) {
             const Sparse unit = nodalLaplacian(L, model, geo, nodeRed, nn, true);
-            rhs -= G * solveLaplacian(unit, divergence);
+            rhs -= G * krylov::solveLaplacian(unit, divergence);
         }
     }
 
-    // Preconditioner.
-    std::unique_ptr<Amg> amg;
-    if (options.preconditioner == Preconditioner::HiptmairXu)
-        amg = std::make_unique<Amg>(nodalLaplacian(L, model, geo, nodeRed, nn, false));
-    Vector scratchR(ne), scratchX(ne), nodal(nn), nodal3(3 * nn);
-    auto apply = [&](const Vector& r, Vector& z) {
-        switch (options.preconditioner) {
-        case Preconditioner::None: z = r; break;
-        case Preconditioner::Jacobi: z = r.cwiseQuotient(diag); break;
-        case Preconditioner::SymmetricGaussSeidel:
-            z.setZero(ne);
-            gaussSeidel(Kr, diag, r, z, true);
-            gaussSeidel(Kr, diag, r, z, false);
-            break;
-        case Preconditioner::HiptmairXu: {
-            // Forward GS, auxiliary-space corrections on the new residual, backward GS.
-            z.setZero(ne);
-            gaussSeidel(Kr, diag, r, z, true);
-            scratchR = r - Kr * z;
-            Vector gr = Gt * scratchR;
-            amg->apply(gr, nodal);
-            z += G * nodal;
-            Vector pr = Pit * scratchR;
-            for (int a = 0; a < 3; ++a) {
-                Vector part = pr.segment(a * nn, nn), sol;
-                amg->apply(part, sol);
-                nodal3.segment(a * nn, nn) = sol;
-            }
-            z += Pi * nodal3;
-            gaussSeidel(Kr, diag, r, z, false);
-            break;
-        }
-        }
-    };
+    // Preconditioner and preconditioned CG on the singular (consistent) reduced system.
+    const krylov::EdgeSystem system(Kr, options.preconditioner, &G, &Pi,
+                                    options.preconditioner == Preconditioner::HiptmairXu ? nodalLaplacian(L, model, geo, nodeRed, nn, false) : Sparse(),
+                                    options.gradientCorrection);
     result.setupSeconds = seconds(setupStart);
-
-    // Preconditioned CG on the singular (consistent) reduced system.
     const auto solveStart = Clock::now();
-    Vector x = Vector::Zero(ne), r = rhs, z(ne), p(ne), Kp(ne);
-    const double bnorm = rhs.norm();
-    if (bnorm > 0) {
-        apply(r, z);
-        p = z;
-        double rz = r.dot(z);
-        result.relativeResidual = 1;
-        for (int it = 0; it < options.maxIterations; ++it) {
-            Kp = Kr * p;
-            const double alpha = rz / p.dot(Kp);
-            x += alpha * p;
-            r -= alpha * Kp;
-            result.iterations = it + 1;
-            result.relativeResidual = r.norm() / bnorm;
-            if (result.relativeResidual <= options.tolerance) { result.converged = true; break; }
-            apply(r, z);
-            const double rzNew = r.dot(z);
-            p = z + (rzNew / rz) * p;
-            rz = rzNew;
-        }
-    } else {
-        result.converged = true;
-    }
+    Vector x;
+    const krylov::Stats stats = system.solve(rhs, x, options.tolerance, options.maxIterations);
+    result.converged = stats.converged;
+    result.iterations = stats.iterations;
+    result.relativeResidual = stats.relativeResidual;
     result.solveSeconds = seconds(solveStart);
 
     // Fields: scatter, b = C a, cell-centred B, energy, div b.

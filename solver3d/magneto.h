@@ -80,6 +80,8 @@ struct MagnetoOptions {
     double tolerance = 1e-8;     // relative residual of the reduced system
     int maxIterations = 3000;
     bool projectSource = true;   // remove the discrete divergence of the source
+    bool layerSubspace = true;   // prism solver: per-layer vertical-edge subspace in Hiptmair-Xu
+    bool gradientCorrection = false; // Hiptmair-Xu gradient correction (see krylov::EdgeSystem; off for these singular systems)
 };
 
 struct MagnetoResult {

@@ -1,0 +1,69 @@
+#pragma once
+#include <string>
+#include "prism.h"
+
+// Cross-section mesh for the prism solver: a constrained Delaunay triangulation (CDT with Ruppert
+// refinement) of a planar arrangement, except in the air gap, where a structured cylindrical band
+// (r, theta) replaces it. The band's two circles are edges of the arrangement; its nodes on them are
+// fixed (the refinement never splits them), and arrangement vertices on the circles (slot corners)
+// take the nearest band node. The rotor side turns by whole angular steps of the band (rotatedSection).
+namespace omfdm::d3 {
+// Planar arrangement of a section (all parts split against each other, so a shared boundary is one
+// edge), as written by tools/bench_ieej/export_arrangement.py.
+struct Arrangement {
+    struct Edge {
+        int a = -1, b = -1;                            // end vertices (a == b: closed curve)
+        std::vector<std::array<double, 2>> points;     // polyline from a to b, ends included
+    };
+    struct Face {
+        std::string role;                              // free text; "band" marks the air-gap annulus
+        int part = -1;                                 // index into `parts`, -1 for air and band
+        std::array<double, 2> sample{};                // a point inside the face
+        double area = 0;
+    };
+    std::vector<std::array<double, 2>> vertices;
+    std::vector<Edge> edges;
+    std::vector<Face> faces;
+    Json parts;                                        // per-part data carried through (role, phase, angle)
+};
+// Reads the JSON arrangement; lengths are multiplied by `scale` (0.001 for millimetres).
+Arrangement readArrangement(const fs::path& path, double scale);
+
+struct BandSpec {
+    double rInner = 0, rOuter = 0; // radii of the band circles [m]
+    int layers = 4;                // radial cells (>= 2; the sliding circle is level layers / 2)
+    int sectors = 1440;            // angular steps over the full turn
+};
+
+struct SectionMeshOptions {
+    double gapSize = 0;      // element size next to the band [m]; 0: the band's angular step at rOuter
+    double maxSize = 0;      // largest element size [m]; 0: 16 gapSize
+    double growth = 1.25;    // element size grows by (growth - 1) per unit distance from the band
+    double minAngleDeg = 25; // Ruppert target outside the band
+    double deflection = 1e-6; // largest distance of a curved boundary from its chords [m]
+    int maxNodes = 2000000;
+};
+
+struct SectionMesh {
+    TriMesh2D mesh;                       // region = arrangement face index (the band face for band triangles)
+    BandSpec band;
+    int bandFace = -1;
+    int slideLevel = 0;
+    // band node indices per sector on the sliding circle: rotor copy and stator copy
+    std::vector<int> slideRotor, slideStator;
+    std::vector<uint8_t> rotorSide;       // per node: turns with the rotor
+    double minAngleDeg = 0;               // smallest triangle angle outside the band
+    size_t cdtTriangles = 0, bandTriangles = 0;
+};
+SectionMesh buildSectionMesh(const Arrangement& arrangement, const BandSpec& band, const SectionMeshOptions& options);
+
+// The section with the rotor side turned by `steps` band steps (counter-clockwise): rotor-side nodes
+// rotate, the rotor copy of the sliding circle merges with the stator copy `steps` further on.
+TriMesh2D rotatedSection(const SectionMesh& section, int steps);
+
+// VTK XML unstructured grid (.vtu, raw appended binary) of the section (triangles, region) or of a
+// prism mesh (wedges, region of the section triangle and optional per-prism vectors).
+void writeSectionVtu(const fs::path& path, const TriMesh2D& mesh);
+void writePrismVtu(const fs::path& path, const PrismMesh& mesh,
+                   const std::vector<std::pair<std::string, const std::vector<Vec>*>>& vectors = {});
+} // namespace omfdm::d3

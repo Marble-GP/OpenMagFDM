@@ -1,0 +1,187 @@
+// Gates for the section mesher with the structured air-gap band and its rotation: mesh validity and
+// area, the band layout, the analytic torque on a magnet in a uniform field, and rotation invariance.
+#include "section_mesh.h"
+#include <cmath>
+#include <iostream>
+
+using namespace omfdm::d3;
+namespace {
+const double pi = 3.14159265358979323846, mu0 = 4e-7 * pi;
+int failures = 0;
+void check(bool ok, const std::string& what, double value = NAN, double limit = NAN) {
+    std::cout << (ok ? "  ok   " : "  FAIL ") << what;
+    if (!std::isnan(value)) std::cout << "  value=" << value;
+    if (!std::isnan(limit)) std::cout << "  limit=" << limit;
+    std::cout << '\n';
+    if (!ok) ++failures;
+}
+
+// Disc (rotor, r < 10 mm) | band 10..10.5 mm | ring 10.5..20 mm | air in a 60 mm box. The band's outer
+// circle is cut at off-grid angles (like slot corners) to exercise the snapping.
+Arrangement rig(const std::string& ringRole) {
+    const double mm = 1e-3;
+    Arrangement a;
+    auto vertex = [&](double x, double y) { a.vertices.push_back({x * mm, y * mm}); return int(a.vertices.size() - 1); };
+    auto arc = [&](int va, int vb, double r, double t0, double t1) {
+        Arrangement::Edge e;
+        e.a = va;
+        e.b = vb;
+        const int n = std::max(8, int(std::ceil((t1 - t0) * r / 0.005)));
+        for (int k = 0; k <= n; ++k) {
+            const double t = t0 + (t1 - t0) * k / n;
+            e.points.push_back({r * std::cos(t) * mm, r * std::sin(t) * mm});
+        }
+        e.points.front() = a.vertices[size_t(va)];
+        e.points.back() = a.vertices[size_t(vb)];
+        a.edges.push_back(e);
+    };
+    const int c0 = vertex(-30, -30), c1 = vertex(30, -30), c2 = vertex(30, 30), c3 = vertex(-30, 30);
+    const int corners[5] = {c0, c1, c2, c3, c0};
+    for (int k = 0; k < 4; ++k) {
+        Arrangement::Edge e;
+        e.a = corners[k];
+        e.b = corners[k + 1];
+        e.points = {a.vertices[size_t(e.a)], a.vertices[size_t(e.b)]};
+        a.edges.push_back(e);
+    }
+    const int vin = vertex(10, 0), vring = vertex(20, 0);
+    arc(vin, vin, 10, 0, 2 * pi);
+    arc(vring, vring, 20, 0, 2 * pi);
+    const double cut[4] = {0, 47.3 * pi / 180, 133.1 * pi / 180, 251.9 * pi / 180};
+    int vo[4];
+    for (int k = 0; k < 4; ++k) vo[k] = vertex(10.5 * std::cos(cut[k]), 10.5 * std::sin(cut[k]));
+    for (int k = 0; k < 4; ++k) arc(vo[k], vo[(k + 1) % 4], 10.5, cut[k], k == 3 ? 2 * pi : cut[k + 1]);
+    auto face = [&](const std::string& role, int part, double x, double y, double area) {
+        a.faces.push_back({role, part, {x * mm, y * mm}, area * mm * mm});
+    };
+    face("magnet", 0, 5, 1, pi * 100);
+    face("band", -1, 10.25, .1, pi * (10.5 * 10.5 - 100));
+    face(ringRole, 1, 15, .5, pi * (400 - 10.5 * 10.5));
+    face("air", -1, 25, 25, 3600 - pi * 400);
+    return a;
+}
+
+struct Solved {
+    double torque = 0, torqueScale = 0, energy = 0;
+    int iterations = 0;
+    bool converged = false;
+};
+// z-invariant, 2 layers of 10 mm: magnet M (angle phi + rotor turn) in the disc, ring reluctivity nuRing,
+// external uniform field B0 along y through the Dirichlet walls.
+Solved solve(const SectionMesh& sm, int steps, double M, double nuRing, double B0) {
+    const TriMesh2D s = rotatedSection(sm, steps);
+    const double phi = 2 * pi / sm.band.sectors * steps;
+    PrismMesh mesh(s, {0, .005, .01});
+    PrismModel model;
+    model.mesh = &mesh;
+    const size_t T = mesh.sectionTriangles();
+    for (size_t p = 0; p < mesh.prisms(); ++p) {
+        const int f = s.region[p % T];
+        model.nu.push_back(f == 2 ? nuRing : 1 / mu0);
+        model.magnetization.push_back(f == 0 ? Vec{M * std::cos(phi), M * std::sin(phi), 0} : Vec{0, 0, 0});
+    }
+    if (B0 != 0) model.boundaryPotential = [&](const Vec& x) { return Vec{.5 * B0 * x[2], 0, -.5 * B0 * x[0]}; };
+    MagnetoOptions opt;
+    opt.tolerance = 1e-10;
+    const auto r = solvePrism(model, opt);
+    Solved out;
+    out.converged = r.converged;
+    out.iterations = r.iterations;
+    out.energy = r.energy;
+    const double w = sm.band.rOuter - sm.band.rInner;
+    forEachQuadraturePoint(mesh, r.a, [&](size_t p) { return s.region[p % T] == sm.bandFace; },
+                           [&](size_t, const Vec& x, double wt, const Vec& B) {
+                               const double rr = std::hypot(x[0], x[1]), c = x[0] / rr, sn = x[1] / rr;
+                               const double Br = c * B[0] + sn * B[1], Bt = -sn * B[0] + c * B[1];
+                               out.torque += wt * rr * Br * Bt / (mu0 * w);
+                               out.torqueScale += wt * rr * std::abs(Br * Bt) / (mu0 * w);
+                           });
+    return out;
+}
+} // namespace
+
+int main() {
+    try {
+        BandSpec band;
+        band.rInner = 10e-3;
+        band.rOuter = 10.5e-3;
+        band.layers = 4;
+        band.sectors = 360;
+        SectionMeshOptions so;
+        so.maxSize = 2e-3;
+        std::cout << "section mesh with a structured band (360 sectors, 4 layers)\n";
+        const Arrangement arr = rig("stator");
+        const SectionMesh sm = buildSectionMesh(arr, band, so);
+        std::cout << "    " << sm.mesh.nodes.size() << " nodes, " << sm.cdtTriangles << " CDT + " << sm.bandTriangles << " band triangles\n";
+        check(sm.bandTriangles == size_t(2 * band.sectors * band.layers), "band has 2 triangles per cell");
+        check(sm.minAngleDeg > 20, "smallest angle outside the band [deg]", sm.minAngleDeg, 20);
+        std::vector<double> area(arr.faces.size(), 0.0);
+        for (size_t t = 0; t < sm.mesh.triangles.size(); ++t) {
+            const auto &a = sm.mesh.nodes[size_t(sm.mesh.triangles[t][0])], &b = sm.mesh.nodes[size_t(sm.mesh.triangles[t][1])],
+                       &c = sm.mesh.nodes[size_t(sm.mesh.triangles[t][2])];
+            area[size_t(sm.mesh.region[t])] += .5 * ((b[0] - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (b[1] - a[1]));
+        }
+        double worst = 0;
+        for (size_t f = 0; f < arr.faces.size(); ++f) worst = std::max(worst, std::abs(area[f] / arr.faces[f].area - 1));
+        check(worst < 2e-4, "face areas match the exact areas", worst, 2e-4);
+        bool snapped = true;
+        for (const auto& v : arr.vertices) {
+            if (std::abs(std::hypot(v[0], v[1]) - band.rOuter) > 1e-9) continue;
+            bool found = false;
+            for (const auto& n : sm.mesh.nodes) found = found || (n[0] == v[0] && n[1] == v[1]);
+            snapped = snapped && found;
+        }
+        check(snapped, "off-grid vertices on the band circle are band nodes");
+
+        for (int steps : {0, 37}) {
+            const TriMesh2D r = rotatedSection(sm, steps);
+            double minArea = 1e300, total = 0;
+            for (const auto& t : r.triangles) {
+                const auto &a = r.nodes[size_t(t[0])], &b = r.nodes[size_t(t[1])], &c = r.nodes[size_t(t[2])];
+                const double A = .5 * ((b[0] - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (b[1] - a[1]));
+                minArea = std::min(minArea, A);
+                total += A;
+            }
+            const TriEdges e = triangleEdges(r); // throws on a non-manifold edge
+            size_t boundary = 0;
+            for (auto b : e.boundaryEdge) boundary += b;
+            size_t boxEdges = 0;
+            for (size_t k = 0; k < e.edges.size(); ++k)
+                if (e.boundaryEdge[k]) {
+                    const auto& p = r.nodes[size_t(e.edges[k][0])];
+                    boxEdges += (std::abs(std::abs(p[0]) - .03) < 1e-12 || std::abs(std::abs(p[1]) - .03) < 1e-12);
+                }
+            check(minArea > 0 && r.nodes.size() == sm.mesh.nodes.size() - size_t(band.sectors) && boundary == boxEdges,
+                  "rotated by " + std::to_string(steps) + " steps: conforming, positive, boundary only on the box");
+            check(std::abs(total - .06 * .06) < 1e-12, "rotated section covers the box", std::abs(total - .06 * .06), 1e-12);
+        }
+
+        // Analytic torque: magnet (mu_r = 1) in a uniform field, everything air: T = M V B0 cos(phi).
+        std::cout << "torque on a magnetised disc in a uniform field (all air)\n";
+        const SectionMesh air = buildSectionMesh(rig("air"), band, so);
+        const double M = 8e5, B0 = .3, V = pi * 1e-4 * .01;
+        for (int steps : {0, 30, 75}) {
+            const Solved s = solve(air, steps, M, 1 / mu0, B0);
+            const double exact = M * V * B0 * std::cos(2 * pi / band.sectors * steps);
+            const double err = std::abs(s.torque - exact) / (M * V * B0);
+            std::cout << "    rotor " << steps << " steps: torque " << s.torque << " N*m, exact " << exact << ", " << s.iterations << " iterations\n";
+            check(s.converged && err < 5e-3, "Arkkio torque at " + std::to_string(steps) + " steps (error / M V B0)", err, 5e-3);
+        }
+
+        // Rotation invariance: magnet inside a smooth iron ring, no external field.
+        std::cout << "magnet in a smooth iron ring: no torque, energy independent of the rotor angle\n";
+        const Solved s0 = solve(sm, 0, M, 1 / (1000 * mu0), 0);
+        for (int steps : {0, 13, 61}) {
+            const Solved s = solve(sm, steps, M, 1 / (1000 * mu0), 0);
+            check(s.converged && std::abs(s.torque) < 2e-3 * s.torqueScale, "torque at " + std::to_string(steps) + " steps (/ scale)",
+                  std::abs(s.torque) / s.torqueScale, 2e-3);
+            check(std::abs(s.energy / s0.energy - 1) < 1e-3, "energy at " + std::to_string(steps) + " steps (relative change)",
+                  std::abs(s.energy / s0.energy - 1), 1e-3);
+        }
+    } catch (const std::exception& e) {
+        std::cout << "  FAIL exception: " << e.what() << '\n';
+        ++failures;
+    }
+    std::cout << (failures ? "FAILED " : "all passed ") << failures << '\n';
+    return failures ? 1 : 0;
+}

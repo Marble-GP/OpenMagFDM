@@ -39,3 +39,26 @@ MAGFDM2D=...\MagFDMsolver.exe ./run2d.sh <断面のボクセル> tag 5e6 0 fdm
   下げる(空気層モデルで中央のギャップ磁束密度が約 20% 低下する)。
 - 電流を指定した静磁界のみ。トルクは `Amperian`、`Arkkio`、応力法の 3 通りを出す。ギャップが数セルの解像度では、
   トルクは手法間で ±10 N·m/m 程度ばらつく(部分体積率の課題)。
+
+## 三角柱メッシュ(断面の三角形分割 + ギャップの円筒帯)
+
+ボクセルの階段近似を避けるため、断面を境界適合の三角形で分割して z に押し出す。エアギャップ(27.5〜28 mm)は
+構造格子の円筒帯(r 方向 `layers`、θ 方向 `sectors`)にして、回転子側を帯の 1 ステップ単位で回す。
+
+```text
+set IEEJ_BENCH=work
+freecadcmd -c "exec(open(r'export_arrangement.py').read())"   # arrangement.json(全部品の断面の平面配置)
+freecadcmd -c "exec(open(r'export_section.py').read())"       # section.json(部品ごとの断面ループ、2D 参照用)
+
+prism_motor_bench arrangement.json sectors=1440 layers=4 nz=2 theta_e=0          # 押し出し(2D と同じ問題)
+prism_motor_bench arrangement.json sectors=720 layers=2 theta_e=180 ends=real ^
+  zgrade=2,1.5 zpad=4,1.5 padlen=20 zextra=-4.25,63.25                            # 空気層と回転子の突き出し
+prism_motor_bench arrangement.json je=0 steps=20                                  # 回転子を 20 ステップ回す(コギング)
+MAGFDM2D=...\MagFDMsolver.exe ./run2d_section.sh 0.0625 sx0625_t0 5e6 0 fem       # 2D 画像の参照(画素中心で塗る)
+```
+
+- `export_arrangement.py` は各部品の断面・空気の箱・ギャップの円環を `generalFuse` で分割する。共有境界は 1 本の辺になる。
+- 出力: Arkkio トルク(帯全体・帯の層ごと)、z 層ごとのギャップ B_r とトルク、部品ごとの面積の CAD との差(メッシュ検査)。
+  `section_vtu=` で断面、`vtu=` で三角柱と B を VTU に書く。
+- 押し出しモデルのトルクは、帯の分割 720〜5760 で 0.5 % 以内に収束する。同じ断面の画像からの 2D FEM は、ギャップの
+  階段近似のため解像度で数 N·m/m 動く。
