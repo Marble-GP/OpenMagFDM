@@ -1,4 +1,5 @@
 // Gates for the prototype edge-element magnetostatic solver (design V1/V2/V4/V5).
+#include "force.h"
 #include "magneto.h"
 #include <cmath>
 #include <cstdlib>
@@ -225,6 +226,36 @@ void saturation() {
 }
 
 // ---- P3-type: Maxwell-stress force between two magnetised cubes --------------
+// Pair force by Maxwell surface and by virtual work at a given resolution (cube 6*scale cells).
+struct PairForces { double maxwell, upper, lower, balance; };
+PairForces pairForces(int scale) {
+    const int a = 6 * scale, gap = 18 * scale, n = 72 * scale;
+    const double h = 1e-3 / scale, M = 1e6;
+    auto m = uniform({n, n, n}, {h, h, h}, 1 / mu0);
+    m.magnetization.assign(m.nu.size(), Vec{});
+    std::vector<int> cls(m.nu.size(), 0);
+    const int x0 = (n - a) / 2, z1 = 18 * scale, z2 = z1 + a + gap;
+    for (int z : {z1, z2})
+        CubicalComplex::each({a, a, a}, [&](Index p) {
+            const size_t c = CubicalComplex::index({x0 + p[0], x0 + p[1], z + p[2]}, m.cells);
+            m.magnetization[c] = {0, 0, M};
+            cls[c] = z == z1 ? 2 : 3;
+        });
+    MagnetoOptions o;
+    o.tolerance = 1e-10;
+    auto r = solveMagnetostatic(m, o);
+    require(r.converged, "pair did not converge");
+    double sc = 0;
+    const int margin = 3 * scale;
+    const Vec fm = maxwellForce(m, r, {x0 - margin, x0 - margin, z2 - margin}, {x0 + a + margin, x0 + a + margin, z2 + a + margin}, 1 / mu0, &sc);
+    VirtualWorkOptions vo;
+    vo.wallAxis[0] = vo.wallAxis[1] = vo.wallAxis[2] = true;
+    const auto vw = partitionVirtualWork(m, r, cls, 2, vo);
+    vo.wallAxis[0] = vo.wallAxis[1] = vo.wallAxis[2] = false;
+    const auto free = partitionVirtualWork(m, r, cls, 2, vo);
+    return {fm[2], vw[1].force[2], vw[0].force[2], std::abs(free[0].force[2] + free[1].force[2]) / std::abs(free[1].force[2])};
+}
+
 void magnetPairForce() {
     const int n = 72, a = 6, gap = 18; // same cube/box ratios as a=8 in 96^3
     const double h = 1e-3, M = 1e6;
@@ -299,6 +330,99 @@ void thickRing() {
 }
 } // namespace
 
+// ---- M1b: rectilinear (non-uniform) grids ----------------------------------
+// Smoothly warped unit cube: node s -> s + w sin(2 pi s) / (2 pi), a different w per axis.
+double warpedManufacturedError(int n, Preconditioner pc, int* iterations = nullptr) {
+    Manufactured mf;
+    const double warp[3] = {.30, -.25, .20};
+    auto m = uniform({n, n, n}, {1. / n, 1. / n, 1. / n}, 1.0);
+    for (int a = 0; a < 3; ++a)
+        for (int i = 0; i <= n; ++i) {
+            const double s = double(i) / n;
+            m.nodes[a].push_back(s + warp[a] * std::sin(2 * pi * s) / (2 * pi));
+        }
+    const GridGeometry g = m.geometry();
+    CubicalComplex cx;
+    cx.cells = m.cells;
+    for (int a = 0; a < 3; ++a) {
+        const int u = (a + 1) % 3, w = (a + 2) % 3;
+        m.current[a].resize(CubicalComplex::count(cx.edges(a)));
+        CubicalComplex::each(cx.edges(a), [&](Index p) {
+            double x[3] = {g.node[0][size_t(p[0])], g.node[1][size_t(p[1])], g.node[2][size_t(p[2])]};
+            x[a] = g.centre(a, p[a]);
+            m.current[a][CubicalComplex::index(p, cx.edges(a))] = mf.J(x[0], x[1], x[2])[a] * g.dual(u, p[u]) * g.dual(w, p[w]);
+        });
+    }
+    MagnetoOptions o;
+    o.preconditioner = pc;
+    o.tolerance = 1e-11;
+    auto r = solveMagnetostatic(m, o);
+    if (iterations) *iterations = r.iterations;
+    require(r.converged, "warped manufactured case did not converge");
+    std::vector<Vec> ref(r.cellB.size());
+    CubicalComplex::each(m.cells, [&](Index p) { ref[CubicalComplex::index(p, m.cells)] = mf.B(g.centre(0, p[0]), g.centre(1, p[1]), g.centre(2, p[2])); });
+    return relativeDifference(r.cellB, ref);
+}
+
+// Iron-free block with a current loop, cells 1 x 1 x aspect: HX iterations against the aspect ratio.
+int aspectIterations(double aspect, Preconditioner pc, bool* converged) {
+    const int n = 24, nz = 8;
+    auto m = uniform({n, n, nz}, {1e-3, 1e-3, 1e-3 * aspect}, 1 / mu0);
+    CubicalComplex cx;
+    cx.cells = m.cells;
+    for (int a = 0; a < 3; ++a) m.current[a].assign(CubicalComplex::count(cx.edges(a)), 0.0);
+    const int i1 = n / 4, i2 = n - n / 4, k0 = nz / 2;
+    for (int i = i1; i < i2; ++i) {
+        m.current[0][CubicalComplex::index({i, i1, k0}, cx.edges(0))] += 1;
+        m.current[0][CubicalComplex::index({i, i2, k0}, cx.edges(0))] -= 1;
+        m.current[1][CubicalComplex::index({i2, i, k0}, cx.edges(1))] += 1;
+        m.current[1][CubicalComplex::index({i1, i, k0}, cx.edges(1))] -= 1;
+    }
+    // iron slab around the loop plane makes the contrast the stalled motor cases have
+    CubicalComplex::each(m.cells, [&](Index p) {
+        if (p[2] >= nz / 2 - 2 && p[2] < nz / 2 + 2 && p[0] >= 2 && p[0] < n - 2 && p[1] >= 2 && p[1] < n - 2) m.nu[CubicalComplex::index(p, m.cells)] = 1 / (1000 * mu0);
+    });
+    MagnetoOptions o;
+    o.preconditioner = pc;
+    o.tolerance = 1e-8;
+    o.maxIterations = 1500;
+    auto r = solveMagnetostatic(m, o);
+    *converged = r.converged;
+    return r.iterations;
+}
+
+// V4 on a grid stretched geometrically outside the inner box: same cube, fewer cells than a uniform box.
+double magnetCubeStretched(int inner, int outer, double ratio, size_t* cellCount) {
+    const double h = 1e-3, M = 1e6;
+    const int cubeCells = 12;
+    const int n = inner + 2 * outer;
+    auto m = uniform({n, n, n}, {h, h, h}, 1 / mu0);
+    for (int a = 0; a < 3; ++a) m.nodes[a] = stretchedNodes(0, h, inner, outer, ratio);
+    m.magnetization.assign(m.nu.size(), Vec{});
+    const int lo = outer + (inner - cubeCells) / 2, hi = lo + cubeCells;
+    CubicalComplex::each(m.cells, [&](Index p) {
+        if (p[0] >= lo && p[0] < hi && p[1] >= lo && p[1] < hi && p[2] >= lo && p[2] < hi) m.magnetization[CubicalComplex::index(p, m.cells)] = {0, 0, M};
+    });
+    MagnetoOptions o;
+    o.tolerance = 1e-10;
+    auto r = solveMagnetostatic(m, o);
+    require(r.converged, "stretched magnet case did not converge");
+    *cellCount = m.nu.size();
+    const GridGeometry g = m.geometry();
+    const double a = cubeCells * h;
+    double worst = 0;
+    for (int above : {6, 12}) {
+        const int k = hi + above - 1;
+        double bz = 0;
+        for (int dj : {-1, 0})
+            for (int di : {-1, 0}) bz += r.cellB[CubicalComplex::index({n / 2 + di, n / 2 + dj, k}, m.cells)][2] / 4;
+        const double zc = g.centre(2, k) - g.node[2][size_t(hi)];
+        const double exact = cubeAxisField(M, a, zc);
+        worst = std::max(worst, std::abs(bz - exact) / exact);
+    }
+    return worst;
+}
+
 int main(int argc, char** argv) {
     try {
         if (argc == 4 && std::string(argv[1]) == "magnet") { double w = 0; magnetCube(std::atoi(argv[2]), std::atoi(argv[3]), &w); return 0; }
@@ -353,12 +477,48 @@ int main(int argc, char** argv) {
             check(w96 < 0.03, "on-axis B within 3 % in an 8-cube-size box", w96, 0.03);
             check(div < 1e-12, "div B = 0 for the magnet", div, 1e-12);
         }
+        std::cout << "M1b: non-uniform (warped) grid, manufactured solution\n";
+        {
+            int it8 = 0, it16 = 0, it32 = 0;
+            const double e8 = warpedManufacturedError(8, Preconditioner::HiptmairXu, &it8);
+            const double e16 = warpedManufacturedError(16, Preconditioner::HiptmairXu, &it16);
+            const double e32 = warpedManufacturedError(32, Preconditioner::HiptmairXu, &it32);
+            std::cout << "    errors " << e8 << " " << e16 << " " << e32 << ", HX iterations " << it8 << " " << it16 << " " << it32 << '\n';
+            check(e8 / e16 > 3.2 && e16 / e32 > 3.5, "second-order convergence on the warped grid", e16 / e32, 3.5);
+            check(e32 < 0.01, "warped 32^3 error below 1 %", e32, 0.01);
+        }
+        std::cout << "M1b: HX iterations against cell aspect ratio (iron slab, contrast 1e3)\n";
+        for (double aspect : {1.0, 4.0, 15.0, 100.0}) {
+            bool cx = false, cj = false;
+            const int hx = aspectIterations(aspect, Preconditioner::HiptmairXu, &cx);
+            const int jac = aspectIterations(aspect, Preconditioner::Jacobi, &cj);
+            std::cout << "    aspect " << aspect << ": HX " << hx << (cx ? "" : " (not converged)") << ", Jacobi " << jac << (cj ? "" : " (not converged)") << '\n';
+        }
+        std::cout << "M1b: V4 cube in a geometrically stretched box\n";
+        {
+            size_t nStretched = 0, nUniform = 0;
+            const double stretched = magnetCubeStretched(48, 12, 1.15, &nStretched);
+            const double uniformBox = magnetCubeStretched(48, 0, 1.0, &nUniform);
+            std::cout << "    stretched " << nStretched << " cells: " << stretched << ", uniform 48 box " << nUniform << " cells: " << uniformBox << '\n';
+            check(stretched < uniformBox * .5, "stretching the outside halves the error of the closed uniform box", stretched, uniformBox * .5);
+            check(stretched < 0.03, "stretched box: on-axis B within 3 %", stretched, 0.03);
+        }
         std::cout << "Current bridge: cell-centred density to edge currents\n";
         thickRing();
         std::cout << "P2-type: saturating iron core (Picard prototype)\n";
         saturation();
         std::cout << "P3-type: Maxwell stress force between magnets\n";
         magnetPairForce();
+        std::cout << "P3-type: partition-of-unity virtual work (2D FEM engine's method) on the same pair\n";
+        {
+            const PairForces c1 = pairForces(1), c2 = pairForces(2);
+            const double e1 = std::abs(c1.upper / c2.maxwell - 1), e2 = std::abs(c2.upper / c2.maxwell - 1);
+            std::cout << "    cube 6 cells: VW " << c1.upper << " / " << c1.lower << " N, Maxwell " << c1.maxwell << "; cube 12 cells: VW " << c2.upper << " / " << c2.lower
+                      << " N, Maxwell " << c2.maxwell << '\n';
+            check(c1.balance < 1e-9 && c2.balance < 1e-9, "forces of all bodies balance exactly without walls (partition of unity)", std::max(c1.balance, c2.balance), 1e-9);
+            check(e2 < e1 / 2 && e2 < 0.10, "virtual work approaches the converged Maxwell force (error at least halves, under 10 % at 12 cells)", e2, 0.10);
+            check(c2.upper < 0 && c2.lower > 0, "virtual work: same-direction magnets attract");
+        }
         std::cout << "V1-type: square loop centre field (Biot-Savart closed form)\n";
         {
             const double e = loopCenterError(48, 16);

@@ -22,9 +22,41 @@ namespace omfdm::d3 {
 // divergence free and the nullspace is left to the Krylov method (ungauged CG).
 using EdgeField = CubicalComplex::Field;
 
+// Metric of a rectilinear (axis-wise non-uniform) hexahedral grid: all lengths,
+// areas and dual areas come from here so that operators never see the spacing
+// directly. Cell i of axis a spans node[a][i] .. node[a][i+1].
+struct GridGeometry {
+    Index cells{};
+    std::array<std::vector<double>, 3> node;   // coordinates, cells[a] + 1 per axis [m]
+    std::array<std::vector<double>, 3> width;  // cell widths = edge lengths [m]
+    GridGeometry() = default;
+    GridGeometry(const Index& cellCount, const Vec& spacing);                         // uniform
+    GridGeometry(const Index& cellCount, const std::array<std::vector<double>, 3>& nodes); // rectilinear
+    double cell(int axis, int i) const { return width[axis][size_t(i)]; }
+    // Width of the dual cell around node i (half cells at the box boundary).
+    double dual(int axis, int i) const {
+        const double lo = i > 0 ? width[axis][size_t(i) - 1] : 0, hi = i < cells[axis] ? width[axis][size_t(i)] : 0;
+        return .5 * (lo + hi);
+    }
+    double centre(int axis, int i) const { return .5 * (node[axis][size_t(i)] + node[axis][size_t(i) + 1]); }
+    double volume(const Index& p) const { return width[0][size_t(p[0])] * width[1][size_t(p[1])] * width[2][size_t(p[2])]; }
+    // Area of the face with normal `axis` that belongs to cell column p (the u, w extent of cell p).
+    double area(int axis, const Index& p) const {
+        const int u = (axis + 1) % 3, w = (axis + 2) % 3;
+        return width[u][size_t(p[u])] * width[w][size_t(p[w])];
+    }
+    // Largest ratio between the longest and shortest cell width of one cell.
+    double maxAspect() const;
+};
+// Node coordinates of an axis: `inner` uniform cells of width h from `start`, then `outer`
+// cells on each side growing geometrically by `ratio` (outer = 0 gives a uniform axis).
+std::vector<double> stretchedNodes(double start, double h, int inner, int outer, double ratio);
+
 struct MagnetoModel {
     Index cells{};
-    Vec spacing{1, 1, 1};
+    Vec spacing{1, 1, 1};            // uniform cell width, used when `nodes` is empty
+    std::array<std::vector<double>, 3> nodes; // optional rectilinear node coordinates (cells[a] + 1 per axis)
+    GridGeometry geometry() const { return nodes[0].empty() ? GridGeometry(cells, spacing) : GridGeometry(cells, nodes); }
     std::vector<double> nu;          // reluctivity per cell [m/H], index x + nx*(y + ny*z)
     std::vector<Vec> magnetization;  // optional M0 per cell [A/m] (B = mu (H + M0))
     EdgeField current;               // optional: current through the dual face of each edge [A]
@@ -63,6 +95,7 @@ MagnetoResult solveMagnetostatic(const MagnetoModel& model, const MagnetoOptions
 // of their J components times the dual area. It is divergence free only to the
 // accuracy of the density; solveMagnetostatic's source projection removes the rest.
 EdgeField edgeCurrentFromCellDensity(const Index& cells, const Vec& spacing, const std::vector<Vec>& density);
+EdgeField edgeCurrentFromCellDensity(const GridGeometry& geometry, const std::vector<Vec>& density);
 
 // Nonlinear materials, prototype: Picard (successive substitution) with damping.
 // nu(cell, |B|^2) returns the reluctivity of a cell. A Newton iteration with the

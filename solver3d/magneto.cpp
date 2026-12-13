@@ -63,8 +63,8 @@ Index shifted(Index p, int axis, int d) { p[axis] += d; return p; }
 
 // Weighted nodal Laplacian on interior nodes (Dirichlet on the outer nodes).
 // Weight of the link in direction a: coefficient * dual area / length, with the
-// coefficient the mean of the (up to four) cells around the link.
-Sparse nodalLaplacian(const Layout& L, const MagnetoModel& m, const std::vector<int>& nodeRed, int count, bool unitWeights) {
+// coefficient the area-weighted mean of the four cells around the link.
+Sparse nodalLaplacian(const Layout& L, const MagnetoModel& m, const GridGeometry& g, const std::vector<int>& nodeRed, int count, bool unitWeights) {
     std::vector<Triplet> t;
     t.reserve(size_t(count) * 7);
     for (int a = 0; a < 3; ++a) {
@@ -74,18 +74,18 @@ Sparse nodalLaplacian(const Layout& L, const MagnetoModel& m, const std::vector<
             const Index q = shifted(p, a, 1);
             const int i = nodeRed[L.node(p)], j = nodeRed[L.node(q)];
             if (i < 0 && j < 0) return;
-            double sum = 0;
-            int c = 0;
+            double sum = 0, area = 0;
             for (int du = -1; du <= 0; ++du)
                 for (int dw = -1; dw <= 0; ++dw) {
                     Index cp = p;
                     cp[u] += du;
                     cp[w] += dw;
                     if (cp[u] < 0 || cp[w] < 0 || cp[u] >= L.cx.cells[u] || cp[w] >= L.cx.cells[w]) continue;
-                    sum += m.nu[L.cell(cp)];
-                    ++c;
+                    const double part = .25 * g.cell(u, cp[u]) * g.cell(w, cp[w]); // quarter of the cell inside the dual face
+                    sum += m.nu[L.cell(cp)] * part;
+                    area += part;
                 }
-            const double weight = unitWeights ? 1.0 : sum / c * m.spacing[u] * m.spacing[w] / m.spacing[a];
+            const double weight = unitWeights ? 1.0 : sum / area * g.dual(u, p[u]) * g.dual(w, p[w]) / g.cell(a, p[a]);
             if (i >= 0) t.emplace_back(i, i, weight);
             if (j >= 0) t.emplace_back(j, j, weight);
             if (i >= 0 && j >= 0) {
@@ -155,17 +155,64 @@ void gaussSeidel(const Sparse& K, const Vector& diag, const Vector& rhs, Vector&
 }
 } // namespace
 
+GridGeometry::GridGeometry(const Index& cellCount, const Vec& spacing) : cells(cellCount) {
+    for (int a = 0; a < 3; ++a) {
+        require(cells[a] >= 1 && spacing[a] > 0 && std::isfinite(spacing[a]), "Invalid grid");
+        node[a].resize(size_t(cells[a]) + 1);
+        for (int i = 0; i <= cells[a]; ++i) node[a][size_t(i)] = i * spacing[a];
+        width[a].assign(size_t(cells[a]), spacing[a]);
+    }
+}
+
+GridGeometry::GridGeometry(const Index& cellCount, const std::array<std::vector<double>, 3>& nodes) : cells(cellCount), node(nodes) {
+    for (int a = 0; a < 3; ++a) {
+        require(cells[a] >= 1 && node[a].size() == size_t(cells[a]) + 1, "Node coordinate count mismatch");
+        width[a].resize(size_t(cells[a]));
+        for (int i = 0; i < cells[a]; ++i) {
+            const double w = node[a][size_t(i) + 1] - node[a][size_t(i)];
+            require(w > 0 && std::isfinite(w), "Node coordinates must increase");
+            width[a][size_t(i)] = w;
+        }
+    }
+}
+
+double GridGeometry::maxAspect() const {
+    double worst = 1;
+    CubicalComplex::each(cells, [&](Index p) {
+        double lo = 1e300, hi = 0;
+        for (int a = 0; a < 3; ++a) {
+            lo = std::min(lo, width[a][size_t(p[a])]);
+            hi = std::max(hi, width[a][size_t(p[a])]);
+        }
+        worst = std::max(worst, hi / lo);
+    });
+    return worst;
+}
+
+std::vector<double> stretchedNodes(double start, double h, int inner, int outer, double ratio) {
+    require(inner >= 1 && outer >= 0 && h > 0 && ratio >= 1, "Invalid stretched axis");
+    std::vector<double> widths;
+    for (int i = outer; i >= 1; --i) widths.push_back(h * std::pow(ratio, i));
+    for (int i = 0; i < inner; ++i) widths.push_back(h);
+    for (int i = 1; i <= outer; ++i) widths.push_back(h * std::pow(ratio, i));
+    double lo = start;
+    for (int i = 1; i <= outer; ++i) lo -= h * std::pow(ratio, i);
+    std::vector<double> nodes{lo};
+    for (double w : widths) nodes.push_back(nodes.back() + w);
+    return nodes;
+}
+
 MagnetoResult solveMagnetostatic(const MagnetoModel& model, const MagnetoOptions& options) {
     const auto setupStart = Clock::now();
     const Index cells = model.cells;
-    for (int a = 0; a < 3; ++a) require(cells[a] >= 2 && model.spacing[a] > 0, "Invalid grid");
+    for (int a = 0; a < 3; ++a) require(cells[a] >= 2, "Invalid grid");
+    const GridGeometry geo = model.geometry();
     require(model.nu.size() == CubicalComplex::count(cells), "Reluctivity size mismatch");
     for (double v : model.nu) require(v > 0 && std::isfinite(v), "Reluctivity must be positive and finite");
     require(model.magnetization.empty() || model.magnetization.size() == model.nu.size(), "Magnetisation size mismatch");
     Layout L(cells);
     if (!model.current.empty() && !model.current[0].empty())
         for (int a = 0; a < 3; ++a) require(model.current[a].size() == CubicalComplex::count(L.cx.edges(a)), "Current size mismatch");
-    const Vec h = model.spacing;
 
     // Curl matrix C (faces x edges) and the face reluctance M.
     std::vector<Triplet> ct;
@@ -187,10 +234,10 @@ MagnetoResult solveMagnetostatic(const MagnetoModel& model, const MagnetoOptions
                 cp[a] += side;
                 if (cp[a] < 0 || cp[a] >= cells[a]) continue;
                 const size_t c = L.cell(cp);
-                reluctance += model.nu[c] * h[a] * .5;
-                if (!model.magnetization.empty()) magnet += model.magnetization[c][a] * h[a] * .5;
+                reluctance += model.nu[c] * geo.cell(a, cp[a]) * .5;
+                if (!model.magnetization.empty()) magnet += model.magnetization[c][a] * geo.cell(a, cp[a]) * .5;
             }
-            M[long(f)] = reluctance / (h[u] * h[w]);
+            M[long(f)] = reluctance / geo.area(a, p);
             mag[long(f)] = magnet;
         });
     }
@@ -246,8 +293,8 @@ MagnetoResult solveMagnetostatic(const MagnetoModel& model, const MagnetoOptions
             const int e = edgeRed[L.edge(a, p)];
             if (e < 0) return;
             const int i0 = nodeRed[L.node(p)], i1 = nodeRed[L.node(shifted(p, a, 1))];
-            if (i0 >= 0) { gt.emplace_back(e, i0, -1.0); pt.emplace_back(e, a * nn + i0, h[a] * .5); }
-            if (i1 >= 0) { gt.emplace_back(e, i1, 1.0); pt.emplace_back(e, a * nn + i1, h[a] * .5); }
+            if (i0 >= 0) { gt.emplace_back(e, i0, -1.0); pt.emplace_back(e, a * nn + i0, geo.cell(a, p[a]) * .5); }
+            if (i1 >= 0) { gt.emplace_back(e, i1, 1.0); pt.emplace_back(e, a * nn + i1, geo.cell(a, p[a]) * .5); }
         });
     Sparse G(ne, nn), Pi(ne, 3 * nn);
     G.setFromTriplets(gt.begin(), gt.end());
@@ -262,7 +309,7 @@ MagnetoResult solveMagnetostatic(const MagnetoModel& model, const MagnetoOptions
         Vector divergence = Gt * rhs;
         result.sourceDivergence = divergence.size() ? divergence.cwiseAbs().maxCoeff() / sourceScale : 0;
         if (options.projectSource && result.sourceDivergence > 1e-14) {
-            const Sparse unit = nodalLaplacian(L, model, nodeRed, nn, true);
+            const Sparse unit = nodalLaplacian(L, model, geo, nodeRed, nn, true);
             rhs -= G * solveLaplacian(unit, divergence);
         }
     }
@@ -270,7 +317,7 @@ MagnetoResult solveMagnetostatic(const MagnetoModel& model, const MagnetoOptions
     // Preconditioner.
     std::unique_ptr<Amg> amg;
     if (options.preconditioner == Preconditioner::HiptmairXu)
-        amg = std::make_unique<Amg>(nodalLaplacian(L, model, nodeRed, nn, false));
+        amg = std::make_unique<Amg>(nodalLaplacian(L, model, geo, nodeRed, nn, false));
     Vector scratchR(ne), scratchX(ne), nodal(nn), nodal3(3 * nn);
     auto apply = [&](const Vector& r, Vector& z) {
         switch (options.preconditioner) {
@@ -340,13 +387,12 @@ MagnetoResult solveMagnetostatic(const MagnetoModel& model, const MagnetoOptions
         result.b[a].assign(bFull.data() + L.faceOffset[a], bFull.data() + L.faceOffset[a + 1]);
     }
     result.cellB.assign(CubicalComplex::count(cells), Vec{});
-    const double volume = h[0] * h[1] * h[2];
     CubicalComplex::each(cells, [&](Index p) {
+        const double volume = geo.volume(p);
         Vec B{};
         double e = 0;
         for (int a = 0; a < 3; ++a) {
-            const int u = (a + 1) % 3, w = (a + 2) % 3;
-            B[a] = (bFull[long(L.face(a, p))] + bFull[long(L.face(a, shifted(p, a, 1)))]) * .5 / (h[u] * h[w]);
+            B[a] = (bFull[long(L.face(a, p))] + bFull[long(L.face(a, shifted(p, a, 1)))]) * .5 / geo.area(a, p);
             e += B[a] * B[a];
         }
         const size_t c = L.cell(p);
@@ -362,7 +408,12 @@ MagnetoResult solveMagnetostatic(const MagnetoModel& model, const MagnetoOptions
     return result;
 }
 
-EdgeField edgeCurrentFromCellDensity(const Index& cells, const Vec& h, const std::vector<Vec>& density) {
+EdgeField edgeCurrentFromCellDensity(const Index& cells, const Vec& spacing, const std::vector<Vec>& density) {
+    return edgeCurrentFromCellDensity(GridGeometry(cells, spacing), density);
+}
+
+EdgeField edgeCurrentFromCellDensity(const GridGeometry& g, const std::vector<Vec>& density) {
+    const Index cells = g.cells;
     require(density.size() == CubicalComplex::count(cells), "Current density size mismatch");
     CubicalComplex cx;
     cx.cells = cells;
@@ -378,9 +429,9 @@ EdgeField edgeCurrentFromCellDensity(const Index& cells, const Vec& h, const std
                     c[u] += du;
                     c[w] += dw;
                     if (c[u] < 0 || c[w] < 0 || c[u] >= cells[u] || c[w] >= cells[w]) continue;
-                    sum += density[CubicalComplex::index(c, cells)][a];
+                    sum += density[CubicalComplex::index(c, cells)][a] * .25 * g.cell(u, c[u]) * g.cell(w, c[w]);
                 }
-            out[a][CubicalComplex::index(p, cx.edges(a))] = sum * .25 * h[u] * h[w];
+            out[a][CubicalComplex::index(p, cx.edges(a))] = sum;
         });
     }
     return out;
@@ -412,12 +463,11 @@ NonlinearResult solveNonlinear(MagnetoModel model, const NonlinearOptions& optio
 
 Vec maxwellForce(const MagnetoModel& model, const MagnetoResult& r, const Index& lo, const Index& hi, double nuAir, double* absoluteScale) {
     Layout L(model.cells);
-    const Vec h = model.spacing;
+    const GridGeometry geo = model.geometry();
     Vec force{};
     double scale = 0;
     for (int a = 0; a < 3; ++a) {
         const int u = (a + 1) % 3, w = (a + 2) % 3;
-        const double area = h[u] * h[w];
         for (int side = 0; side < 2; ++side) {
             // Face plane between cell layers (plane-1 | plane); outward normal sign.
             const int plane = side == 0 ? lo[a] : hi[a];
@@ -431,12 +481,14 @@ Vec maxwellForce(const MagnetoModel& model, const MagnetoResult& r, const Index&
                     inside[w] = outside[w] = k;
                     Index face = inside;
                     face[a] = plane;
+                    const double area = geo.cell(u, j) * geo.cell(w, k);
+                    const double wi = geo.cell(a, inside[a]), wo = geo.cell(a, outside[a]); // linear interpolation to the face
                     const Vec& bi = r.cellB[L.cell(inside)];
                     const Vec& bo = r.cellB[L.cell(outside)];
                     Vec B{};
                     B[a] = r.b[a][CubicalComplex::index(face, L.cx.faces(a))] / area; // exact normal component
-                    B[u] = .5 * (bi[u] + bo[u]);
-                    B[w] = .5 * (bi[w] + bo[w]);
+                    B[u] = (wo * bi[u] + wi * bo[u]) / (wi + wo);
+                    B[w] = (wo * bi[w] + wi * bo[w]) / (wi + wo);
                     const double b2 = B[0] * B[0] + B[1] * B[1] + B[2] * B[2];
                     // F_i = nu (B_i B_n - 1/2 B^2 n_i) dA, n = sign e_a
                     for (int i = 0; i < 3; ++i) force[i] += nuAir * (B[i] * B[a] * sign - .5 * b2 * (i == a ? sign : 0)) * area;
