@@ -158,14 +158,26 @@ Grid voxelize(const Model& model, const Options& o,
     for (int a = 0; a < 3; ++a) {
         if (!std::isfinite(o.spacingMm[a]) || o.spacingMm[a] <= 2 * o.toleranceMm)
             throw std::runtime_error("Spacing must be finite and greater than twice the tolerance");
-        g.size[a] = dimension(model.bounds.max[a] - model.bounds.min[a],
-                              o.spacingMm[a], o.padding, o.maxCells, o.toleranceMm);
+        const double lo = o.hasDomain ? o.domainMinMm[a] : model.bounds.min[a];
+        const double hi = o.hasDomain ? o.domainMaxMm[a] : model.bounds.max[a];
+        if (o.hasDomain && !(hi > lo))
+            throw std::runtime_error("--bounds-mm needs max > min on every axis");
+        if (o.hasDomain) {
+            // An explicit box must be an integer number of cells so no sampling is silently shifted.
+            const double ratio = (hi - lo) / o.spacingMm[a];
+            if (std::abs(ratio - std::round(ratio)) > 1e-6 * std::max(1.0, ratio))
+                throw std::runtime_error("--bounds-mm extent is not a whole number of cells on axis " +
+                                         std::to_string(a));
+        }
+        g.size[a] = dimension(hi - lo, o.spacingMm[a], o.hasDomain ? 0 : o.padding,
+                              o.maxCells, o.toleranceMm);
         if (g.size[a] > std::numeric_limits<std::int32_t>::max())
             throw std::runtime_error("Grid dimension exceeds VTK ImageData extent limit");
         if (g.size[a] > o.maxCells / count)
             throw std::runtime_error("Grid exceeds --max-cells; increase spacing or the explicit limit");
         count *= g.size[a];
-        g.originMm[a] = model.bounds.min[a] - static_cast<double>(o.padding) * o.spacingMm[a];
+        g.originMm[a] = o.hasDomain ? lo
+            : lo - static_cast<double>(o.padding) * o.spacingMm[a];
         const double end = g.originMm[a] + static_cast<double>(g.size[a]) * o.spacingMm[a];
         if (!std::isfinite(g.originMm[a]) || !std::isfinite(end) ||
             g.originMm[a] + o.spacingMm[a] == g.originMm[a] ||

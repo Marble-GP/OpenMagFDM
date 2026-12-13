@@ -27,6 +27,9 @@ Options:
   --pitch-mm N              Isotropic cell size in millimeters (required for conversion)
   --spacing-mm DX DY DZ     Alternative anisotropic sizes in millimeters
   --padding N               Air padding cells on each side (default 1)
+  --bounds-mm X0 Y0 Z0 X1 Y1 Z1
+                            Explicit grid box in mm (whole number of cells per axis);
+                            replaces model bounds + padding, solids are clipped to it
   --material-map PATH       JSON: {"solid_material_ids":[1,2,...]}; 0 reserved for air
   --max-cells N             Allocation guard (default 20000000, about 180 MB grid arrays)
   --max-surface-faces N     Surface output guard (default 2000000)
@@ -46,6 +49,13 @@ double real(const std::string& text) {
     const double value = std::stod(text, &end);
     if (end != text.size() || !std::isfinite(value) || value <= 0)
         throw std::runtime_error("Expected a positive finite number: " + text);
+    return value;
+}
+double number(const std::string& text) {
+    std::size_t end = 0;
+    const double value = std::stod(text, &end);
+    if (end != text.size() || !std::isfinite(value))
+        throw std::runtime_error("Expected a finite number: " + text);
     return value;
 }
 std::uint64_t integer(const std::string& text) {
@@ -80,6 +90,10 @@ int run(const std::vector<std::string>& args) {
             options.spacingMm[0] = real(next());
             options.spacingMm[1] = key == "--pitch-mm" ? options.spacingMm[0] : real(next());
             options.spacingMm[2] = key == "--pitch-mm" ? options.spacingMm[0] : real(next());
+        } else if (key == "--bounds-mm") {
+            options.hasDomain = true;
+            for (int a = 0; a < 3; ++a) options.domainMinMm[a] = number(next());
+            for (int a = 0; a < 3; ++a) options.domainMaxMm[a] = number(next());
         } else if (key == "--padding") options.padding = integer(next());
         else if (key == "--max-cells") options.maxCells = integer(next());
         else if (key == "--max-surface-faces") options.maxSurfaceFaces = integer(next());
@@ -90,7 +104,9 @@ int run(const std::vector<std::string>& args) {
     if (input.empty()) throw std::runtime_error("--input is required; see --help");
     if (!inspect && (output.empty() || !spacing))
         throw std::runtime_error("Conversion requires --output and --pitch-mm or --spacing-mm");
-    if (inspect && (spacing || !output.empty() || seen.count("--padding") ||
+    if (options.hasDomain && seen.count("--padding"))
+        throw std::runtime_error("--bounds-mm and --padding are mutually exclusive");
+    if (inspect && (spacing || !output.empty() || seen.count("--padding") || seen.count("--bounds-mm") ||
         seen.count("--max-cells") || seen.count("--no-surface") || seen.count("--max-surface-faces")))
         throw std::runtime_error("--inspect accepts only --input and optional --material-map");
     if (!inspect && fs::exists(output))

@@ -86,6 +86,23 @@ for i in range(0, len(points), 4):
     center = [(a[j]+b[j]+c[j]+d[j])/4 for j in range(3)]
     assert sum(normal[j] * (center[j] - [.001,.0015,.002][j]) for j in range(3)) > 0
 
+# Explicit grid box: replaces model bounds + padding, solids are clipped to it.
+boxed = work / "boxed"
+run("--input", box, "--output", boxed, "--pitch-mm", 1, "--bounds-mm", -1, -1, -1, 3, 4, 5, "--no-surface")
+bm = json.loads((boxed / "manifest.json").read_text())
+assert bm["dimensions_cells"] == [4, 5, 6] and bm["occupied_cells"] == 24
+assert bm["origin_m"] == [-0.001, -0.001, -0.001], bm["origin_m"]
+clipped = work / "clipped"
+run("--input", box, "--output", clipped, "--pitch-mm", 1, "--bounds-mm", 0, 0, 0, 2, 3, 2, "--no-surface")
+cm = json.loads((clipped / "manifest.json").read_text())
+assert cm["dimensions_cells"] == [2, 3, 2] and cm["occupied_cells"] == 12
+for bad in (("--bounds-mm", 0, 0, 0, 2.5, 3, 2),             # not a whole number of cells
+            ("--bounds-mm", 0, 0, 0, 2, 3),                 # missing value
+            ("--bounds-mm", 2, 0, 0, 0, 3, 2),              # max <= min
+            ("--bounds-mm", 0, 0, 0, 2, 3, 2, "--padding", 1)):
+    run("--input", box, "--output", work / "bounds_bad", "--pitch-mm", 1, *bad, ok=False)
+    assert not (work / "bounds_bad").exists()
+
 # Existing outputs are immutable, including on failure.
 before = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in out.iterdir()}
 run("--input", box, "--output", out, "--pitch-mm", 1, ok=False)

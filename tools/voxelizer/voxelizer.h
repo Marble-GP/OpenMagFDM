@@ -30,6 +30,9 @@ struct Options {
     std::uint64_t maxSurfaceFaces = 2000000;
     double toleranceMm = 1e-7;
     bool surface = true;
+    // Optional explicit grid box in mm (replaces model bounds + padding when set).
+    bool hasDomain = false;
+    Vec3 domainMinMm{}, domainMaxMm{};
 };
 struct Grid {
     Vec3 originMm{}, spacingMm{};
