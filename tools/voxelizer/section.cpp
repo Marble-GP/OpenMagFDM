@@ -1,4 +1,5 @@
 #include "section.h"
+#include "stl.h"
 
 #include <BRepAdaptor_Curve.hxx>
 #include <BRepBndLib.hxx>
@@ -42,11 +43,6 @@ bool faceInPlane(const TopoDS_Shape& solid, double z, double tolerance) {
     return false;
 }
 
-struct Loops {
-    nlohmann::json loops = nlohmann::json::array(), circles = nlohmann::json::array();
-    std::array<double, 4> xy{}; // x0, y0, x1, y1 of the section edges (when there are any)
-};
-
 // One edge of a section loop, from `start` to the start of the next piece.
 struct Piece {
     enum Kind { Line, Arc, Polyline } kind = Line;
@@ -56,7 +52,7 @@ struct Piece {
 };
 
 // The section loops of one solid. Arcs of one circle split by seams or face edges are joined again.
-Loops sectionOf(const TopoDS_Shape& solid, const SectionOptions& o, double tolerance, SectionSummary& sum, int id) {
+SectionLoops sectionOf(const TopoDS_Shape& solid, const SectionOptions& o, double tolerance, SectionSummary& sum, int id) {
     const std::string which = "solid " + std::to_string(id);
     BRepAlgoAPI_Section section(solid, gp_Pln(gp_Pnt(0, 0, o.zMm), gp_Dir(0, 0, 1)), Standard_False);
     section.Approximation(Standard_True); // curves other than lines and circles as smooth B-splines, not the walking polyline
@@ -66,7 +62,7 @@ Loops sectionOf(const TopoDS_Shape& solid, const SectionOptions& o, double toler
     if (!section.IsDone()) throw std::runtime_error("The section of " + which + " failed");
     Handle(TopTools_HSequenceOfShape) edges = new TopTools_HSequenceOfShape, wires;
     for (TopExp_Explorer ex(section.Shape(), TopAbs_EDGE); ex.More(); ex.Next()) edges->Append(ex.Current());
-    Loops out;
+    SectionLoops out;
     if (edges->IsEmpty()) return out;
     {
         Bnd_Box b;
@@ -177,6 +173,8 @@ nlohmann::json sectionJson(const Model& model, const SectionOptions& o, const nl
     }
     if (!(box[2] > box[0] && box[3] > box[1])) throw std::runtime_error("The section box is empty");
     SectionSummary sum;
+    const bool mesh = model.sourceFormat == "stl";
+    const std::vector<SectionLoops> meshLoops = mesh ? meshSections(model, o, tolerance, sum) : std::vector<SectionLoops>{};
     nlohmann::json parts = nlohmann::json::array(), skipped = nlohmann::json::array();
     for (std::size_t i = 0; i < model.solids.size(); ++i) {
         const Solid& s = model.solids[i];
@@ -185,9 +183,9 @@ nlohmann::json sectionJson(const Model& model, const SectionOptions& o, const nl
             skipped.push_back(id);
             continue;
         }
-        if (faceInPlane(s.shape, o.zMm, tolerance))
+        if (!mesh && faceInPlane(s.shape, o.zMm, tolerance))
             throw std::runtime_error("The section plane lies on a face of solid " + std::to_string(id) + ": choose another z");
-        Loops l = sectionOf(s.shape, o, tolerance, sum, id);
+        const SectionLoops l = mesh ? meshLoops[i] : sectionOf(s.shape, o, tolerance, sum, id);
         if (l.loops.empty() && l.circles.empty()) {
             skipped.push_back(id);
             continue;

@@ -183,6 +183,30 @@ for i, args in enumerate([("--section-z", 9),                                # a
     assert not target.exists()
 run("--input", box, "--section-z", 2, ok=False)  # --output is required
 
+# STL: closed shells as solids (--inspect, --section-z only), section chords fitted with lines and arcs.
+mesh_box = work / "box_mesh.stl"
+mi = json.loads(run("--input", mesh_box, "--inspect").stdout)
+assert mi["source_format"] == "stl" and len(mi["solids"]) == 1
+assert abs(mi["solids"][0]["cad_volume_m3"] - 24e-9) < 1e-18 and mi["bounds_m"]["max"] == [0.002, 0.003, 0.004]
+scaled = json.loads(run("--input", work / "box_mesh_m.stl", "--inspect", "--stl-unit-mm", 1000).stdout)
+assert all(abs(a - b) < 1e-9 for a, b in zip(scaled["bounds_m"]["max"], [0.002, 0.003, 0.004]))
+two_section = work / "two_boxes_section.json"
+p = run("--input", work / "two_boxes.stl", "--section-z", .5, "--part-data", part_data, "--section-fit-tol", 1e-4,
+        "--section-corner-deg", 30, "--output", two_section)
+tj = json.loads(two_section.read_text())
+assert [q["role"] for q in tj["parts"]] == ["stator", "coil"] and all(len(q["loops"][0]) == 4 for q in tj["parts"])
+assert "2 parts, 2 loops" in p.stdout, p.stdout
+for i, args in enumerate([(mesh_box, "--output", work / "stl_grid", "--pitch-mm", 1),       # no voxels from STL
+                          (mesh_box, "--section-z", 2, "--section-deflection", 1e-3),        # STEP option
+                          (box, "--section-z", 2, "--section-fit-tol", 1e-4),                # STL options
+                          (box, "--section-z", 2, "--stl-unit-mm", 1),
+                          (mesh_box, "--section-z", 2, "--section-corner-deg", 0),
+                          (mesh_box, "--section-z", 4),                                      # on the top face
+                          (work / "box_open.stl", "--section-z", 2)]):                       # not closed
+    target = work / f"stl_bad_{i}.json"
+    run("--input", *args[:1], *(["--output", target] if "--output" not in args else []), *args[1:], ok=False)
+    assert not target.exists() and not (work / "stl_grid").exists()
+
 # Non-ASCII and space-containing Windows paths.
 unicode_input = work / "\u65e5\u672c\u8a9e model.step"
 shutil.copyfile(box, unicode_input)
@@ -221,4 +245,4 @@ run("--input", bad, "--inspect", ok=False)
 stl = work / "box.stl"
 stl.write_text("solid box\nendsolid box\n")
 run("--input", stl, "--inspect", ok=False)
-print(f"CLI, binary formats, surface normals, IDs, sections, Unicode, and rejection checks passed: {work}")
+print(f"CLI, binary formats, surface normals, IDs, sections, STL, Unicode, and rejection checks passed: {work}")

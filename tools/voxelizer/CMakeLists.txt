@@ -16,7 +16,7 @@ else()
     set(OMFDM_STEP_LIBRARY TKSTEP)
 endif()
 
-add_library(omfdm_voxel_core STATIC voxelizer.cpp section.cpp vtk_writer.cpp)
+add_library(omfdm_voxel_core STATIC voxelizer.cpp section.cpp stl.cpp stl_section.cpp vtk_writer.cpp)
 target_compile_features(omfdm_voxel_core PUBLIC cxx_std_17)
 target_include_directories(omfdm_voxel_core SYSTEM PUBLIC ${OpenCASCADE_INCLUDE_DIR})
 target_include_directories(omfdm_voxel_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}

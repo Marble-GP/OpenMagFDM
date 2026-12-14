@@ -5,6 +5,8 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <memory>
+#include <string>
 #include <vector>
 #include "json.hpp"
 
@@ -13,16 +15,23 @@ using Vec3 = std::array<double, 3>;
 struct Bounds {
     Vec3 min{}, max{};
 };
+// A closed, outward-oriented triangle mesh (one solid of an STL model), coordinates in mm.
+struct Mesh {
+    std::vector<Vec3> vertices;
+    std::vector<std::array<std::uint32_t, 3>> faces; // counter-clockwise seen from outside
+};
 struct Solid {
-    TopoDS_Shape shape;
+    TopoDS_Shape shape;               // STEP solids
     Bounds bounds;
     double volumeMm3 = 0;
     std::uint32_t materialId = 0;
     Vec3 centroidMm{};
+    std::shared_ptr<const Mesh> mesh; // STL solids (no shape)
 };
 struct Model {
     std::vector<Solid> solids;
     Bounds bounds;
+    std::string sourceFormat = "step"; // "step" or "stl"
 };
 struct Options {
     Vec3 spacingMm{1, 1, 1};

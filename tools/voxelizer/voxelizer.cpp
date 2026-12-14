@@ -250,6 +250,8 @@ void subsample(const Model& model, const Options& o, Grid& g) {
 Grid voxelize(const Model& model, const Options& o,
               const std::function<void(std::size_t, std::size_t)>& progress) {
     if (model.solids.empty()) throw std::runtime_error("Cannot voxelize an empty model");
+    if (model.sourceFormat != "step")
+        throw std::runtime_error("Voxel grids need STEP solids; STL models support --inspect and --section-z only");
     if (!std::isfinite(o.toleranceMm) || o.toleranceMm < 1e-7)
         throw std::runtime_error("Classification tolerance must be finite and >= 1e-7 mm");
     // Keep all integer-to-double dimension conversions exact and allocations bounded.
@@ -343,6 +345,7 @@ Grid voxelize(const Model& model, const Options& o,
 nlohmann::json describeModel(const Model& model) {
     nlohmann::json j = {
         {"schema", "openmagfdm.cad-model/1"},
+        {"source_format", model.sourceFormat},
         {"length_unit", "m"},
         {"occt_version", OCC_VERSION_COMPLETE},
         {"bounds_m", {{"min", meters(model.bounds.min)}, {"max", meters(model.bounds.max)}}},

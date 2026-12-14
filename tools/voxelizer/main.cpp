@@ -1,4 +1,5 @@
 #include "section.h"
+#include "stl.h"
 #include "voxelizer.h"
 #include <Standard_Failure.hxx>
 #include <chrono>
@@ -23,9 +24,11 @@ R"(MagVoxelizer 0.1.0 - STEP solid to Cartesian voxel grid
   MagVoxelizer --input model.stp --output NEW_DIRECTORY --spacing-mm 0.5 0.5 1
   MagVoxelizer --input model.step --inspect
   MagVoxelizer --input model.step --section-z 30 --output NEW_FILE.json
+  MagVoxelizer --input model.stl --section-z 30 --output NEW_FILE.json
 
 Options:
-  --input PATH              STEP (.step/.stp), with closed solid bodies
+  --input PATH              STEP (.step/.stp), with closed solid bodies; or STL (.stl, closed
+                            triangle meshes) for --inspect and --section-z only
   --output PATH             New directory; existing paths are never overwritten
   --pitch-mm N              Isotropic cell size in millimeters (required for conversion)
   --spacing-mm DX DY DZ     Alternative anisotropic sizes in millimeters
@@ -46,6 +49,10 @@ Options:
   --section-deflection N    Chord deflection in mm for curves that are neither lines nor circles
                             (default 0.0002)
   --part-data PATH          JSON array, one object per solid: keys copied into its section part
+  --section-fit-tol N       STL: largest distance in mm of a section point from its fitted line
+                            or arc (default 0.0001)
+  --section-corner-deg N    STL: a turn between chords above N degrees is a corner (default 20)
+  --stl-unit-mm N           STL: millimetres per STL unit (default 1)
   --help                    Show this help
   --version                 Show tool version
 
@@ -53,6 +60,7 @@ Output: model.vti (material_id + solid_id), surface.vtp (exterior quads),
         manifest.json (units, grid, per-solid volume errors, warnings).
 All output coordinates are METERS. Input STEP length units are converted automatically.
 Sections are in MILLIMETERS: lines and circular arcs exact (arcs as DXF bulges), one part per cut solid.
+An STL splits into closed shells (one solid each); its section chords are fitted with lines and arcs.
 Cell-center sampling can miss thin features. Sampled solid interior overlaps are errors.
 )";
 }
@@ -83,6 +91,7 @@ int run(const std::vector<std::string>& args) {
     Options options;
     fs::path input, output, map, partDataPath;
     bool inspect = false, spacing = false, section = false;
+    double stlUnit = 1;
     SectionOptions sectionOptions;
     std::set<std::string> seen;
     for (std::size_t i = 0; i < args.size(); ++i) {
@@ -124,10 +133,24 @@ int run(const std::vector<std::string>& args) {
             sectionOptions.hasBox = true;
             for (auto& v : sectionOptions.boxMm) v = number(next());
         } else if (key == "--section-deflection") sectionOptions.deflectionMm = real(next());
+        else if (key == "--section-fit-tol") sectionOptions.fitToleranceMm = real(next());
+        else if (key == "--section-corner-deg") sectionOptions.cornerDeg = real(next());
+        else if (key == "--stl-unit-mm") stlUnit = real(next());
         else if (key == "--part-data") partDataPath = fs::u8path(next());
         else throw std::runtime_error("Unknown option: " + key);
     }
     if (input.empty()) throw std::runtime_error("--input is required; see --help");
+    const bool stl = isStlPath(input);
+    if (stl && !inspect && !section) throw std::runtime_error("STL input supports --inspect and --section-z only");
+    for (const char* k : {"--section-fit-tol", "--section-corner-deg", "--stl-unit-mm"})
+        if (!stl && seen.count(k)) throw std::runtime_error(std::string(k) + " applies to STL input only");
+    if (stl && seen.count("--section-deflection")) throw std::runtime_error("--section-deflection applies to STEP input only");
+    if (!section && (seen.count("--section-fit-tol") || seen.count("--section-corner-deg")))
+        throw std::runtime_error("--section-fit-tol and --section-corner-deg need --section-z");
+    const auto readModel = [&] {
+        std::cerr << (stl ? "Reading STL shells...\n" : "Reading STEP solids...\n");
+        return stl ? readStl(input, stlUnit) : readStep(input);
+    };
     if (!section && (seen.count("--section-box") || seen.count("--section-deflection") || seen.count("--part-data")))
         throw std::runtime_error("--section-box, --section-deflection and --part-data need --section-z");
     if (section) {
@@ -143,8 +166,7 @@ int run(const std::vector<std::string>& args) {
             partData = nlohmann::json::parse(in);
             if (!partData.is_array()) throw std::runtime_error("--part-data must hold a JSON array");
         }
-        std::cerr << "Reading STEP solids...\n";
-        auto model = readStep(input);
+        auto model = readModel();
         if (!map.empty()) applyMaterialMap(model, map);
         SectionSummary sum;
         auto doc = sectionJson(model, sectionOptions, partData, &sum);
@@ -179,8 +201,7 @@ int run(const std::vector<std::string>& args) {
     if (!inspect && fs::exists(output))
         throw std::runtime_error("Output path already exists; choose a new directory");
     const auto start = std::chrono::steady_clock::now();
-    std::cerr << "Reading STEP solids...\n";
-    auto model = readStep(input);
+    auto model = readModel();
     if (!map.empty()) applyMaterialMap(model, map);
     if (inspect) {
         std::cout << describeModel(model).dump(2) << "\n";
