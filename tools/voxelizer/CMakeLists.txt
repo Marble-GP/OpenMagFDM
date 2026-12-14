@@ -16,13 +16,13 @@ else()
     set(OMFDM_STEP_LIBRARY TKSTEP)
 endif()
 
-add_library(omfdm_voxel_core STATIC voxelizer.cpp vtk_writer.cpp)
+add_library(omfdm_voxel_core STATIC voxelizer.cpp section.cpp vtk_writer.cpp)
 target_compile_features(omfdm_voxel_core PUBLIC cxx_std_17)
 target_include_directories(omfdm_voxel_core SYSTEM PUBLIC ${OpenCASCADE_INCLUDE_DIR})
 target_include_directories(omfdm_voxel_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}
     ${CMAKE_CURRENT_SOURCE_DIR}/../..)
 target_link_libraries(omfdm_voxel_core PUBLIC ${OMFDM_STEP_LIBRARY}
-    TKXSBase TKPrim TKTopAlgo TKBRep TKGeomBase TKG3d TKG2d TKMath TKernel)
+    TKXSBase TKBO TKBool TKShHealing TKPrim TKTopAlgo TKGeomAlgo TKBRep TKGeomBase TKG3d TKG2d TKMath TKernel)
 find_package(OpenMP)
 if(OpenMP_CXX_FOUND)
     target_link_libraries(omfdm_voxel_core PUBLIC OpenMP::OpenMP_CXX)
@@ -46,7 +46,7 @@ install(TARGETS MagVoxelizer MagCadPreview RUNTIME DESTINATION bin)
 if(BUILD_TESTING)
     find_package(Python3 REQUIRED COMPONENTS Interpreter)
     add_executable(voxelizer_geometry_test tests/geometry_test.cpp)
-    target_link_libraries(voxelizer_geometry_test PRIVATE omfdm_voxel_core TKBO TKBool)
+    target_link_libraries(voxelizer_geometry_test PRIVATE omfdm_voxel_core)
     add_test(NAME voxelizer_geometry COMMAND voxelizer_geometry_test
         ${CMAKE_CURRENT_BINARY_DIR}/geometry_fixtures)
     add_test(NAME voxelizer_cli COMMAND ${Python3_EXECUTABLE}

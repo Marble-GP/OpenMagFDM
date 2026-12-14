@@ -18,6 +18,7 @@ struct Solid {
     Bounds bounds;
     double volumeMm3 = 0;
     std::uint32_t materialId = 0;
+    Vec3 centroidMm{};
 };
 struct Model {
     std::vector<Solid> solids;

@@ -99,7 +99,8 @@ Model modelFromShape(const TopoDS_Shape& shape) {
         BRepGProp::VolumeProperties(s, props);
         if (!(props.Mass() > 0) || !std::isfinite(props.Mass()))
             throw std::runtime_error("Non-positive volume in solid " + std::to_string(i));
-        model.solids.push_back({s, boundsOf(s), props.Mass(), static_cast<std::uint32_t>(i)});
+        const gp_Pnt c = props.CentreOfMass();
+        model.solids.push_back({s, boundsOf(s), props.Mass(), static_cast<std::uint32_t>(i), {c.X(), c.Y(), c.Z()}});
     }
     return model;
 }
@@ -350,7 +351,7 @@ nlohmann::json describeModel(const Model& model) {
     for (std::size_t i = 0; i < model.solids.size(); ++i) {
         const auto& s = model.solids[i];
         j["solids"].push_back({{"solid_id", i + 1}, {"material_id", s.materialId},
-            {"cad_volume_m3", s.volumeMm3 * 1e-9},
+            {"cad_volume_m3", s.volumeMm3 * 1e-9}, {"centroid_m", meters(s.centroidMm)},
             {"bounds_m", {{"min", meters(s.bounds.min)}, {"max", meters(s.bounds.max)}}}});
     }
     return j;

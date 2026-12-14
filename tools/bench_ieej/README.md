@@ -93,6 +93,22 @@ MAGFDM2D=...\MagFDMsolver.exe ./run2d_section.sh 0.0625 sx0625_t0 5e6 0 fem     
   分割、共有境界の統合、面の判定と厳密な面積の計算をする。部品は書いた順に塗り、後の部品が前の部品を覆う。
   IEEJ-D では、両者の面ごとの面積が 3e-12 で一致し、定格のトルク(純鉄)は θe = 0° で 0.013 %、180° で 0.006 % 差。
 
+## STEP の断面(FreeCAD なし)
+
+`MagVoxelizer --section-z` が、STEP の全ソリッドを平面で切ってポリゴンの断面を書く(OCCT。線分と円弧は厳密)。
+部品の役割・角度・相・z の範囲は、`step_parts.py` が `--inspect` の体積と重心から決める(`export_motor.py` と同じ規則)。
+
+```text
+MagVoxelizer --input motor.step --inspect > inspect.json
+py step_parts.py inspect.json part_data.json
+MagVoxelizer --input motor.step --section-z 30 --section-box -60 -60 60 60 --part-data part_data.json --output section_step.json
+prism_motor_bench section_step.json theta_e=180 bh=pure_iron
+```
+
+- FreeCAD で A03 アセンブリから書き出した STEP(ソリッドの順は `motor.step` と違う)で確認した。54 部品の輪郭の面積と
+  円の半径は `polygons.json` と 1e-12 以内で一致し、平面配置は同じ 97 面になる。定格のトルク(純鉄)は θe = 0° で
+  −43.0477 N·m/m(`polygons.json` と同じ)、180° で 79.7415 N·m/m(`polygons.json` は 79.7417)。断面の作成は 1 秒以内。
+
 ## 画像の断面
 
 部品を色で塗り分けた PNG からも断面を作れる(`section_image.h`)。画素の中心で部品を決め、部品の境目を画素の辺に

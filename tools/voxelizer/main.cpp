@@ -1,7 +1,9 @@
+#include "section.h"
 #include "voxelizer.h"
 #include <Standard_Failure.hxx>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <fstream>
 #include <iostream>
 #include <limits>
@@ -20,6 +22,7 @@ R"(MagVoxelizer 0.1.0 - STEP solid to Cartesian voxel grid
   MagVoxelizer --input model.step --output NEW_DIRECTORY --pitch-mm 0.5
   MagVoxelizer --input model.stp --output NEW_DIRECTORY --spacing-mm 0.5 0.5 1
   MagVoxelizer --input model.step --inspect
+  MagVoxelizer --input model.step --section-z 30 --output NEW_FILE.json
 
 Options:
   --input PATH              STEP (.step/.stp), with closed solid bodies
@@ -36,13 +39,20 @@ Options:
   --no-surface              Write volume only, omit exterior quad surface
   --subsample NX NY NZ      Partial volumes: sample interface cells on an NX x NY x NZ lattice
                             (writes mix_solid_id, mix_fraction, mix_normal; 1 on an extruded axis)
-  --inspect                 Print solid IDs, bounds, and CAD volumes as JSON; no output files
+  --inspect                 Print solid IDs, bounds, centroids and CAD volumes as JSON; no output files
+  --section-z Z             Cut the solids with the plane z = Z mm and write the section as a
+                            polygon section JSON to --output (a new file), for the 3D section mesher
+  --section-box X0 Y0 X1 Y1 Domain box of the section in mm (default: model x-y bounds + 5 %)
+  --section-deflection N    Chord deflection in mm for curves that are neither lines nor circles
+                            (default 0.0002)
+  --part-data PATH          JSON array, one object per solid: keys copied into its section part
   --help                    Show this help
   --version                 Show tool version
 
 Output: model.vti (material_id + solid_id), surface.vtp (exterior quads),
         manifest.json (units, grid, per-solid volume errors, warnings).
 All output coordinates are METERS. Input STEP length units are converted automatically.
+Sections are in MILLIMETERS: lines and circular arcs exact (arcs as DXF bulges), one part per cut solid.
 Cell-center sampling can miss thin features. Sampled solid interior overlaps are errors.
 )";
 }
@@ -71,8 +81,9 @@ std::uint64_t integer(const std::string& text) {
 
 int run(const std::vector<std::string>& args) {
     Options options;
-    fs::path input, output, map;
-    bool inspect = false, spacing = false;
+    fs::path input, output, map, partDataPath;
+    bool inspect = false, spacing = false, section = false;
+    SectionOptions sectionOptions;
     std::set<std::string> seen;
     for (std::size_t i = 0; i < args.size(); ++i) {
         const auto key = args[i];
@@ -108,9 +119,56 @@ int run(const std::vector<std::string>& args) {
             }
         }
         else if (key == "--inspect") inspect = true;
+        else if (key == "--section-z") { section = true; sectionOptions.zMm = number(next()); }
+        else if (key == "--section-box") {
+            sectionOptions.hasBox = true;
+            for (auto& v : sectionOptions.boxMm) v = number(next());
+        } else if (key == "--section-deflection") sectionOptions.deflectionMm = real(next());
+        else if (key == "--part-data") partDataPath = fs::u8path(next());
         else throw std::runtime_error("Unknown option: " + key);
     }
     if (input.empty()) throw std::runtime_error("--input is required; see --help");
+    if (!section && (seen.count("--section-box") || seen.count("--section-deflection") || seen.count("--part-data")))
+        throw std::runtime_error("--section-box, --section-deflection and --part-data need --section-z");
+    if (section) {
+        for (const char* k : {"--inspect", "--pitch-mm", "--spacing-mm", "--padding", "--bounds-mm", "--max-cells",
+                              "--max-surface-faces", "--no-surface", "--subsample"})
+            if (seen.count(k)) throw std::runtime_error(std::string("--section-z does not accept ") + k);
+        if (output.empty()) throw std::runtime_error("--section-z requires --output (a new JSON file)");
+        if (fs::exists(output)) throw std::runtime_error("Output path already exists; choose a new file");
+        nlohmann::json partData;
+        if (!partDataPath.empty()) {
+            std::ifstream in(partDataPath, std::ios::binary);
+            if (!in) throw std::runtime_error("Cannot open the --part-data file");
+            partData = nlohmann::json::parse(in);
+            if (!partData.is_array()) throw std::runtime_error("--part-data must hold a JSON array");
+        }
+        std::cerr << "Reading STEP solids...\n";
+        auto model = readStep(input);
+        if (!map.empty()) applyMaterialMap(model, map);
+        SectionSummary sum;
+        auto doc = sectionJson(model, sectionOptions, partData, &sum);
+        doc["source_file"] = fs::absolute(input).u8string();
+        // Created exclusively (fails when the path exists, also when it appears meanwhile); a failed write removes it.
+        const std::string text = doc.dump(1) + "\n";
+#ifdef _WIN32
+        std::FILE* file = _wfopen(output.c_str(), L"wbx");
+#else
+        std::FILE* file = std::fopen(output.c_str(), "wbx");
+#endif
+        if (!file) throw std::runtime_error("Cannot create the output file (it must be new): " + output.u8string());
+        const bool written = std::fwrite(text.data(), 1, text.size(), file) == text.size();
+        if (std::fclose(file) != 0 || !written) {
+            std::error_code ignored;
+            fs::remove(output, ignored);
+            throw std::runtime_error("Could not write " + output.u8string());
+        }
+        std::cout << "Created " << output.u8string() << "\n"
+                  << "Section z = " << sectionOptions.zMm << " mm: " << sum.parts << " parts, " << sum.loops << " loops, "
+                  << sum.circles << " circles; edges: " << sum.lines << " lines, " << sum.arcs << " arcs, "
+                  << sum.polylines << " other curves as polylines\n";
+        return 0;
+    }
     if (!inspect && (output.empty() || !spacing))
         throw std::runtime_error("Conversion requires --output and --pitch-mm or --spacing-mm");
     if (options.hasDomain && seen.count("--padding"))

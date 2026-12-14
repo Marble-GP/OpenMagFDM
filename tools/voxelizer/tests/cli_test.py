@@ -145,6 +145,44 @@ assert set(ids["material_id"]) == {0, 17, 4294967295}
 assert set(ids["solid_id"]) == {0, 1, 2}
 assert not (mapped / "surface.vtp").exists()
 
+# Sections: polygon section JSON in millimetres for the 3D section mesher, written to a new file.
+section = work / "box_section.json"
+p = run("--input", box, "--section-z", 2, "--output", section)
+sj = json.loads(section.read_text())
+assert sj["schema"] == "openmagfdm.section/1" and sj["units"] == "mm" and sj["z_mm"] == 2
+[part] = sj["parts"]
+loop = part["loops"][0]
+assert len(part["loops"]) == 1 and "circles" not in part and len(loop) == 4 and all(len(v) == 2 for v in loop)
+assert abs(abs(0.5 * sum(a[0] * b[1] - b[0] * a[1] for a, b in zip(loop, loop[1:] + loop[:1]))) - 6) < 1e-9
+assert part["solid_id"] == 1 and part["z_range_mm"][0] < 1e-6 and abs(part["z_range_mm"][1] - 4) < 1e-6
+assert "1 parts, 1 loops" in p.stdout, p.stdout
+before = section.read_bytes()
+run("--input", box, "--section-z", 3, "--output", section, ok=False)
+assert section.read_bytes() == before
+part_data = work / "part_data.json"
+part_data.write_text('[{"role": "stator", "phase": "A+"}, {"role": "coil"}]')
+assembly_section = work / "assembly_section.json"
+run("--input", work / "assembly.step", "--section-z", .5, "--section-box", -1, -1, 6, 3, "--part-data", part_data,
+    "--material-map", material_map, "--output", assembly_section)
+aj = json.loads(assembly_section.read_text())
+assert aj["domain"]["box"] == [-1, -1, 6, 3]
+assert [q["role"] for q in aj["parts"]] == ["stator", "coil"] and aj["parts"][0]["phase"] == "A+"
+assert [q["material_id"] for q in aj["parts"]] == [17, 4294967295]
+for i, args in enumerate([("--section-z", 9),                                # above the box
+                          ("--section-z", 0),                                # on its bottom face
+                          ("--section-z", "nan"),
+                          ("--section-z", 2, "--pitch-mm", 1),
+                          ("--section-z", 2, "--inspect"),
+                          ("--section-box", 0, 0, 1, 1),                     # without --section-z
+                          ("--section-z", 2, "--section-box", 1, 1, 1, 2),   # empty box
+                          ("--section-z", 2, "--section-deflection", 0),
+                          ("--section-z", 2, "--part-data", part_data),      # two objects, one solid
+                          ("--section-z", 2, "--part-data", work / "missing.json")]):
+    target = work / f"section_bad_{i}.json"
+    run("--input", box, "--output", target, *args, ok=False)
+    assert not target.exists()
+run("--input", box, "--section-z", 2, ok=False)  # --output is required
+
 # Non-ASCII and space-containing Windows paths.
 unicode_input = work / "\u65e5\u672c\u8a9e model.step"
 shutil.copyfile(box, unicode_input)
@@ -183,4 +221,4 @@ run("--input", bad, "--inspect", ok=False)
 stl = work / "box.stl"
 stl.write_text("solid box\nendsolid box\n")
 run("--input", stl, "--inspect", ok=False)
-print(f"CLI, binary formats, surface normals, IDs, Unicode, and rejection checks passed: {work}")
+print(f"CLI, binary formats, surface normals, IDs, sections, Unicode, and rejection checks passed: {work}")

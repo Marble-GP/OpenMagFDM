@@ -221,6 +221,7 @@ Windowsのテスト環境で取得したConda依存一式は開発用で、配�
   書込失敗時の途中出力は残る場合があるが、完成したmanifestは残さない。
   再実行には新しい出力先を使う。
 - `--inspect`はJSONを標準出力へ、進行とエラーは標準エラーへ出す。
+- `--section-z`の出力は新規ファイル限定(排他的に作成し、既存のパスは置き換えない)。書込に失敗したファイルは消す。
   正常終了コード0、失敗1。
 
 ## 部分体積率(`--subsample`)
@@ -237,6 +238,28 @@ Windowsのテスト環境で取得したConda依存一式は開発用で、配�
 分類はOpenMPで並列化している(ソリッドごと・スレッドごとに分類器を持つ。1スレッドと同じ結果になることを確認済み)。
 manifestの`partial_volumes`に、標本化したセル数と2材料セルの数が入る。
 ソルバー側(`solver3d`)は、2材料セルに積層の混合(法線方向は直列、接線方向は並列)の磁気抵抗率テンソルを与える。
+
+## 断面(`--section-z`)
+
+`--section-z Z`は、全ソリッドを平面z = Z(mm)で切り、その断面をポリゴン断面のJSONとして`--output`の新しいファイルへ書く。
+3Dソルバーの断面メッシュ生成(`solver3d/section_geometry.h`の`polygonSection`)の入力で、回転機の押し出しプリズムに使う。
+
+```powershell
+.\tools\voxelizer\run.ps1 --input motor.step --section-z 30 --section-box -60 -60 60 60 `
+  --part-data part_data.json --output section.json
+```
+
+- 平面が切ったソリッドごとに1部品(ソリッド順)。`loops`は閉じた輪郭の頂点列で、直線は`[x, y]`、
+  円弧は`[x, y, bulge]`(DXFのbulge = tan(中心角/4)、反時計回りが正)。
+  半周を超える円弧は2つに分け、全周の円は`circles`(`center`、`radius`)に入れる。
+  同じ円の円弧が継ぎ目(円柱面のシームなど)で分かれていれば1つにまとめる。
+- 直線と円弧は厳密。それ以外の曲線(楕円、B-splineなど)は、弦の偏差が`--section-deflection`(既定0.0002 mm)以内の折れ線にする。
+- 各部品に`solid_id`、`material_id`(`--material-map`)、`volume_mm3`、`centroid_mm`、`z_range_mm`が入る。
+  `--part-data`はソリッド数と同じ長さのJSON配列。各オブジェクトのキー(役割、相など)をその部品へ写す。`loops`と`circles`は指定できない。
+- 領域の箱は`--section-box X0 Y0 X1 Y1`(mm)。既定はモデルのx-y範囲に、大きい方の幅の5 %を各側へ足したもの。
+- 平面がソリッドの面に重なるz、どのソリッドも切らないz、閉じない断面はエラーにする。
+- **座標はmm**(ボクセル出力はm)。部品の役割の判定には`--inspect`の`centroid_m`と体積が使える
+  (IEEJ-Dモデルの例: `tools/bench_ieej/step_parts.py`)。
 
 ## 精度と資源の範囲
 
@@ -274,10 +297,11 @@ conda run --prefix .\build_voxel_deps --no-capture-output `
 1. `voxelizer_geometry`：直方体、異方性間隔、mm/inch/mのSTEP、
    空洞、円柱の格子細分化、回転配置、境界上の競合、
    開いた面/混在形状/重複の拒否、割当上限、数値オーバーフロー、
-   7ソリッドのサンプル。
+   7ソリッドのサンプル。断面：穴あき板(直線4本と円)、半円と3/4円(継ぎ目をまたぐ円弧、半周超の分割)、
+   楕円柱(折れ線の面積誤差が偏差に比例)、7ソリッドの断面と部品データ、面上の平面・範囲外・不正な部品データの拒否。
 2. `voxelizer_cli`：CLIを別プロセスで実行し、独立のバイナリ解析で
    VTIの全セル値/順序、VTPの接続/面の向き、UInt32最大ID、
-   日本語パス、不正入力、上書き防止を検証。
+   日本語パス、不正入力、上書き防止を検証。断面JSONの内容、材料IDと部品データ、上書き防止、不正な断面オプション。
 
 任意の追加検証（Pythonの`vtk`がある環境）：
 
