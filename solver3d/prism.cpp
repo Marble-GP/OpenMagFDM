@@ -233,6 +233,33 @@ Vec prismB(const PrismMesh& m, const std::vector<double>& a, size_t prism, doubl
     return B;
 }
 
+double windingLinkage(const PrismMesh& m, const std::vector<double>& a, const Winding& w) {
+    require(a.size() == m.edges(), "Edge vector size mismatch");
+    require(w.prisms.size() == w.current.size(), "Winding: one current density per prism");
+    const size_t T = m.sectionTriangles();
+    Basis b;
+    double sum = 0;
+    for (size_t k = 0; k < w.prisms.size(); ++k) {
+        const size_t p = w.prisms[k];
+        require(p < m.prisms(), "Winding prism out of range");
+        const size_t l = p / T;
+        const Triangle g = triangle(m.section, p % T);
+        const PrismDofs d = prismDofs(m, p);
+        const double h = m.z[l + 1] - m.z[l];
+        for (const auto& lam : kBary)
+            for (double zeta : kZeta) {
+                basis(g, h, lam, zeta, b);
+                Vec A{};
+                for (size_t i = 0; i < 9; ++i) {
+                    const double c = d.sign[i] * a[d.edge[i]];
+                    for (int x = 0; x < 3; ++x) A[size_t(x)] += c * b.value[i][size_t(x)];
+                }
+                sum += g.area / 3 * h / 2 * dot(w.current[k], A);
+            }
+    }
+    return sum;
+}
+
 void forEachQuadraturePoint(const PrismMesh& m, const std::vector<double>& a, const std::function<bool(size_t)>& select,
                             const std::function<void(size_t, const Vec&, double, const Vec&)>& f) {
     const size_t T = m.sectionTriangles();
@@ -553,6 +580,10 @@ void checkModel(const PrismModel& model) {
     require(model.current.empty() || model.current.size() == P, "Current size mismatch");
     require(model.curve.empty() || model.curve.size() == P, "B-H curve list size mismatch");
     require(model.initial == nullptr || model.initial->size() == m.edges(), "Initial guess size mismatch");
+    for (const Winding& w : model.windings) {
+        require(w.prisms.size() == w.current.size(), "Winding: one current density per prism");
+        for (size_t p : w.prisms) require(p < P, "Winding prism out of range");
+    }
     require(m.edges() < size_t(INT_MAX) && m.nodes() < size_t(INT_MAX), "Mesh too large for 32-bit indices");
 }
 
@@ -564,6 +595,27 @@ double projectSource(Vector& rhs, const Sparse& G, const Sparse& Gt, bool projec
     const double relative = divergence.size() ? divergence.cwiseAbs().maxCoeff() / scale : 0;
     if (project && G.cols() > 0 && relative > 1e-14) rhs -= G * krylov::solveLaplacian(Gt * G, divergence);
     return relative;
+}
+
+// PrismResult::linkage from the final free unknowns x and all edge values a (the same field). With the
+// projected winding source f_w - G L^-1 G^T f_w (L = G^T G) the linkage is f_w . (x - G L^-1 G^T x): the plain
+// linkage of the gauged solution. `gauge` asks for that gauge step; it is not needed when x is already gauged
+// (MagnetoOptions::gaugeSolution) or when the sources are not projected.
+void windingLinkages(const PrismModel& model, const Numbering& num, const Sparse& G, const Sparse& Gt, bool gauge, const Vector& x,
+                     const std::vector<double>& a, PrismResult& result) {
+    result.linkage.clear();
+    if (model.windings.empty()) return;
+    const PrismMesh& m = *model.mesh;
+    const std::vector<double>* field = &a;
+    std::vector<double> gauged;
+    if (gauge && num.nn > 0) {
+        const Vector y = x - G * krylov::solveLaplacian(Gt * G, Gt * x);
+        gauged = a;
+        for (size_t e = 0; e < m.edges(); ++e)
+            if (num.edge[e] >= 0) gauged[e] = y[num.edge[e]];
+        field = &gauged;
+    }
+    for (const Winding& w : model.windings) result.linkage.push_back(windingLinkage(m, *field, w));
 }
 
 PrismResult solveLinear(const PrismModel& model, const MagnetoOptions& options) {
@@ -636,6 +688,7 @@ PrismResult solveLinear(const PrismModel& model, const MagnetoOptions& options) 
 
     for (size_t e = 0; e < NE; ++e)
         if (num.edge[e] >= 0) aFull[e] = x[num.edge[e]];
+    windingLinkages(model, num, G, Gt, options.projectSource && !options.gaugeSolution, x, aFull, result);
     result.a = std::move(aFull);
     result.energy = centroidField(m, result.a, &model.nu, result.B);
     result.nu = model.nu;
@@ -807,6 +860,7 @@ PrismResult solveNewton(const PrismModel& model, const MagnetoOptions& options, 
     result.coenergy = f.dot(x) - W; // W' = f.a - int w(B): stationary value of the energy functional, negated
     if (options.gaugeSolution && num.nn > 0) x -= G * krylov::solveLaplacian(Gt * G, Gt * x);
     setFree(x);
+    windingLinkages(model, num, G, Gt, options.projectSource && !options.gaugeSolution, x, a, result);
     result.energy = W;
     result.nu.assign(P, 0.0);
     lawPass(model, num, a, {nullptr, nullptr, &result.nu});

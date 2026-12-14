@@ -1,6 +1,7 @@
 #pragma once
 #include <limits>
 #include <memory>
+#include "force.h"
 #include "section_mesh.h"
 
 // Quasi-static stepping of a rotating machine on the prism mesh (section_mesh.h + prism.h): every step
@@ -15,6 +16,7 @@ struct MachineMaterial {
     double magnetAngle = 0;   // direction of the magnetisation at rotor angle 0 [rad]; turns with the rotor
     int phase = -1;           // coil: phase index, -1 for no current
     double phaseSign = 1;     // coil: current density along +z per unit phase current density
+    double turns = 1;         // coil: series turns of this coil side (MachineSolution::fluxLinkage)
     double z0 = -std::numeric_limits<double>::infinity(); // axial extent [m]; outside it the prism is air
     double z1 = std::numeric_limits<double>::infinity();
 };
@@ -26,6 +28,10 @@ struct MachineModel {
     // Coils carry their current through every layer (a straight extension to the end planes, the
     // stand-in for end windings); false confines them to [z0, z1] like the other parts.
     bool extendCoils = true;
+    // Also evaluate the rotor force and torque by partition-of-unity virtual work (force.h): everything on the
+    // rotor side of the band is the body; the stator-side parts, the coils and the outer boundary are the rest; the
+    // weight varies in the band and the stator-side air.
+    bool virtualWork = false;
 };
 
 struct MachineState {
@@ -53,6 +59,17 @@ struct MachineSolution {
     int newtonIterations = 0;     // 0 for linear materials
     double relativeResidual = 0;  // CG residual (linear) or Newton residual |R| / |f| (nonlinear)
     double seconds = 0;
+    // Per phase (index 0 .. largest coil phase), from int A . J dV over the coils (PrismResult::linkage), with
+    // psi_f = int A_z dV over coil side f (its prisms that carry current), S_f its section area:
+    //   phaseLinkage_k = sum_f phaseSign_f psi_f [Wb m^2]: the co-energy's derivative by the phase current
+    //     density, dW' = sum_k phaseLinkage_k dJ_k + T dtheta. Mean torque over a period of the currents:
+    //     <T> = <sum_k J_k dphaseLinkage_k/dtheta> (no stored energy change over a period).
+    //   fluxLinkage_k = sum_f sign(phaseSign_f) turns_f psi_f / S_f [Wb]: the flux linkage of the phase with
+    //     its coil sides in series (per turn with turns 1: the 2D mean A_z difference times the length).
+    //     EMF e_k = -d fluxLinkage_k / dt.
+    std::vector<double> phaseLinkage, fluxLinkage;
+    // With MachineModel::virtualWork: the rotor, then the rest (force.h); torque about the z axis.
+    std::vector<BodyForce> virtualWork;
 };
 
 // The solution of every step is gauged (MagnetoOptions::gaugeSolution) so that warm starts stay clean.
@@ -72,6 +89,9 @@ private:
     MagnetoOptions options_;
     NewtonOptions newton_;
     std::vector<uint8_t> rotorTriangle_; // per section triangle: turns with the rotor
+    std::vector<int> coilFaces_;         // faces with a phase, in face order
+    std::vector<double> faceArea_;       // section area per face [m^2]
+    int phases_ = 0;
     PrismMesh mesh_;
     PrismResult field_;
     bool solved_ = false;

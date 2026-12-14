@@ -1,4 +1,5 @@
 #include "force.h"
+#include <algorithm>
 #include <cmath>
 #include <functional>
 #include <limits>
@@ -131,6 +132,159 @@ std::vector<BodyForce> partitionVirtualWork(const MagnetoModel& model, const Mag
             acc.scale += std::sqrt(f[0] * f[0] + f[1] * f[1] + f[2] * f[2]);
         });
     }
+    return out;
+}
+
+std::vector<BodyForce> partitionVirtualWork(const PrismMesh& m, const std::vector<double>& a, const std::vector<int>& prismClass,
+                                            int bodies, const PrismVirtualWorkOptions& options, size_t* contacts) {
+    require(bodies >= 0, "Negative body count");
+    require(prismClass.size() == m.prisms(), "Prism class size mismatch");
+    require(a.size() == m.edges(), "Edge vector size mismatch");
+    const size_t N = m.sectionNodes(), T = m.sectionTriangles(), L = m.layers(), NN = m.nodes(), P = m.prisms();
+    const int rest = bodies, seeds = bodies + 1;
+    std::vector<BodyForce> out(static_cast<size_t>(seeds));
+
+    // Node seeds: bodies win over the rest; the walls are rest unless a body touches there.
+    std::vector<int> seedOf(NN, -1);
+    size_t contact = 0;
+    for (size_t p = 0; p < P; ++p) {
+        const int c = prismClass[p];
+        require(c >= 0 && c < bodies + 2, "Prism class out of range");
+        if (c == 0) continue;
+        const int s = c == 1 ? rest : c - 2;
+        const size_t t = p % T, l = p / T;
+        for (size_t k = 0; k < 6; ++k) {
+            int& slot = seedOf[(l + k / 3) * N + size_t(m.section.triangles[t][k % 3])];
+            if (slot == -1) slot = s;
+            else if (slot != s) {
+                ++contact;
+                if (slot == rest) slot = s;
+            }
+        }
+    }
+    for (size_t i = 0; i < NN; ++i) {
+        const size_t l = i / N;
+        const bool wall = m.topology.boundaryNode[i % N] || (options.wallEnds && (l == 0 || l == L));
+        if (wall && seedOf[i] == -1) seedOf[i] = rest;
+    }
+    if (contacts) *contacts = contact;
+
+    // Distance from every seed along the mesh edges (Dijkstra).
+    std::vector<std::vector<std::pair<size_t, double>>> adjacent(N);
+    for (const auto& e : m.topology.edges) {
+        const auto &p0 = m.section.nodes[size_t(e[0])], &p1 = m.section.nodes[size_t(e[1])];
+        const double len = std::hypot(p1[0] - p0[0], p1[1] - p0[1]);
+        adjacent[size_t(e[0])].push_back({size_t(e[1]), len});
+        adjacent[size_t(e[1])].push_back({size_t(e[0]), len});
+    }
+    const double inf = std::numeric_limits<double>::infinity();
+    std::vector<std::vector<double>> dist(size_t(seeds), std::vector<double>(NN, inf));
+    #pragma omp parallel for schedule(dynamic, 1)
+    for (int s = 0; s < seeds; ++s) {
+        auto& d = dist[size_t(s)];
+        using Item = std::pair<double, size_t>;
+        std::priority_queue<Item, std::vector<Item>, std::greater<>> pq;
+        for (size_t i = 0; i < NN; ++i)
+            if (seedOf[i] == s) { d[i] = 0; pq.push({0.0, i}); }
+        auto relax = [&](double du, size_t v, double len) {
+            if (du + len < d[v]) { d[v] = du + len; pq.push({du + len, v}); }
+        };
+        while (!pq.empty()) {
+            const auto [du, u] = pq.top();
+            pq.pop();
+            if (du > d[u]) continue;
+            const size_t n = u % N, l = u / N;
+            for (const auto& [v, len] : adjacent[n]) relax(du, l * N + v, len);
+            if (l > 0) relax(du, u - N, m.z[l] - m.z[l - 1]);
+            if (l < L) relax(du, u + N, m.z[l + 1] - m.z[l]);
+        }
+    }
+    auto weight = [&](int s, size_t node) -> double {
+        const int q = seedOf[node];
+        if (q >= 0) return q == s ? 1.0 : 0.0;
+        double sum = 0;
+        for (int k = 0; k < seeds; ++k) sum += 1.0 / dist[size_t(k)][node];
+        return sum > 0 ? (1.0 / dist[size_t(s)][node]) / sum : 0.0;
+    };
+
+    // Stress of the air prisms against the weight gradients, in fixed chunks summed in order (the result does
+    // not depend on the thread count).
+    const double kBary[3][3] = {{.5, .5, 0}, {0, .5, .5}, {.5, 0, .5}};
+    const double kZeta[2] = {.5 - 0.28867513459481288225, .5 + 0.28867513459481288225};
+    const size_t chunk = 1024;
+    const int chunks = int((P + chunk - 1) / chunk);
+    std::vector<std::vector<BodyForce>> partial(static_cast<size_t>(chunks), std::vector<BodyForce>(static_cast<size_t>(seeds)));
+    const double nu = options.airReluctivity;
+    const Vec& o = options.torqueCentre;
+    #pragma omp parallel for schedule(dynamic, 4)
+    for (int c = 0; c < chunks; ++c) {
+        auto& acc = partial[size_t(c)];
+        std::vector<double> gv(static_cast<size_t>(seeds) * 6);
+        std::vector<uint8_t> active(static_cast<size_t>(seeds));
+        for (size_t p = size_t(c) * chunk; p < std::min(P, size_t(c + 1) * chunk); ++p) {
+            if (prismClass[p] != 0) continue;
+            const size_t t = p % T, l = p / T;
+            const auto& v = m.section.triangles[t];
+            bool any = false;
+            for (int s = 0; s < seeds; ++s) {
+                double* g = &gv[size_t(s) * 6];
+                for (size_t k = 0; k < 6; ++k) g[k] = weight(s, (l + k / 3) * N + size_t(v[k % 3]));
+                active[size_t(s)] = 0;
+                for (size_t k = 1; k < 6; ++k)
+                    if (g[k] != g[0]) active[size_t(s)] = 1;
+                any = any || active[size_t(s)];
+            }
+            if (!any) continue;
+            const std::array<double, 2> q[3] = {m.section.nodes[size_t(v[0])], m.section.nodes[size_t(v[1])], m.section.nodes[size_t(v[2])]};
+            const double twice = (q[1][0] - q[0][0]) * (q[2][1] - q[0][1]) - (q[2][0] - q[0][0]) * (q[1][1] - q[0][1]);
+            double grad[3][2];
+            for (int i = 0; i < 3; ++i) {
+                const int j = (i + 1) % 3, k = (i + 2) % 3;
+                grad[i][0] = (q[j][1] - q[k][1]) / twice;
+                grad[i][1] = (q[k][0] - q[j][0]) / twice;
+            }
+            const double h = m.z[l + 1] - m.z[l], w = twice / 2 / 3 * h / 2;
+            for (const auto& lam : kBary)
+                for (double zeta : kZeta) {
+                    const Vec B = prismB(m, a, p, lam[0], lam[1], zeta);
+                    const Vec x{lam[0] * q[0][0] + lam[1] * q[1][0] + lam[2] * q[2][0], lam[0] * q[0][1] + lam[1] * q[1][1] + lam[2] * q[2][1],
+                                m.z[l] + zeta * h};
+                    const double b2 = .5 * (B[0] * B[0] + B[1] * B[1] + B[2] * B[2]);
+                    double S[3][3];
+                    for (int i = 0; i < 3; ++i)
+                        for (int j = 0; j < 3; ++j) S[i][j] = nu * (B[size_t(i)] * B[size_t(j)] - (i == j ? b2 : 0));
+                    const Vec r{x[0] - o[0], x[1] - o[1], x[2] - o[2]};
+                    for (int s = 0; s < seeds; ++s) {
+                        if (!active[size_t(s)]) continue;
+                        const double* g = &gv[size_t(s) * 6];
+                        Vec dg{};
+                        for (int i = 0; i < 3; ++i) {
+                            const double gi = (1 - zeta) * g[i] + zeta * g[i + 3];
+                            dg[0] += grad[i][0] * gi;
+                            dg[1] += grad[i][1] * gi;
+                            dg[2] += lam[i] * (g[i + 3] - g[i]) / h;
+                        }
+                        Vec f{};
+                        for (int i = 0; i < 3; ++i) f[size_t(i)] = -w * (S[i][0] * dg[0] + S[i][1] * dg[1] + S[i][2] * dg[2]);
+                        BodyForce& b = acc[size_t(s)];
+                        for (int i = 0; i < 3; ++i) b.force[size_t(i)] += f[size_t(i)];
+                        b.torque[0] += r[1] * f[2] - r[2] * f[1];
+                        b.torque[1] += r[2] * f[0] - r[0] * f[2];
+                        b.torque[2] += r[0] * f[1] - r[1] * f[0];
+                        b.scale += std::sqrt(f[0] * f[0] + f[1] * f[1] + f[2] * f[2]);
+                    }
+                }
+        }
+    }
+    for (const auto& acc : partial)
+        for (int s = 0; s < seeds; ++s) {
+            BodyForce& b = out[size_t(s)];
+            for (int i = 0; i < 3; ++i) {
+                b.force[size_t(i)] += acc[size_t(s)].force[size_t(i)];
+                b.torque[size_t(i)] += acc[size_t(s)].torque[size_t(i)];
+            }
+            b.scale += acc[size_t(s)].scale;
+        }
     return out;
 }
 } // namespace omfdm::d3

@@ -52,12 +52,23 @@ QuasiStaticMachine::QuasiStaticMachine(MachineModel model, MagnetoOptions option
     int faces = 0;
     for (int r : sm.mesh.region) faces = std::max(faces, r + 1);
     require(model_.materials.size() >= size_t(faces), "Machine model: a material for every face of the section");
-    for (const auto& m : model_.materials) require(m.mur > 0 && std::isfinite(m.mur), "Relative permeability must be positive");
+    for (const auto& m : model_.materials) {
+        require(m.mur > 0 && std::isfinite(m.mur), "Relative permeability must be positive");
+        require(m.turns > 0 && std::isfinite(m.turns), "Coil turns must be positive");
+    }
     rotorTriangle_.assign(sm.mesh.triangles.size(), 0);
+    faceArea_.assign(model_.materials.size(), 0.0);
     for (size_t t = 0; t < sm.mesh.triangles.size(); ++t) {
-        if (sm.mesh.region[t] == sm.bandFace) continue;
         const auto& v = sm.mesh.triangles[t];
+        const auto &p0 = sm.mesh.nodes[size_t(v[0])], &p1 = sm.mesh.nodes[size_t(v[1])], &p2 = sm.mesh.nodes[size_t(v[2])];
+        faceArea_[size_t(sm.mesh.region[t])] += .5 * ((p1[0] - p0[0]) * (p2[1] - p0[1]) - (p2[0] - p0[0]) * (p1[1] - p0[1]));
+        if (sm.mesh.region[t] == sm.bandFace) continue;
         rotorTriangle_[t] = sm.rotorSide[size_t(v[0])] && sm.rotorSide[size_t(v[1])] && sm.rotorSide[size_t(v[2])];
+    }
+    for (int f = 0; f < faces; ++f) {
+        if (f == sm.bandFace || model_.materials[size_t(f)].phase < 0) continue;
+        coilFaces_.push_back(f);
+        phases_ = std::max(phases_, model_.materials[size_t(f)].phase + 1);
     }
 }
 
@@ -97,6 +108,14 @@ MachineSolution QuasiStaticMachine::solve(const MachineState& state, bool warmSt
     pm.current.assign(P, Vec{0, 0, 0});
     if (std::any_of(model_.materials.begin(), model_.materials.end(), [](const MachineMaterial& m) { return m.bh != nullptr; }))
         pm.curve.assign(P, nullptr);
+    // One winding per coil side (unit current density along +z in its prisms that carry current), and for the
+    // virtual work the class of every prism: 2 the rotor, everything on the rotor side of the band (it turns
+    // rigidly, so its air pockets need no weight gradient: IEEJ-D 0.38 % from Arkkio, 0.59 % with the pockets as
+    // air), 1 the rest (stator-side parts and coils), 0 the band and the stator-side air.
+    std::vector<int> windingOf(model_.materials.size(), -1);
+    for (size_t k = 0; k < coilFaces_.size(); ++k) windingOf[size_t(coilFaces_[k])] = int(k);
+    pm.windings.resize(coilFaces_.size());
+    std::vector<int> forceClass(model_.virtualWork ? P : 0, 0);
     for (size_t p = 0; p < P; ++p) {
         const size_t t = p % T;
         const int f = mesh.section.region[t];
@@ -104,10 +123,16 @@ MachineSolution QuasiStaticMachine::solve(const MachineState& state, bool warmSt
         const MachineMaterial& m = model_.materials[size_t(f)];
         const double zc = .5 * (mesh.z[p / T] + mesh.z[p / T + 1]);
         const bool inside = zc > m.z0 && zc < m.z1;
-        if (m.phase >= 0 && (inside || model_.extendCoils)) {
+        const bool carries = m.phase >= 0 && (inside || model_.extendCoils);
+        if (carries) {
             require(size_t(m.phase) < state.phaseCurrentDensity.size(), "Phase current missing for a coil");
             pm.current[p] = {0, 0, m.phaseSign * state.phaseCurrentDensity[size_t(m.phase)]};
+            Winding& w = pm.windings[size_t(windingOf[size_t(f)])];
+            w.prisms.push_back(p);
+            w.current.push_back({0, 0, 1});
         }
+        if (model_.virtualWork && (rotorTriangle_[t] || carries || (inside && (m.mur != 1 || m.bh || m.br != 0))))
+            forceClass[p] = rotorTriangle_[t] ? 2 : 1;
         if (!inside) continue;
         pm.nu[p] = 1 / (kMu0 * m.mur);
         if (m.bh) pm.curve[p] = m.bh.get();
@@ -133,6 +158,15 @@ MachineSolution QuasiStaticMachine::solve(const MachineState& state, bool warmSt
     out.iterations = r.iterations;
     out.newtonIterations = r.newtonIterations;
     out.relativeResidual = nonlinear ? r.nonlinearResidual : r.relativeResidual;
+    out.phaseLinkage.assign(size_t(phases_), 0.0);
+    out.fluxLinkage.assign(size_t(phases_), 0.0);
+    for (size_t k = 0; k < coilFaces_.size(); ++k) {
+        const MachineMaterial& m = model_.materials[size_t(coilFaces_[k])];
+        const double psi = r.linkage[k], area = faceArea_[size_t(coilFaces_[k])];
+        out.phaseLinkage[size_t(m.phase)] += m.phaseSign * psi;
+        if (m.phaseSign != 0 && area > 0) out.fluxLinkage[size_t(m.phase)] += (m.phaseSign > 0 ? 1 : -1) * m.turns * psi / area;
+    }
+    if (model_.virtualWork) out.virtualWork = partitionVirtualWork(mesh, r.a, forceClass, 1);
     mesh_ = std::move(mesh);
     field_ = std::move(r);
     solved_ = true;

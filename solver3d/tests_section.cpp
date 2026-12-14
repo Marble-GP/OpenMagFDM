@@ -1,6 +1,7 @@
 // Gates for the section mesher with the structured air-gap band and its rotation: mesh validity and
 // area, the band layout, the analytic torque on a magnet in a uniform field, and rotation invariance.
 #include "section_mesh.h"
+#include <algorithm>
 #include <cmath>
 #include <iostream>
 
@@ -154,6 +155,51 @@ int main() {
             check(minArea > 0 && r.nodes.size() == sm.mesh.nodes.size() - size_t(band.sectors) && boundary == boxEdges,
                   "rotated by " + std::to_string(steps) + " steps: conforming, positive, boundary only on the box");
             check(std::abs(total - .06 * .06) < 1e-12, "rotated section covers the box", std::abs(total - .06 * .06), 1e-12);
+        }
+
+        // Curved outer boundary: a circle of radius 20 mm (closed curves have a single vertex). The interior
+        // is seeded to the size field, and nothing is meshed outside the circle.
+        {
+            std::cout << "circular outer boundary\n";
+            Arrangement c;
+            for (double r : {10.0, 10.5, 20.0}) {
+                c.vertices.push_back({r * 1e-3, 0});
+                Arrangement::Edge e;
+                e.a = e.b = int(c.vertices.size() - 1);
+                const int n = int(std::ceil(2 * pi * r / 0.005));
+                for (int k = 0; k <= n; ++k) e.points.push_back({r * std::cos(2 * pi * k / n) * 1e-3, r * std::sin(2 * pi * k / n) * 1e-3});
+                e.points.front() = e.points.back() = c.vertices.back();
+                c.edges.push_back(e);
+            }
+            c.faces.push_back({"air", -1, {5e-3, 1e-4}, pi * 1e-4});
+            c.faces.push_back({"band", -1, {10.25e-3, 1e-4}, pi * (10.5 * 10.5 - 100) * 1e-6});
+            c.faces.push_back({"air", -1, {15e-3, 1e-4}, pi * (400 - 10.5 * 10.5) * 1e-6});
+            const SectionMesh cm = buildSectionMesh(c, band, so);
+            std::vector<uint8_t> used(cm.mesh.nodes.size(), 0);
+            std::vector<double> carea(c.faces.size(), 0.0);
+            double longest = 0;
+            for (size_t t = 0; t < cm.mesh.triangles.size(); ++t) {
+                const auto& v = cm.mesh.triangles[t];
+                for (int k = 0; k < 3; ++k) {
+                    used[size_t(v[size_t(k)])] = 1;
+                    const auto &p = cm.mesh.nodes[size_t(v[size_t(k)])], &q = cm.mesh.nodes[size_t(v[size_t((k + 1) % 3)])];
+                    longest = std::max(longest, std::hypot(q[0] - p[0], q[1] - p[1]));
+                }
+                const auto &a = cm.mesh.nodes[size_t(v[0])], &b = cm.mesh.nodes[size_t(v[1])], &d = cm.mesh.nodes[size_t(v[2])];
+                carea[size_t(cm.mesh.region[t])] += .5 * ((b[0] - a[0]) * (d[1] - a[1]) - (d[0] - a[0]) * (b[1] - a[1]));
+            }
+            double cworst = 0;
+            for (size_t f = 0; f < c.faces.size(); ++f) cworst = std::max(cworst, std::abs(carea[f] / c.faces[f].area - 1));
+            const TriEdges ce = triangleEdges(rotatedSection(cm, 0));
+            const TriMesh2D cr = rotatedSection(cm, 0);
+            double rIn = 1e300;
+            for (size_t k = 0; k < ce.edges.size(); ++k)
+                if (ce.boundaryEdge[k]) rIn = std::min(rIn, std::hypot(cr.nodes[size_t(ce.edges[k][0])][0], cr.nodes[size_t(ce.edges[k][0])][1]));
+            std::cout << "    " << cm.mesh.nodes.size() << " nodes, " << cm.cdtTriangles << " CDT triangles, longest edge " << longest * 1e3 << " mm\n";
+            check(std::all_of(used.begin(), used.end(), [](uint8_t u) { return u != 0; }), "every node belongs to a triangle");
+            check(cworst < 2e-4, "face areas match the exact areas", cworst, 2e-4);
+            check(longest < 1.5 * so.maxSize, "the interior is meshed to the size field (longest edge / max size)", longest / so.maxSize, 1.5);
+            check(rIn > 20e-3 * (1 - 1e-6), "the only boundary is the outer circle");
         }
 
         // Analytic torque: magnet (mu_r = 1) in a uniform field, everything air: T = M V B0 cos(phi).

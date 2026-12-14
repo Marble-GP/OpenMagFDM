@@ -1,5 +1,6 @@
 #pragma once
 #include "magneto.h"
+#include "prism.h"
 #include <functional>
 
 namespace omfdm::d3 {
@@ -34,4 +35,19 @@ struct VirtualWorkOptions {
 // rest belongs to the body (counted in `contacts` when given).
 std::vector<BodyForce> partitionVirtualWork(const MagnetoModel& model, const MagnetoResult& result, const std::vector<int>& cellClass,
                                             int bodies, const VirtualWorkOptions& options = {}, size_t* contacts = nullptr);
+
+// The same on the prism mesh (prism.h). The weights live on the mesh nodes, d_D is the distance along mesh
+// edges, and g_C is interpolated like a prism's position (linear on the triangle, linear in z); the stress of
+// the air prisms is integrated with the element's six-point rule. The outer boundary of the section is a wall;
+// the bottom and top planes are walls only with `wallEnds` (an extruded model whose bodies reach the ends must
+// leave them free).
+struct PrismVirtualWorkOptions {
+    Vec torqueCentre{0, 0, 0};         // torque reference point [m]
+    bool wallEnds = false;
+    double airReluctivity = 1 / (4e-7 * 3.14159265358979323846); // nu of the air prisms [m/H]
+};
+// prismClass as cellClass above (0 air, 1 rest, 2 + k body k). Returns bodies + 1 entries: the bodies, then the
+// rest (class-1 prisms and the walls); all of them add up to zero up to rounding.
+std::vector<BodyForce> partitionVirtualWork(const PrismMesh& mesh, const std::vector<double>& a, const std::vector<int>& prismClass,
+                                            int bodies, const PrismVirtualWorkOptions& options = {}, size_t* contacts = nullptr);
 } // namespace omfdm::d3

@@ -195,8 +195,12 @@ SectionMesh buildSectionMesh(const Arrangement& arr, const BandSpec& band, const
 
     // Interior seeds: rings around the band with the local size, kept away from the constraints.
     {
+        // bounding box of the whole arrangement (a closed curve has a single vertex, so the edge points count)
         double x0 = 1e300, y0 = 1e300, x1 = -1e300, y1 = -1e300;
-        for (const P2& q : arr.vertices) { x0 = std::min(x0, q[0]); y0 = std::min(y0, q[1]); x1 = std::max(x1, q[0]); y1 = std::max(y1, q[1]); }
+        auto extend = [&](const P2& q) { x0 = std::min(x0, q[0]); y0 = std::min(y0, q[1]); x1 = std::max(x1, q[0]); y1 = std::max(y1, q[1]); };
+        for (const P2& q : arr.vertices) extend(q);
+        for (const auto& e : arr.edges)
+            for (const P2& q : e.points) extend(q);
         const double rMax = std::max({std::hypot(x0, y0), std::hypot(x1, y0), std::hypot(x0, y1), std::hypot(x1, y1)});
         const SegmentGrid grid(pts, cons, 2 * gap);
         auto ring = [&](double r, int k) {
@@ -231,7 +235,9 @@ SectionMesh buildSectionMesh(const Arrangement& arr, const BandSpec& band, const
             if (c.first != c.second && seen.insert(key(c.first, c.second)).second) edges.emplace_back(CDT::VertInd(c.first), CDT::VertInd(c.second));
         tri.insertEdges(edges);
     }
-    CDT::TriIndUSet erase = tri.collectSuperTriangle();
+    // Outside the outermost boundary (with a convex outer boundary that holds every point: the triangles at the
+    // super-triangle), and the band annulus.
+    CDT::TriIndUSet erase = tri.collectOuterTriangles();
     for (CDT::TriInd t = 0; t < CDT::TriInd(tri.triangles.size()); ++t) {
         if (erase.count(t)) continue;
         const auto& v = tri.triangles[t].vertices;
@@ -240,22 +246,50 @@ SectionMesh buildSectionMesh(const Arrangement& arr, const BandSpec& band, const
         const double r = std::hypot(cx, cy);
         if (r > band.rInner && r < band.rOuter) erase.insert(t);
     }
-    const size_t budget = size_t(std::max(0, opt.maxNodes - int(tri.vertices.size())));
+    // node budget: only vertices of the domain count (seeds beyond a curved outer boundary are dropped)
+    int domainVertices = 0;
+    {
+        std::vector<uint8_t> inside(tri.vertices.size(), 0);
+        for (CDT::TriInd t = 0; t < CDT::TriInd(tri.triangles.size()); ++t)
+            if (!erase.count(t))
+                for (const auto v : tri.triangles[t].vertices) inside[size_t(v)] = 1;
+        for (uint8_t u : inside) domainVertices += u;
+    }
+    const size_t budget = size_t(std::max(0, opt.maxNodes - domainVertices));
     tri.refineTriangles(CDT::VertInd(budget), CDT::RefinementCriterion::SmallestAngle, CDT::degToRad(opt.minAngleDeg), &erase, .05 * gap,
                         CDT::RefinementOrder::WorstFirst);
     tri.finalizeTriangulation(erase);
 
+    // Interior seeds beyond a curved outer boundary belong to no triangle now: drop them (keep maps the CDT
+    // vertices to the section nodes; the band circles stay, the band triangles use them).
+    std::vector<int> keep(tri.vertices.size(), -1);
+    {
+        std::vector<uint8_t> used(tri.vertices.size(), 0);
+        for (const auto& t : tri.triangles)
+            for (const auto v : t.vertices) used[size_t(v)] = 1;
+        for (int id : innerId) used[size_t(id)] = 1;
+        for (int id : outerId) used[size_t(id)] = 1;
+        int n = 0;
+        for (size_t i = 0; i < used.size(); ++i)
+            if (used[i]) keep[i] = n++;
+        for (int& id : innerId) id = keep[size_t(id)];
+        for (int& id : outerId) id = keep[size_t(id)];
+    }
     std::unordered_set<uint64_t> fixedEdges;
-    for (const auto& e : tri.fixedEdges) fixedEdges.insert(key(int(e.v1()), int(e.v2())));
+    for (const auto& e : tri.fixedEdges) {
+        const int a = keep[size_t(e.v1())], b = keep[size_t(e.v2())];
+        if (a >= 0 && b >= 0) fixedEdges.insert(key(a, b));
+    }
     for (int j = 0; j < S; ++j) {
         require(fixedEdges.count(key(innerId[size_t(j)], innerId[size_t((j + 1) % S)])) && fixedEdges.count(key(outerId[size_t(j)], outerId[size_t((j + 1) % S)])),
                 "The refinement split a band circle segment: lower the band sectors or the minimum angle");
     }
 
     TriMesh2D& m = out.mesh;
-    for (const auto& v : tri.vertices) m.nodes.push_back({v.x, v.y});
+    for (size_t i = 0; i < tri.vertices.size(); ++i)
+        if (keep[i] >= 0) m.nodes.push_back({tri.vertices[i].x, tri.vertices[i].y});
     for (const auto& t : tri.triangles) {
-        std::array<int, 3> v{int(t.vertices[0]), int(t.vertices[1]), int(t.vertices[2])};
+        std::array<int, 3> v{keep[size_t(t.vertices[0])], keep[size_t(t.vertices[1])], keep[size_t(t.vertices[2])]};
         const double a = cross(m.nodes[size_t(v[0])], m.nodes[size_t(v[1])], m.nodes[size_t(v[2])]);
         require(a != 0, "Degenerate triangle in the section mesh");
         if (a < 0) std::swap(v[1], v[2]);

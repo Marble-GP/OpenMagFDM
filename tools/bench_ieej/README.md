@@ -58,6 +58,7 @@ prism_motor_bench arrangement.json je=0 sweep=-60,121,1 vw=1 tol=1e-10 csv=coggi
 prism_motor_bench arrangement.json theta_e=180 sweep=0,361,2 csv=load.csv         # 同期運転の 1 電気周期(準静的)
 prism_motor_bench arrangement.json theta_e=180 bh=pure_iron                       # 鉄を純鉄の B-H 曲線にする(非線形、Newton)
 prism_motor_bench arrangement.json theta_e=180 bh=pure_iron sweep=0,181,4 csv=load_nl.csv
+prism_motor_bench arrangement.json theta_e=180 bh=pure_iron puvw=1                # 分割統一の仮想仕事のトルクも出す
 MAGFDM2D=...\MagFDMsolver.exe ./run2d_section.sh 0.0625 sx0625_t0 5e6 0 fem       # 2D 画像の参照(画素中心で塗る)
 ```
 
@@ -72,5 +73,16 @@ MAGFDM2D=...\MagFDMsolver.exe ./run2d_section.sh 0.0625 sx0625_t0 5e6 0 fem     
   B(H) = (H/(40+0.52H) + μ0H)/(1+exp(-0.1(H-40))) を使う(600 点の表を単調 3 次補間)。各ステップは Newton 法で、
   掃引では前のステップの解から始める。`newton_tol=1e-6`(|R|/|f|)、`newton_maxit=30`、`eta_max=0.1`(CG の許容値の
   上限)。出力に Newton の反復ごとの残差・ステップ長・CG 反復と、鉄の最大 |B| が加わる。CSV には `newton_iterations` 列が入る。
+- 鎖交磁束は相ごとに 2 つ出す(出力と CSV の `psi_A..C`、`lambda_A..C`)。
+  - `psi_k = ∫A·j_k dV` [Wb·m²](j_k は相の電流密度 1 あたりの電流密度)。共エネルギーとの関係は
+    dW' = Σ psi_k dJ_k + T dθ。電流の周期全体で平均すると、平均トルク = −⟨Σ psi_k dJ_k/dθ⟩(電力の収支)。
+    掃引が電流の周期の整数倍なら(端点を重ねても重ねなくてもよい)、掃引の最後に Arkkio の平均と並べて表示する。
+  - `lambda_k` [Wb] は、相のコイル辺をすべて直列にした鎖交磁束。各コイル辺の z 方向の A の積分を、その断面で
+    平均したものを、向きと `turns`(コイル辺の直列巻数、既定 1)を掛けて足す。逆起電力は e_k = −dλ_k/dt。
+  - 押し出しモデルの `lambda_k / (積層長 × コイル辺の対の数)` は、2D の「A+ の平均 Az − A− の平均 Az」と比べられる。
+    0.03125 mm の 2D 画像 FEM とは、θe = 180° の定格で A・B 相が 0.2〜0.3 % 以内で一致する。
+- `puvw=1` は回転子のトルクを分割統一の仮想仕事でも出す。帯より回転子側をすべて(ポケットの空気も含めて)物体、
+  固定子側の部品とコイルと外周を残りとし、重みはメッシュの辺に沿った距離で作る(帯と固定子側の空気で変わる)。
+  IEEJ-D の標準メッシュ・定格で、Arkkio との差は静止点で 0.4 % 以内、1 電気周期の掃引で最大トルクの 0.6 % 以内。
 - 押し出しモデルのトルクは、帯の分割 720〜5760 で 0.5 % 以内に収束する。同じ断面の画像からの 2D FEM は、ギャップの
   階段近似のため解像度で数 N·m/m 動く。

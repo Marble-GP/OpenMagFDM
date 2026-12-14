@@ -54,6 +54,20 @@ struct PrismMesh {
     Vec centroid(size_t prism) const;
 };
 
+// A current distribution for flux linkage, for instance one coil side with unit current density along its
+// conductors: the current density of each listed prism.
+struct Winding {
+    std::vector<size_t> prisms;
+    std::vector<Vec> current; // per entry [A/m^2] (per unit of the winding's current)
+};
+
+// int A . J dV of a winding for the edge values a (all edges, mesh numbering) with the element quadrature:
+// f_w . a with the source vector f_w of the winding's current. It does not change when a gradient is added
+// to a only if that current is discretely divergence-free (G^T f_w = 0 on the free nodes), as a coil
+// extended to Dirichlet ends is; PrismResult::linkage is gauge invariant whenever the source is projected
+// (MagnetoOptions::projectSource) or the solution is gauged (MagnetoOptions::gaugeSolution).
+double windingLinkage(const PrismMesh& mesh, const std::vector<double>& a, const Winding& winding);
+
 struct PrismModel {
     const PrismMesh* mesh = nullptr;
     std::vector<double> nu;          // per prism [m/H]
@@ -70,6 +84,8 @@ struct PrismModel {
     // Optional nonlinear material per prism (nullptr: the linear nu above). Any curve makes the solve a
     // Newton iteration (NewtonOptions); the curves must outlive the call.
     std::vector<const BHCurve*> curve;
+    // Optional windings whose linkage int A . J dV the solve reports (PrismResult::linkage).
+    std::vector<Winding> windings;
 };
 
 // Newton iteration of the nonlinear problem R(a) = int H(B) . curl N - f = 0 with the exact tangent
@@ -121,6 +137,14 @@ struct PrismResult {
     std::vector<double> stepHistory;     // accepted step length alpha of every Newton step
     std::vector<int> linearHistory;      // CG iterations of every Newton step
     std::vector<double> nu;              // per prism: mean secant reluctivity of its quadrature points [m/H]
+    // Per winding of the model: int A . J dV (Wb m^2 for a winding of unit current density) = f_w . a with the
+    // winding's source vector projected like the model's source (MagnetoOptions::projectSource), so that it
+    // does not depend on the gauge of the solution. Evaluated on the gauged solution (G^T a = 0), where the
+    // projection term vanishes (with neither projectSource nor gaugeSolution it is the plain f_w . a of the
+    // returned, ungauged solution, which depends on the gauge unless the winding is divergence-free). With
+    // the model's current J = sum_k J_k j_k (j_k the windings) the co-energy satisfies dW' = sum_k linkage_k dJ_k
+    // at fixed magnets and geometry.
+    std::vector<double> linkage;
     size_t unknowns = 0, nonzeros = 0;
 };
 

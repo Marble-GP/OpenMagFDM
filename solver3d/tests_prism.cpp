@@ -221,10 +221,24 @@ void twoDimensional() {
     PrismModel model;
     model.mesh = &mesh;
     const size_t T = s.triangles.size();
+    model.windings.resize(1);
     for (size_t p = 0; p < mesh.prisms(); ++p) {
         model.nu.push_back(nu2[p % T]);
         model.magnetization.push_back(M2[p % T]);
         model.current.push_back(J2[p % T]);
+        if (J2[p % T][2] != 0) {
+            model.windings[0].prisms.push_back(p);
+            model.windings[0].current.push_back({0, 0, 1});
+        }
+    }
+    // 2D linkage of the coil: int A_z dS over its triangles (P1), times the height.
+    double linkage2 = 0;
+    for (size_t t = 0; t < s.triangles.size(); ++t) {
+        if (J2[t][2] == 0) continue;
+        for (int i = 0; i < 3; ++i) {
+            const int ri = red[size_t(s.triangles[t][size_t(i)])];
+            if (ri >= 0) linkage2 += area[t] / 3 * phi[ri] * height;
+        }
     }
     MagnetoOptions opt;
     opt.tolerance = 1e-10;
@@ -238,6 +252,8 @@ void twoDimensional() {
     std::cout << "    3D: " << r.unknowns << " unknowns, " << r.iterations << " HX iterations; max |B| " << scale << " T\n";
     check(r.converged && worst / scale < 1e-7, "B of every prism equals the 2D triangle", worst / scale, 1e-7);
     check(std::abs(r.energy / height / energy2 - 1) < 1e-8, "energy per length equals 2D", std::abs(r.energy / height / energy2 - 1), 1e-8);
+    check(r.linkage.size() == 1 && std::abs(r.linkage[0] / linkage2 - 1) < 1e-8, "coil linkage int A.J dV equals 2D int A_z dS times the height",
+          std::abs(r.linkage[0] / linkage2 - 1), 1e-8);
 }
 } // namespace
 

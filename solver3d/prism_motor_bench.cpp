@@ -22,6 +22,13 @@
 //     sweep=first,count,stride pole_pairs=2 sync=1 warm=1 csv=path
 //     vw=1                                 also solve at +-1 step with the same currents: virtual-work torque
 //                                          dW'/dtheta from the co-energy, against Arkkio
+//   flux linkage (R3): per phase psi_k = int A . j_k dV (j_k the current density per unit phase current density,
+//     dW' = sum psi_k dJ_k + T dtheta) and lambda_k = sum over its coil sides of sign * turns * mean(int A_z dz)
+//     (flux linkage, per turn with turns=1); over whole periods of the currents the mean torque equals
+//     -<sum_k psi_k dJ_k/dtheta> (power balance, no extra solve; printed after a sweep that covers whole periods,
+//     with or without the repeated end point)
+//     turns=1                              series turns of every coil side
+//     puvw=1                               rotor torque by partition-of-unity virtual work as well (against Arkkio)
 #include "machine.h"
 #include <chrono>
 #include <cmath>
@@ -190,8 +197,10 @@ int main(int argc, char** argv) {
                 const std::string ph = part.at("phase");
                 m.phase = ph[0] - 'A';
                 m.phaseSign = ph[1] == '+' ? 1.0 : -1.0;
+                m.turns = args.num("turns", 1);
             }
         }
+        model.virtualWork = args.num("puvw", 0) != 0;
         MagnetoOptions opt;
         const std::string pc = args.str("pc", "hx");
         require(pc == "hx" || pc == "jacobi", "pc=hx|jacobi");
@@ -253,6 +262,13 @@ int main(int argc, char** argv) {
                 }
                 std::cout << "iron: max |B| at prism centroids " << bmax << " T, lowest mean secant mu_r " << 1 / (nuMin * mu0) << "\n";
             }
+            std::cout << "flux linkage per phase: psi [Wb*m^2] / lambda [Wb]:";
+            for (size_t k = 0; k < r.phaseLinkage.size(); ++k) std::cout << ' ' << char('A' + k) << ' ' << r.phaseLinkage[k] << " / " << r.fluxLinkage[k];
+            std::cout << "\n";
+            if (model.virtualWork)
+                std::cout << "rotor torque by partition-of-unity virtual work " << r.virtualWork[0].torque[2] << " N*m = " << r.virtualWork[0].torque[2] / length
+                          << " N*m/m (Arkkio " << r.torque.total / length << "), rotor force " << r.virtualWork[0].force[0] << ", " << r.virtualWork[0].force[1]
+                          << " N, balance |rotor + rest| " << std::abs(r.virtualWork[0].torque[2] + r.virtualWork[1].torque[2]) << " N*m\n";
             if (!args.str("vtu").empty()) writePrismVtu(args.str("vtu"), mesh, {{"B", &f.B}});
             std::cout << "total " << since(t0) << " s\n";
             return r.converged ? 0 : 1;
@@ -264,13 +280,21 @@ int main(int argc, char** argv) {
             csv.open(args.str("csv"));
             require(bool(csv), "Cannot write " + args.str("csv"));
             csv << "step,theta_m_deg,theta_e_deg,J_A,J_B,J_C,torque_Nm,torque_Nm_per_m,coenergy_J,energy_J,gap_rms_Br_T" << (vw ? ",vw_torque_Nm" : "")
-                << ",newton_iterations,iterations,seconds\n";
+                << (model.virtualWork ? ",puvw_torque_Nm" : "") << ",psi_A,psi_B,psi_C,lambda_A,lambda_B,lambda_C,newton_iterations,iterations,seconds\n";
             csv.precision(12);
         }
         std::cout << "sweep: " << sweep[1] << " positions from step " << sweep[0] << " by " << sweep[2] << " (" << sweep[2] * 360. / band.sectors
                   << " deg), pole pairs " << polePairs << ", sync " << sync << (warm ? ", warm start" : ", cold start") << (vw ? ", virtual work" : "") << "\n";
-        std::cout << "  step  theta_m  theta_e  torque[N*m/m]" << (vw ? "  vw[N*m/m]" : "") << "  co-energy[J]  " << (iron ? "newton  " : "") << "its  s\n";
-        double sum = 0, tmin = 1e300, tmax = -1e300, vwErr = 0, vwScale = 0;
+        std::cout << "  step  theta_m  theta_e  torque[N*m/m]" << (vw ? "  vw[N*m/m]" : "") << (model.virtualWork ? "  puvw[N*m/m]" : "")
+                  << "  co-energy[J]  lambda_A[Wb]  " << (iron ? "newton  " : "") << "its  s\n";
+        double sum = 0, tmin = 1e300, tmax = -1e300, vwErr = 0, vwScale = 0, puErr = 0;
+        // Mean Arkkio torque and the power-balance mean -<sum psi_k dJ_k/dtheta>, equal over whole periods of the
+        // currents: trapezoid weights when the sweep repeats its first point a whole number of periods later, equal
+        // weights when it stops one step short of that.
+        double wsum = 0, arkkioMean = 0, balanceMean = 0;
+        const double perStep = std::abs(sync * polePairs * dphi * sweep[2]) / (2 * kPi); // periods of the currents per step
+        auto whole = [](double x) { return x > .5 && std::abs(x - std::round(x)) < 1e-6; };
+        const bool closedSweep = whole(perStep * (sweep[1] - 1)), openSweep = !closedSweep && whole(perStep * sweep[1]);
         int totalIts = 0, totalNewton = 0;
         bool allConverged = true;
         for (int i = 0; i < int(sweep[1]); ++i) {
@@ -301,15 +325,30 @@ int main(int argc, char** argv) {
             tmin = std::min(tmin, tm);
             tmax = std::max(tmax, tm);
             const double thm = dphi * st * 180 / kPi, the = (thetaE0 + sync * polePairs * dphi * st) * 180 / kPi;
+            {
+                const double te = thetaE0 + sync * polePairs * dphi * st, w = closedSweep && (i == 0 || i + 1 == int(sweep[1])) ? .5 : 1;
+                double p = 0;
+                for (int k = 0; k < 3 && k < int(r.phaseLinkage.size()); ++k)
+                    p -= r.phaseLinkage[size_t(k)] * (-je * sync * polePairs * std::sin(te - 2 * kPi / 3 * k));
+                wsum += w;
+                arkkioMean += w * r.torque.total;
+                balanceMean += w * p;
+            }
+            const double tpu = model.virtualWork ? r.virtualWork[0].torque[2] : NAN;
+            if (model.virtualWork) puErr = std::max(puErr, std::abs(tpu - r.torque.total));
             std::cout << "  " << st << "  " << thm << "  " << the << "  " << tm;
             if (vw) std::cout << "  " << tv / length;
-            std::cout << "  " << r.coenergy << "  ";
+            if (model.virtualWork) std::cout << "  " << tpu / length;
+            std::cout << "  " << r.coenergy << "  " << (r.fluxLinkage.empty() ? 0.0 : r.fluxLinkage[0]) << "  ";
             if (iron) std::cout << r.newtonIterations << "  ";
             std::cout << r.iterations << "  " << r.seconds << (r.converged ? "" : "  NOT converged") << "\n";
             if (csv.is_open()) {
                 csv << st << ',' << thm << ',' << the << ',' << ms.phaseCurrentDensity[0] << ',' << ms.phaseCurrentDensity[1] << ','
                     << ms.phaseCurrentDensity[2] << ',' << r.torque.total << ',' << tm << ',' << r.coenergy << ',' << r.energy << ',' << gapRms;
                 if (vw) csv << ',' << tv;
+                if (model.virtualWork) csv << ',' << tpu;
+                for (size_t k = 0; k < 3; ++k) csv << ',' << (k < r.phaseLinkage.size() ? r.phaseLinkage[k] : 0.0);
+                for (size_t k = 0; k < 3; ++k) csv << ',' << (k < r.fluxLinkage.size() ? r.fluxLinkage[k] : 0.0);
                 csv << ',' << r.newtonIterations << ',' << r.iterations << ',' << r.seconds << '\n';
             }
         }
@@ -317,7 +356,14 @@ int main(int argc, char** argv) {
                   << tmax - tmin << ", iterations " << totalIts << " (" << double(totalIts) / sweep[1] << " per step)";
         if (iron) std::cout << ", Newton " << totalNewton << " (" << double(totalNewton) / sweep[1] << " per step)";
         if (vw) std::cout << ", max |vw - Arkkio| " << vwErr / length << " N*m/m (" << vwErr / std::max(vwScale, 1e-300) << " of max |T|)";
+        if (model.virtualWork) std::cout << ", max |puvw - Arkkio| " << puErr / length << " N*m/m";
         std::cout << ", total " << since(t0) << " s\n";
+        if (closedSweep || openSweep)
+            std::cout << "power balance over " << std::lround(perStep * (sweep[1] - (closedSweep ? 1 : 0))) << " period(s) of the currents: mean Arkkio "
+                      << arkkioMean / wsum / length << " N*m/m, -<sum psi_k dJ_k/dtheta> " << balanceMean / wsum / length << " N*m/m\n";
+        else
+            std::cout << "power balance: the sweep is not a whole number of periods of the currents (means over the sweep: Arkkio "
+                      << arkkioMean / wsum / length << " N*m/m, -<sum psi_k dJ_k/dtheta> " << balanceMean / wsum / length << " N*m/m)\n";
         return allConverged ? 0 : 1;
     } catch (const std::exception& e) {
         std::cerr << "error: " << e.what() << "\n";
