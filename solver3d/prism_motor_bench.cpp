@@ -1,5 +1,5 @@
 // IEEJ-D motor on the prism mesh: body-fitted section (CDT) with a structured cylindrical band in the
-// air gap, extruded along z. Linear materials, current-driven, Arkkio torque in the band.
+// air gap, extruded along z. Linear or nonlinear (B-H) iron, current-driven, Arkkio torque in the band.
 //
 //   prism_motor_bench <arrangement.json> [key=value ...]
 //     band=27.5,28 layers=4 sectors=1440   band radii [mm], radial cells, angular steps
@@ -12,6 +12,10 @@
 //                                          real: parts keep their z range (parts z0/z1), coils extend
 //     je=5e6 theta_e=0 steps=0             current density [A/m^2], electrical angle [deg], rotor steps
 //     mu_iron=1000 br=1.27 mur_mag=1.05 pc=hx|jacobi tol=1e-8 maxit=3000
+//     bh=none|pure_iron                    stator and rotor iron: linear mu_iron, or the pure-iron B-H curve of
+//                                          the 2D IEEJ-D benchmark (Newton iteration, R2)
+//     newton_tol=1e-6 newton_maxit=30 eta_max=0.1   Newton tolerance |R|/|f|, iterations, largest CG tolerance
+//     ls_sigma=0.1 max_step=4              line search: accept at |phi'| <= sigma |phi'(0)|, longest step
 //     section_vtu=path vtu=path
 //   quasi-static sweep (R1): rotor positions first + i*stride band steps, i < count; phase currents
 //     J_k = je cos(theta_e + sync * pole_pairs * theta_m - 2 pi k / 3)
@@ -158,6 +162,9 @@ int main(int argc, char** argv) {
         // Materials per face of the section.
         const double muIron = args.num("mu_iron", 1000), br = args.num("br", 1.27), murMag = args.num("mur_mag", 1.05);
         const bool real = args.str("ends", "ext") == "real";
+        const std::string bh = args.str("bh", "none");
+        require(bh == "none" || bh == "pure_iron", "bh=none|pure_iron");
+        const auto iron = bh == "pure_iron" ? std::make_shared<const BHCurve>(BHCurve::fromFunction(pureIronB)) : nullptr;
         require(real || args.str("ends", "ext") == "ext", "ends=ext|real");
         MachineModel model;
         model.section = &sm;
@@ -173,6 +180,7 @@ int main(int argc, char** argv) {
             m.z1 = real ? double(part.at("z1")) * mm : stack[1] * mm;
             if (role == "stator" || role == "rotor") {
                 m.mur = muIron;
+                m.bh = iron;
             } else if (role == "magnet") {
                 m.mur = murMag;
                 m.br = br;
@@ -190,7 +198,13 @@ int main(int argc, char** argv) {
         opt.preconditioner = pc == "jacobi" ? Preconditioner::Jacobi : Preconditioner::HiptmairXu;
         opt.tolerance = args.num("tol", 1e-8);
         opt.maxIterations = int(args.num("maxit", 3000));
-        QuasiStaticMachine machine(model, opt);
+        NewtonOptions newton;
+        newton.tolerance = args.num("newton_tol", 1e-6);
+        newton.maxIterations = int(args.num("newton_maxit", 30));
+        newton.etaMax = args.num("eta_max", 0.1);
+        newton.lineSearchSigma = args.num("ls_sigma", newton.lineSearchSigma);
+        newton.maxStep = args.num("max_step", newton.maxStep);
+        QuasiStaticMachine machine(model, opt, newton);
 
         const double je = args.num("je", 5e6), thetaE0 = args.num("theta_e", 0) * kPi / 180;
         const double polePairs = args.num("pole_pairs", 2), sync = args.num("sync", 1);
@@ -206,8 +220,16 @@ int main(int argc, char** argv) {
             const PrismMesh& mesh = machine.mesh();
             std::cout << "prism mesh: " << mesh.layers() << " layers, " << mesh.prisms() << " prisms, " << mesh.edges() << " edges\n";
             const PrismResult& f = machine.field();
-            std::cout << "solve: " << (r.converged ? "converged" : "NOT converged") << ", iterations " << r.iterations << ", residual "
-                      << r.relativeResidual << ", unknowns " << f.unknowns << ", nonzeros " << f.nonzeros << ", setup " << f.setupSeconds
+            std::cout << "solve: " << (r.converged ? "converged" : "NOT converged") << ", iterations " << r.iterations;
+            if (iron) {
+                std::cout << " (Newton " << r.newtonIterations << ", line-search evaluations " << f.lineSearchEvaluations << "; |R|/|f| alpha CG:";
+                for (size_t i = 0; i < f.residualHistory.size(); ++i) {
+                    std::cout << ' ' << f.residualHistory[i];
+                    if (i < f.stepHistory.size()) std::cout << ' ' << f.stepHistory[i] << ' ' << f.linearHistory[i] << ',';
+                }
+                std::cout << ")";
+            }
+            std::cout << ", residual " << r.relativeResidual << ", unknowns " << f.unknowns << ", nonzeros " << f.nonzeros << ", setup " << f.setupSeconds
                       << " s, solve " << f.solveSeconds << " s, energy " << r.energy << " J, co-energy " << r.coenergy
                       << " J, source div " << f.sourceDivergence << "\n";
             std::cout << "torque (Arkkio, band " << bandMm[0] << ".." << bandMm[1] << " mm) " << r.torque.total << " N*m = "
@@ -217,6 +239,20 @@ int main(int argc, char** argv) {
             for (size_t l = 0; l < mesh.layers(); ++l)
                 std::cout << "    " << .5 * (mesh.z[l] + mesh.z[l + 1]) / mm << "  " << std::sqrt(r.torque.gapBrSquared[l]) << "  "
                           << r.torque.perZLayer[l] / (mesh.z[l + 1] - mesh.z[l]) << "\n";
+            if (iron) {
+                double bmax = 0, nuMin = 1e300;
+                for (size_t p = 0; p < mesh.prisms(); ++p) {
+                    const int face = mesh.section.region[p % mesh.sectionTriangles()];
+                    if (face == sm.bandFace || !model.materials[size_t(face)].bh) continue;
+                    const MachineMaterial& mat = model.materials[size_t(face)];
+                    const size_t layer = p / mesh.sectionTriangles();
+                    const double zc = .5 * (mesh.z[layer] + mesh.z[layer + 1]);
+                    if (!(zc > mat.z0 && zc < mat.z1)) continue; // air outside the part's z range (ends=real)
+                    bmax = std::max(bmax, std::sqrt(f.B[p][0] * f.B[p][0] + f.B[p][1] * f.B[p][1] + f.B[p][2] * f.B[p][2]));
+                    nuMin = std::min(nuMin, f.nu[p]);
+                }
+                std::cout << "iron: max |B| at prism centroids " << bmax << " T, lowest mean secant mu_r " << 1 / (nuMin * mu0) << "\n";
+            }
             if (!args.str("vtu").empty()) writePrismVtu(args.str("vtu"), mesh, {{"B", &f.B}});
             std::cout << "total " << since(t0) << " s\n";
             return r.converged ? 0 : 1;
@@ -228,14 +264,14 @@ int main(int argc, char** argv) {
             csv.open(args.str("csv"));
             require(bool(csv), "Cannot write " + args.str("csv"));
             csv << "step,theta_m_deg,theta_e_deg,J_A,J_B,J_C,torque_Nm,torque_Nm_per_m,coenergy_J,energy_J,gap_rms_Br_T" << (vw ? ",vw_torque_Nm" : "")
-                << ",iterations,seconds\n";
+                << ",newton_iterations,iterations,seconds\n";
             csv.precision(12);
         }
         std::cout << "sweep: " << sweep[1] << " positions from step " << sweep[0] << " by " << sweep[2] << " (" << sweep[2] * 360. / band.sectors
                   << " deg), pole pairs " << polePairs << ", sync " << sync << (warm ? ", warm start" : ", cold start") << (vw ? ", virtual work" : "") << "\n";
-        std::cout << "  step  theta_m  theta_e  torque[N*m/m]" << (vw ? "  vw[N*m/m]" : "") << "  co-energy[J]  its  s\n";
+        std::cout << "  step  theta_m  theta_e  torque[N*m/m]" << (vw ? "  vw[N*m/m]" : "") << "  co-energy[J]  " << (iron ? "newton  " : "") << "its  s\n";
         double sum = 0, tmin = 1e300, tmax = -1e300, vwErr = 0, vwScale = 0;
-        int totalIts = 0;
+        int totalIts = 0, totalNewton = 0;
         bool allConverged = true;
         for (int i = 0; i < int(sweep[1]); ++i) {
             const int st = int(sweep[0]) + i * int(sweep[2]);
@@ -243,6 +279,7 @@ int main(int argc, char** argv) {
             const MachineSolution r = machine.solve(ms, warm);
             allConverged = allConverged && r.converged;
             totalIts += r.iterations;
+            totalNewton += r.newtonIterations;
             double tv = NAN;
             if (vw) {
                 MachineState plus = ms, minus = ms;
@@ -266,16 +303,19 @@ int main(int argc, char** argv) {
             const double thm = dphi * st * 180 / kPi, the = (thetaE0 + sync * polePairs * dphi * st) * 180 / kPi;
             std::cout << "  " << st << "  " << thm << "  " << the << "  " << tm;
             if (vw) std::cout << "  " << tv / length;
-            std::cout << "  " << r.coenergy << "  " << r.iterations << "  " << r.seconds << (r.converged ? "" : "  NOT converged") << "\n";
+            std::cout << "  " << r.coenergy << "  ";
+            if (iron) std::cout << r.newtonIterations << "  ";
+            std::cout << r.iterations << "  " << r.seconds << (r.converged ? "" : "  NOT converged") << "\n";
             if (csv.is_open()) {
                 csv << st << ',' << thm << ',' << the << ',' << ms.phaseCurrentDensity[0] << ',' << ms.phaseCurrentDensity[1] << ','
                     << ms.phaseCurrentDensity[2] << ',' << r.torque.total << ',' << tm << ',' << r.coenergy << ',' << r.energy << ',' << gapRms;
                 if (vw) csv << ',' << tv;
-                csv << ',' << r.iterations << ',' << r.seconds << '\n';
+                csv << ',' << r.newtonIterations << ',' << r.iterations << ',' << r.seconds << '\n';
             }
         }
         std::cout << "summary: mean torque " << sum / sweep[1] << " N*m/m, min " << tmin << ", max " << tmax << ", ripple (max - min) "
                   << tmax - tmin << ", iterations " << totalIts << " (" << double(totalIts) / sweep[1] << " per step)";
+        if (iron) std::cout << ", Newton " << totalNewton << " (" << double(totalNewton) / sweep[1] << " per step)";
         if (vw) std::cout << ", max |vw - Arkkio| " << vwErr / length << " N*m/m (" << vwErr / std::max(vwScale, 1e-300) << " of max |T|)";
         std::cout << ", total " << since(t0) << " s\n";
         return allConverged ? 0 : 1;

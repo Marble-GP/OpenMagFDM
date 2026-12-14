@@ -56,6 +56,8 @@ prism_motor_bench arrangement.json sectors=720 layers=2 theta_e=180 ends=real ^
 prism_motor_bench arrangement.json je=0 steps=20                                  # 回転子を 20 ステップ回す(コギング)
 prism_motor_bench arrangement.json je=0 sweep=-60,121,1 vw=1 tol=1e-10 csv=cogging.csv   # コギング(0.25° ごと)
 prism_motor_bench arrangement.json theta_e=180 sweep=0,361,2 csv=load.csv         # 同期運転の 1 電気周期(準静的)
+prism_motor_bench arrangement.json theta_e=180 bh=pure_iron                       # 鉄を純鉄の B-H 曲線にする(非線形、Newton)
+prism_motor_bench arrangement.json theta_e=180 bh=pure_iron sweep=0,181,4 csv=load_nl.csv
 MAGFDM2D=...\MagFDMsolver.exe ./run2d_section.sh 0.0625 sx0625_t0 5e6 0 fem       # 2D 画像の参照(画素中心で塗る)
 ```
 
@@ -66,5 +68,9 @@ MAGFDM2D=...\MagFDMsolver.exe ./run2d_section.sh 0.0625 sx0625_t0 5e6 0 fem     
   `J_k = je cos(theta_e + sync * pole_pairs * theta_m - 2 pi k / 3)`(`sync=1` が同期運転、`pole_pairs=2`)。
   各ステップは前のステップの解から始める(解はゲージを固定して持ち越す)。`vw=1` は ±1 ステップの共エネルギーの
   差分から仮想仕事のトルクも出す(Arkkio との照合)。`csv=` にステップごとのトルク・共エネルギー・ギャップの B_r を書く。
+- `bh=pure_iron` は固定子と回転子の鉄に 2D の IEEJ-D ベンチと同じ純鉄モデル
+  B(H) = (H/(40+0.52H) + μ0H)/(1+exp(-0.1(H-40))) を使う(600 点の表を単調 3 次補間)。各ステップは Newton 法で、
+  掃引では前のステップの解から始める。`newton_tol=1e-6`(|R|/|f|)、`newton_maxit=30`、`eta_max=0.1`(CG の許容値の
+  上限)。出力に Newton の反復ごとの残差・ステップ長・CG 反復と、鉄の最大 |B| が加わる。CSV には `newton_iterations` 列が入る。
 - 押し出しモデルのトルクは、帯の分割 720〜5760 で 0.5 % 以内に収束する。同じ断面の画像からの 2D FEM は、ギャップの
   階段近似のため解像度で数 N·m/m 動く。

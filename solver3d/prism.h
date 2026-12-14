@@ -1,6 +1,7 @@
 #pragma once
 #include <cstdint>
 #include <functional>
+#include "bh.h"
 #include "magneto.h"
 
 // Magnetostatics with lowest-order edge (Nedelec) elements on right triangular prisms: a body-fitted
@@ -66,6 +67,35 @@ struct PrismModel {
     // Optional initial guess for the edge unknowns (all edges, mesh numbering): warm start of a sequence
     // of nearby problems. Dirichlet edges keep their boundary values.
     const std::vector<double>* initial = nullptr;
+    // Optional nonlinear material per prism (nullptr: the linear nu above). Any curve makes the solve a
+    // Newton iteration (NewtonOptions); the curves must outlive the call.
+    std::vector<const BHCurve*> curve;
+};
+
+// Newton iteration of the nonlinear problem R(a) = int H(B) . curl N - f = 0 with the exact tangent
+// dH/dB = nu I + (dnu/db / b) B B^T at the quadrature points (the same six-point rule as the residual,
+// so the tangent is the derivative of the discrete residual and a z-invariant model is the 2D Newton
+// of the same triangulation). Each linear solve is the HX-preconditioned CG of MagnetoOptions.
+struct NewtonOptions {
+    int maxIterations = 30;
+    double tolerance = 1e-6;     // |R| <= tolerance |f| (f: projected source vector)
+    double lineSearchC = 1e-4;   // Armijo constant of the energy decrease
+    // accept when |phi'(alpha)| <= sigma |phi'(0)| (phi: energy along the step), extrapolating up to maxStep:
+    // in the knee of a B-H curve the Newton step from the stiff side is too short (the exponential-like
+    // h(b) gives a residual ratio near 0.5 per full step, in the 2D FEM as well). IEEJ-D at rated current:
+    // 17 Newton iterations with sigma 0.5 and maxStep 2, 14 with 0.1 and 4 (and with 0.05 / 8).
+    double lineSearchSigma = 0.1;
+    double maxStep = 4;          // longest step along the Newton direction
+    int lineSearchTrials = 20;   // evaluations per line search
+    // Inexact Newton: CG tolerance eta_k = gamma (|R_k| / |R_k-1|)^alpha (Eisenstat-Walker choice 2), at
+    // most etaMax and at least MagnetoOptions::tolerance. false: every solve to MagnetoOptions::tolerance.
+    bool inexact = true;
+    double etaMax = 0.1, gamma = 0.9, alpha = 2;
+    // Tried for cold starts in strong saturation, no gain (3D C-core at 2.0-3.2 T: 16-30 Newton iterations
+    // with or without, also with a smooth Frohlich curve): the secant (Picard) matrix for the first steps,
+    // and a first step with the secant matrix at the peak permeability (the 2D FDM seed). Off by default.
+    int secantSteps = 0;
+    bool peakStart = false;
 };
 
 struct PrismResult {
@@ -81,10 +111,20 @@ struct PrismResult {
     // currents.
     double coenergy = 0;
     double setupSeconds = 0, solveSeconds = 0;
+    // Nonlinear solves: `iterations` sums the CG iterations of all Newton steps, `relativeResidual` is the
+    // last CG residual, `converged` refers to the Newton tolerance. coenergy = f.a - int w(B) and energy =
+    // int w(B) with the energy density w of each material (1/2 nu |B|^2 when linear).
+    int newtonIterations = 0;
+    int lineSearchEvaluations = 0;       // residual evaluations in all line searches
+    double nonlinearResidual = 0;        // |R| / |f| at the end
+    std::vector<double> residualHistory; // |R| / |f| at every Newton iterate
+    std::vector<double> stepHistory;     // accepted step length alpha of every Newton step
+    std::vector<int> linearHistory;      // CG iterations of every Newton step
+    std::vector<double> nu;              // per prism: mean secant reluctivity of its quadrature points [m/H]
     size_t unknowns = 0, nonzeros = 0;
 };
 
-PrismResult solvePrism(const PrismModel& model, const MagnetoOptions& options = {});
+PrismResult solvePrism(const PrismModel& model, const MagnetoOptions& options = {}, const NewtonOptions& newton = {});
 
 // Flux density inside a prism at barycentric (l0, l1, 1 - l0 - l1) and zeta in [0, 1].
 Vec prismB(const PrismMesh& mesh, const std::vector<double>& a, size_t prism, double l0, double l1, double zeta);

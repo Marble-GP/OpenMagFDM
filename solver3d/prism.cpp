@@ -1,8 +1,10 @@
 #include "prism.h"
 #include "krylov.h"
+#include "bh.h"
 #include <algorithm>
 #include <chrono>
 #include <climits>
+#include <limits>
 #include <cmath>
 
 namespace omfdm::d3 {
@@ -256,107 +258,96 @@ void forEachQuadraturePoint(const PrismMesh& m, const std::vector<double>& a, co
     }
 }
 
-PrismResult solvePrism(const PrismModel& model, const MagnetoOptions& options) {
-    const auto setupStart = Clock::now();
-    require(model.mesh, "Prism model without a mesh");
-    const PrismMesh& m = *model.mesh;
-    const size_t P = m.prisms(), T = m.sectionTriangles(), N = m.sectionNodes(), E = m.topology.edges.size();
-    const size_t L = m.layers(), H = m.horizontalEdges(), NE = m.edges(), NN = m.nodes();
-    require(model.nu.size() == P, "Reluctivity size mismatch");
-    for (double v : model.nu) require(v > 0 && std::isfinite(v), "Reluctivity must be positive and finite");
-    require(model.magnetization.empty() || model.magnetization.size() == P, "Magnetisation size mismatch");
-    require(model.current.empty() || model.current.size() == P, "Current size mismatch");
-    require(NE < size_t(INT_MAX) && NN < size_t(INT_MAX), "Mesh too large for 32-bit indices");
-
-    // Dirichlet edges and nodes; reduced numbering in global order.
+namespace {
+// Unknown (interior) edges and nodes, numbered in global order; the others carry Dirichlet values.
+struct Numbering {
+    std::vector<int> edge, node;
+    int ne = 0, nn = 0;
+};
+Numbering numbering(const PrismMesh& m, bool dirichletEnds) {
+    const size_t N = m.sectionNodes(), E = m.topology.edges.size(), L = m.layers(), H = m.horizontalEdges();
+    const size_t NE = m.edges(), NN = m.nodes();
     const auto& bE = m.topology.boundaryEdge;
     const auto& bN = m.topology.boundaryNode;
-    std::vector<int> edgeRed(NE, -1), nodeRed(NN, -1);
-    int ne = 0, nn = 0;
+    Numbering n;
+    n.edge.assign(NE, -1);
+    n.node.assign(NN, -1);
     for (size_t e = 0; e < NE; ++e) {
         bool fixed;
         if (e < H) {
             const size_t l = e / E;
-            fixed = bE[e % E] || (model.dirichletEnds && (l == 0 || l == L));
+            fixed = bE[e % E] || (dirichletEnds && (l == 0 || l == L));
         } else {
             fixed = bN[(e - H) % N] != 0;
         }
-        if (!fixed) edgeRed[e] = ne++;
+        if (!fixed) n.edge[e] = n.ne++;
     }
     for (size_t i = 0; i < NN; ++i) {
         const size_t l = i / N;
-        if (!(bN[i % N] || (model.dirichletEnds && (l == 0 || l == L)))) nodeRed[i] = nn++;
+        if (!(bN[i % N] || (dirichletEnds && (l == 0 || l == L)))) n.node[i] = n.nn++;
     }
-    require(ne > 0, "No interior edges");
-    std::vector<double> aFull(NE, 0.0);
-    if (model.boundaryPotential)
-        for (size_t e = 0; e < NE; ++e) {
-            if (edgeRed[e] >= 0) continue;
-            const auto en = m.edgeNodes(e);
-            const Vec x0 = m.node(en[0]), x1 = m.node(en[1]);
-            const Vec xm{.5 * (x0[0] + x1[0]), .5 * (x0[1] + x1[1]), .5 * (x0[2] + x1[2])};
-            const Vec A0 = model.boundaryPotential(x0), Am = model.boundaryPotential(xm), A1 = model.boundaryPotential(x1);
-            const Vec t{x1[0] - x0[0], x1[1] - x0[1], x1[2] - x0[2]};
-            aFull[e] = (dot(A0, t) + 4 * dot(Am, t) + dot(A1, t)) / 6;
-        }
+    require(n.ne > 0, "No interior edges");
+    return n;
+}
 
-    // Edge matrix and right-hand side.
-    Sparse K = pattern<9>(P, ne, [&](size_t p, std::array<int, 9>& d) {
-        const PrismDofs pd = prismDofs(m, p);
-        for (size_t k = 0; k < 9; ++k) d[k] = edgeRed[pd.edge[k]];
-    });
-    Vector rhs = Vector::Zero(ne);
-    byLayers(L, [&](size_t l) {
-        Basis b;
-        const double h = m.z[l + 1] - m.z[l];
-        for (size_t t = 0; t < T; ++t) {
-            const size_t p = l * T + t;
-            const Triangle g = triangle(m.section, t);
-            const PrismDofs d = prismDofs(m, p);
-            double Kl[9][9] = {};
-            double fl[9] = {};
-            const double nu = model.nu[p];
-            const Vec* M = model.magnetization.empty() ? nullptr : &model.magnetization[p];
-            const Vec* J = model.current.empty() ? nullptr : &model.current[p];
-            for (const auto& lam : kBary)
-                for (double zeta : kZeta) {
-                    basis(g, h, lam, zeta, b);
-                    const double w = g.area / 3 * h / 2;
-                    for (size_t i = 0; i < 9; ++i) {
-                        for (size_t j = i; j < 9; ++j) Kl[i][j] += w * nu * dot(b.curl[i], b.curl[j]);
-                        if (M) fl[i] += w * dot(*M, b.curl[i]);
-                        if (J) fl[i] += w * dot(*J, b.value[i]);
-                    }
-                    if (model.currentField) {
-                        const Vec X{lam[0] * g.p[0][0] + lam[1] * g.p[1][0] + lam[2] * g.p[2][0],
-                                    lam[0] * g.p[0][1] + lam[1] * g.p[1][1] + lam[2] * g.p[2][1], m.z[l] + zeta * h};
-                        const Vec Jx = model.currentField(X);
-                        for (size_t i = 0; i < 9; ++i) fl[i] += w * dot(Jx, b.value[i]);
-                    }
-                }
+// All edges: the line integral of the prescribed A on the Dirichlet edges (Simpson), zero elsewhere.
+std::vector<double> boundaryValues(const PrismModel& model, const Numbering& num) {
+    const PrismMesh& m = *model.mesh;
+    std::vector<double> a(m.edges(), 0.0);
+    if (!model.boundaryPotential) return a;
+    for (size_t e = 0; e < a.size(); ++e) {
+        if (num.edge[e] >= 0) continue;
+        const auto en = m.edgeNodes(e);
+        const Vec x0 = m.node(en[0]), x1 = m.node(en[1]);
+        const Vec xm{.5 * (x0[0] + x1[0]), .5 * (x0[1] + x1[1]), .5 * (x0[2] + x1[2])};
+        const Vec A0 = model.boundaryPotential(x0), Am = model.boundaryPotential(xm), A1 = model.boundaryPotential(x1);
+        const Vec t{x1[0] - x0[0], x1[1] - x0[1], x1[2] - x0[2]};
+        a[e] = (dot(A0, t) + 4 * dot(Am, t) + dot(A1, t)) / 6;
+    }
+    return a;
+}
+
+// Source of one prism, fl_i += int J . N_i + M0 . curl N_i (six-point rule, currentField at its points).
+void elementSource(const PrismModel& model, size_t p, const Triangle& g, double z0, double h, Basis& b, double fl[9]) {
+    const Vec* M = model.magnetization.empty() ? nullptr : &model.magnetization[p];
+    const Vec* J = model.current.empty() ? nullptr : &model.current[p];
+    if (!M && !J && !model.currentField) return;
+    for (const auto& lam : kBary)
+        for (double zeta : kZeta) {
+            basis(g, h, lam, zeta, b);
+            const double w = g.area / 3 * h / 2;
             for (size_t i = 0; i < 9; ++i) {
-                const int ri = edgeRed[d.edge[i]];
-                if (ri < 0) continue;
-                rhs[ri] += d.sign[i] * fl[i];
-                for (size_t j = 0; j < 9; ++j) {
-                    const double v = d.sign[i] * d.sign[j] * (i <= j ? Kl[i][j] : Kl[j][i]);
-                    const int rj = edgeRed[d.edge[j]];
-                    if (rj >= 0) addTo(K, ri, rj, v);
-                    else if (aFull[d.edge[j]] != 0) rhs[ri] -= v * aFull[d.edge[j]];
-                }
+                if (M) fl[i] += w * dot(*M, b.curl[i]);
+                if (J) fl[i] += w * dot(*J, b.value[i]);
+            }
+            if (model.currentField) {
+                const Vec X{lam[0] * g.p[0][0] + lam[1] * g.p[1][0] + lam[2] * g.p[2][0],
+                            lam[0] * g.p[0][1] + lam[1] * g.p[1][1] + lam[2] * g.p[2][1], z0 + zeta * h};
+                const Vec Jx = model.currentField(X);
+                for (size_t i = 0; i < 9; ++i) fl[i] += w * dot(Jx, b.value[i]);
             }
         }
-    });
+}
 
-    // Discrete gradient G and nodal vector interpolation Pi on the interior edges and nodes.
-    Sparse G(ne, nn), Pi(ne, 3 * nn);
+Sparse edgePattern(const PrismMesh& m, const Numbering& num) {
+    return pattern<9>(m.prisms(), num.ne, [&](size_t p, std::array<int, 9>& d) {
+        const PrismDofs pd = prismDofs(m, p);
+        for (size_t k = 0; k < 9; ++k) d[k] = num.edge[pd.edge[k]];
+    });
+}
+
+// Discrete gradient G and nodal vector interpolation Pi on the interior edges and nodes.
+void auxiliaryMatrices(const PrismMesh& m, const Numbering& num, Sparse& G, Sparse& Pi) {
+    const int ne = num.ne, nn = num.nn;
+    G = Sparse(ne, nn);
+    Pi = Sparse(ne, 3 * nn);
     G.reserve(Eigen::VectorXi::Constant(ne, 2));
     Pi.reserve(Eigen::VectorXi::Constant(ne, 6));
-    for (size_t e = 0; e < NE; ++e) {
-        const int r = edgeRed[e];
+    for (size_t e = 0; e < m.edges(); ++e) {
+        const int r = num.edge[e];
         if (r < 0) continue;
         const auto en = m.edgeNodes(e);
-        const int i0 = nodeRed[en[0]], i1 = nodeRed[en[1]];
+        const int i0 = num.node[en[0]], i1 = num.node[en[1]];
         const Vec x0 = m.node(en[0]), x1 = m.node(en[1]);
         if (i0 >= 0) G.insert(r, i0) = -1.0;
         if (i1 >= 0) G.insert(r, i1) = 1.0;
@@ -368,91 +359,77 @@ PrismResult solvePrism(const PrismModel& model, const MagnetoOptions& options) {
     }
     G.makeCompressed();
     Pi.makeCompressed();
-    const Sparse Gt = G.transpose();
+}
 
-    PrismResult result;
-    result.unknowns = size_t(ne);
-    result.nonzeros = size_t(K.nonZeros());
-    {
-        const double scale = std::max(rhs.cwiseAbs().maxCoeff(), 1e-300);
-        const Vector divergence = Gt * rhs;
-        result.sourceDivergence = divergence.size() ? divergence.cwiseAbs().maxCoeff() / scale : 0;
-        if (options.projectSource && nn > 0 && result.sourceDivergence > 1e-14) {
-            const Sparse unit = Gt * G;
-            rhs -= G * krylov::solveLaplacian(unit, divergence);
+// Weighted P1 prism Laplacian (nodes 0-2 bottom, 3-5 top), one weight per prism.
+Sparse nodalLaplacian(const PrismMesh& m, const Numbering& num, const std::vector<double>& weight) {
+    const size_t T = m.sectionTriangles(), N = m.sectionNodes();
+    auto nodeDofs = [&](size_t p, std::array<int, 6>& d) {
+        const size_t t = p % T, l = p / T;
+        for (size_t i = 0; i < 3; ++i) {
+            d[i] = num.node[l * N + size_t(m.section.triangles[t][i])];
+            d[i + 3] = num.node[(l + 1) * N + size_t(m.section.triangles[t][i])];
         }
-    }
-
-    Sparse laplacian;
-    if (options.preconditioner == Preconditioner::HiptmairXu) {
-        // nu-weighted P1 prism Laplacian: nodes 0-2 bottom, 3-5 top.
-        auto nodeDofs = [&](size_t p, std::array<int, 6>& d) {
-            const size_t t = p % T, l = p / T;
-            for (size_t i = 0; i < 3; ++i) {
-                d[i] = nodeRed[l * N + size_t(m.section.triangles[t][i])];
-                d[i + 3] = nodeRed[(l + 1) * N + size_t(m.section.triangles[t][i])];
-            }
-        };
-        laplacian = pattern<6>(P, nn, nodeDofs);
-        byLayers(L, [&](size_t l) {
-            const double h = m.z[l + 1] - m.z[l];
-            std::array<int, 6> d{};
-            for (size_t t = 0; t < T; ++t) {
-                const size_t p = l * T + t;
-                const Triangle g = triangle(m.section, t);
-                nodeDofs(p, d);
-                const double nu = model.nu[p];
-                for (size_t a = 0; a < 6; ++a) {
-                    if (d[a] < 0) continue;
-                    for (size_t b = 0; b < 6; ++b) {
-                        if (d[b] < 0) continue;
-                        const size_t i = a % 3, j = b % 3;
-                        const bool sameLevel = (a < 3) == (b < 3);
-                        const double gg = g.grad[i][0] * g.grad[j][0] + g.grad[i][1] * g.grad[j][1];
-                        const double ll = (i == j ? g.area / 6 : g.area / 12); // int l_i l_j dA
-                        const double v = gg * g.area * h * (sameLevel ? 1. / 3 : 1. / 6) + (sameLevel ? 1 : -1) * ll / h;
-                        addTo(laplacian, d[a], d[b], nu * v);
-                    }
+    };
+    Sparse laplacian = pattern<6>(m.prisms(), num.nn, nodeDofs);
+    byLayers(m.layers(), [&](size_t l) {
+        const double h = m.z[l + 1] - m.z[l];
+        std::array<int, 6> d{};
+        for (size_t t = 0; t < T; ++t) {
+            const size_t p = l * T + t;
+            const Triangle g = triangle(m.section, t);
+            nodeDofs(p, d);
+            const double nu = weight[p];
+            for (size_t a = 0; a < 6; ++a) {
+                if (d[a] < 0) continue;
+                for (size_t b = 0; b < 6; ++b) {
+                    if (d[b] < 0) continue;
+                    const size_t i = a % 3, j = b % 3;
+                    const bool sameLevel = (a < 3) == (b < 3);
+                    const double gg = g.grad[i][0] * g.grad[j][0] + g.grad[i][1] * g.grad[j][1];
+                    const double ll = (i == j ? g.area / 6 : g.area / 12); // int l_i l_j dA
+                    const double v = gg * g.area * h * (sameLevel ? 1. / 3 : 1. / 6) + (sameLevel ? 1 : -1) * ll / h;
+                    addTo(laplacian, d[a], d[b], nu * v);
                 }
             }
-        });
-    }
+        }
+    });
+    return laplacian;
+}
+
+// CG on K x = rhs with the configured preconditioner; HX gets the weighted nodal Laplacian and, when
+// enabled, the per-layer vertical-edge subspace.
+krylov::Stats solveEdges(const PrismMesh& m, const Numbering& num, const Sparse& K, const Sparse& G, const Sparse& Pi,
+                         const std::vector<double>& weight, const MagnetoOptions& options, const Vector& rhs, Vector& x,
+                         double tolerance, double* setupSeconds = nullptr) {
+    const auto start = Clock::now();
+    const bool hx = options.preconditioner == Preconditioner::HiptmairXu;
+    Sparse laplacian;
+    if (hx) laplacian = nodalLaplacian(m, num, weight);
     krylov::EdgeSystem system(K, options.preconditioner, &G, &Pi, std::move(laplacian), options.gradientCorrection);
-    if (options.layerSubspace && options.preconditioner == Preconditioner::HiptmairXu) {
+    if (options.layerSubspace && hx) {
         // Vertical edges of every layer: block-diagonal nu-weighted 2D Laplacians (A_z per node and layer).
         // In iron (nu small) a flux loop of one layer (A_z offset inside an iron ring) costs almost no
         // energy and is not smooth along z, so neither the smoother nor Pi reaches it.
+        const size_t H = m.horizontalEdges(), NE = m.edges();
         int nv = 0;
-        for (size_t ed = H; ed < NE; ++ed) nv += edgeRed[ed] >= 0;
-        Sparse Pv(ne, nv);
-        Pv.reserve(Eigen::VectorXi::Constant(ne, 1));
+        for (size_t ed = H; ed < NE; ++ed) nv += num.edge[ed] >= 0;
+        Sparse Pv(num.ne, nv);
+        Pv.reserve(Eigen::VectorXi::Constant(num.ne, 1));
         int c = 0;
         for (size_t ed = H; ed < NE; ++ed)
-            if (edgeRed[ed] >= 0) Pv.insert(edgeRed[ed], c++) = 1.0;
+            if (num.edge[ed] >= 0) Pv.insert(num.edge[ed], c++) = 1.0;
         Pv.makeCompressed();
         system.addSubspace(std::move(Pv));
     }
-    result.setupSeconds = seconds(setupStart);
-    const auto solveStart = Clock::now();
-    Vector x;
-    if (model.initial) {
-        require(model.initial->size() == NE, "Initial guess size mismatch");
-        x.resize(ne);
-        for (size_t e = 0; e < NE; ++e)
-            if (edgeRed[e] >= 0) x[edgeRed[e]] = (*model.initial)[e];
-    }
-    const krylov::Stats stats = system.solve(rhs, x, options.tolerance, options.maxIterations);
-    result.converged = stats.converged;
-    result.iterations = stats.iterations;
-    result.relativeResidual = stats.relativeResidual;
-    result.coenergy = .5 * rhs.dot(x);
-    if (options.gaugeSolution && nn > 0) x -= G * krylov::solveLaplacian(Gt * G, Gt * x);
-    result.solveSeconds = seconds(solveStart);
+    if (setupSeconds) *setupSeconds += seconds(start);
+    return system.solve(rhs, x, tolerance, options.maxIterations);
+}
 
-    for (size_t e = 0; e < NE; ++e)
-        if (edgeRed[e] >= 0) aFull[e] = x[edgeRed[e]];
-    result.a = std::move(aFull);
-    result.B.resize(P);
+// B at every prism centroid and, with `nu`, the energy 1/2 int nu |B|^2 (linear materials).
+double centroidField(const PrismMesh& m, const std::vector<double>& a, const std::vector<double>* nu, std::vector<Vec>& out) {
+    const size_t T = m.sectionTriangles(), L = m.layers();
+    out.resize(m.prisms());
     std::vector<double> layerEnergy(L, 0.0);
     byLayers(L, [&](size_t l) {
         const double h = m.z[l + 1] - m.z[l];
@@ -463,25 +440,387 @@ PrismResult solvePrism(const PrismModel& model, const MagnetoOptions& options) {
             const Triangle g = triangle(m.section, t);
             const PrismDofs d = prismDofs(m, p);
             std::array<double, 9> c{};
-            for (size_t k = 0; k < 9; ++k) c[k] = d.sign[k] * result.a[d.edge[k]];
-            for (const auto& lam : kBary)
-                for (double zeta : kZeta) {
-                    basis(g, h, lam, zeta, b);
-                    Vec B{};
-                    for (size_t k = 0; k < 9; ++k)
-                        for (int a = 0; a < 3; ++a) B[size_t(a)] += c[k] * b.curl[k][size_t(a)];
-                    sum += .5 * model.nu[p] * dot(B, B) * g.area / 3 * h / 2;
-                }
+            for (size_t k = 0; k < 9; ++k) c[k] = d.sign[k] * a[d.edge[k]];
+            if (nu)
+                for (const auto& lam : kBary)
+                    for (double zeta : kZeta) {
+                        basis(g, h, lam, zeta, b);
+                        Vec B{};
+                        for (size_t k = 0; k < 9; ++k)
+                            for (int x = 0; x < 3; ++x) B[size_t(x)] += c[k] * b.curl[k][size_t(x)];
+                        sum += .5 * (*nu)[p] * dot(B, B) * g.area / 3 * h / 2;
+                    }
             const double centre[3] = {1. / 3, 1. / 3, 1. / 3};
             basis(g, h, centre, .5, b);
             Vec B{};
             for (size_t k = 0; k < 9; ++k)
-                for (int a = 0; a < 3; ++a) B[size_t(a)] += c[k] * b.curl[k][size_t(a)];
-            result.B[p] = B;
+                for (int x = 0; x < 3; ++x) B[size_t(x)] += c[k] * b.curl[k][size_t(x)];
+            out[p] = B;
         }
         layerEnergy[l] = sum;
     });
-    for (double e : layerEnergy) result.energy += e;
+    double energy = 0;
+    for (double e : layerEnergy) energy += e;
+    return energy;
+}
+
+// One pass of the constitutive law H = nu(|B|) B over all quadrature points at the potential a (all
+// edges). Returns the energy int w(|B|) (w = 1/2 nu |B|^2 for linear prisms); optionally accumulates the
+// internal force F_i = int H . curl N_i (reduced rows), the tangent dF/da (reduced; Dirichlet columns are
+// not needed since F uses the full a), and per prism the mean secant reluctivity and the preconditioner
+// weight, the mean eigenvalue (2 nu + dh/db) / 3 of dH/dB.
+struct LawOutputs {
+    Sparse* K = nullptr;
+    Vector* F = nullptr;
+    std::vector<double>* nu = nullptr;
+    std::vector<double>* weight = nullptr;
+    bool secant = false; // K: the secant matrix (nu I) instead of the tangent
+    bool peak = false;   // K: the secant matrix at the peak permeability of every curve (cold-start step)
+};
+double lawPass(const PrismModel& model, const Numbering& num, const std::vector<double>& a, const LawOutputs& out) {
+    const PrismMesh& m = *model.mesh;
+    const size_t T = m.sectionTriangles(), L = m.layers();
+    if (out.K) std::fill(out.K->valuePtr(), out.K->valuePtr() + out.K->nonZeros(), 0.0);
+    if (out.F) out.F->setZero();
+    std::vector<double> layerEnergy(L, 0.0);
+    byLayers(L, [&](size_t l) {
+        Basis b;
+        const double h = m.z[l + 1] - m.z[l];
+        double sum = 0;
+        for (size_t t = 0; t < T; ++t) {
+            const size_t p = l * T + t;
+            const Triangle g = triangle(m.section, t);
+            const PrismDofs d = prismDofs(m, p);
+            const BHCurve* curve = model.curve.empty() ? nullptr : model.curve[p];
+            std::array<double, 9> c{};
+            for (size_t k = 0; k < 9; ++k) c[k] = d.sign[k] * a[d.edge[k]];
+            double Kl[9][9] = {}, Fl[9] = {}, nuSum = 0, weightSum = 0;
+            for (const auto& lam : kBary)
+                for (double zeta : kZeta) {
+                    basis(g, h, lam, zeta, b);
+                    const double w = g.area / 3 * h / 2;
+                    Vec B{};
+                    for (size_t k = 0; k < 9; ++k)
+                        for (int x = 0; x < 3; ++x) B[size_t(x)] += c[k] * b.curl[k][size_t(x)];
+                    const double bb = std::sqrt(dot(B, B));
+                    double nu, gamma = 0; // dH/dB = nu I + gamma B B^T
+                    if (curve) {
+                        nu = out.peak ? curve->peakNu() : curve->nu(bb);
+                        if (bb > 0 && !out.secant && !out.peak) gamma = curve->dnu(bb) / bb;
+                        sum += w * curve->energy(bb);
+                    } else {
+                        nu = model.nu[p];
+                        sum += w * .5 * nu * bb * bb;
+                    }
+                    nuSum += nu;
+                    weightSum += nu + gamma * bb * bb / 3;
+                    double Bc[9];
+                    for (size_t i = 0; i < 9; ++i) Bc[i] = dot(B, b.curl[i]);
+                    if (out.F)
+                        for (size_t i = 0; i < 9; ++i) Fl[i] += w * nu * Bc[i];
+                    if (out.K)
+                        for (size_t i = 0; i < 9; ++i)
+                            for (size_t j = i; j < 9; ++j) Kl[i][j] += w * (nu * dot(b.curl[i], b.curl[j]) + gamma * Bc[i] * Bc[j]);
+                }
+            if (out.nu) (*out.nu)[p] = nuSum / 6;
+            if (out.weight) (*out.weight)[p] = weightSum / 6;
+            if (!out.F && !out.K) continue;
+            for (size_t i = 0; i < 9; ++i) {
+                const int ri = num.edge[d.edge[i]];
+                if (ri < 0) continue;
+                if (out.F) (*out.F)[ri] += d.sign[i] * Fl[i];
+                if (out.K)
+                    for (size_t j = 0; j < 9; ++j) {
+                        const int rj = num.edge[d.edge[j]];
+                        if (rj >= 0) addTo(*out.K, ri, rj, d.sign[i] * d.sign[j] * (i <= j ? Kl[i][j] : Kl[j][i]));
+                    }
+            }
+        }
+        layerEnergy[l] = sum;
+    });
+    double energy = 0;
+    for (double e : layerEnergy) energy += e;
+    return energy;
+}
+
+void checkModel(const PrismModel& model) {
+    require(model.mesh, "Prism model without a mesh");
+    const PrismMesh& m = *model.mesh;
+    const size_t P = m.prisms();
+    require(model.nu.size() == P, "Reluctivity size mismatch");
+    for (double v : model.nu) require(v > 0 && std::isfinite(v), "Reluctivity must be positive and finite");
+    require(model.magnetization.empty() || model.magnetization.size() == P, "Magnetisation size mismatch");
+    require(model.current.empty() || model.current.size() == P, "Current size mismatch");
+    require(model.curve.empty() || model.curve.size() == P, "B-H curve list size mismatch");
+    require(model.initial == nullptr || model.initial->size() == m.edges(), "Initial guess size mismatch");
+    require(m.edges() < size_t(INT_MAX) && m.nodes() < size_t(INT_MAX), "Mesh too large for 32-bit indices");
+}
+
+// Removes the discrete divergence G^T rhs (the part no edge field can balance); returns its size
+// relative to max |rhs| before the projection.
+double projectSource(Vector& rhs, const Sparse& G, const Sparse& Gt, bool project) {
+    const double scale = std::max(rhs.cwiseAbs().maxCoeff(), 1e-300);
+    const Vector divergence = Gt * rhs;
+    const double relative = divergence.size() ? divergence.cwiseAbs().maxCoeff() / scale : 0;
+    if (project && G.cols() > 0 && relative > 1e-14) rhs -= G * krylov::solveLaplacian(Gt * G, divergence);
+    return relative;
+}
+
+PrismResult solveLinear(const PrismModel& model, const MagnetoOptions& options) {
+    const auto setupStart = Clock::now();
+    const PrismMesh& m = *model.mesh;
+    const size_t T = m.sectionTriangles(), L = m.layers(), NE = m.edges();
+    const Numbering num = numbering(m, model.dirichletEnds);
+    std::vector<double> aFull = boundaryValues(model, num);
+
+    // Edge matrix and right-hand side (source, minus the coupling to the Dirichlet values).
+    Sparse K = edgePattern(m, num);
+    Vector rhs = Vector::Zero(num.ne);
+    byLayers(L, [&](size_t l) {
+        Basis b;
+        const double h = m.z[l + 1] - m.z[l];
+        for (size_t t = 0; t < T; ++t) {
+            const size_t p = l * T + t;
+            const Triangle g = triangle(m.section, t);
+            const PrismDofs d = prismDofs(m, p);
+            double Kl[9][9] = {};
+            double fl[9] = {};
+            const double nu = model.nu[p];
+            for (const auto& lam : kBary)
+                for (double zeta : kZeta) {
+                    basis(g, h, lam, zeta, b);
+                    const double w = g.area / 3 * h / 2;
+                    for (size_t i = 0; i < 9; ++i)
+                        for (size_t j = i; j < 9; ++j) Kl[i][j] += w * nu * dot(b.curl[i], b.curl[j]);
+                }
+            elementSource(model, p, g, m.z[l], h, b, fl);
+            for (size_t i = 0; i < 9; ++i) {
+                const int ri = num.edge[d.edge[i]];
+                if (ri < 0) continue;
+                rhs[ri] += d.sign[i] * fl[i];
+                for (size_t j = 0; j < 9; ++j) {
+                    const double v = d.sign[i] * d.sign[j] * (i <= j ? Kl[i][j] : Kl[j][i]);
+                    const int rj = num.edge[d.edge[j]];
+                    if (rj >= 0) addTo(K, ri, rj, v);
+                    else if (aFull[d.edge[j]] != 0) rhs[ri] -= v * aFull[d.edge[j]];
+                }
+            }
+        }
+    });
+
+    Sparse G, Pi;
+    auxiliaryMatrices(m, num, G, Pi);
+    const Sparse Gt = G.transpose();
+    PrismResult result;
+    result.unknowns = size_t(num.ne);
+    result.nonzeros = size_t(K.nonZeros());
+    result.sourceDivergence = projectSource(rhs, G, Gt, options.projectSource && num.nn > 0);
+    result.setupSeconds = seconds(setupStart);
+
+    Vector x;
+    if (model.initial) {
+        x.resize(num.ne);
+        for (size_t e = 0; e < NE; ++e)
+            if (num.edge[e] >= 0) x[num.edge[e]] = (*model.initial)[e];
+    }
+    double pcSetup = 0;
+    const auto solveStart = Clock::now();
+    const krylov::Stats stats = solveEdges(m, num, K, G, Pi, model.nu, options, rhs, x, options.tolerance, &pcSetup);
+    result.converged = stats.converged;
+    result.iterations = stats.iterations;
+    result.relativeResidual = stats.relativeResidual;
+    result.coenergy = .5 * rhs.dot(x);
+    if (options.gaugeSolution && num.nn > 0) x -= G * krylov::solveLaplacian(Gt * G, Gt * x);
+    result.setupSeconds += pcSetup;
+    result.solveSeconds = seconds(solveStart) - pcSetup;
+
+    for (size_t e = 0; e < NE; ++e)
+        if (num.edge[e] >= 0) aFull[e] = x[num.edge[e]];
+    result.a = std::move(aFull);
+    result.energy = centroidField(m, result.a, &model.nu, result.B);
+    result.nu = model.nu;
     return result;
+}
+
+PrismResult solveNewton(const PrismModel& model, const MagnetoOptions& options, const NewtonOptions& newton) {
+    require(newton.maxIterations >= 1 && newton.tolerance > 0 && newton.lineSearchC > 0 && newton.lineSearchC < 1 &&
+                newton.lineSearchSigma > 0 && newton.lineSearchSigma < 1 && newton.maxStep >= 1 && newton.lineSearchTrials >= 1 &&
+                newton.etaMax > 0 && newton.etaMax < 1 && newton.gamma > 0 && newton.alpha > 0,
+            "Invalid Newton options");
+    const auto setupStart = Clock::now();
+    const PrismMesh& m = *model.mesh;
+    const size_t T = m.sectionTriangles(), L = m.layers(), NE = m.edges(), P = m.prisms();
+    const Numbering num = numbering(m, model.dirichletEnds);
+    std::vector<double> a = boundaryValues(model, num);
+
+    // Source vector (independent of the material), consistent after the projection.
+    Vector f = Vector::Zero(num.ne);
+    byLayers(L, [&](size_t l) {
+        Basis b;
+        const double h = m.z[l + 1] - m.z[l];
+        for (size_t t = 0; t < T; ++t) {
+            const size_t p = l * T + t;
+            const Triangle g = triangle(m.section, t);
+            const PrismDofs d = prismDofs(m, p);
+            double fl[9] = {};
+            elementSource(model, p, g, m.z[l], h, b, fl);
+            for (size_t i = 0; i < 9; ++i) {
+                const int ri = num.edge[d.edge[i]];
+                if (ri >= 0) f[ri] += d.sign[i] * fl[i];
+            }
+        }
+    });
+    Sparse G, Pi;
+    auxiliaryMatrices(m, num, G, Pi);
+    const Sparse Gt = G.transpose();
+    Sparse K = edgePattern(m, num);
+    PrismResult result;
+    result.unknowns = size_t(num.ne);
+    result.nonzeros = size_t(K.nonZeros());
+    result.sourceDivergence = projectSource(f, G, Gt, options.projectSource && num.nn > 0);
+    result.setupSeconds = seconds(setupStart);
+    const auto solveStart = Clock::now();
+    double pcSetup = 0;
+
+    Vector x = Vector::Zero(num.ne);
+    if (model.initial)
+        for (size_t e = 0; e < NE; ++e)
+            if (num.edge[e] >= 0) x[num.edge[e]] = (*model.initial)[e];
+    auto setFree = [&](const Vector& v) {
+        for (size_t e = 0; e < NE; ++e)
+            if (num.edge[e] >= 0) a[e] = v[num.edge[e]];
+    };
+    // Convergence scale: the source; a problem driven only by Dirichlet values uses their load instead.
+    Vector F(num.ne);
+    double scale = f.norm();
+    if (!(scale > 0)) {
+        lawPass(model, num, a, {nullptr, &F});
+        scale = F.norm();
+        if (!(scale > 0)) x.setZero(); // no source and no boundary data: the solution is zero
+    }
+    setFree(x);
+    double W = lawPass(model, num, a, {nullptr, &F});
+    Vector r = F - f;
+    double rn = r.norm(), rPrev = 0, eta = newton.etaMax;
+    std::vector<double> weight(P);
+    bool converged = !(scale > 0);
+    int k = 0;
+    for (; !converged; ++k) {
+        result.residualHistory.push_back(rn / scale);
+        if (rn <= newton.tolerance * scale) {
+            converged = true;
+            break;
+        }
+        if (k >= newton.maxIterations) break;
+        // Inexact Newton (Eisenstat-Walker choice 2 with its safeguard), never tighter than needed to
+        // reach the nonlinear tolerance and never looser than etaMax.
+        if (newton.inexact) {
+            if (k > 0) {
+                double e = newton.gamma * std::pow(rn / rPrev, newton.alpha);
+                const double guard = newton.gamma * std::pow(eta, newton.alpha);
+                if (guard > .1) e = std::max(e, guard);
+                eta = e;
+            }
+            eta = std::min(newton.etaMax, std::max({eta, options.tolerance, .5 * newton.tolerance * scale / rn}));
+        } else {
+            eta = options.tolerance;
+        }
+        const bool secant = k < newton.secantSteps;
+        const bool peak = k == 0 && !model.initial && newton.peakStart;
+        lawPass(model, num, a, {&K, nullptr, nullptr, &weight, secant, peak});
+        Vector d;
+        const krylov::Stats stats = solveEdges(m, num, K, G, Pi, weight, options, -r, d, eta, &pcSetup);
+        result.iterations += stats.iterations;
+        result.linearHistory.push_back(stats.iterations);
+        result.relativeResidual = stats.relativeResidual;
+
+        // Line search on phi(alpha) = Pi(x + alpha d) with the energy functional Pi(x) = W(x) - f.x, convex
+        // along d for monotone B-H curves, phi'(alpha) = R(x + alpha d).d. A safeguarded secant on phi'
+        // (bracketing, extrapolation up to maxStep) runs until phi(alpha) <= phi(0) + c alpha phi'(0) and
+        // |phi'(alpha)| <= sigma |phi'(0)|. In strong saturation the full step from a cold start overshoots
+        // far, and plain halving costs Newton iterations. Near convergence the energies differ at rounding
+        // level, hence the allowance `noise` in the decrease test. CG from zero gives R.d < 0 unless d = 0.
+        const double pi0 = W - f.dot(x), g0 = r.dot(d);
+        const double noise = 1e-12 * (std::abs(W) + std::abs(f.dot(x)));
+        double alpha = 1, lo = 0, glo = g0, hi = -1, ghi = 0;
+        bool accepted = false;
+        Vector xt, Ft(num.ne), bestX, bestF;
+        double Wt = 0, bestW = 0, bestAlpha = 0, bestPhi = std::numeric_limits<double>::infinity();
+        for (int trial = 0; trial < newton.lineSearchTrials && g0 < 0; ++trial) {
+            xt = x + alpha * d;
+            setFree(xt);
+            Wt = lawPass(model, num, a, {nullptr, &Ft});
+            ++result.lineSearchEvaluations;
+            const double phi = Wt - f.dot(xt), g = (Ft - f).dot(d);
+            const bool decrease = phi <= pi0 + newton.lineSearchC * alpha * g0 + noise;
+            if (decrease && std::abs(g) <= newton.lineSearchSigma * std::abs(g0)) {
+                accepted = true;
+                break;
+            }
+            if (decrease && phi < bestPhi) {
+                bestPhi = phi;
+                bestX = xt;
+                bestF = Ft;
+                bestW = Wt;
+                bestAlpha = alpha;
+            }
+            if (decrease && g < 0) {
+                lo = alpha; // still descending: the minimiser lies beyond
+                glo = g;
+            } else {
+                hi = alpha;
+                ghi = g;
+            }
+            if (hi < 0) {
+                if (alpha >= newton.maxStep) break;
+                alpha = std::min(2 * alpha, newton.maxStep);
+            } else {
+                // secant root of phi' in (lo, hi); bisection if the energy rose although phi' < 0 (rounding)
+                double next = (decrease || g >= 0) && ghi > glo ? lo - glo * (hi - lo) / (ghi - glo) : .5 * (lo + hi);
+                const double margin = .1 * (hi - lo);
+                alpha = std::clamp(next, lo + margin, hi - margin);
+            }
+        }
+        if (!accepted && bestPhi < std::numeric_limits<double>::infinity()) {
+            xt = std::move(bestX);
+            Ft = std::move(bestF);
+            Wt = bestW;
+            alpha = bestAlpha;
+            accepted = true;
+        }
+        if (!accepted) {
+            setFree(x);
+            break;
+        }
+        result.stepHistory.push_back(alpha);
+        x = std::move(xt);
+        setFree(x); // after the best-point fallback `a` still holds the last trial, not x
+        W = Wt;
+        rPrev = rn;
+        r = Ft - f;
+        rn = r.norm();
+    }
+    result.newtonIterations = k;
+    result.converged = converged;
+    result.nonlinearResidual = scale > 0 ? rn / scale : 0;
+    // before the gauge, as in solveLinear: f.x changes under x -= G phi unless G^T f = 0 (projectSource)
+    result.coenergy = f.dot(x) - W; // W' = f.a - int w(B): stationary value of the energy functional, negated
+    if (options.gaugeSolution && num.nn > 0) x -= G * krylov::solveLaplacian(Gt * G, Gt * x);
+    setFree(x);
+    result.energy = W;
+    result.nu.assign(P, 0.0);
+    lawPass(model, num, a, {nullptr, nullptr, &result.nu});
+    result.setupSeconds += pcSetup;
+    result.solveSeconds = seconds(solveStart) - pcSetup;
+    result.a = std::move(a);
+    centroidField(m, result.a, nullptr, result.B);
+    return result;
+}
+} // namespace
+
+PrismResult solvePrism(const PrismModel& model, const MagnetoOptions& options, const NewtonOptions& newton) {
+    checkModel(model);
+    const bool nonlinear = std::any_of(model.curve.begin(), model.curve.end(), [](const BHCurve* c) { return c != nullptr; });
+    return nonlinear ? solveNewton(model, options, newton) : solveLinear(model, options);
 }
 } // namespace omfdm::d3

@@ -40,7 +40,8 @@ BandTorque arkkioTorque(const PrismMesh& mesh, const std::vector<double>& a, con
     return out;
 }
 
-QuasiStaticMachine::QuasiStaticMachine(MachineModel model, MagnetoOptions options) : model_(std::move(model)), options_(options) {
+QuasiStaticMachine::QuasiStaticMachine(MachineModel model, MagnetoOptions options, NewtonOptions newton)
+    : model_(std::move(model)), options_(options), newton_(newton) {
     // Warm starts carry the ungauged solution from step to step: without the gauge its null-space part
     // grows over a sweep and the iterations climb (22 -> 97 over one electrical period of IEEJ-D).
     options_.gaugeSolution = true;
@@ -94,6 +95,8 @@ MachineSolution QuasiStaticMachine::solve(const MachineState& state, bool warmSt
     pm.nu.assign(P, 1 / kMu0);
     pm.magnetization.assign(P, Vec{0, 0, 0});
     pm.current.assign(P, Vec{0, 0, 0});
+    if (std::any_of(model_.materials.begin(), model_.materials.end(), [](const MachineMaterial& m) { return m.bh != nullptr; }))
+        pm.curve.assign(P, nullptr);
     for (size_t p = 0; p < P; ++p) {
         const size_t t = p % T;
         const int f = mesh.section.region[t];
@@ -107,6 +110,7 @@ MachineSolution QuasiStaticMachine::solve(const MachineState& state, bool warmSt
         }
         if (!inside) continue;
         pm.nu[p] = 1 / (kMu0 * m.mur);
+        if (m.bh) pm.curve[p] = m.bh.get();
         if (m.br != 0) {
             const double m0 = m.br / (kMu0 * m.mur), ang = m.magnetAngle;
             const Vec dir{std::cos(ang), std::sin(ang), 0};
@@ -115,7 +119,9 @@ MachineSolution QuasiStaticMachine::solve(const MachineState& state, bool warmSt
         }
     }
     if (!initial.empty()) pm.initial = &initial;
-    PrismResult r = solvePrism(pm, options_);
+    // as solvePrism decides: Newton only when some prism carries a curve (a B-H part may miss every layer)
+    const bool nonlinear = std::any_of(pm.curve.begin(), pm.curve.end(), [](const BHCurve* c) { return c != nullptr; });
+    PrismResult r = solvePrism(pm, options_, newton_);
 
     MachineSolution out;
     out.steps = state.steps;
@@ -125,7 +131,8 @@ MachineSolution QuasiStaticMachine::solve(const MachineState& state, bool warmSt
     out.energy = r.energy;
     out.converged = r.converged;
     out.iterations = r.iterations;
-    out.relativeResidual = r.relativeResidual;
+    out.newtonIterations = r.newtonIterations;
+    out.relativeResidual = nonlinear ? r.nonlinearResidual : r.relativeResidual;
     mesh_ = std::move(mesh);
     field_ = std::move(r);
     solved_ = true;
