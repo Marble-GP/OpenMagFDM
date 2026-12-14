@@ -74,11 +74,11 @@ inline Arrangement machineSection() {
     face("stator", 17, 0, pi * (400 - 10.5 * 10.5) - kSlots * slotArea);
     for (int k = 0; k < kSlots; ++k) face("slot", 12.25, (30 + 60 * k) * pi / 180, slotArea);
     face("air", 25 * std::sqrt(2.), pi / 4, 3600 - pi * 400);
-    const double arcArea = pi / 3 * (100 - 64);
-    face("magnet", 9, 0, 2 * arcArea);
-    face("magnet", 9, pi, 2 * arcArea);
-    face("air", 9, pi / 2, arcArea);
-    face("air", 9, -pi / 2, arcArea);
+    const double arcArea = pi / 3 * (100 - 64); // a 120 deg sector of the ring 8..10 mm
+    face("magnet", 9, 0, arcArea);
+    face("magnet", 9, pi, arcArea);
+    face("air", 9, pi / 2, arcArea / 2);
+    face("air", 9, -pi / 2, arcArea / 2);
     return a;
 }
 

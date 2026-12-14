@@ -1,7 +1,10 @@
 // IEEJ-D motor on the prism mesh: body-fitted section (CDT) with a structured cylindrical band in the
 // air gap, extruded along z. Linear or nonlinear (B-H) iron, current-driven, Arkkio torque in the band.
 //
-//   prism_motor_bench <arrangement.json> [key=value ...]
+//   prism_motor_bench <arrangement.json | polygons.json> [key=value ...]
+//     the section: a planar arrangement (export_arrangement.py), or a polygon section (lines and arcs,
+//     export_polygons.py) cut into one by the geometry kernel (section_geometry.h)
+//     arrangement_out=path                 write the arrangement built from a polygon section (mm)
 //     band=27.5,28 layers=4 sectors=1440   band radii [mm], radial cells, angular steps
 //     gap=0 hmax=2 growth=1.25 minangle=25 section mesh sizes [mm] (gap 0: the band step)
 //     stack=0,60 nz=2                      laminated stack [mm] and its layers
@@ -30,6 +33,7 @@
 //     turns=1                              series turns of every coil side
 //     puvw=1                               rotor torque by partition-of-unity virtual work as well (against Arkkio)
 #include "machine.h"
+#include "section_geometry.h"
 #include <chrono>
 #include <cmath>
 #include <fstream>
@@ -68,7 +72,7 @@ double since(std::chrono::steady_clock::time_point t) { return std::chrono::dura
 int main(int argc, char** argv) {
     try {
         if (argc < 2) {
-            std::cerr << "usage: prism_motor_bench arrangement.json [key=value ...]\n";
+            std::cerr << "usage: prism_motor_bench arrangement.json|polygons.json [key=value ...]\n";
             return 2;
         }
         Args args;
@@ -80,7 +84,6 @@ int main(int argc, char** argv) {
         }
         const double mm = 1e-3;
         const auto t0 = std::chrono::steady_clock::now();
-        const Arrangement arr = readArrangement(argv[1], mm);
         const auto bandMm = args.list("band", {27.5, 28.0});
         require(bandMm.size() == 2, "band=r_inner,r_outer");
         BandSpec band;
@@ -88,6 +91,14 @@ int main(int argc, char** argv) {
         band.rOuter = bandMm[1] * mm;
         band.layers = int(args.num("layers", 4));
         band.sectors = int(args.num("sectors", 1440));
+        const Json input = readJson(argv[1]);
+        const bool polygons = isPolygonSection(input);
+        const Arrangement arr = polygons ? buildArrangement(polygonSection(input), &band) : readArrangement(argv[1], mm);
+        if (polygons) {
+            std::cout << "arrangement from polygons: " << arr.vertices.size() << " vertices, " << arr.edges.size() << " edges, " << arr.faces.size()
+                      << " faces (" << since(t0) << " s)\n";
+        }
+        if (!args.str("arrangement_out").empty()) writeJson(args.str("arrangement_out"), arrangementJson(arr, mm));
         SectionMeshOptions so;
         so.gapSize = args.num("gap", 0) * mm;
         so.maxSize = args.num("hmax", 2) * mm;

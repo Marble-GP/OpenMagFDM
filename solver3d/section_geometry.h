@@ -1,0 +1,61 @@
+#pragma once
+#include "section_mesh.h"
+
+// Planar arrangement of a machine section from the outlines of its parts (straight segments and circular
+// arcs), the input of the section mesher. Every route into the prism solver (polygons, images, CAD sections)
+// ends here: the parts are cut against each other, a boundary shared by two faces becomes one edge, and the
+// faces get their part, a point inside and their exact area.
+namespace omfdm::d3 {
+// A straight segment from p to q, or a circular arc about c of radius r from angle t0 through the signed angle
+// sweep (counter-clockwise for sweep > 0) with end points p and q; a full circle has |sweep| = 2 pi and p == q.
+struct Curve {
+    bool arc = false;
+    std::array<double, 2> p{}, q{};
+    std::array<double, 2> c{};
+    double r = 0, t0 = 0, sweep = 0;
+
+    static Curve line(const std::array<double, 2>& p, const std::array<double, 2>& q);
+    static Curve circle(const std::array<double, 2>& c, double r);
+    static Curve arcAbout(const std::array<double, 2>& c, double r, double t0, double sweep);
+    // From p to q with the DXF bulge b = tan(sweep / 4) (0: a straight segment, > 0: counter-clockwise).
+    static Curve bulge(const std::array<double, 2>& p, const std::array<double, 2>& q, double b);
+    std::array<double, 2> at(double s) const; // s in [0, 1]
+};
+
+// One part: closed loops (each a chain of curves, the end of one the start of the next) filled by the even-odd
+// rule, so a loop inside another is a hole. Parts are painted in order: a later part covers an earlier one.
+struct SectionPart {
+    std::vector<std::vector<Curve>> loops;
+    std::string role = "part"; // Arrangement::Face::role of its faces
+    Json data;                 // carried into Arrangement::parts (an object; "role" is added)
+};
+
+struct SectionOutline {
+    std::vector<Curve> domain;      // the outer boundary (one closed loop); area no part covers is air
+    std::vector<SectionPart> parts;
+};
+
+struct ArrangementOptions {
+    double tolerance = 0;        // points closer than this are one point [m]; 0: 1e-8 of the outline's extent
+    double deflection = 0.25e-6; // largest distance of an output polyline from its arc [m]
+};
+
+// The arrangement of the parts inside the domain; with a band, its annulus about the origin is painted over
+// everything as the face of role "band" and may cover only air. Faces outside every part are air (part -1).
+// Face part indices refer to outline.parts and Arrangement::parts. Throws when boundaries cross between
+// their polyline points (nearly tangent curves) or the band covers a part.
+Arrangement buildArrangement(const SectionOutline& outline, const BandSpec* band, const ArrangementOptions& options = {});
+
+// Polygon section (JSON), lengths in "units" ("mm" or "m", default "mm"), returned in metres:
+//   {"units": "mm",
+//    "domain": {"box": [x0, y0, x1, y1]} | {"circle": {"center": [x, y], "radius": r}} | {"loop": [[x, y, bulge], ...]},
+//    "parts": [{"loops": [[[x, y], [x, y, bulge], ...], ...], "circles": [{"center": [x, y], "radius": r}], "role": ..., ...}]}
+// A loop lists its vertices once (it closes by itself); the optional bulge of a vertex shapes the curve to the
+// next vertex. The other keys of a part are kept in SectionPart::data.
+SectionOutline polygonSection(const Json& json);
+SectionOutline readPolygonSection(const fs::path& path);
+bool isPolygonSection(const Json& json); // a polygon section rather than an arrangement (readArrangement)
+
+// The arrangement as JSON in the form readArrangement reads, lengths divided by `scale` (0.001: millimetres).
+Json arrangementJson(const Arrangement& arrangement, double scale);
+} // namespace omfdm::d3

@@ -49,8 +49,10 @@ MAGFDM2D=...\MagFDMsolver.exe ./run2d.sh <断面のボクセル> tag 5e6 0 fdm
 set IEEJ_BENCH=work
 freecadcmd -c "exec(open(r'export_arrangement.py').read())"   # arrangement.json(全部品の断面の平面配置)
 freecadcmd -c "exec(open(r'export_section.py').read())"       # section.json(部品ごとの断面ループ、2D 参照用)
+freecadcmd -c "exec(open(r'export_polygons.py').read())"      # polygons.json(部品ごとの断面、線分と円弧のまま)
 
 prism_motor_bench arrangement.json sectors=1440 layers=4 nz=2 theta_e=0          # 押し出し(2D と同じ問題)
+prism_motor_bench polygons.json theta_e=180 arrangement_out=arr.json              # ポリゴンの断面から(幾何カーネル)
 prism_motor_bench arrangement.json sectors=720 layers=2 theta_e=180 ends=real ^
   zgrade=2,1.5 zpad=4,1.5 padlen=20 zextra=-4.25,63.25                            # 空気層と回転子の突き出し
 prism_motor_bench arrangement.json je=0 steps=20                                  # 回転子を 20 ステップ回す(コギング)
@@ -86,3 +88,7 @@ MAGFDM2D=...\MagFDMsolver.exe ./run2d_section.sh 0.0625 sx0625_t0 5e6 0 fem     
   IEEJ-D の標準メッシュ・定格で、Arkkio との差は静止点で 0.4 % 以内、1 電気周期の掃引で最大トルクの 0.6 % 以内。
 - 押し出しモデルのトルクは、帯の分割 720〜5760 で 0.5 % 以内に収束する。同じ断面の画像からの 2D FEM は、ギャップの
   階段近似のため解像度で数 N·m/m 動く。
+- 断面は、平面配置(`arrangement.json`、FreeCAD の generalFuse)のほか、部品ごとの外形(`polygons.json`: 線分と
+  円弧の頂点列、DXF の bulge 形式)からも作れる。後者は solver3d の幾何カーネル(`section_geometry.h`)が、交点での
+  分割、共有境界の統合、面の判定と厳密な面積の計算をする。部品は書いた順に塗り、後の部品が前の部品を覆う。
+  IEEJ-D では、両者の面ごとの面積が 3e-12 で一致し、定格のトルク(純鉄)は θe = 0° で 0.013 %、180° で 0.006 % 差。
