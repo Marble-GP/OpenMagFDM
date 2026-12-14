@@ -223,4 +223,10 @@ if(OMFDM_BUILD_3D)
     if(OMFDM_BUILD_VOXELIZER)
         add_subdirectory(tools/voxelizer)
     endif()
+    # MagFEM3D reads CAD sections (STEP, STL) through the voxelizer when both are built
+    if(TARGET omfdm_voxel_core AND TARGET MagFEM3D)
+        cmake_policy(SET CMP0079 NEW)  # link a target made in another directory
+        target_link_libraries(MagFEM3D PRIVATE omfdm_voxel_core)
+        target_compile_definitions(MagFEM3D PRIVATE OMFDM3D_HAVE_CAD)
+    endif()
 endif()

@@ -62,8 +62,9 @@ SectionMesh buildSectionMesh(const Arrangement& arrangement, const BandSpec& ban
 TriMesh2D rotatedSection(const SectionMesh& section, int steps);
 
 // VTK XML unstructured grid (.vtu, raw appended binary) of the section (triangles, region) or of a
-// prism mesh (wedges, region of the section triangle and optional per-prism vectors).
+// prism mesh (wedges, region of the section triangle and optional per-prism vectors and scalars).
 void writeSectionVtu(const fs::path& path, const TriMesh2D& mesh);
 void writePrismVtu(const fs::path& path, const PrismMesh& mesh,
-                   const std::vector<std::pair<std::string, const std::vector<Vec>*>>& vectors = {});
+                   const std::vector<std::pair<std::string, const std::vector<Vec>*>>& vectors = {},
+                   const std::vector<std::pair<std::string, const std::vector<double>*>>& scalars = {});
 } // namespace omfdm::d3

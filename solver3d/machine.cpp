@@ -65,6 +65,24 @@ QuasiStaticMachine::QuasiStaticMachine(MachineModel model, MagnetoOptions option
         if (sm.mesh.region[t] == sm.bandFace) continue;
         rotorTriangle_[t] = sm.rotorSide[size_t(v[0])] && sm.rotorSide[size_t(v[1])] && sm.rotorSide[size_t(v[2])];
     }
+    // magnetisation per section triangle with the rotor at angle 0 (the section's own coordinates)
+    magnet0_.assign(sm.mesh.triangles.size(), {0.0, 0.0});
+    for (size_t t = 0; t < sm.mesh.triangles.size(); ++t) {
+        const int f = sm.mesh.region[t];
+        if (f == sm.bandFace) continue;
+        const MachineMaterial& m = model_.materials[size_t(f)];
+        if (m.magnetization) {
+            const auto& v = sm.mesh.triangles[t];
+            std::array<double, 2> c{0, 0};
+            for (int k = 0; k < 3; ++k)
+                for (int a = 0; a < 2; ++a) c[size_t(a)] += sm.mesh.nodes[size_t(v[size_t(k)])][size_t(a)] / 3;
+            magnet0_[t] = m.magnetization(c);
+            require(std::isfinite(magnet0_[t][0]) && std::isfinite(magnet0_[t][1]), "Magnetisation is not finite");
+        } else if (m.br != 0) {
+            const double m0 = m.br / (kMu0 * m.mur);
+            magnet0_[t] = {m0 * std::cos(m.magnetAngle), m0 * std::sin(m.magnetAngle)};
+        }
+    }
     for (int f = 0; f < faces; ++f) {
         if (f == sm.bandFace || model_.materials[size_t(f)].phase < 0) continue;
         coilFaces_.push_back(f);
@@ -131,17 +149,15 @@ MachineSolution QuasiStaticMachine::solve(const MachineState& state, bool warmSt
             w.prisms.push_back(p);
             w.current.push_back({0, 0, 1});
         }
-        if (model_.virtualWork && (rotorTriangle_[t] || carries || (inside && (m.mur != 1 || m.bh || m.br != 0))))
+        const std::array<double, 2>& m0 = magnet0_[t];
+        const bool magnet = m0[0] != 0 || m0[1] != 0;
+        if (model_.virtualWork && (rotorTriangle_[t] || carries || (inside && (m.mur != 1 || m.bh || magnet))))
             forceClass[p] = rotorTriangle_[t] ? 2 : 1;
         if (!inside) continue;
         pm.nu[p] = 1 / (kMu0 * m.mur);
         if (m.bh) pm.curve[p] = m.bh.get();
-        if (m.br != 0) {
-            const double m0 = m.br / (kMu0 * m.mur), ang = m.magnetAngle;
-            const Vec dir{std::cos(ang), std::sin(ang), 0};
-            pm.magnetization[p] = rotorTriangle_[t] ? Vec{m0 * (c * dir[0] - s * dir[1]), m0 * (s * dir[0] + c * dir[1]), 0}
-                                                    : Vec{m0 * dir[0], m0 * dir[1], 0};
-        }
+        if (magnet)
+            pm.magnetization[p] = rotorTriangle_[t] ? Vec{c * m0[0] - s * m0[1], s * m0[0] + c * m0[1], 0} : Vec{m0[0], m0[1], 0};
     }
     if (!initial.empty()) pm.initial = &initial;
     // as solvePrism decides: Newton only when some prism carries a curve (a B-H part may miss every layer)
@@ -160,9 +176,11 @@ MachineSolution QuasiStaticMachine::solve(const MachineState& state, bool warmSt
     out.relativeResidual = nonlinear ? r.nonlinearResidual : r.relativeResidual;
     out.phaseLinkage.assign(size_t(phases_), 0.0);
     out.fluxLinkage.assign(size_t(phases_), 0.0);
+    out.sideLinkage.assign(coilFaces_.size(), 0.0);
     for (size_t k = 0; k < coilFaces_.size(); ++k) {
         const MachineMaterial& m = model_.materials[size_t(coilFaces_[k])];
         const double psi = r.linkage[k], area = faceArea_[size_t(coilFaces_[k])];
+        out.sideLinkage[k] = psi;
         out.phaseLinkage[size_t(m.phase)] += m.phaseSign * psi;
         if (m.phaseSign != 0 && area > 0) out.fluxLinkage[size_t(m.phase)] += (m.phaseSign > 0 ? 1 : -1) * m.turns * psi / area;
     }

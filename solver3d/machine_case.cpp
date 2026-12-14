@@ -1,0 +1,1126 @@
+#include "machine_case.h"
+#include "section_geometry.h"
+#include "tinyexpr/tinyexpr.h"
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <fstream>
+#include <iomanip>
+#include <ostream>
+#include <regex>
+#include <sstream>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
+
+namespace omfdm::d3 {
+namespace {
+constexpr double kPi = 3.14159265358979323846;
+constexpr double kMu0 = 4e-7 * kPi;
+using P2 = std::array<double, 2>;
+
+std::string readText(const fs::path& path) {
+    std::ifstream in(path, std::ios::binary);
+    require(bool(in), "Cannot read " + path.u8string());
+    std::ostringstream s;
+    s << in.rdbuf();
+    return s.str();
+}
+
+YAML::Node loadYaml(const fs::path& path) {
+    try {
+        return YAML::Load(readText(path));
+    } catch (const YAML::Exception& e) {
+        throw std::runtime_error("Cannot parse " + path.u8string() + ": " + e.what());
+    }
+}
+
+// Keys of a map: `allowed` are read, `ignored` (2D settings with no 3D meaning) give a warning, others an error.
+void checkKeys(const YAML::Node& n, const std::string& where, const std::set<std::string>& allowed, const std::set<std::string>& ignored,
+               std::vector<std::string>& warnings) {
+    require(n.IsMap(), (where.empty() ? std::string("The YAML") : where) + " must be a map");
+    for (const auto& p : n) {
+        const std::string key = p.first.as<std::string>(), path = where.empty() ? key : where + "." + key;
+        if (allowed.count(key)) continue;
+        if (ignored.count(key)) {
+            warnings.push_back(path + " is not used by the 3D solver (ignored)");
+            continue;
+        }
+        std::string list;
+        for (const auto& a : allowed) list += (list.empty() ? "" : ", ") + a;
+        throw std::runtime_error("Unknown key " + path + " (3D reads " + list + ")");
+    }
+}
+
+YAML::Node merge(const YAML::Node& base, const YAML::Node& over) {
+    YAML::Node out = YAML::Clone(base);
+    for (const auto& p : over) {
+        const std::string key = p.first.as<std::string>();
+        out[key] = p.second.IsMap() && out[key].IsMap() ? merge(out[key], p.second) : YAML::Clone(p.second);
+    }
+    return out;
+}
+
+std::string str(const YAML::Node& n, const std::string& what) {
+    require(n && n.IsScalar(), what + " must be a single value");
+    return n.as<std::string>();
+}
+
+// The magnetisation of a magnet material in the 2D patterns (MagneticFieldAnalyzer), evaluated at a point of the
+// section with the rotor at angle 0; cx, cy are section coordinates (the rotation axis is the origin).
+std::function<P2(const P2&)> magnetizationPattern(const YAML::Node& n, double mur, const Expressions& ex, const std::string& where,
+                                                  std::vector<std::string>& warnings) {
+    checkKeys(n, where, {"Br", "Hc", "pattern", "angle", "p", "cx", "cy", "direction", "orientation_offset", "R_pc", "Mx", "My"}, {}, warnings);
+    auto num = [&](const char* key, double fallback) { return n[key] ? ex.value(n[key], {}, where + "." + key) : fallback; };
+    double m0 = 0;
+    if (n["Br"]) {
+        m0 = num("Br", 0) / (kMu0 * mur); // linear recoil: B = mu0 mur (H + M0), Br at H = 0
+    } else {
+        require(bool(n["Hc"]), where + ": Br or Hc is required");
+        m0 = num("Hc", 0);
+    }
+    const std::string pattern = n["pattern"] ? str(n["pattern"], where + ".pattern") : "parallel";
+    const double cx = num("cx", 0), cy = num("cy", 0), off = num("orientation_offset", 0) * kPi / 180;
+    double dir = 1;
+    if (n["direction"]) {
+        const std::string d = str(n["direction"], where + ".direction");
+        require(d == "outward" || d == "inward", where + ".direction: outward or inward");
+        dir = d == "inward" ? -1 : 1;
+    }
+    if (pattern == "parallel") {
+        const double a = num("angle", 0) * kPi / 180;
+        const P2 v{m0 * std::cos(a), m0 * std::sin(a)};
+        return [v](const P2&) { return v; };
+    }
+    if (pattern == "radial")
+        return [=](const P2& x) {
+            const double t = std::atan2(x[1] - cy, x[0] - cx);
+            return P2{dir * m0 * std::cos(t), dir * m0 * std::sin(t)};
+        };
+    if (pattern == "tangential")
+        return [=](const P2& x) {
+            const double t = std::atan2(x[1] - cy, x[0] - cx);
+            return P2{-dir * m0 * std::sin(t), dir * m0 * std::cos(t)};
+        };
+    const double pv = num("p", pattern == "halbach_continuous" ? 2 : 4);
+    require(pv >= 1 && pv == std::floor(pv), where + ".p: the number of poles");
+    const int p = int(pv);
+    if (pattern == "halbach_continuous") {
+        const double pairs = p / 2.0;
+        return [=](const P2& x) {
+            const double t = pairs * (std::atan2(x[1] - cy, x[0] - cx) - off);
+            return P2{m0 * std::cos(t), m0 * std::sin(t)};
+        };
+    }
+    if (pattern == "radial_array" || pattern == "parallel_array") {
+        const bool parallel = pattern == "parallel_array";
+        const double extra = num("angle", 0) * kPi / 180;
+        return [=](const P2& x) {
+            const double t = std::atan2(x[1] - cy, x[0] - cx), span = 2 * kPi / p;
+            double tp = std::fmod(t - off, 2 * kPi);
+            if (tp < 0) tp += 2 * kPi;
+            const int k = std::clamp(int(std::floor(tp / span)), 0, p - 1);
+            const double sign = k % 2 == 0 ? dir : -dir, a = parallel ? (k + .5) * span + off + extra : t;
+            return P2{sign * m0 * std::cos(a), sign * m0 * std::sin(a)};
+        };
+    }
+    if (pattern == "polar_anisotropy") {
+        const double rpc = num("R_pc", .05);
+        return [=](const P2& x) {
+            double bx = 0, by = 0;
+            for (int k = 0; k < p; ++k) {
+                const double tk = 2 * kPi * k / p + off, sign = k % 2 == 0 ? 1 : -1;
+                const double dx = x[0] - cx - rpc * std::cos(tk), dy = x[1] - cy - rpc * std::sin(tk), r2 = dx * dx + dy * dy;
+                if (r2 < 1e-20) continue;
+                bx += sign * -dy / r2;
+                by += sign * dx / r2;
+            }
+            const double b = std::hypot(bx, by) + 1e-20;
+            return P2{m0 * bx / b, m0 * by / b};
+        };
+    }
+    if (pattern == "custom") {
+        require(n["Mx"] && n["My"], where + ": the custom pattern needs Mx and My");
+        // As in 2D, the text Hc stands for the magnetisation magnitude; x, y, r, theta are section coordinates.
+        struct Custom {
+            te_parser px, py;
+            double x = 0, y = 0, r = 0, theta = 0, mu0 = kMu0;
+        };
+        auto s = std::make_shared<Custom>();
+        auto prepare = [&](te_parser& parser, const char* key) {
+            std::string text = ex.substitute(str(n[key], where + "." + key), {}, where + "." + key);
+            std::ostringstream hc;
+            hc.precision(17);
+            hc << '(' << m0 << ')';
+            for (size_t pos = 0; (pos = text.find("Hc", pos)) != std::string::npos; pos += hc.str().size()) text.replace(pos, 2, hc.str());
+            for (auto& [name, ptr] : std::vector<std::pair<const char*, double*>>{{"x", &s->x}, {"y", &s->y}, {"r", &s->r}, {"theta", &s->theta}, {"mu0", &s->mu0}})
+                parser.add_variable_or_function({name, ptr});
+            require(parser.compile(text), where + "." + key + ": invalid expression " + text);
+        };
+        prepare(s->px, "Mx");
+        prepare(s->py, "My");
+        return [s](const P2& x) {
+            s->x = x[0];
+            s->y = x[1];
+            s->r = std::hypot(x[0], x[1]);
+            s->theta = std::atan2(x[1], x[0]);
+            return P2{s->px.evaluate(), s->py.evaluate()};
+        };
+    }
+    throw std::runtime_error(where + ".pattern: unknown pattern " + pattern +
+                             " (parallel, radial, tangential, halbach_continuous, radial_array, parallel_array, polar_anisotropy, custom)");
+}
+
+CaseMaterial readMaterial(const std::string& name, const YAML::Node& n, const Expressions& ex, std::vector<std::string>& warnings) {
+    CaseMaterial m;
+    m.name = name;
+    const std::string where = "materials." + name;
+    checkKeys(n, where, {"rgb", "preset", "mu_r", "B-H", "jz", "magnetization"}, {"calc_force", "fem_max_spacing", "coarsen", "coarsen_ratio"},
+              warnings);
+    if (n["rgb"]) {
+        require(n["rgb"].IsSequence() && n["rgb"].size() == 3, where + ".rgb: three integers 0..255");
+        for (size_t k = 0; k < 3; ++k) {
+            const double v = ex.value(n["rgb"][k], {}, where + ".rgb");
+            require(v >= 0 && v <= 255 && v == std::floor(v), where + ".rgb: three integers 0..255");
+            m.rgb[k] = int(v);
+        }
+        m.hasRgb = true;
+    }
+    if (n["B-H"]) {
+        if (n["mu_r"]) warnings.push_back(where + ": both B-H and mu_r given, B-H used");
+        const YAML::Node bh = n["B-H"];
+        if (bh.IsScalar()) {
+            const std::string text = bh.as<std::string>();
+            require(text.find("$H") != std::string::npos, where + ".B-H: a formula of $H (B in T, H in A/m) or [[H...], [B...]]");
+            m.bh = std::make_shared<const BHCurve>(BHCurve::fromFunction([&](double h) { return ex.value(text, {{"H", h}}, where + ".B-H"); }));
+        } else {
+            require(bh.IsSequence() && bh.size() == 2 && bh[0].IsSequence() && bh[1].IsSequence() && bh[0].size() == bh[1].size() && bh[0].size() >= 2,
+                    where + ".B-H: a formula of $H or [[H...], [B...]] of equal length (at least 2)");
+            std::vector<double> H, B;
+            for (size_t k = 0; k < bh[0].size(); ++k) {
+                H.push_back(ex.value(bh[0][k], {}, where + ".B-H"));
+                B.push_back(ex.value(bh[1][k], {}, where + ".B-H"));
+                require(H.back() >= 0, where + ".B-H: demagnetisation curves (H < 0) are 2D only; give the magnet's Br and mu_r");
+            }
+            m.bh = std::make_shared<const BHCurve>(H, B);
+        }
+    } else if (n["mu_r"]) {
+        require(n["mu_r"].IsScalar(), where + ".mu_r: tables of mu_r are 2D only; give the B-H curve");
+        const std::string text = n["mu_r"].as<std::string>();
+        require(text.find("$H") == std::string::npos, where + ".mu_r: an H-dependent mu_r is 2D only; give the B-H curve");
+        m.mur = ex.value(text, {}, where + ".mu_r");
+        require(m.mur > 0, where + ".mu_r must be positive");
+    }
+    if (n["jz"]) m.jz = str(n["jz"], where + ".jz");
+    if (n["magnetization"]) {
+        require(!m.bh, where + ": a magnet needs a linear mu_r (its recoil permeability), not a B-H curve");
+        m.magnetization = magnetizationPattern(n["magnetization"], m.mur, ex, where + ".magnetization", warnings);
+    }
+    return m;
+}
+
+bool sameValue(const Json& v, const std::string& s) {
+    if (v.is_string()) return v.get<std::string>() == s;
+    if (v.is_boolean()) return (v.get<bool>() ? "true" : "false") == s;
+    if (v.is_number()) {
+        try {
+            size_t used = 0;
+            const double x = std::stod(s, &used), y = v.get<double>();
+            return used == s.size() && std::abs(x - y) <= 1e-12 * std::max(1.0, std::abs(y));
+        } catch (...) {
+            return false;
+        }
+    }
+    return false;
+}
+
+std::string clip(const std::string& s, size_t n = 160) { return s.size() <= n ? s : s.substr(0, n) + "..."; }
+} // namespace
+
+std::string Expressions::substitute(const std::string& text, const std::map<std::string, double>& runtime, const std::string& what) const {
+    static const std::regex variable(R"(\$([A-Za-z_][A-Za-z_0-9]*))");
+    const std::string label = what.empty() ? "" : " in " + what;
+    std::string out;
+    size_t last = 0;
+    for (auto it = std::sregex_iterator(text.begin(), text.end(), variable); it != std::sregex_iterator(); ++it) {
+        const std::string name = (*it)[1].str();
+        double v = 0;
+        if (const auto r = runtime.find(name); r != runtime.end()) {
+            v = r->second;
+        } else if (name == "pi") {
+            v = kPi;
+        } else if (name == "e") {
+            v = std::exp(1.0);
+        } else if (name == "mu0") {
+            v = kMu0;
+        } else if (const auto t = text_.find(name); t != text_.end()) {
+            // user variables go in as text, so that they may use runtime values such as $step (as in 2D)
+            require(resolving_.insert(name).second, "Variable $" + name + " depends on itself");
+            std::string inner;
+            try {
+                inner = substitute(t->second, runtime, "variable $" + name);
+            } catch (...) {
+                resolving_.erase(name);
+                throw;
+            }
+            resolving_.erase(name);
+            out += text.substr(last, size_t(it->position()) - last) + "(" + inner + ")";
+            last = size_t(it->position() + it->length());
+            continue;
+        } else {
+            throw std::runtime_error("Undefined variable $" + name + label + (name == "N" ? " ($N, a pixel count, is 2D only)" : ""));
+        }
+        out += text.substr(last, size_t(it->position()) - last);
+        std::ostringstream s;
+        s.precision(17);
+        s << '(' << v << ')';
+        out += s.str();
+        last = size_t(it->position() + it->length());
+    }
+    return out + text.substr(last);
+}
+
+Expressions::Expressions(const YAML::Node& variables) {
+    if (!variables) return;
+    require(variables.IsMap(), "variables must be a map");
+    static const std::set<std::string> reserved{"step", "H", "A", "N", "dx", "dy", "dr", "dtheta", "pi", "e", "mu0"};
+    for (const auto& p : variables) {
+        const std::string name = p.first.as<std::string>();
+        require(std::regex_match(name, std::regex("[A-Za-z_][A-Za-z_0-9]*")), "Invalid variable name " + name);
+        require(!reserved.count(name), "Variable name $" + name + " is reserved");
+        require(p.second.IsScalar(), "Variable $" + name + " must be a number or an expression");
+        text_[name] = p.second.as<std::string>();
+    }
+}
+
+double Expressions::value(const std::string& text, const std::map<std::string, double>& runtime, const std::string& what) const {
+    const std::string label = what.empty() ? "" : " in " + what;
+    te_parser parser;
+    require(parser.compile(substitute(text, runtime, what)), "Invalid expression" + label + ": " + text);
+    const double v = parser.evaluate();
+    require(std::isfinite(v), "The expression" + label + " is not finite: " + text);
+    return v;
+}
+
+double Expressions::value(const YAML::Node& node, const std::map<std::string, double>& runtime, const std::string& what) const {
+    return value(str(node, what), runtime, what);
+}
+
+int MachineCase::material(const std::string& name) const {
+    for (size_t i = 0; i < materials.size(); ++i)
+        if (materials[i].name == name) return int(i);
+    return -1;
+}
+
+MachineCase readMachineCase(const fs::path& yamlPath) {
+    MachineCase c;
+    c.source = fs::absolute(yamlPath);
+    const YAML::Node y = loadYaml(c.source);
+    require(y.IsMap(), "The YAML must be a map");
+    require(y["dimension"] && y["dimension"].IsScalar() && y["dimension"].as<std::string>() == "3",
+            "MagFEM3D reads analyses with dimension: 3 (2D analyses run in MagFDMsolver)");
+    require(!y["model_3d"], "model_3d describes a voxel model (MagFDM3D), not a machine section");
+    auto& w = c.warnings;
+    checkKeys(y, "",
+              {"dimension", "variables", "omp", "section", "gap_band", "section_mesh", "stack", "material_presets", "materials", "flux_linkage",
+               "transient", "solver_3d", "torque", "export"},
+              {"coordinate_system", "mesh", "polar_domain", "boundary_conditions", "polar_boundary_conditions", "nonlinear_solver",
+               "domain_decomposition", "solver"},
+              w);
+    c.expressions = Expressions(y["variables"]);
+    const Expressions& ex = c.expressions;
+    auto num = [&](const YAML::Node& n, const std::string& what) {
+        require(bool(n), what + " is required");
+        return ex.value(n, {}, what);
+    };
+    auto numOr = [&](const YAML::Node& n, double fallback, const std::string& what) { return n ? ex.value(n, {}, what) : fallback; };
+    auto integer = [&](const YAML::Node& n, int fallback, const std::string& what) {
+        if (!n) return fallback;
+        const double v = ex.value(n, {}, what);
+        require(v == std::floor(v) && std::abs(v) < 1e9, what + " must be an integer");
+        return int(v);
+    };
+    auto flag = [&](const YAML::Node& n, bool fallback, const std::string& what) {
+        if (!n) return fallback;
+        bool v = false;
+        require(n.IsScalar() && YAML::convert<bool>::decode(n, v), what + " must be true or false");
+        return v;
+    };
+    auto file = [&](const YAML::Node& n, const std::string& what) {
+        return (c.source.parent_path() / fs::u8path(str(n, what))).lexically_normal();
+    };
+    auto list = [&](const YAML::Node& n, size_t size, const std::string& what) {
+        require(n && n.IsSequence() && (size == 0 || n.size() == size), what + " must be a list" + (size ? " of " + std::to_string(size) + " numbers" : ""));
+        std::vector<double> v;
+        for (const auto& x : n) v.push_back(ex.value(x, {}, what));
+        return v;
+    };
+
+    if (const YAML::Node o = y["omp"]) {
+        checkKeys(o, "omp", {"threads"}, {}, w);
+        c.threads = integer(o["threads"], 0, "omp.threads");
+        require(c.threads >= 0 && c.threads <= 1024, "omp.threads must be 0..1024");
+    }
+
+    // the section
+    const YAML::Node s = y["section"];
+    require(s && s.IsMap(), "section is required: polygons, image or cad");
+    checkKeys(s, "section", {"polygons", "image", "cad", "parts"}, {}, w);
+    require((s["polygons"] ? 1 : 0) + (s["image"] ? 1 : 0) + (s["cad"] ? 1 : 0) == 1, "section needs exactly one of polygons, image and cad");
+    if (s["polygons"]) {
+        c.sectionKind = "polygons";
+        c.sectionFile = file(s["polygons"], "section.polygons");
+    } else if (const YAML::Node im = s["image"]) {
+        c.sectionKind = "image";
+        checkKeys(im, "section.image", {"file", "pixel_size", "origin", "air_rgb", "fit", "fit_tolerance"}, {}, w);
+        c.sectionFile = file(im["file"], "section.image.file");
+        c.pixel = num(im["pixel_size"], "section.image.pixel_size");
+        require(c.pixel > 0, "section.image.pixel_size must be positive");
+        if (im["origin"]) {
+            const auto o = list(im["origin"], 2, "section.image.origin");
+            c.hasOrigin = true;
+            c.origin = {o[0], o[1]};
+        }
+        if (im["air_rgb"]) {
+            const auto v = list(im["air_rgb"], 3, "section.image.air_rgb");
+            for (size_t k = 0; k < 3; ++k) {
+                require(v[k] >= 0 && v[k] <= 255 && v[k] == std::floor(v[k]), "section.image.air_rgb: three integers 0..255");
+                c.airRgb[k] = int(v[k]);
+            }
+        }
+        c.fit.fit = flag(im["fit"], true, "section.image.fit");
+        c.fit.tolerance = numOr(im["fit_tolerance"], c.fit.tolerance, "section.image.fit_tolerance");
+        require(c.fit.tolerance > 0, "section.image.fit_tolerance must be positive");
+    } else {
+        const YAML::Node cd = s["cad"];
+        c.sectionKind = "cad";
+        checkKeys(cd, "section.cad", {"file", "z", "box", "part_data", "deflection", "fit_tolerance", "corner_deg", "stl_unit"}, {}, w);
+        c.sectionFile = file(cd["file"], "section.cad.file");
+        c.cadZ = num(cd["z"], "section.cad.z");
+        if (cd["box"]) {
+            const auto b = list(cd["box"], 4, "section.cad.box");
+            require(b[2] > b[0] && b[3] > b[1], "section.cad.box: [x0, y0, x1, y1] with x1 > x0 and y1 > y0");
+            c.hasBox = true;
+            c.box = {b[0], b[1], b[2], b[3]};
+        }
+        if (cd["part_data"]) c.partData = file(cd["part_data"], "section.cad.part_data");
+        c.deflection = numOr(cd["deflection"], c.deflection, "section.cad.deflection");
+        c.fitTolerance = numOr(cd["fit_tolerance"], c.fitTolerance, "section.cad.fit_tolerance");
+        c.cornerDeg = numOr(cd["corner_deg"], c.cornerDeg, "section.cad.corner_deg");
+        c.stlUnit = numOr(cd["stl_unit"], c.stlUnit, "section.cad.stl_unit");
+        require(c.deflection > 0 && c.fitTolerance > 0 && c.stlUnit > 0, "section.cad: deflection, fit_tolerance and stl_unit must be positive");
+        require(c.cornerDeg > 0 && c.cornerDeg < 90, "section.cad.corner_deg must be between 0 and 90");
+    }
+    if (const YAML::Node parts = s["parts"]) {
+        require(c.sectionKind != "image", "section.parts: the parts of an image are the materials with rgb");
+        require(parts.IsSequence(), "section.parts must be a list of {match: {key: value}, material: name}");
+        for (const auto& r : parts) {
+            checkKeys(r, "section.parts[]", {"match", "material"}, {}, w);
+            PartRule rule;
+            rule.material = str(r["material"], "section.parts[].material");
+            require(r["match"] && r["match"].IsMap() && r["match"].size() > 0, "section.parts[].match must be a map of part keys and values");
+            for (const auto& m : r["match"]) rule.match.emplace_back(m.first.as<std::string>(), str(m.second, "section.parts[].match"));
+            c.partRules.push_back(rule);
+        }
+    }
+
+    // the air-gap band and the section mesh
+    const YAML::Node g = y["gap_band"];
+    require(g && g.IsMap(), "gap_band is required: r_inner, r_outer [m] of the air-gap band about the rotation axis");
+    checkKeys(g, "gap_band", {"r_inner", "r_outer", "layers", "sectors"}, {}, w);
+    c.band.rInner = num(g["r_inner"], "gap_band.r_inner");
+    c.band.rOuter = num(g["r_outer"], "gap_band.r_outer");
+    require(c.band.rInner > 0 && c.band.rOuter > c.band.rInner, "gap_band: 0 < r_inner < r_outer");
+    c.band.layers = integer(g["layers"], c.band.layers, "gap_band.layers");
+    c.band.sectors = integer(g["sectors"], c.band.sectors, "gap_band.sectors");
+    require(c.band.layers >= 2 && c.band.sectors >= 8, "gap_band: layers >= 2 and sectors >= 8");
+    if (const YAML::Node m = y["section_mesh"]) {
+        checkKeys(m, "section_mesh", {"gap_size", "max_size", "growth", "min_angle_deg", "deflection", "max_nodes"}, {}, w);
+        c.mesh.gapSize = numOr(m["gap_size"], c.mesh.gapSize, "section_mesh.gap_size");
+        c.mesh.maxSize = numOr(m["max_size"], c.mesh.maxSize, "section_mesh.max_size");
+        c.mesh.growth = numOr(m["growth"], c.mesh.growth, "section_mesh.growth");
+        c.mesh.minAngleDeg = numOr(m["min_angle_deg"], c.mesh.minAngleDeg, "section_mesh.min_angle_deg");
+        c.mesh.deflection = numOr(m["deflection"], c.mesh.deflection, "section_mesh.deflection");
+        c.mesh.maxNodes = integer(m["max_nodes"], c.mesh.maxNodes, "section_mesh.max_nodes");
+        require(c.mesh.gapSize >= 0 && c.mesh.maxSize >= 0 && c.mesh.growth > 1 && c.mesh.deflection > 0 && c.mesh.maxNodes > 0,
+                "section_mesh: sizes >= 0, growth > 1, deflection > 0, max_nodes > 0");
+        require(c.mesh.minAngleDeg > 0 && c.mesh.minAngleDeg <= 33, "section_mesh.min_angle_deg must be in (0, 33]");
+    }
+
+    // the stack
+    const YAML::Node st = y["stack"];
+    require(st && st.IsMap(), "stack is required: z0, z1 [m]");
+    checkKeys(st, "stack", {"z0", "z1", "layers", "grading", "air", "part_ends", "extra_levels"}, {}, w);
+    c.z0 = num(st["z0"], "stack.z0");
+    c.z1 = num(st["z1"], "stack.z1");
+    require(c.z1 > c.z0, "stack: z1 > z0");
+    c.layers = integer(st["layers"], c.layers, "stack.layers");
+    require(c.layers >= 1, "stack.layers must be at least 1");
+    if (const YAML::Node gr = st["grading"]) {
+        require(!st["layers"], "stack: layers or grading, not both");
+        checkKeys(gr, "stack.grading", {"first", "ratio"}, {}, w);
+        c.gradeFirst = num(gr["first"], "stack.grading.first");
+        c.gradeRatio = numOr(gr["ratio"], 1.25, "stack.grading.ratio");
+        require(c.gradeFirst > 0 && c.gradeRatio >= 1, "stack.grading: first > 0 and ratio >= 1");
+    }
+    if (const YAML::Node air = st["air"]) {
+        checkKeys(air, "stack.air", {"layers", "ratio", "length"}, {}, w);
+        c.airLayers = integer(air["layers"], 0, "stack.air.layers");
+        c.airRatio = numOr(air["ratio"], c.airRatio, "stack.air.ratio");
+        c.airLength = c.airLayers > 0 ? num(air["length"], "stack.air.length") : 0;
+        require(c.airLayers >= 0 && c.airRatio > 0 && (c.airLayers == 0 || c.airLength > 0), "stack.air: layers >= 0, ratio > 0, length > 0");
+    }
+    if (st["part_ends"]) {
+        const std::string e = str(st["part_ends"], "stack.part_ends");
+        require(e == "extended" || e == "actual", "stack.part_ends: extended (every part spans the stack) or actual (the parts' own z range)");
+        c.actualEnds = e == "actual";
+        require(!c.actualEnds || c.sectionKind != "image", "stack.part_ends: actual needs parts with a z range (polygons or cad)");
+    }
+    if (st["extra_levels"]) c.extraLevels = list(st["extra_levels"], 0, "stack.extra_levels");
+
+    // materials (2D format)
+    const YAML::Node presets = y["material_presets"];
+    require(!presets || presets.IsMap(), "material_presets must be a map");
+    const YAML::Node mats = y["materials"];
+    require(mats && mats.IsMap() && mats.size() > 0, "materials is required");
+    for (const auto& p : mats) {
+        const std::string name = p.first.as<std::string>();
+        require(c.material(name) < 0, "Duplicate material " + name);
+        YAML::Node v = p.second;
+        require(v.IsMap(), "materials." + name + " must be a map");
+        if (v["preset"]) {
+            const std::string preset = str(v["preset"], "materials." + name + ".preset");
+            require(presets && presets[preset] && presets[preset].IsMap(), "materials." + name + ": unknown preset " + preset);
+            v = merge(presets[preset], v);
+        }
+        c.materials.push_back(readMaterial(name, v, ex, w));
+    }
+    for (const auto& r : c.partRules) require(c.material(r.material) >= 0, "section.parts: unknown material " + r.material);
+
+    // flux linkage (the material form of 2D) and the windings
+    if (const YAML::Node fl = y["flux_linkage"]) {
+        require(fl.IsSequence(), "flux_linkage must be a list");
+        for (const auto& e : fl) {
+            require(e.IsMap() && !e["path"] && !e["points"] && !e["point_a"] && !e["point_b"],
+                    "flux_linkage: the 3D solver reads the material form {name, material_a, material_b}");
+            checkKeys(e, "flux_linkage[]", {"name", "material_a", "material_b"}, {}, w);
+            FluxEntry f;
+            f.name = str(e["name"], "flux_linkage[].name");
+            require(std::regex_match(f.name, std::regex("[A-Za-z0-9_.+-]+")), "flux_linkage: name " + f.name + " (letters, digits, _ . + -)");
+            if (e["material_a"]) f.a = str(e["material_a"], "flux_linkage[].material_a");
+            if (e["material_b"]) f.b = str(e["material_b"], "flux_linkage[].material_b");
+            require(!f.a.empty() || !f.b.empty(), "flux_linkage " + f.name + ": material_a or material_b is required");
+            for (const std::string* m : {&f.a, &f.b})
+                if (!m->empty()) {
+                    const int i = c.material(*m);
+                    require(i >= 0, "flux_linkage " + f.name + ": unknown material " + *m);
+                    c.materials[size_t(i)].winding = true;
+                }
+            for (const auto& other : c.flux) require(other.name != f.name, "flux_linkage: duplicate name " + f.name);
+            c.flux.push_back(f);
+        }
+    }
+    for (auto& m : c.materials) {
+        if (m.jz.empty()) continue;
+        // a constant zero current density makes no winding (2D files give jz: 0 to air)
+        const double j0 = ex.value(m.jz, {{"step", 0}, {"A", 1}}, "materials." + m.name + ".jz");
+        if (j0 != 0 || m.jz.find('$') != std::string::npos) m.winding = true;
+    }
+
+    // rotor steps
+    if (const YAML::Node t = y["transient"]) {
+        checkKeys(t, "transient", {"enabled", "total_steps", "enable_sliding", "slides"},
+                  {"parallel_chunks", "slide_direction", "slide_region_start", "slide_region_end", "slide_pixels_per_step", "export_fields"}, w);
+        if (flag(t["enabled"], false, "transient.enabled")) {
+            c.totalSteps = integer(t["total_steps"], 0, "transient.total_steps");
+            require(c.totalSteps >= 1, "transient.total_steps must be at least 1");
+            if (flag(t["enable_sliding"], bool(t["slides"]), "transient.enable_sliding")) {
+                const YAML::Node sl = t["slides"];
+                require(sl && sl.IsSequence() && sl.size() >= 1, "transient.slides: the rotor slide {kind: band, angle_deg}");
+                const YAML::Node r = sl[0];
+                checkKeys(r, "transient.slides[0]", {"name", "kind", "angle_deg", "angle_rad"},
+                          {"direction", "region_start", "region_end", "pixels_per_step", "wrap_mode"}, w);
+                require(!r["kind"] || str(r["kind"], "transient.slides[0].kind") == "band", "transient.slides[0].kind: the 3D rotor slide is a band");
+                double angle = 0;
+                if (r["angle_rad"]) {
+                    angle = num(r["angle_rad"], "transient.slides[0].angle_rad");
+                } else {
+                    require(bool(r["angle_deg"]), "transient.slides[0]: angle_deg (the rotor turn per step) is required");
+                    angle = num(r["angle_deg"], "transient.slides[0].angle_deg") * kPi / 180;
+                }
+                const double steps = angle / (2 * kPi / c.band.sectors);
+                std::ostringstream m;
+                m << "transient.slides[0]: the rotor turn per step must be a whole number of band steps (360 / " << c.band.sectors << " = "
+                  << 360.0 / c.band.sectors << " deg)";
+                require(std::abs(steps - std::round(steps)) < 1e-6, m.str());
+                c.bandStepsPerStep = int(std::lround(steps));
+                if (sl.size() > 1) w.push_back("transient.slides: only the first slide (the rotor) is used");
+            }
+        }
+    }
+
+    if (const YAML::Node sv = y["solver_3d"]) {
+        checkKeys(sv, "solver_3d", {"linear", "newton", "warm_start"}, {}, w);
+        if (const YAML::Node l = sv["linear"]) {
+            checkKeys(l, "solver_3d.linear", {"preconditioner", "tolerance", "max_iterations"}, {}, w);
+            if (l["preconditioner"]) {
+                const std::string pc = str(l["preconditioner"], "solver_3d.linear.preconditioner");
+                require(pc == "hx" || pc == "jacobi", "solver_3d.linear.preconditioner: hx or jacobi");
+                c.linear.preconditioner = pc == "jacobi" ? Preconditioner::Jacobi : Preconditioner::HiptmairXu;
+            }
+            c.linear.tolerance = numOr(l["tolerance"], c.linear.tolerance, "solver_3d.linear.tolerance");
+            c.linear.maxIterations = integer(l["max_iterations"], c.linear.maxIterations, "solver_3d.linear.max_iterations");
+            require(c.linear.tolerance > 0 && c.linear.maxIterations > 0, "solver_3d.linear: tolerance > 0, max_iterations > 0");
+        }
+        if (const YAML::Node nw = sv["newton"]) {
+            checkKeys(nw, "solver_3d.newton", {"tolerance", "max_iterations", "eta_max", "line_search_sigma", "max_step"}, {}, w);
+            c.newton.tolerance = numOr(nw["tolerance"], c.newton.tolerance, "solver_3d.newton.tolerance");
+            c.newton.maxIterations = integer(nw["max_iterations"], c.newton.maxIterations, "solver_3d.newton.max_iterations");
+            c.newton.etaMax = numOr(nw["eta_max"], c.newton.etaMax, "solver_3d.newton.eta_max");
+            c.newton.lineSearchSigma = numOr(nw["line_search_sigma"], c.newton.lineSearchSigma, "solver_3d.newton.line_search_sigma");
+            c.newton.maxStep = numOr(nw["max_step"], c.newton.maxStep, "solver_3d.newton.max_step");
+            require(c.newton.tolerance > 0 && c.newton.maxIterations > 0 && c.newton.etaMax > 0 && c.newton.lineSearchSigma > 0 && c.newton.maxStep >= 1,
+                    "solver_3d.newton: positive tolerance, max_iterations, eta_max, line_search_sigma; max_step >= 1");
+        }
+        c.warmStart = flag(sv["warm_start"], true, "solver_3d.warm_start");
+    }
+    if (const YAML::Node tq = y["torque"]) {
+        checkKeys(tq, "torque", {"partition_virtual_work"}, {}, w);
+        c.virtualWork = flag(tq["partition_virtual_work"], false, "torque.partition_virtual_work");
+    }
+    if (const YAML::Node e = y["export"]) {
+        checkKeys(e, "export", {"fields", "field_every"}, {"format", "precision", "async", "async_queue_depth", "tiff"}, w);
+        c.fields = flag(e["fields"], true, "export.fields");
+        c.fieldEvery = integer(e["field_every"], 1, "export.field_every");
+        require(c.fieldEvery >= 1, "export.field_every must be at least 1");
+    }
+    return c;
+}
+
+namespace {
+// The folder's input snapshot: the YAML as given, the section's files, and config.yaml naming the copies; the
+// run reads config.yaml.
+fs::path snapshotInputs(const MachineCase& c, const fs::path& out) {
+    const fs::path dir = out / ".inputs";
+    fs::create_directories(dir);
+    Json files = Json::array();
+    auto copy = [&](const fs::path& source, const std::string& name) {
+        const std::string hash = digest(source);
+        fs::copy_file(source, dir / name);
+        require(digest(dir / name) == hash, "The input " + source.u8string() + " changed while it was copied");
+        files.push_back({{"path", ".inputs/" + name}, {"sha256", hash}, {"source", source.u8string()}});
+        return name;
+    };
+    copy(c.source, "source-config.yaml");
+    YAML::Node y = loadYaml(dir / "source-config.yaml");
+    const std::string section = copy(c.sectionFile, "section" + c.sectionFile.extension().u8string());
+    if (c.sectionKind == "polygons")
+        y["section"]["polygons"] = section;
+    else
+        y["section"][c.sectionKind]["file"] = section;
+    if (!c.partData.empty()) y["section"]["cad"]["part_data"] = copy(c.partData, "part_data" + c.partData.extension().u8string());
+    const fs::path config = dir / "config.yaml";
+    {
+        YAML::Emitter e;
+        e << y;
+        std::ofstream f(config, std::ios::binary);
+        f << e.c_str() << '\n';
+        require(bool(f), "Cannot write " + config.u8string());
+    }
+    writeJson(out / "run-inputs.json",
+              {{"version", 1}, {"solver", "MagFEM3D"}, {"files", files}, {"effectiveConfig", ".inputs/config.yaml"}, {"effectiveConfigHash", digest(config)}});
+    return config;
+}
+
+int materialOfPart(const MachineCase& c, const Json& data, size_t k) {
+    if (data.contains("material") && data["material"].is_string()) {
+        const int i = c.material(data["material"].get<std::string>());
+        require(i >= 0, "Section part " + std::to_string(k) + " names the material " + data["material"].get<std::string>() + ", which materials does not define");
+        return i;
+    }
+    for (const auto& r : c.partRules) {
+        bool all = true;
+        for (const auto& [key, value] : r.match) all = all && data.contains(key) && sameValue(data[key], value);
+        if (all) return c.material(r.material);
+    }
+    throw std::runtime_error("No material for section part " + std::to_string(k) + " " + clip(data.dump()) + ": add a section.parts rule");
+}
+
+// z levels [m]: graded air below, the stack (uniform or graded from both ends), graded air above; extra levels move
+// the nearest inner level onto them.
+std::vector<double> zLevels(const MachineCase& c) {
+    std::vector<double> stack;
+    if (c.gradeFirst > 0) {
+        std::vector<double> half{0};
+        double w = c.gradeFirst;
+        const double h = .5 * (c.z1 - c.z0);
+        while (half.back() + w < h - .5 * w) {
+            half.push_back(half.back() + w);
+            w *= c.gradeRatio;
+        }
+        const double scale = h / (half.back() + w);
+        for (double& v : half) v *= scale;
+        for (double v : half) stack.push_back(c.z0 + v);
+        for (size_t i = half.size(); i-- > 0;) stack.push_back(c.z1 - half[i]);
+    } else {
+        for (int i = 0; i <= c.layers; ++i) stack.push_back(c.z0 + (c.z1 - c.z0) * i / c.layers);
+    }
+    std::vector<double> pad; // widths from the stack outwards
+    if (c.airLayers > 0) {
+        double sum = 0;
+        for (int i = 0; i < c.airLayers; ++i) sum += std::pow(c.airRatio, i);
+        for (int i = 0; i < c.airLayers; ++i) pad.push_back(c.airLength * std::pow(c.airRatio, i) / sum);
+    }
+    std::vector<double> z;
+    double zb = c.z0;
+    for (double w : pad) zb -= w;
+    z.push_back(zb);
+    for (size_t i = pad.size(); i-- > 0;) z.push_back(z.back() + pad[i]);
+    z.insert(z.end(), stack.begin() + 1, stack.end());
+    for (double w : pad) z.push_back(z.back() + w);
+    const size_t first = pad.size(), last = pad.size() + stack.size() - 1; // stack end levels
+    std::vector<uint8_t> moved(z.size(), 0);
+    for (double e : c.extraLevels) {
+        size_t best = 0;
+        for (size_t i = 1; i < z.size(); ++i)
+            if (std::abs(z[i] - e) < std::abs(z[best] - e)) best = i;
+        if (z[best] == e) continue; // already a level
+        require(best > 0 && best + 1 < z.size() && e > z[best - 1] && e < z[best + 1], "stack.extra_levels: a level outside the mesh");
+        require(best != first && best != last, "stack.extra_levels: a level would move a stack end");
+        require(!moved[best], "stack.extra_levels: two levels would move the same mesh level (use more stack layers)");
+        moved[best] = 1;
+        z[best] = e;
+    }
+    return z;
+}
+
+std::string colourOf(const CaseMaterial& m, size_t index) {
+    static const char* palette[] = {"#4e79a7", "#f28e2b", "#e15759", "#76b7b2", "#59a14f", "#edc948", "#b07aa1", "#ff9da7", "#9c755f", "#bab0ac"};
+    if (m.hasRgb) {
+        char s[8];
+        std::snprintf(s, sizeof s, "#%02x%02x%02x", m.rgb[0], m.rgb[1], m.rgb[2]);
+        return s;
+    }
+    return palette[index % (sizeof palette / sizeof *palette)];
+}
+
+std::string xml(const std::string& s) {
+    std::string o;
+    for (char ch : s) {
+        if (ch == '&') o += "&amp;";
+        else if (ch == '<') o += "&lt;";
+        else if (ch == '>') o += "&gt;";
+        else if (ch == '"') o += "&quot;";
+        else o += ch;
+    }
+    return o;
+}
+
+// The section check figure: the mesh triangles filled by material, the arrangement's edges, the face numbers and a
+// table of the materials (exact area, largest relative area error of the meshed faces).
+void writeSectionSvg(const fs::path& path, const Arrangement& arr, const SectionMesh& sm, const std::vector<int>& faceMaterial, const MachineCase& c,
+                     const std::vector<double>& faceError) {
+    double x0 = 1e300, y0 = 1e300, x1 = -1e300, y1 = -1e300;
+    for (const auto& p : sm.mesh.nodes) {
+        x0 = std::min(x0, p[0]);
+        y0 = std::min(y0, p[1]);
+        x1 = std::max(x1, p[0]);
+        y1 = std::max(y1, p[1]);
+    }
+    const double mm = 1e3, W = (x1 - x0) * mm, H = (y1 - y0) * mm, font = W / 120, rows = double(c.materials.size()) + 2;
+    const double tableH = rows * font * 1.6 + font;
+    std::ofstream f(path, std::ios::binary);
+    require(bool(f), "Cannot write " + path.u8string());
+    f << std::fixed << std::setprecision(4);
+    f << "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"" << x0 * mm << ' ' << -y1 * mm << ' ' << W << ' ' << H + tableH << "\" width=\"1000\" height=\""
+      << 1000 * (H + tableH) / W << "\">\n<rect x=\"" << x0 * mm << "\" y=\"" << -y1 * mm << "\" width=\"" << W << "\" height=\"" << H + tableH
+      << "\" fill=\"white\"/>\n";
+    // triangles grouped by colour (air faces are left white, the band light grey)
+    std::map<int, std::string> paths; // material index (-2 band) -> path data
+    for (size_t t = 0; t < sm.mesh.triangles.size(); ++t) {
+        const int face = sm.mesh.region[t];
+        const int m = face == sm.bandFace ? -2 : faceMaterial[size_t(face)];
+        if (m == -1) continue;
+        std::ostringstream d;
+        d << std::fixed << std::setprecision(4);
+        for (int k = 0; k < 3; ++k) {
+            const auto& p = sm.mesh.nodes[size_t(sm.mesh.triangles[t][size_t(k)])];
+            d << (k ? 'L' : 'M') << p[0] * mm << ' ' << -p[1] * mm;
+        }
+        d << 'Z';
+        paths[m] += d.str();
+    }
+    for (const auto& [m, d] : paths)
+        f << "<path fill=\"" << (m == -2 ? std::string("#d9d9d9") : colourOf(c.materials[size_t(m)], size_t(m))) << "\" d=\"" << d << "\"/>\n";
+    f << "<g fill=\"none\" stroke=\"black\" stroke-width=\"" << W / 2000 << "\">\n";
+    for (const auto& e : arr.edges) {
+        f << "<polyline points=\"";
+        for (const auto& p : e.points) f << p[0] * mm << ',' << -p[1] * mm << ' ';
+        f << "\"/>\n";
+    }
+    f << "</g>\n<g font-family=\"sans-serif\" font-size=\"" << font << "\" text-anchor=\"middle\">\n";
+    for (size_t k = 0; k < arr.faces.size(); ++k) {
+        if (int(k) == sm.bandFace) continue;
+        f << "<text x=\"" << arr.faces[k].sample[0] * mm << "\" y=\"" << -arr.faces[k].sample[1] * mm << "\">" << k << "</text>\n";
+    }
+    f << "</g>\n<g font-family=\"sans-serif\" font-size=\"" << font << "\">\n";
+    const double tx = x0 * mm + font, ty = -y0 * mm + font * 1.8;
+    f << "<text x=\"" << tx << "\" y=\"" << ty << "\">material: faces, area [mm^2], largest mesh area error (faces numbered in the drawing)</text>\n";
+    std::vector<int> faces(c.materials.size(), 0);
+    std::vector<double> area(c.materials.size(), 0), worst(c.materials.size(), 0);
+    for (size_t k = 0; k < arr.faces.size(); ++k) {
+        const int m = faceMaterial[k];
+        if (m < 0) continue;
+        ++faces[size_t(m)];
+        area[size_t(m)] += arr.faces[k].area;
+        worst[size_t(m)] = std::max(worst[size_t(m)], faceError[k]);
+    }
+    int row = 1;
+    for (size_t m = 0; m < c.materials.size(); ++m) {
+        if (!faces[m]) continue;
+        const double y = ty + row++ * font * 1.6;
+        f << "<rect x=\"" << tx << "\" y=\"" << y - font << "\" width=\"" << font << "\" height=\"" << font << "\" fill=\"" << colourOf(c.materials[m], m)
+          << "\" stroke=\"black\" stroke-width=\"" << font / 20 << "\"/>\n<text x=\"" << tx + 1.5 * font << "\" y=\"" << y << "\">" << xml(c.materials[m].name)
+          << ": " << faces[m] << ", " << std::setprecision(6) << area[m] * mm * mm << ", " << std::scientific << std::setprecision(2) << worst[m]
+          << std::fixed << std::setprecision(4) << "</text>\n";
+    }
+    f << "</g>\n</svg>\n";
+    require(bool(f), "Cannot write " + path.u8string());
+}
+
+std::ofstream openCsv(const fs::path& path) {
+    std::ofstream f(path, std::ios::binary);
+    require(bool(f), "Cannot write " + path.u8string());
+    f.precision(12);
+    return f;
+}
+} // namespace
+
+int runMachineCase(const fs::path& yaml, const fs::path& output, const CaseHooks& hooks, bool meshOnly, std::ostream& log) {
+    const auto start = std::chrono::steady_clock::now();
+    auto since = [&] { return std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count(); };
+    const MachineCase given = readMachineCase(yaml); // a bad case stops here, before any output
+    if (fs::exists(output))
+        require(fs::is_directory(output) && fs::is_empty(output), "The output folder must be new or empty: " + output.u8string());
+    fs::create_directories(output);
+    Json report = {{"engine", "fem3d"}, {"dimension", 3}, {"solver", "MagFEM3D"}, {"status", "running"}};
+    auto finish = [&](const std::string& status, int code, const std::string& error) {
+        report["status"] = status;
+        report["exit_code"] = code;
+        report["error"] = error.empty() ? Json(nullptr) : Json(error);
+        report["seconds"] = since();
+        writeJson(output / "fem_report.json", report);
+        return code;
+    };
+    try {
+        const MachineCase c = readMachineCase(snapshotInputs(given, output));
+        report["warnings"] = c.warnings;
+        for (const auto& w : c.warnings) log << "warning: " << w << '\n';
+#ifdef _OPENMP
+        if (c.threads > 0) omp_set_num_threads(c.threads);
+#endif
+        // the section and its parts' materials
+        SectionOutline outline;
+        std::vector<int> partMaterial;
+        double zUnit = 1e-3; // length unit of the parts' z range (polygon section units)
+        Json sectionReport = {{"source", c.sectionKind}};
+        if (c.sectionKind == "image") {
+            require(bool(hooks.readImage), "This build reads no images (OpenCV was not found)");
+            int width = 0, height = 0;
+            std::vector<unsigned char> rgb = hooks.readImage(c.sectionFile, width, height);
+            require(width > 0 && height > 0 && rgb.size() == size_t(width) * size_t(height) * 3, "Cannot read the image " + c.sectionFile.u8string());
+            std::vector<std::array<int, 3>> colours, airColours;
+            std::vector<SectionPart> parts;
+            for (size_t i = 0; i < c.materials.size(); ++i) {
+                const CaseMaterial& m = c.materials[i];
+                if (!m.hasRgb) continue;
+                if (m.air()) {
+                    airColours.push_back(m.rgb);
+                    continue;
+                }
+                require(m.rgb != c.airRgb, "materials." + m.name + ": its rgb is the air colour (section.image.air_rgb)");
+                colours.push_back(m.rgb);
+                SectionPart sp;
+                sp.role = m.name;
+                sp.data = {{"material", m.name}};
+                parts.push_back(sp);
+                partMaterial.push_back(int(i));
+            }
+            for (const auto& a : airColours)
+                require(std::find(colours.begin(), colours.end(), a) == colours.end(),
+                        "materials: an air material and a part material share the rgb (" + std::to_string(a[0]) + ", " + std::to_string(a[1]) + ", " +
+                            std::to_string(a[2]) + ")");
+            for (size_t p = 0; p < rgb.size(); p += 3)
+                for (const auto& a : airColours)
+                    if (rgb[p] == a[0] && rgb[p + 1] == a[1] && rgb[p + 2] == a[2]) {
+                        rgb[p] = (unsigned char)c.airRgb[0];
+                        rgb[p + 1] = (unsigned char)c.airRgb[1];
+                        rgb[p + 2] = (unsigned char)c.airRgb[2];
+                    }
+            const P2 origin = c.hasOrigin ? c.origin : P2{-.5 * width * c.pixel, -.5 * height * c.pixel};
+            const LabelImage image = labelImage(width, height, rgb.data(), colours, c.airRgb, c.pixel, origin);
+            ImageFitOptions fo = c.fit;
+            fo.centre = {0, 0};
+            fo.band = {c.band.rInner, c.band.rOuter};
+            ImageFitReport rep;
+            outline = imageSection(image, parts, fo, &rep);
+            log << "image " << width << " x " << height << " pixels of " << c.pixel << " m: " << rep.lines << " lines, " << rep.arcs << " arcs, " << rep.circles
+                << " circles, worst deviation " << rep.worstDeviation << " px\n";
+            sectionReport["image"] = {{"width", width},          {"height", height},       {"pixel_size", c.pixel}, {"fitted", fo.fit},
+                                      {"lines", rep.lines},      {"arcs", rep.arcs},       {"circles", rep.circles}, {"junctions", rep.junctions},
+                                      {"worst_deviation_px", rep.worstDeviation}};
+            const double gapPixels = (c.band.rOuter - c.band.rInner) / c.pixel;
+            if (gapPixels < 16) {
+                std::ostringstream m;
+                m << "section.image: " << gapPixels << " pixels across the gap band; for torque within 0.5 % use pixels of 1/16 of the air gap or finer";
+                report["warnings"].push_back(m.str());
+                log << "warning: " << m.str() << '\n';
+            }
+        } else {
+            Json j;
+            if (c.sectionKind == "cad") {
+                require(bool(hooks.cadSection), "This build reads no CAD files: run MagVoxelizer --section-z and give the result as section.polygons");
+                j = hooks.cadSection(c);
+                fs::create_directories(output / "Mesh");
+                writeJson(output / "Mesh" / "section_polygons.json", j);
+            } else {
+                j = readJson(c.sectionFile);
+            }
+            require(isPolygonSection(j), "The section file is not a polygon section (units, domain, parts)");
+            const std::string units = j.value("units", std::string("mm"));
+            zUnit = units == "m" ? 1 : 1e-3;
+            outline = polygonSection(j);
+            for (size_t k = 0; k < outline.parts.size(); ++k) partMaterial.push_back(materialOfPart(c, outline.parts[k].data, k));
+        }
+        const Arrangement arr = buildArrangement(outline, &c.band);
+        log << "section (" << c.sectionKind << "): " << outline.parts.size() << " parts, " << arr.faces.size() << " faces (" << since() << " s)\n";
+        std::vector<int> faceMaterial(arr.faces.size(), -1);
+        std::vector<double> materialArea(c.materials.size(), 0);
+        for (size_t f = 0; f < arr.faces.size(); ++f) {
+            if (arr.faces[f].part < 0) continue;
+            faceMaterial[f] = partMaterial.at(size_t(arr.faces[f].part));
+            materialArea[size_t(faceMaterial[f])] += arr.faces[f].area;
+        }
+        sectionReport["parts"] = outline.parts.size();
+        sectionReport["faces"] = arr.faces.size();
+        Json areas = Json::object();
+        for (size_t m = 0; m < c.materials.size(); ++m)
+            if (materialArea[m] > 0) areas[c.materials[m].name] = materialArea[m];
+        sectionReport["material_area_m2"] = areas;
+        report["section"] = sectionReport;
+        for (size_t m = 0; m < c.materials.size(); ++m)
+            if (c.materials[m].winding && materialArea[m] <= 0) {
+                const std::string text = "materials." + c.materials[m].name + ": a winding or flux_linkage material with no area in the section (its linkage is 0)";
+                report["warnings"].push_back(text);
+                log << "warning: " << text << '\n';
+            }
+
+        const SectionMesh sm = buildSectionMesh(arr, c.band, c.mesh);
+        // mesh check: each face's meshed area against its exact area
+        std::vector<double> meshArea(arr.faces.size(), 0), faceError(arr.faces.size(), 0);
+        for (size_t t = 0; t < sm.mesh.triangles.size(); ++t) {
+            const auto &a = sm.mesh.nodes[size_t(sm.mesh.triangles[t][0])], &b = sm.mesh.nodes[size_t(sm.mesh.triangles[t][1])],
+                       &q = sm.mesh.nodes[size_t(sm.mesh.triangles[t][2])];
+            meshArea[size_t(sm.mesh.region[t])] += .5 * ((b[0] - a[0]) * (q[1] - a[1]) - (q[0] - a[0]) * (b[1] - a[1]));
+        }
+        double worstError = 0;
+        Json faces = Json::array();
+        for (size_t f = 0; f < arr.faces.size(); ++f) {
+            faceError[f] = std::abs(meshArea[f] / arr.faces[f].area - 1);
+            worstError = std::max(worstError, faceError[f]);
+            faces.push_back({{"face", f},
+                             {"part", arr.faces[f].part},
+                             {"material", faceMaterial[f] >= 0 ? Json(c.materials[size_t(faceMaterial[f])].name) : Json(nullptr)},
+                             {"role", arr.faces[f].role},
+                             {"area_m2", arr.faces[f].area},
+                             {"mesh_area_m2", meshArea[f]},
+                             {"relative_error", faceError[f]}});
+        }
+        fs::create_directories(output / "Mesh");
+        writeJson(output / "Mesh" / "mesh_check.json",
+                  {{"section_nodes", sm.mesh.nodes.size()},
+                   {"section_triangles", sm.mesh.triangles.size()},
+                   {"cdt_triangles", sm.cdtTriangles},
+                   {"band_triangles", sm.bandTriangles},
+                   {"min_angle_deg", sm.minAngleDeg},
+                   {"max_relative_area_error", worstError},
+                   {"band", {{"r_inner", c.band.rInner}, {"r_outer", c.band.rOuter}, {"layers", c.band.layers}, {"sectors", c.band.sectors}}},
+                   {"faces", faces}});
+        writeSectionVtu(output / "Mesh" / "section.vtu", sm.mesh);
+        writeSectionSvg(output / "Mesh" / "section_check.svg", arr, sm, faceMaterial, c, faceError);
+        const std::vector<double> levels = zLevels(c);
+        report["mesh"] = {{"section_nodes", sm.mesh.nodes.size()},
+                          {"section_triangles", sm.mesh.triangles.size()},
+                          {"band_triangles", sm.bandTriangles},
+                          {"min_angle_deg", sm.minAngleDeg},
+                          {"max_relative_area_error", worstError},
+                          {"z_levels", levels},
+                          {"details", "Mesh/mesh_check.json"},
+                          {"figure", "Mesh/section_check.svg"}};
+        log << "section mesh: " << sm.mesh.nodes.size() << " nodes, " << sm.mesh.triangles.size() << " triangles, min angle " << sm.minAngleDeg
+            << " deg, largest face area error " << worstError << "; " << levels.size() - 1 << " z layers (" << since() << " s)\n";
+        if (meshOnly) return finish("mesh_only", 0, "");
+
+        // the model: materials per face, a winding group per current-carrying material
+        std::vector<int> groupOf(c.materials.size(), -1);
+        std::vector<int> groups;
+        for (size_t m = 0; m < c.materials.size(); ++m)
+            if (c.materials[m].winding) {
+                groupOf[m] = int(groups.size());
+                groups.push_back(int(m));
+            }
+        MachineModel model;
+        model.section = &sm;
+        model.levels = levels;
+        model.virtualWork = c.virtualWork;
+        model.materials.resize(arr.faces.size());
+        for (size_t f = 0; f < arr.faces.size(); ++f) {
+            MachineMaterial& mm = model.materials[f];
+            if (faceMaterial[f] < 0) continue;
+            const CaseMaterial& cm = c.materials[size_t(faceMaterial[f])];
+            mm.mur = cm.mur;
+            mm.bh = cm.bh;
+            mm.magnetization = cm.magnetization;
+            mm.phase = groupOf[size_t(faceMaterial[f])];
+            mm.z0 = c.z0;
+            mm.z1 = c.z1;
+            if (c.actualEnds) {
+                const Json& d = arr.parts.at(size_t(arr.faces[f].part));
+                if (d.contains("z_range_mm")) {
+                    mm.z0 = d["z_range_mm"].at(0).get<double>() * 1e-3;
+                    mm.z1 = d["z_range_mm"].at(1).get<double>() * 1e-3;
+                } else {
+                    require(d.contains("z0") && d.contains("z1"), "stack.part_ends: actual, but section part " + std::to_string(arr.faces[f].part) +
+                                                                       " has no z range (z_range_mm or z0, z1)");
+                    mm.z0 = d["z0"].get<double>() * zUnit;
+                    mm.z1 = d["z1"].get<double>() * zUnit;
+                }
+            }
+        }
+        QuasiStaticMachine machine(model, c.linear, c.newton);
+        const bool nonlinear = std::any_of(c.materials.begin(), c.materials.end(), [](const CaseMaterial& m) { return m.bh != nullptr; });
+        const double length = c.z1 - c.z0, dphi = 2 * kPi / c.band.sectors;
+
+        // results
+        fs::create_directories(output / "Torque");
+        std::ofstream torque = openCsv(output / "Torque" / "torque.csv");
+        torque << "step,rotor_angle_deg,torque_Nm,torque_Nm_per_m,band_layer_min_Nm,band_layer_max_Nm" << (c.virtualWork ? ",puvw_torque_Nm" : "")
+               << ",coenergy_J,energy_J,gap_rms_Br_T,converged,newton_iterations,cg_iterations,residual,seconds\n";
+        std::ofstream flux, windings;
+        if (!c.flux.empty() || !groups.empty()) {
+            fs::create_directories(output / "FluxLinkage");
+            if (!c.flux.empty()) {
+                flux = openCsv(output / "FluxLinkage" / "flux_linkage.csv");
+                flux << "step";
+                for (const auto& e : c.flux) flux << ',' << e.name;
+                flux << '\n';
+            }
+            if (!groups.empty()) {
+                windings = openCsv(output / "FluxLinkage" / "winding_linkage.csv");
+                windings << "step";
+                for (int m : groups) windings << ",J_" << c.materials[size_t(m)].name << "_A_per_m2";
+                for (int m : groups) windings << ",psi_" << c.materials[size_t(m)].name << "_Wb_m2";
+                windings << '\n';
+            }
+        }
+        if (c.fields) fs::create_directories(output / "Fields");
+        // side linkage -> mean of int A_z dz over a material's coil sides
+        const std::vector<int>& coilFaces = machine.coilFaces();
+        bool allConverged = true;
+        int solved = 0, convergedSteps = 0, maxNewton = 0, maxCg = 0;
+        double maxResidual = 0;
+        for (int step = 0; step < c.totalSteps; ++step) {
+            MachineState state;
+            state.steps = step * c.bandStepsPerStep;
+            for (int m : groups)
+                state.phaseCurrentDensity.push_back(c.expressions.value(c.materials[size_t(m)].jz.empty() ? "0" : c.materials[size_t(m)].jz,
+                                                                         {{"step", step}, {"A", materialArea[size_t(m)]}},
+                                                                         "materials." + c.materials[size_t(m)].name + ".jz"));
+            const MachineSolution r = machine.solve(state, c.warmStart);
+            ++solved;
+            convergedSteps += r.converged ? 1 : 0;
+            allConverged = allConverged && r.converged;
+            maxNewton = std::max(maxNewton, r.newtonIterations);
+            maxCg = std::max(maxCg, r.iterations);
+            maxResidual = std::max(maxResidual, r.relativeResidual);
+            const PrismMesh& mesh = machine.mesh();
+            double br2 = 0, hz = 0;
+            for (size_t l = 0; l < mesh.layers(); ++l) {
+                br2 += r.torque.gapBrSquared[l] * (mesh.z[l + 1] - mesh.z[l]);
+                hz += mesh.z[l + 1] - mesh.z[l];
+            }
+            const auto [lo, hi] = std::minmax_element(r.torque.perBandLayer.begin(), r.torque.perBandLayer.end());
+            torque << step << ',' << r.angle * 180 / kPi << ',' << r.torque.total << ',' << r.torque.total / length << ',' << *lo << ',' << *hi;
+            if (c.virtualWork) torque << ',' << r.virtualWork[0].torque[2];
+            torque << ',' << r.coenergy << ',' << r.energy << ',' << std::sqrt(br2 / hz) << ',' << (r.converged ? 1 : 0) << ',' << r.newtonIterations << ','
+                   << r.iterations << ',' << r.relativeResidual << ',' << r.seconds << '\n'
+                   << std::flush;
+            if (flux.is_open() || windings.is_open()) {
+                std::vector<double> psiSum(c.materials.size(), 0), areaSum(c.materials.size(), 0), groupPsi(groups.size(), 0);
+                for (size_t k = 0; k < coilFaces.size(); ++k) {
+                    const int m = faceMaterial[size_t(coilFaces[k])];
+                    psiSum[size_t(m)] += r.sideLinkage[k];
+                    areaSum[size_t(m)] += machine.faceArea()[size_t(coilFaces[k])];
+                    groupPsi[size_t(groupOf[size_t(m)])] += r.sideLinkage[k];
+                }
+                auto mean = [&](const std::string& name) {
+                    if (name.empty()) return 0.0;
+                    const int m = c.material(name);
+                    return areaSum[size_t(m)] > 0 ? psiSum[size_t(m)] / areaSum[size_t(m)] : 0.0;
+                };
+                if (flux.is_open()) {
+                    flux << step;
+                    for (const auto& e : c.flux) flux << ',' << mean(e.a) - mean(e.b);
+                    flux << '\n' << std::flush;
+                }
+                if (windings.is_open()) {
+                    windings << step;
+                    for (double j : state.phaseCurrentDensity) windings << ',' << j;
+                    for (double p : groupPsi) windings << ',' << p;
+                    windings << '\n' << std::flush;
+                }
+            }
+            if (c.fields && step % c.fieldEvery == 0) {
+                const PrismResult& fld = machine.field();
+                const size_t P = mesh.prisms(), T = mesh.sectionTriangles();
+                std::vector<double> bmag(P), mur(P);
+                std::vector<Vec> j(P, Vec{0, 0, 0});
+                for (size_t p = 0; p < P; ++p) {
+                    const Vec& b = fld.B[p];
+                    bmag[p] = std::sqrt(b[0] * b[0] + b[1] * b[1] + b[2] * b[2]);
+                    const int face = mesh.section.region[p % T];
+                    const MachineMaterial* mm = face == sm.bandFace ? nullptr : &model.materials[size_t(face)];
+                    const double zc = .5 * (mesh.z[p / T] + mesh.z[p / T + 1]);
+                    const bool inside = mm && zc > mm->z0 && zc < mm->z1;
+                    mur[p] = !fld.nu.empty() ? 1 / (kMu0 * fld.nu[p]) : inside ? mm->mur : 1.0;
+                    if (mm && mm->phase >= 0) j[p] = {0, 0, state.phaseCurrentDensity[size_t(mm->phase)]};
+                }
+                char name[32];
+                std::snprintf(name, sizeof name, "step_%04d.vtu", step);
+                writePrismVtu(output / "Fields" / name, mesh, {{"B", &fld.B}, {"J", &j}}, {{"B_magnitude", &bmag}, {"mu_r", &mur}});
+            }
+            log << "step " << step + 1 << "/" << c.totalSteps << ": rotor " << r.angle * 180 / kPi << " deg, torque " << r.torque.total << " N*m ("
+                << r.torque.total / length << " N*m/m)" << (r.converged ? "" : " NOT converged") << ", " << (nonlinear ? "Newton " + std::to_string(r.newtonIterations) + ", " : "")
+                << "CG " << r.iterations << ", " << r.seconds << " s\n";
+        }
+        report["mesh"]["layers"] = machine.mesh().layers();
+        report["mesh"]["prisms"] = machine.mesh().prisms();
+        report["mesh"]["edges"] = machine.mesh().edges();
+        report["solver"] = {{"nonlinear", nonlinear},      {"converged", allConverged}, {"max_newton_iterations", maxNewton},
+                            {"max_cg_iterations", maxCg}, {"max_residual", maxResidual}};
+        report["steps"] = {{"total", c.totalSteps},
+                           {"solved", solved},
+                           {"converged", convergedSteps},
+                           {"band_steps_per_step", c.bandStepsPerStep},
+                           {"step_angle_deg", c.bandStepsPerStep * dphi * 180 / kPi},
+                           {"details", "Torque/torque.csv"}};
+        log << "done in " << since() << " s" << (allConverged ? "" : " (some steps did not converge)") << '\n';
+        return allConverged ? finish("ok", 0, "") : finish("not_converged", 2, "");
+    } catch (const std::exception& e) {
+        log << "error: " << e.what() << '\n';
+        return finish("error", 1, e.what());
+    }
+}
+} // namespace omfdm::d3

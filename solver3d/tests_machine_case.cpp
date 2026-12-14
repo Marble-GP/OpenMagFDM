@@ -1,0 +1,345 @@
+// The YAML front end (machine_case.h): the test machine (test_machine_model.h) as a polygon section and a YAML
+// against the same model built by hand, the 2D material formats, the image route, the result folder and the
+// errors. Leaves cli.yaml and bad.yaml in the fixture folder for the MagFEM3D command-line tests.
+#include "machine_case.h"
+#include "section_geometry.h"
+#include "test_machine_model.h"
+#include <fstream>
+#include <iostream>
+#include <sstream>
+
+using namespace omfdm::d3;
+
+namespace {
+int failures = 0;
+void check(bool ok, const std::string& what, double value = NAN, double limit = NAN) {
+    std::cout << (ok ? "  ok   " : "  FAIL ") << what;
+    if (!std::isnan(value)) std::cout << " (" << value << (std::isnan(limit) ? "" : " vs " + std::to_string(limit)) << ")";
+    std::cout << '\n';
+    if (!ok) ++failures;
+}
+template <class F> void rejects(F f, const std::string& what, const std::string& expected) {
+    try {
+        f();
+        check(false, what + ": no error");
+    } catch (const std::exception& e) {
+        const bool ok = std::string(e.what()).find(expected) != std::string::npos;
+        check(ok, what + (ok ? "" : std::string(": wrong message: ") + e.what()));
+    }
+}
+void write(const fs::path& path, const std::string& text) {
+    std::ofstream f(path, std::ios::binary);
+    f << text;
+}
+std::string read(const fs::path& path) {
+    std::ifstream f(path, std::ios::binary);
+    std::ostringstream s;
+    s << f.rdbuf();
+    return s.str();
+}
+// rows of a CSV file without its header
+std::vector<std::vector<double>> csv(const fs::path& path) {
+    std::ifstream f(path);
+    std::string line;
+    std::getline(f, line);
+    std::vector<std::vector<double>> rows;
+    while (std::getline(f, line)) {
+        std::vector<double> row;
+        std::stringstream s(line);
+        std::string cell;
+        while (std::getline(s, cell, ',')) row.push_back(std::stod(cell));
+        rows.push_back(row);
+    }
+    return rows;
+}
+std::string header(const fs::path& path) {
+    std::ifstream f(path);
+    std::string line;
+    std::getline(f, line);
+    return line;
+}
+
+constexpr double kPi = testmodel::pi;
+// The test machine as a polygon section in mm: stator ring, six slots (winding A+ C- B+ A- C+ B-), rotor core,
+// two magnets (testmodel::machineSection).
+Json machineJson() {
+    auto at = [](double r, double t) { return Json::array({r * std::cos(t), r * std::sin(t)}); };
+    auto bulged = [](Json p, double b) { p.push_back(b); return p; };
+    Json parts = Json::array();
+    parts.push_back({{"role", "stator"}, {"circles", {{{"center", {0, 0}}, {"radius", 20}}, {{"center", {0, 0}}, {"radius", 10.5}}}}});
+    const char* winding[testmodel::kSlots] = {"A+", "C-", "B+", "A-", "C+", "B-"};
+    for (int k = 0; k < testmodel::kSlots; ++k) {
+        const double c = (30 + 60 * k) * kPi / 180, a = c - testmodel::kSlotHalf, b = c + testmodel::kSlotHalf, q = std::tan((b - a) / 4);
+        const double d = testmodel::kSlotDepth;
+        parts.push_back({{"role", "slot"}, {"winding", winding[k]}, {"loops", {{at(10.5, a), bulged(at(d, a), q), at(d, b), bulged(at(10.5, b), -q)}}}});
+    }
+    parts.push_back({{"role", "rotor"}, {"circles", {{{"center", {0, 0}}, {"radius", 8}}}}});
+    for (double c : {0.0, kPi}) {
+        const double a = c - kPi / 3, b = c + kPi / 3, q = std::tan((b - a) / 4);
+        parts.push_back({{"role", "magnet"}, {"loops", {{bulged(at(10, a), q), at(10, b), bulged(at(8, b), -q), at(8, a)}}}});
+    }
+    return {{"units", "mm"}, {"domain", {{"box", {-30, -30, 30, 30}}}}, {"parts", parts}};
+}
+
+// The case YAML; `magnet` and `extra` replace parts of it.
+std::string machineYaml(const std::string& section, int steps, const std::string& magnet = "{Br: 1.0, pattern: parallel, angle: 0}",
+                        const std::string& extra = "") {
+    const std::string te = "$te0 + 2*pi/360*7*$step";
+    std::ostringstream y;
+    y << "dimension: 3\n"
+      << "variables: {Je: 5.0e6, te0: 0.4, A_slot: \"10*pi/180*(0.014^2 - 0.0105^2)\"}\n"
+      << section << "gap_band: {r_inner: 0.010, r_outer: 0.0105, layers: 4, sectors: 360}\n"
+      << "section_mesh: {max_size: 0.002}\n"
+      << "stack: {z0: 0, z1: 0.01, layers: 2}\n"
+      << "materials:\n"
+      << "  air: {rgb: [255, 255, 255], mu_r: 1, jz: 0}\n"
+      << "  iron: {rgb: [128, 128, 128], mu_r: 1000}\n"
+      << "  magnet: {rgb: [200, 0, 200], mu_r: 1.05, magnetization: " << magnet << "}\n"
+      << "  coil_A_pos: {rgb: [255, 0, 0], jz: \"$Je*cos(" << te << ")\"}\n"
+      << "  coil_A_neg: {rgb: [128, 0, 0], jz: \"-$Je*cos(" << te << ")\"}\n"
+      << "  coil_B_pos: {rgb: [0, 255, 0], jz: \"$Je*cos(" << te << " - 2*pi/3)\"}\n"
+      << "  coil_B_neg: {rgb: [0, 128, 0], jz: \"-$Je*cos(" << te << " - 2*pi/3)\"}\n"
+      << "  coil_C_pos: {rgb: [0, 0, 255], jz: \"$Je*cos(" << te << " + 2*pi/3)*$A/$A_slot\"}\n"
+      << "  coil_C_neg: {rgb: [0, 0, 128], jz: \"-$Je*cos(" << te << " + 2*pi/3)\"}\n"
+      << "flux_linkage:\n"
+      << "  - {name: Phi_A, material_a: coil_A_pos, material_b: coil_A_neg}\n"
+      << "  - {name: Phi_B, material_a: coil_B_pos, material_b: coil_B_neg}\n"
+      << "  - {name: Phi_C, material_a: coil_C_pos, material_b: coil_C_neg}\n"
+      << "transient: {enabled: true, total_steps: " << steps << ", slides: [{kind: band, angle_deg: 7}]}\n"
+      << "solver_3d: {linear: {tolerance: 1.0e-11}}\n"
+      << extra;
+    return y.str();
+}
+const std::string kPolygons = "section:\n"
+                              "  polygons: machine.json\n"
+                              "  parts:\n"
+                              "    - {match: {role: stator}, material: iron}\n"
+                              "    - {match: {role: rotor}, material: iron}\n"
+                              "    - {match: {role: magnet}, material: magnet}\n"
+                              "    - {match: {winding: A+}, material: coil_A_pos}\n"
+                              "    - {match: {winding: A-}, material: coil_A_neg}\n"
+                              "    - {match: {winding: B+}, material: coil_B_pos}\n"
+                              "    - {match: {winding: B-}, material: coil_B_neg}\n"
+                              "    - {match: {winding: C+}, material: coil_C_pos}\n"
+                              "    - {match: {winding: C-}, material: coil_C_neg}\n";
+
+int quietRun(const fs::path& yaml, const fs::path& out, const CaseHooks& hooks = {}, bool meshOnly = false) {
+    std::ostringstream log;
+    const int code = runMachineCase(yaml, out, hooks, meshOnly, log);
+    if (code != 0) std::cout << log.str();
+    return code;
+}
+} // namespace
+
+int main(int argc, char** argv) {
+    if (argc < 2) {
+        std::cerr << "fixture folder argument required\n";
+        return 2;
+    }
+    const fs::path dir = argv[1];
+    try {
+        fs::remove_all(dir);
+        fs::create_directories(dir);
+        writeJson(dir / "machine.json", machineJson());
+        using namespace testmodel;
+
+        std::cout << "expressions\n";
+        {
+            const Expressions ex(YAML::Load("{a: 2, b: \"$a*3\", c: \"$b + $step\", d: \"$e1\", e1: \"$d\"}"));
+            check(ex.value("$b + 1") == 7, "variables use each other");
+            check(ex.value("$c", {{"step", 4}}) == 10, "a variable may use $step (substituted as text, as in 2D)");
+            rejects([&] { ex.value("$c"); }, "$step without a step", "Undefined variable $step");
+            rejects([&] { ex.value("$d"); }, "cyclic variables", "depends on itself");
+            rejects([&] { ex.value("$N"); }, "$N is 2D only", "2D only");
+            rejects([&] { Expressions(YAML::Load("{step: 1}")); }, "reserved names", "reserved");
+        }
+
+        std::cout << "the test machine from YAML against the model built by hand\n";
+        write(dir / "case.yaml", machineYaml(kPolygons, 3));
+        check(quietRun(dir / "case.yaml", dir / "out") == 0, "polygon case runs");
+        const auto rows = csv(dir / "out" / "Torque" / "torque.csv");
+        const auto flux = csv(dir / "out" / "FluxLinkage" / "flux_linkage.csv");
+        check(rows.size() == 3 && flux.size() == 3, "three steps in torque.csv and flux_linkage.csv");
+        {
+            BandSpec band;
+            band.rInner = 10e-3;
+            band.rOuter = 10.5e-3;
+            band.sectors = 360;
+            const Arrangement a = buildArrangement(polygonSection(machineJson()), &band);
+            SectionMeshOptions so;
+            so.maxSize = 2e-3;
+            const SectionMesh sm = buildSectionMesh(a, band, so);
+            std::vector<MachineMaterial> mat(a.faces.size());
+            const std::map<std::string, std::pair<int, double>> windings{{"A+", {0, 1}}, {"A-", {0, -1}}, {"B+", {1, 1}},
+                                                                         {"B-", {1, -1}}, {"C+", {2, 1}}, {"C-", {2, -1}}};
+            for (size_t f = 0; f < a.faces.size(); ++f) {
+                if (a.faces[f].part < 0) continue;
+                const Json& d = a.parts[size_t(a.faces[f].part)];
+                const std::string role = d.at("role");
+                if (role == "stator" || role == "rotor") mat[f].mur = 1000;
+                if (role == "magnet") {
+                    mat[f].mur = 1.05;
+                    mat[f].br = 1;
+                }
+                if (role == "slot") std::tie(mat[f].phase, mat[f].phaseSign) = windings.at(d.at("winding"));
+            }
+            MagnetoOptions opt;
+            opt.tolerance = 1e-11;
+            QuasiStaticMachine m(MachineModel{&sm, mat, {0, .005, .01}, true}, opt);
+            double worstT = 0, worstW = 0, worstPhi = 0, scaleT = 0, scalePhi = 0;
+            for (int i = 0; i < 3 && i < int(rows.size()); ++i) {
+                const MachineSolution r = m.solve(state(7 * i, 360, 5e6, .4, 1));
+                worstT = std::max(worstT, std::abs(rows[size_t(i)][2] - r.torque.total));
+                worstW = std::max(worstW, std::abs(rows[size_t(i)][rows[size_t(i)].size() - 8] / r.coenergy - 1));
+                scaleT = std::max(scaleT, std::abs(r.torque.total));
+                for (size_t k = 0; k < 3; ++k) {
+                    worstPhi = std::max(worstPhi, std::abs(flux[size_t(i)][k + 1] - r.fluxLinkage[k]));
+                    scalePhi = std::max(scalePhi, std::abs(r.fluxLinkage[k]));
+                }
+                std::cout << "    step " << i << ": YAML " << rows[size_t(i)][2] << " N*m, by hand " << r.torque.total << " N*m\n";
+            }
+            check(worstT < 1e-9 * scaleT, "torque as the model built by hand (/ largest)", worstT / scaleT, 1e-9);
+            check(worstW < 1e-9, "co-energy as the model built by hand", worstW, 1e-9);
+            check(worstPhi < 1e-9 * scalePhi, "flux linkage (mean A of a minus b) as the phase flux linkage", worstPhi / scalePhi, 1e-9);
+        }
+        {
+            const Json report = readJson(dir / "out" / "fem_report.json");
+            check(report["status"] == "ok" && report["exit_code"] == 0 && report["dimension"] == 3, "fem_report: ok, dimension 3");
+            check(report["steps"]["band_steps_per_step"] == 7 && report["steps"]["solved"] == 3, "fem_report: steps");
+            check(report["mesh"]["max_relative_area_error"].get<double>() < 5e-4, "fem_report: mesh area check");
+            const double slot = 10 * kPi / 180 * (0.014 * 0.014 - 0.0105 * 0.0105);
+            check(std::abs(report["section"]["material_area_m2"]["coil_C_pos"].get<double>() / slot - 1) < 1e-12, "section area of a coil material ($A)");
+            const Json inputs = readJson(dir / "out" / "run-inputs.json");
+            check(inputs["files"].size() == 2 && fs::exists(dir / "out" / ".inputs" / "config.yaml") && fs::exists(dir / "out" / ".inputs" / "section.json"),
+                  "input snapshot: the YAML and the section");
+            for (const char* f : {"Mesh/section.vtu", "Mesh/mesh_check.json", "Mesh/section_check.svg", "Fields/step_0000.vtu", "Fields/step_0002.vtu",
+                                  "FluxLinkage/winding_linkage.csv"})
+                check(fs::exists(dir / "out" / f), std::string("writes ") + f);
+            check(header(dir / "out" / "FluxLinkage" / "flux_linkage.csv") == "step,Phi_A,Phi_B,Phi_C", "flux_linkage.csv columns (2D)");
+            check(header(dir / "out" / "Torque" / "torque.csv").rfind("step,rotor_angle_deg,torque_Nm,torque_Nm_per_m", 0) == 0, "torque.csv columns");
+            check(std::abs(rows[1][1] - 7) < 1e-9, "rotor angle of step 1", rows[1][1], 7);
+            const auto wl = csv(dir / "out" / "FluxLinkage" / "winding_linkage.csv");
+            check(std::abs(wl[0][1] / (5e6 * std::cos(.4)) - 1) < 1e-12, "winding current density of step 0");
+            const std::string svg = read(dir / "out" / "Mesh" / "section_check.svg");
+            check(svg.find("coil_A_pos") != std::string::npos && svg.find("</svg>") != std::string::npos, "section check figure with the material table");
+        }
+
+        std::cout << "2D magnetisation pattern (parallel_array) and mesh only\n";
+        write(dir / "array.yaml", machineYaml(kPolygons, 2, "{Br: 1.0, pattern: parallel_array, p: 2, orientation_offset: -90}"));
+        check(quietRun(dir / "array.yaml", dir / "out-array") == 0, "parallel_array case runs");
+        {
+            const auto r2 = csv(dir / "out-array" / "Torque" / "torque.csv");
+            double worst = 0;
+            for (size_t i = 0; i < r2.size(); ++i) worst = std::max(worst, std::abs(r2[i][2] / rows[i][2] - 1));
+            check(worst < 1e-9, "parallel_array (2 poles, offset -90) is the parallel magnetisation", worst, 1e-9);
+        }
+        check(quietRun(dir / "case.yaml", dir / "out-mesh", {}, true) == 0 && readJson(dir / "out-mesh" / "fem_report.json")["status"] == "mesh_only" &&
+                  !fs::exists(dir / "out-mesh" / "Torque"),
+              "mesh only: report, no solve");
+
+        std::cout << "image route (a label image of the test machine, 0.05 mm pixels)\n";
+        {
+            write(dir / "machine.png", "generated by the test hook");
+            const SectionOutline o = polygonSection(machineJson());
+            const std::vector<std::array<unsigned char, 3>> colour{{128, 128, 128}, {255, 0, 0}, {0, 0, 128}, {0, 255, 0}, {128, 0, 0},
+                                                                   {0, 0, 255},     {0, 128, 0}, {128, 128, 128}, {200, 0, 200}, {200, 0, 200}};
+            CaseHooks hooks;
+            hooks.readImage = [&](const fs::path&, int& w, int& h) {
+                const double pixel = 5e-5;
+                w = h = 1200;
+                std::vector<unsigned char> rgb(size_t(w) * size_t(h) * 3, 255);
+                for (int j = 0; j < h; ++j)
+                    for (int i = 0; i < w; ++i) {
+                        const int p = partAt(o, {-.03 + (i + .5) * pixel, .03 - (j + .5) * pixel});
+                        if (p < 0) continue;
+                        for (int k = 0; k < 3; ++k) rgb[3 * (size_t(j) * size_t(w) + size_t(i)) + size_t(k)] = colour[size_t(p)][size_t(k)];
+                    }
+                return rgb;
+            };
+            write(dir / "image.yaml", machineYaml("section:\n  image: {file: machine.png, pixel_size: 5.0e-5}\n", 1));
+            check(quietRun(dir / "image.yaml", dir / "out-image", hooks) == 0, "image case runs");
+            const auto ri = csv(dir / "out-image" / "Torque" / "torque.csv");
+            const double e = std::abs(ri.at(0)[2] / rows[0][2] - 1);
+            check(e < 3e-3, "image torque against the polygon section", e, 3e-3);
+            const Json rep = readJson(dir / "out-image" / "fem_report.json");
+            check(rep["section"]["image"]["arcs"].get<int>() > 0 && rep["warnings"].size() == 1, "image fit report and the pixels-across-the-gap warning");
+            {
+                std::ostringstream log;
+                const int code = runMachineCase(dir / "image.yaml", dir / "out-image2", {}, false, log);
+                const Json bad = readJson(dir / "out-image2" / "fem_report.json");
+                check(code == 1 && bad["error"].get<std::string>().find("reads no images") != std::string::npos,
+                      "image without a reader: exit 1 and the error in the report");
+            }
+            {
+                // a second air material in the colour of a coil would turn the coil into air
+                std::string y = machineYaml("section:\n  image: {file: machine.png, pixel_size: 5.0e-5}\n", 1);
+                const std::string air = "  air: {rgb: [255, 255, 255], mu_r: 1, jz: 0}\n";
+                y.replace(y.find(air), air.size(), air + "  slot_air: {rgb: [0, 0, 255], mu_r: 1}\n");
+                write(dir / "image-clash.yaml", y);
+                std::ostringstream log;
+                const int code = runMachineCase(dir / "image-clash.yaml", dir / "out-image-clash", hooks, false, log);
+                const Json bad = readJson(dir / "out-image-clash" / "fem_report.json");
+                check(code == 1 && bad["error"].get<std::string>().find("share the rgb") != std::string::npos,
+                      "image: an air material in the colour of a part is an error");
+            }
+        }
+
+        std::cout << "materials in the 2D format\n";
+        {
+            std::string y = machineYaml(kPolygons, 1, "{Br: 1.0}",
+                                        "material_presets:\n  pure_iron_model:\n    B-H: \"($H/(40 + 0.52*$H) + 4*pi*1e-7*$H) * "
+                                        "(1.0/(1.0 + exp(-0.1*($H - 40))))\"\n");
+            const std::string iron = "  iron: {rgb: [128, 128, 128], mu_r: 1000}";
+            y.replace(y.find(iron), iron.size(), "  iron: {rgb: [128, 128, 128], preset: pure_iron_model}");
+            write(dir / "bh.yaml", y);
+            const MachineCase c = readMachineCase(dir / "bh.yaml");
+            const BHCurve ref = BHCurve::fromFunction(pureIronB);
+            const auto& bh = c.materials[size_t(c.material("iron"))].bh;
+            double worst = 0;
+            for (double b : {.1, .8, 1.5, 1.9, 2.4}) worst = std::max(worst, std::abs(bh->h(b) / ref.h(b) - 1));
+            check(bh && worst < 1e-12, "B-H formula ($H) through a preset is the pure-iron curve", worst, 1e-12);
+            check(c.materials[size_t(c.material("coil_A_pos"))].winding && !c.materials[size_t(c.material("air"))].winding, "jz expressions make windings, jz: 0 does not");
+            const auto m0 = c.materials[size_t(c.material("magnet"))].magnetization({.009, 0});
+            check(std::abs(m0[0] - 1 / (4e-7 * kPi * 1.05)) < 1e-6 && m0[1] == 0, "magnetisation M0 = Br / (mu0 mu_r), parallel by default");
+            auto with = [&](const std::string& name, const std::string& from, const std::string& to) {
+                std::string t = machineYaml(kPolygons, 1);
+                const size_t at = t.find(from);
+                if (at == std::string::npos) throw std::logic_error("test text not found: " + from);
+                t.replace(at, from.size(), to);
+                write(dir / name, t);
+                return dir / name;
+            };
+            rejects([&] { readMachineCase(with("bad1.yaml", "dimension: 3\n", "dimension: 3\nfoo: 1\n")); }, "unknown key", "Unknown key foo");
+            rejects([&] { readMachineCase(with("bad2.yaml", "  polygons: machine.json\n", "  polygons: machine.json\n  image: {file: x.png, pixel_size: 1}\n")); },
+                    "two section sources", "exactly one");
+            rejects([&] { readMachineCase(with("bad3.yaml", "angle_deg: 7", "angle_deg: 7.5")); }, "rotor turn between band steps", "whole number of band steps");
+            rejects([&] { readMachineCase(with("bad4.yaml", "mu_r: 1000}", "B-H: [[-900000, 0], [0, 1.2]]}")); }, "demagnetisation curve", "2D only");
+            rejects([&] { readMachineCase(with("bad5.yaml", "-$Je*cos", "$N*cos")); }, "$N in jz", "2D only");
+            rejects([&] { readMachineCase(with("bad6.yaml", "pattern: parallel,", "pattern: spiral,")); }, "unknown pattern", "unknown pattern spiral");
+            rejects([&] { readMachineCase(with("bad7.yaml", "material: magnet}", "material: magnets}")); }, "rule naming no material", "unknown material magnets");
+            const MachineCase w2 = readMachineCase(with("warn.yaml", "dimension: 3\n", "dimension: 3\ncoordinate_system: polar\n"));
+            check(w2.warnings.size() == 1 && w2.warnings[0].find("coordinate_system") != std::string::npos, "2D-only keys give a warning");
+            // a part no rule matches: the folder gets an error report
+            const fs::path unmatched = with("bad8.yaml", "    - {match: {role: rotor}, material: iron}\n", "");
+            std::ostringstream log;
+            check(runMachineCase(unmatched, dir / "out-bad", {}, false, log) == 1 && readJson(dir / "out-bad" / "fem_report.json")["status"] == "error" &&
+                      log.str().find("No material for section part") != std::string::npos,
+                  "a part without a material: exit 1 and an error report");
+            rejects([&] { runMachineCase(dir / "case.yaml", dir / "out", {}, false, log); }, "existing results are not overwritten", "new or empty");
+            // two extra levels nearest to the same mesh level (levels 0, 5, 10 mm)
+            const fs::path levels = with("bad9.yaml", "stack: {z0: 0, z1: 0.01, layers: 2}", "stack: {z0: 0, z1: 0.01, layers: 2, extra_levels: [0.004, 0.006]}");
+            check(runMachineCase(levels, dir / "out-levels", {}, false, log) == 1 &&
+                      readJson(dir / "out-levels" / "fem_report.json")["error"].get<std::string>().find("same mesh level") != std::string::npos,
+                  "two extra levels that would move the same mesh level: exit 1");
+        }
+
+        // fixtures of the MagFEM3D command-line tests
+        write(dir / "cli.yaml", machineYaml(kPolygons, 2));
+        write(dir / "bad.yaml", machineYaml(kPolygons, 2) + "unknown_key: 1\n");
+    } catch (const std::exception& e) {
+        std::cout << "  FAIL exception: " << e.what() << '\n';
+        ++failures;
+    }
+    std::cout << (failures ? "FAILED " : "all passed ") << failures << '\n';
+    return failures ? 1 : 0;
+}

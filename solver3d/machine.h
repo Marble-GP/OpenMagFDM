@@ -1,4 +1,6 @@
 #pragma once
+#include <array>
+#include <functional>
 #include <limits>
 #include <memory>
 #include "force.h"
@@ -14,6 +16,9 @@ struct MachineMaterial {
     std::shared_ptr<const BHCurve> bh; // nonlinear soft-magnetic material (replaces mur inside [z0, z1])
     double br = 0;            // remanence of a magnet [T]; magnetisation M0 = br / (mu0 mur)
     double magnetAngle = 0;   // direction of the magnetisation at rotor angle 0 [rad]; turns with the rotor
+    // Optional magnetisation M0 [A/m] at a point (x, y) [m] of the section with the rotor at angle 0, taken at
+    // the centroid of each section triangle (a pattern such as radial or Halbach); replaces br and magnetAngle.
+    std::function<std::array<double, 2>(const std::array<double, 2>& x)> magnetization;
     int phase = -1;           // coil: phase index, -1 for no current
     double phaseSign = 1;     // coil: current density along +z per unit phase current density
     double turns = 1;         // coil: series turns of this coil side (MachineSolution::fluxLinkage)
@@ -68,6 +73,8 @@ struct MachineSolution {
     //     its coil sides in series (per turn with turns 1: the 2D mean A_z difference times the length).
     //     EMF e_k = -d fluxLinkage_k / dt.
     std::vector<double> phaseLinkage, fluxLinkage;
+    // psi_f of every coil side (QuasiStaticMachine::coilFaces order) [Wb m^2]
+    std::vector<double> sideLinkage;
     // With MachineModel::virtualWork: the rotor, then the rest (force.h); torque about the z axis.
     std::vector<BodyForce> virtualWork;
 };
@@ -83,6 +90,9 @@ public:
     const PrismMesh& mesh() const { return mesh_; }
     const PrismResult& field() const { return field_; }
     const MachineModel& model() const { return model_; }
+    // faces with a phase (coil sides), in face order; faceArea: section area per face [m^2]
+    const std::vector<int>& coilFaces() const { return coilFaces_; }
+    const std::vector<double>& faceArea() const { return faceArea_; }
 
 private:
     MachineModel model_;
@@ -91,6 +101,7 @@ private:
     std::vector<uint8_t> rotorTriangle_; // per section triangle: turns with the rotor
     std::vector<int> coilFaces_;         // faces with a phase, in face order
     std::vector<double> faceArea_;       // section area per face [m^2]
+    std::vector<std::array<double, 2>> magnet0_; // per section triangle: M0 at rotor angle 0 [A/m]
     int phases_ = 0;
     PrismMesh mesh_;
     PrismResult field_;

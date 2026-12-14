@@ -473,7 +473,8 @@ void writeSectionVtu(const fs::path& path, const TriMesh2D& m) {
     writeVtu(path, pts, m.triangles.size(), conn, off, types, {vtuArray("region", "Int32", 1, region)});
 }
 
-void writePrismVtu(const fs::path& path, const PrismMesh& m, const std::vector<std::pair<std::string, const std::vector<Vec>*>>& vectors) {
+void writePrismVtu(const fs::path& path, const PrismMesh& m, const std::vector<std::pair<std::string, const std::vector<Vec>*>>& vectors,
+                   const std::vector<std::pair<std::string, const std::vector<double>*>>& scalars) {
     std::vector<double> pts;
     for (size_t i = 0; i < m.nodes(); ++i) { const Vec x = m.node(i); pts.insert(pts.end(), x.begin(), x.end()); }
     const size_t T = m.sectionTriangles(), N = m.sectionNodes();
@@ -495,6 +496,10 @@ void writePrismVtu(const fs::path& path, const PrismMesh& m, const std::vector<s
     for (const auto& [name, values] : vectors) {
         require(values && values->size() == m.prisms(), "Prism vector size mismatch: " + name);
         data.push_back(vtuArray(name, "Float64", 3, *values));
+    }
+    for (const auto& [name, values] : scalars) {
+        require(values && values->size() == m.prisms(), "Prism scalar size mismatch: " + name);
+        data.push_back(vtuArray(name, "Float64", 1, *values));
     }
     writeVtu(path, pts, m.prisms(), conn, off, types, data);
 }
