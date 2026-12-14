@@ -251,9 +251,10 @@ Arrangement buildArrangement(const SectionOutline& outline, const BandSpec* band
     };
     addLoop(outline.domain, "the domain");
     for (size_t k = 0; k < outline.parts.size(); ++k) {
-        require(!outline.parts[k].loops.empty(), "Part " + std::to_string(k) + " has no loops");
+        require(outline.labelAt || !outline.parts[k].loops.empty(), "Part " + std::to_string(k) + " has no loops");
         for (const auto& loop : outline.parts[k].loops) addLoop(loop, "part " + std::to_string(k));
     }
+    for (const auto& chain : outline.boundaries) addLoop(chain, "a boundary");
     if (band) {
         require(band->rInner > 0 && band->rOuter > band->rInner, "Invalid band radii");
         addLoop({Curve::circle({0, 0}, band->rInner)}, "the band");
@@ -581,12 +582,28 @@ Arrangement buildArrangement(const SectionOutline& outline, const BandSpec* band
     // labels: -3 outside the domain, -2 band, -1 air, k >= 0 part k (the last part that contains the point)
     constexpr int kOutside = -3, kBand = -2, kAir = -1;
     std::vector<int> label(static_cast<size_t>(ncomp));
+    std::vector<std::map<int, double>> votes; // with labelAt: area per label of every component
+    if (outline.labelAt) {
+        votes.resize(static_cast<size_t>(ncomp));
+        for (size_t t = 0; t < T; ++t) {
+            const auto& v = tri.triangles[t].vertices;
+            const P2 &a = vp[v[0]], &b = vp[v[1]], &c = vp[v[2]];
+            votes[size_t(comp[t])][outline.labelAt({(a[0] + b[0] + c[0]) / 3, (a[1] + b[1] + c[1]) / 3})] += std::abs(crossz(minus(b, a), minus(c, a)));
+        }
+    }
     for (int k = 0; k < ncomp; ++k) {
         const P2& x = sample[size_t(k)];
         if (!inside({outline.domain}, x)) { label[size_t(k)] = kOutside; continue; }
         int top = kAir;
-        for (size_t p = outline.parts.size(); p-- > 0;)
-            if (inside(outline.parts[p].loops, x)) { top = int(p); break; }
+        if (outline.labelAt) {
+            double most = -1;
+            for (const auto& [l, a] : votes[size_t(k)])
+                if (a > most) { most = a; top = l; }
+            require(top >= kAir && top < int(outline.parts.size()), "The section's label function gave an unknown part " + std::to_string(top));
+        } else {
+            for (size_t p = outline.parts.size(); p-- > 0;)
+                if (inside(outline.parts[p].loops, x)) { top = int(p); break; }
+        }
         const double r = length(x);
         if (band && r > band->rInner && r < band->rOuter) {
             require(top == kAir, "Part " + std::to_string(top) + " reaches into the air-gap band at " + where(x));
@@ -669,6 +686,13 @@ Arrangement buildArrangement(const SectionOutline& outline, const BandSpec* band
         out.parts.push_back(d);
     }
     return out;
+}
+
+int partAt(const SectionOutline& o, const P2& x) {
+    if (!inside({o.domain}, x)) return -2;
+    for (size_t p = o.parts.size(); p-- > 0;)
+        if (inside(o.parts[p].loops, x)) return int(p);
+    return -1;
 }
 
 bool isPolygonSection(const Json& j) { return j.is_object() && j.contains("domain") && j.contains("parts") && !j.contains("edges"); }

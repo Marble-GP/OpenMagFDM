@@ -1,4 +1,5 @@
 #pragma once
+#include <functional>
 #include "section_mesh.h"
 
 // Planar arrangement of a machine section from the outlines of its parts (straight segments and circular
@@ -33,7 +34,15 @@ struct SectionPart {
 struct SectionOutline {
     std::vector<Curve> domain;      // the outer boundary (one closed loop); area no part covers is air
     std::vector<SectionPart> parts;
+    // Further boundaries that need not close (chains ending on other curves or on the domain), and instead of
+    // painting the parts' loops, a label per point (part index, -1 for air): each face then takes the label
+    // that covers most of its area. Parts may have no loops when labelAt is set.
+    std::vector<std::vector<Curve>> boundaries;
+    std::function<int(const std::array<double, 2>&)> labelAt;
 };
+
+// The part painted at x (the last part whose loops contain it), -1 for air, -2 outside the domain.
+int partAt(const SectionOutline& outline, const std::array<double, 2>& x);
 
 struct ArrangementOptions {
     double tolerance = 0;        // points closer than this are one point [m]; 0: 1e-8 of the outline's extent

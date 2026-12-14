@@ -1,10 +1,16 @@
 // IEEJ-D motor on the prism mesh: body-fitted section (CDT) with a structured cylindrical band in the
 // air gap, extruded along z. Linear or nonlinear (B-H) iron, current-driven, Arkkio torque in the band.
 //
-//   prism_motor_bench <arrangement.json | polygons.json> [key=value ...]
-//     the section: a planar arrangement (export_arrangement.py), or a polygon section (lines and arcs,
-//     export_polygons.py) cut into one by the geometry kernel (section_geometry.h)
-//     arrangement_out=path                 write the arrangement built from a polygon section (mm)
+//   prism_motor_bench <arrangement.json | polygons.json | image.json> [key=value ...]
+//     the section: a planar arrangement (export_arrangement.py), a polygon section (lines and arcs,
+//     export_polygons.py) cut into one by the geometry kernel (section_geometry.h), or a label image
+//     (section_image.h) described by
+//       {"image": "file.png", "pixel_mm": 0.0625, "origin_mm": [x, y] (bottom-left corner; default: the image
+//        centred on the rotation axis), "air": [255, 255, 255],
+//        "parts": [{"rgb": [r, g, b], "role": "stator" | "rotor" | "magnet" | "coil", "ang": ..., "phase": ...}, ...]}
+//     fit=1 fit_tol=0.75                   image boundaries fitted with lines and arcs (tolerance [pixels]),
+//                                          or fit=0: along the pixel edges (band circles exact either way)
+//     arrangement_out=path                 write the arrangement (mm)
 //     band=27.5,28 layers=4 sectors=1440   band radii [mm], radial cells, angular steps
 //     gap=0 hmax=2 growth=1.25 minangle=25 section mesh sizes [mm] (gap 0: the band step)
 //     stack=0,60 nz=2                      laminated stack [mm] and its layers
@@ -34,6 +40,10 @@
 //     puvw=1                               rotor torque by partition-of-unity virtual work as well (against Arkkio)
 #include "machine.h"
 #include "section_geometry.h"
+#include "section_image.h"
+#ifdef OMFDM3D_HAVE_OPENCV
+#include <opencv2/imgcodecs.hpp>
+#endif
 #include <chrono>
 #include <cmath>
 #include <fstream>
@@ -67,12 +77,68 @@ struct Args {
     }
 };
 double since(std::chrono::steady_clock::time_point t) { return std::chrono::duration<double>(std::chrono::steady_clock::now() - t).count(); }
+
+// The arrangement of a label image section (see the header), with the fit summary and the part areas.
+Arrangement imageArrangement(const fs::path& path, const Json& d, const BandSpec& band, const Args& args) {
+#ifndef OMFDM3D_HAVE_OPENCV
+    (void)path, (void)d, (void)band, (void)args;
+    throw std::runtime_error("This build reads no images (OpenCV was not found)");
+#else
+    const double mm = 1e-3;
+    const fs::path file = path.parent_path() / d.at("image").get<std::string>();
+    const cv::Mat bgr = cv::imread(file.string(), cv::IMREAD_COLOR);
+    require(!bgr.empty(), "Cannot read the image " + file.string());
+    const int W = bgr.cols, H = bgr.rows;
+    std::vector<unsigned char> rgb(size_t(W) * size_t(H) * 3);
+    for (int j = 0; j < H; ++j)
+        for (int i = 0; i < W; ++i) {
+            const cv::Vec3b& p = bgr.at<cv::Vec3b>(j, i);
+            unsigned char* q = &rgb[3 * (size_t(j) * size_t(W) + size_t(i))];
+            q[0] = p[2];
+            q[1] = p[1];
+            q[2] = p[0];
+        }
+    const double pixel = d.at("pixel_mm").get<double>() * mm;
+    std::array<double, 2> origin{-.5 * W * pixel, -.5 * H * pixel};
+    if (d.contains("origin_mm")) origin = {d["origin_mm"].at(0).get<double>() * mm, d["origin_mm"].at(1).get<double>() * mm};
+    auto colour = [](const Json& c) { return std::array<int, 3>{c.at(0).get<int>(), c.at(1).get<int>(), c.at(2).get<int>()}; };
+    std::vector<std::array<int, 3>> colours;
+    std::vector<SectionPart> parts;
+    for (const Json& p : d.at("parts")) {
+        colours.push_back(colour(p.at("rgb")));
+        SectionPart sp;
+        sp.role = p.value("role", std::string("part"));
+        sp.data = p;
+        sp.data.erase("rgb");
+        parts.push_back(sp);
+    }
+    const LabelImage image = labelImage(W, H, rgb.data(), colours, d.contains("air") ? colour(d["air"]) : std::array<int, 3>{255, 255, 255}, pixel, origin);
+    ImageFitOptions fo;
+    fo.fit = args.num("fit", 1) != 0;
+    fo.tolerance = args.num("fit_tol", fo.tolerance);
+    fo.band = {band.rInner, band.rOuter};
+    ImageFitReport rep;
+    const Arrangement arr = buildArrangement(imageSection(image, parts, fo, &rep), &band);
+    std::cout << "image " << W << " x " << H << " pixels of " << pixel / mm << " mm" << (fo.fit ? "" : " (pixel edges, not fitted)") << ": " << rep.chains
+              << " chains (" << rep.cycles << " closed), " << rep.junctions << " junctions; " << rep.lines << " lines, " << rep.arcs << " arcs, "
+              << rep.circles << " circles (" << rep.concentric << " about the axis), " << rep.short_ << " short runs; worst deviation "
+              << rep.worstDeviation << " px\n";
+    std::vector<double> area(parts.size(), 0.0);
+    for (const auto& f : arr.faces)
+        if (f.part >= 0) area[size_t(f.part)] += f.area;
+    std::cout << "  part areas [mm^2] (section, pixels):";
+    for (size_t k = 0; k < parts.size(); ++k)
+        std::cout << "  " << k << ' ' << parts[k].role << ' ' << area[k] / (mm * mm) << ' ' << rep.rasterArea[k] / (mm * mm);
+    std::cout << "\n";
+    return arr;
+#endif
+}
 } // namespace
 
 int main(int argc, char** argv) {
     try {
         if (argc < 2) {
-            std::cerr << "usage: prism_motor_bench arrangement.json|polygons.json [key=value ...]\n";
+            std::cerr << "usage: prism_motor_bench arrangement.json|polygons.json|image.json [key=value ...]\n";
             return 2;
         }
         Args args;
@@ -92,10 +158,13 @@ int main(int argc, char** argv) {
         band.layers = int(args.num("layers", 4));
         band.sectors = int(args.num("sectors", 1440));
         const Json input = readJson(argv[1]);
-        const bool polygons = isPolygonSection(input);
-        const Arrangement arr = polygons ? buildArrangement(polygonSection(input), &band) : readArrangement(argv[1], mm);
-        if (polygons) {
-            std::cout << "arrangement from polygons: " << arr.vertices.size() << " vertices, " << arr.edges.size() << " edges, " << arr.faces.size()
+        const bool image = input.is_object() && input.contains("image");
+        const bool polygons = !image && isPolygonSection(input);
+        const Arrangement arr = image      ? imageArrangement(argv[1], input, band, args)
+                                : polygons ? buildArrangement(polygonSection(input), &band)
+                                           : readArrangement(argv[1], mm);
+        if (polygons || image) {
+            std::cout << "arrangement from " << (image ? "the image: " : "polygons: ") << arr.vertices.size() << " vertices, " << arr.edges.size() << " edges, " << arr.faces.size()
                       << " faces (" << since(t0) << " s)\n";
         }
         if (!args.str("arrangement_out").empty()) writeJson(args.str("arrangement_out"), arrangementJson(arr, mm));

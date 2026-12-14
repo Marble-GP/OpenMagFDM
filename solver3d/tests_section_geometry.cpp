@@ -255,6 +255,6 @@ int main() {
         std::cout << "  FAIL exception: " << e.what() << '\n';
         ++failures;
     }
-    std::cout << (failures ? "FAILED " : "passed ") << failures << " checks\n";
+    std::cout << (failures ? "FAILED " : "all passed ") << failures << '\n';
     return failures ? 1 : 0;
 }

@@ -1,4 +1,5 @@
-# 2D reference deck (PNG + YAML) rasterised from the exact section loops (section.json), any pixel size.
+# 2D reference deck (PNG + YAML) rasterised from the exact section loops (section.json), any pixel size, and the
+# image section for prism_motor_bench (<out>.json: the PNG's colours as parts).
 #   py make2d_section.py <dx_mm> <out> <je> <theta_e_deg> [fdm|fem] [mu_iron] [max_nodes]
 import sys, json, math, os
 from PIL import Image
@@ -58,4 +59,12 @@ for name, c in coilc.items():
     ph = 'ABC'.index(name[0]); sgn = 1 if name[1] == '+' else -1
     mat('coil_' + name.replace('+', 'pos').replace('-', 'neg'), c, '    mu_r: 1\n    jz: %.9g' % (sgn * jph[ph]))
 open(out + '.yaml', 'w').write('\n'.join(L) + '\n')
+# image section for prism_motor_bench: one part per colour (the bottom-left image corner at (-box, box - n dx))
+desc = [{'rgb': list(rgb['stator']), 'role': 'stator'}, {'rgb': list(rgb['rotor']), 'role': 'rotor'}]
+for p in parts:  # one entry per magnet colour (magnets of one direction share it)
+    if p['role'] == 'magnet' and all(d['rgb'] != list(colour(p)) for d in desc):
+        desc.append({'rgb': list(colour(p)), 'role': 'magnet', 'ang': int(round(p['ang'])) % 360})
+for name, c in coilc.items(): desc.append({'rgb': list(c), 'role': 'coil', 'phase': name})
+json.dump({'image': os.path.basename(out) + '.png', 'pixel_mm': dx, 'origin_mm': [-box, box - n * dx], 'air': list(WHITE), 'parts': desc},
+          open(out + '.json', 'w'), indent=1)
 print('wrote', out, n)
