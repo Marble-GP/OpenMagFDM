@@ -45,6 +45,18 @@ struct EdgeSystem::Amg {
         val.assign(A.valuePtr(), A.valuePtr() + A.nonZeros());
         precond = std::make_unique<AmgPrecond>(std::tie(n, ptr, col, val));
     }
+    // New values on the same pattern: the coarse operators and smoothers again, the transfer operators kept.
+    void rebuild(Sparse matrix) {
+        matrix.makeCompressed();
+        const int n = int(matrix.rows());
+        require(n == int(A.rows()) && matrix.nonZeros() == A.nonZeros() &&
+                    std::equal(ptr.begin(), ptr.end(), matrix.outerIndexPtr()) &&
+                    std::equal(col.begin(), col.end(), matrix.innerIndexPtr()),
+                "AMG rebuild: the matrix pattern changed");
+        A = std::move(matrix);
+        val.assign(A.valuePtr(), A.valuePtr() + A.nonZeros());
+        precond->rebuild(std::tie(n, ptr, col, val));
+    }
     // One V-cycle from a zero guess: a fixed symmetric operator, safe inside CG.
     void apply(const Vector& rhs, Vector& x) const {
         std::vector<double> r(rhs.data(), rhs.data() + rhs.size()), y(rhs.size(), 0.0);
@@ -84,6 +96,8 @@ struct EdgeSystem::Block {
     std::vector<int> index, nodes;
     Eigen::SimplicialLDLT<Eigen::SparseMatrix<double>> ldlt, gauge; // the block, G_b^T G_b
     Eigen::SparseMatrix<double> Gb;                                 // G on the block's rows and `nodes`
+    Eigen::SparseMatrix<double> A;                                  // the block of K
+    std::vector<size_t> source;                                     // per stored entry of A: its entry in K
 };
 
 EdgeSystem::~EdgeSystem() = default;
@@ -143,18 +157,28 @@ void EdgeSystem::addBlockSmoother(std::vector<std::vector<std::vector<int>>> gro
         for (int b = 0; b < int(made.size()); ++b) {
             Block& blk = *made[size_t(b)];
             const int m = int(blk.index.size());
+            // the block of K, its stored entries first holding their positions in K (exact in a double)
             std::vector<Eigen::Triplet<double>> t;
+            const int* outer = K_.outerIndexPtr();
+            const int* inner = K_.innerIndexPtr();
+            const double* value = K_.valuePtr();
             for (int i = 0; i < m; ++i) {
                 const int r = blk.index[size_t(i)];
-                for (Sparse::InnerIterator it(K_, r); it; ++it) {
-                    const size_t u = size_t(it.col());
-                    if (owner[u] == b) t.emplace_back(i, local[u], it.value());
-                    else if (it.value() != 0 && (owner[u] >= 0 || (writer[u] >= 0 && writer[u] != b))) ++coupled;
+                for (int q = outer[r]; q < outer[r + 1]; ++q) {
+                    const size_t u = size_t(inner[q]);
+                    if (owner[u] == b) t.emplace_back(i, local[u], double(q));
+                    else if (value[q] != 0 && (owner[u] >= 0 || (writer[u] >= 0 && writer[u] != b))) ++coupled;
                 }
             }
-            Eigen::SparseMatrix<double> A(m, m);
-            A.setFromTriplets(t.begin(), t.end());
-            blk.ldlt.compute(A);
+            blk.A.resize(m, m);
+            blk.A.setFromTriplets(t.begin(), t.end());
+            blk.source.resize(size_t(blk.A.nonZeros()));
+            for (Eigen::Index q = 0; q < blk.A.nonZeros(); ++q) {
+                blk.source[size_t(q)] = size_t(blk.A.valuePtr()[q]);
+                blk.A.valuePtr()[q] = value[blk.source[size_t(q)]];
+            }
+            blk.ldlt.analyzePattern(blk.A);
+            blk.ldlt.factorize(blk.A);
             if (blk.ldlt.info() != Eigen::Success) ++failed;
             if (!blk.nodes.empty()) {
                 if (column.empty()) column.assign(size_t(nn), -1);
@@ -183,6 +207,24 @@ void EdgeSystem::addBlockSmoother(std::vector<std::vector<std::vector<int>>> gro
         blocks_.push_back(std::move(made));
     }
     require(std::find(covered.begin(), covered.end(), char(0)) == covered.end(), "Block smoother: the blocks must cover every unknown");
+}
+
+void EdgeSystem::refresh(Sparse laplacian) {
+    diag_ = K_.diagonal();
+    for (Eigen::Index i = 0; i < diag_.size(); ++i) require(diag_[i] > 0, "Singular edge row");
+    if (amg_) amg_->rebuild(std::move(laplacian));
+    if (amgP_) amgP_->rebuild(Pt_ * (K_ * P_));
+    for (auto& group : blocks_) {
+        int failed = 0;
+#pragma omp parallel for schedule(dynamic, 1) reduction(+ : failed)
+        for (int b = 0; b < int(group.size()); ++b) {
+            Block& blk = *group[size_t(b)];
+            for (size_t q = 0; q < blk.source.size(); ++q) blk.A.valuePtr()[q] = K_.valuePtr()[blk.source[q]];
+            blk.ldlt.factorize(blk.A);
+            if (blk.ldlt.info() != Eigen::Success) ++failed;
+        }
+        require(failed == 0, "Block smoother: factorisation failed");
+    }
 }
 
 void EdgeSystem::blockSweep(const Vector& r, Vector& z, bool forward) const {
@@ -266,7 +308,7 @@ void EdgeSystem::apply(const Vector& r, Vector& z) const {
     }
 }
 
-Stats EdgeSystem::solve(const Vector& rhs, Vector& x, double tolerance, int maxIterations) const {
+Stats EdgeSystem::solve(const Vector& rhs, Vector& x, double tolerance, int maxIterations, bool stopOnBreakdown) const {
     const Eigen::Index ne = rhs.size();
     Stats s;
     if (x.size() != ne) x = Vector::Zero(ne);
@@ -282,6 +324,10 @@ Stats EdgeSystem::solve(const Vector& rhs, Vector& x, double tolerance, int maxI
     apply(r, z);
     p = z;
     double rz = r.dot(z);
+    if (stopOnBreakdown && !(rz > 0)) {
+        s.breakdown = true;
+        return s;
+    }
     for (int it = 0; it < maxIterations; ++it) {
         Kp = K_ * p;
         const double alpha = rz / p.dot(Kp);
@@ -292,6 +338,10 @@ Stats EdgeSystem::solve(const Vector& rhs, Vector& x, double tolerance, int maxI
         if (s.relativeResidual <= tolerance) { s.converged = true; break; }
         apply(r, z);
         const double rzNew = r.dot(z);
+        if (stopOnBreakdown && !(rzNew > 0)) {
+            s.breakdown = true;
+            break;
+        }
         p = z + (rzNew / rz) * p;
         rz = rzNew;
     }

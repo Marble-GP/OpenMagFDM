@@ -3,6 +3,7 @@
 #include "prism.h"
 #include "bh.h"
 #include <Eigen/Sparse>
+#include <algorithm>
 #include <cmath>
 #include <iostream>
 
@@ -358,7 +359,31 @@ void twoDimensional() {
 }
 } // namespace
 
+// Triangle colouring for the parallel assembly: every triangle once, no two of a colour share a node.
+void colouring() {
+    std::cout << "section triangle colouring\n";
+    const PrismMesh mesh(square(24, 0, 1, 0, 1, .2), levels(2, 0, 1, 1));
+    const size_t T = mesh.sectionTriangles(), colours = mesh.colourStart.size() - 1;
+    std::vector<int> seen(T, 0);
+    bool apart = true;
+    for (size_t c = 0; c < colours; ++c) {
+        std::vector<uint8_t> node(mesh.sectionNodes(), 0);
+        for (size_t i = mesh.colourStart[c]; i < mesh.colourStart[c + 1]; ++i) {
+            const uint32_t t = mesh.colourTriangles[i];
+            ++seen[t];
+            for (int v : mesh.section.triangles[t]) {
+                apart = apart && !node[size_t(v)];
+                node[size_t(v)] = 1;
+            }
+        }
+    }
+    std::cout << "    " << T << " triangles, " << colours << " colours\n";
+    check(std::all_of(seen.begin(), seen.end(), [](int n) { return n == 1; }), "every triangle in one colour");
+    check(apart, "no two triangles of a colour share a node");
+}
+
 int main() {
+    colouring();
     patch();
     laminatedInterface();
     manufactured();

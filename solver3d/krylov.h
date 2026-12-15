@@ -16,6 +16,7 @@ struct Stats {
     bool converged = false;
     int iterations = 0;
     double relativeResidual = 0;
+    bool breakdown = false; // stopped where the preconditioner was not positive (r.z <= 0; EdgeSystem::solve)
 };
 
 // Solves the nodal Laplacian A x = b to a tight tolerance (AMG-preconditioned CG).
@@ -33,8 +34,9 @@ public:
     EdgeSystem(const Sparse& K, Preconditioner preconditioner, const Sparse* G = nullptr, const Sparse* Pi = nullptr,
                Sparse laplacian = Sparse(), bool gradientCorrection = false);
     ~EdgeSystem();
-    // CG from x (zero when x is empty or has the wrong size); stops at |r| <= tolerance |rhs|.
-    Stats solve(const Vector& rhs, Vector& x, double tolerance, int maxIterations) const;
+    // CG from x (zero when x is empty or has the wrong size); stops at |r| <= tolerance |rhs|. stopOnBreakdown: also
+    // stop when r.z <= 0 (Stats::breakdown; a preconditioner kept from another matrix need not stay positive).
+    Stats solve(const Vector& rhs, Vector& x, double tolerance, int maxIterations, bool stopOnBreakdown = false) const;
     // Extra subspace correction P (P^T K P)^-1 P^T, applied with the auxiliary spaces (one AMG V-cycle).
     void addSubspace(Sparse P);
     // Block Gauss-Seidel in place of the point sweeps around the auxiliary corrections (Hiptmair-Xu): every block
@@ -48,6 +50,10 @@ public:
     void addBlockSmoother(std::vector<std::vector<std::vector<int>>> groups,
                           std::vector<std::vector<std::vector<int>>> gauge = {});
     size_t blockFactorNonZeros() const { return blockNonZeros_; } // stored entries of the block factors
+    // The preconditioner for the current values of K (same pattern) and a new nodal Laplacian (same pattern as at
+    // construction): the point diagonal, the AMG hierarchies on their first transfer operators (amgcl rebuild) and
+    // the block factors on their first symbolic analysis. Cheaper than a new system.
+    void refresh(Sparse laplacian);
 
 private:
     struct Amg;

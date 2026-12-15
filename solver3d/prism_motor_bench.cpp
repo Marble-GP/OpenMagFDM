@@ -35,6 +35,8 @@
 //     bh=none|pure_iron                    stator and rotor iron: linear mu_iron, or the pure-iron B-H curve of
 //                                          the 2D IEEJ-D benchmark (Newton iteration, R2)
 //     newton_tol=1e-6 newton_maxit=30 eta_max=0.1   Newton tolerance |R|/|f|, iterations, largest CG tolerance
+//     pc_reuse=1 pc_rebuild_its=4          keep the preconditioner over Newton iterations while CG with it needs at most
+//                                          this many iterations more than with a fresh one (pc_reuse=0: build every time)
 //     ls_sigma=0.1 max_step=4              line search: accept at |phi'| <= sigma |phi'(0)|, longest step
 //     band_path=1                          sweeps: new band edges start from paths of old edges (0: from zero)
 //     extrap=0 band_spread=0               sweeps, tried (no gain): warm start extrapolated from the last two solutions;
@@ -322,6 +324,8 @@ int main(int argc, char** argv) {
         newton.tolerance = args.num("newton_tol", 1e-6);
         newton.maxIterations = int(args.num("newton_maxit", 30));
         newton.etaMax = args.num("eta_max", 0.1);
+        newton.reusePreconditioner = args.num("pc_reuse", 1) != 0;
+        newton.rebuildIterations = int(args.num("pc_rebuild_its", 4));
         newton.lineSearchSigma = args.num("ls_sigma", newton.lineSearchSigma);
         newton.maxStep = args.num("max_step", newton.maxStep);
         QuasiStaticMachine machine(model, opt, newton);
@@ -434,7 +438,7 @@ int main(int argc, char** argv) {
         const double perStep = std::abs(sync * polePairs * dphi * sweep[2]) / (2 * kPi); // periods of the currents per step
         auto whole = [](double x) { return x > .5 && std::abs(x - std::round(x)) < 1e-6; };
         const bool closedSweep = whole(perStep * (sweep[1] - 1)), openSweep = !closedSweep && whole(perStep * sweep[1]);
-        int totalIts = 0, totalNewton = 0;
+        int totalIts = 0, totalNewton = 0, totalBuilds = 0;
         bool allConverged = true;
         for (int i = 0; i < int(sweep[1]); ++i) {
             const int st = int(sweep[0]) + i * int(sweep[2]);
@@ -453,6 +457,7 @@ int main(int argc, char** argv) {
             allConverged = allConverged && r.converged;
             totalIts += r.iterations;
             totalNewton += r.newtonIterations;
+            totalBuilds += r.preconditionerBuilds;
             double tv = NAN;
             if (vw) {
                 MachineState plus = ms, minus = ms;
@@ -503,7 +508,9 @@ int main(int argc, char** argv) {
         }
         std::cout << "summary: mean torque " << sum / sweep[1] << " N*m/m, min " << tmin << ", max " << tmax << ", ripple (max - min) "
                   << tmax - tmin << ", iterations " << totalIts << " (" << double(totalIts) / sweep[1] << " per step)";
-        if (iron) std::cout << ", Newton " << totalNewton << " (" << double(totalNewton) / sweep[1] << " per step)";
+        if (iron)
+            std::cout << ", Newton " << totalNewton << " (" << double(totalNewton) / sweep[1] << " per step), preconditioners "
+                      << totalBuilds << " (" << double(totalBuilds) / sweep[1] << " per step)";
         if (vw) std::cout << ", max |vw - Arkkio| " << vwErr / length << " N*m/m (" << vwErr / std::max(vwScale, 1e-300) << " of max |T|)";
         if (model.virtualWork) std::cout << ", max |puvw - Arkkio| " << puErr / length << " N*m/m";
         std::cout << ", total " << since(t0) << " s\n";

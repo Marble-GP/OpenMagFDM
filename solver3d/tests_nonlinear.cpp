@@ -378,6 +378,22 @@ void threeDimensional(const BHCurve& iron) {
     check(std::abs(dW / fa - 1) < 1e-5, "co-energy derivative against the current equals f.a", std::abs(dW / fa - 1), 1e-5);
     // Saturation: the co-energy grows more slowly than lambda^2 (a linear model would give W' = f.a / 2).
     check(r0.coenergy > .5 * fa, "saturated: W' > f.a / 2", r0.coenergy / fa, .5);
+
+    // The preconditioner kept over Newton iterations (refreshed when CG slows) against one built per iteration.
+    NewtonOptions each = nw;
+    each.reusePreconditioner = false;
+    const PrismResult rb = solvePrism(m0, opt, each);
+    double worst = 0, largest = 0;
+    for (size_t p = 0; p < rb.B.size(); ++p)
+        for (int x = 0; x < 3; ++x) {
+            worst = std::max(worst, std::abs(r0.B[p][size_t(x)] - rb.B[p][size_t(x)]));
+            largest = std::max(largest, std::abs(rb.B[p][size_t(x)]));
+        }
+    std::cout << "    preconditioners: kept " << r0.preconditionerBuilds << " builds (" << r0.iterations << " CG), built each time "
+              << rb.preconditionerBuilds << " (" << rb.iterations << " CG); max |dB| / max |B| " << worst / largest << "\n";
+    check(rb.converged && r0.preconditionerBuilds < rb.preconditionerBuilds, "kept preconditioner: fewer builds",
+          r0.preconditionerBuilds, rb.preconditionerBuilds);
+    check(worst < 1e-5 * largest, "kept preconditioner: the same field (/ largest)", worst / largest, 1e-5);
 }
 
 // ---- The test machine with saturating iron -----------------------------------------------------
@@ -449,7 +465,7 @@ void machine(const std::shared_ptr<const BHCurve>& iron) {
         }
     }
     std::cout << "    Newton iterations over the 5 warm steps: from paths " << newton[0] << ", from zero " << newton[1] << "\n";
-    check(newton[0] <= .85 * newton[1], "band edges from paths save Newton iterations (17 against 22)", double(newton[0]) / newton[1], .85);
+    check(newton[0] <= .85 * newton[1], "band edges from paths save Newton iterations", double(newton[0]) / newton[1], .85);
     check(worst < 1e-6 * scale, "the same torques (/ largest)", worst / scale, 1e-6);
 }
 } // namespace

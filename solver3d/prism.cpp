@@ -3,6 +3,7 @@
 #include "bh.h"
 #include <algorithm>
 #include <chrono>
+#include <memory>
 #include <climits>
 #include <limits>
 #include <stdexcept>
@@ -146,16 +147,70 @@ inline void addTo(Sparse& A, int r, int c, double v) {
     const int* p = std::lower_bound(inner + b, inner + e, c);
     A.valuePtr()[p - inner] += v;
 }
-// Layers of equal parity share no edge or node: each pass runs them in parallel, one thread per
-// layer, so the summation order (and the result) does not depend on the thread count.
+// Every prism once, in groups of prisms that share no node (the layers of one parity times the section triangles of
+// one colour): the groups run in order, each in parallel as items of up to kChunk triangles of one layer,
+// f(l, first, last, item) over the triangles [first, last) of layer l. A shared edge or node gets its contributions
+// in a fixed order, so the result does not depend on the thread count. Returns the sum of f's results (energies),
+// added in item order.
+constexpr size_t kChunk = 1024;
 template <class F>
-void byLayers(size_t layers, F f) {
-    for (int parity = 0; parity < 2; ++parity) {
+double forPrisms(const PrismMesh& m, F f) {
+    std::vector<uint32_t> ownTriangles;
+    std::vector<size_t> ownStart;
+    const bool coloured = !m.colourStart.empty() && m.colourTriangles.size() == m.sectionTriangles();
+    if (!coloured) colourSection(m.section, ownTriangles, ownStart);
+    const std::vector<uint32_t>& tri = coloured ? m.colourTriangles : ownTriangles;
+    const std::vector<size_t>& start = coloured ? m.colourStart : ownStart;
+    struct Item { size_t layer, first, last; };
+    std::vector<Item> items;
+    double total = 0;
+    std::vector<double> results;
+    for (size_t parity = 0; parity < 2; ++parity)
+        for (size_t c = 0; c + 1 < start.size(); ++c) {
+            items.clear();
+            for (size_t l = parity; l < m.layers(); l += 2)
+                for (size_t i = start[c]; i < start[c + 1]; i += kChunk) items.push_back({l, i, std::min(i + kChunk, start[c + 1])});
+            results.assign(items.size(), 0.0);
 #pragma omp parallel for schedule(dynamic, 1)
-        for (int l = parity; l < int(layers); l += 2) f(size_t(l));
-    }
+            for (int i = 0; i < int(items.size()); ++i) {
+                const Item& it = items[size_t(i)];
+                results[size_t(i)] = f(it.layer, tri.data() + it.first, tri.data() + it.last);
+            }
+            for (double r : results) total += r;
+        }
+    return total;
 }
 } // namespace
+
+void colourSection(const TriMesh2D& section, std::vector<uint32_t>& triangles, std::vector<size_t>& start) {
+    const size_t T = section.triangles.size();
+    // per node: its triangles coloured so far (no limit on the colours: a fan around one node needs one per triangle)
+    std::vector<std::vector<uint32_t>> around(section.nodes.size());
+    std::vector<uint32_t> colour(T);
+    std::vector<char> taken(1, 0); // colours + 1 entries, the last never set
+    size_t colours = 0;
+    for (size_t t = 0; t < T; ++t) {
+        const auto& v = section.triangles[t];
+        for (int n : v)
+            for (uint32_t u : around[size_t(n)]) taken[colour[u]] = 1;
+        size_t c = 0;
+        while (taken[c]) ++c;
+        for (int n : v)
+            for (uint32_t u : around[size_t(n)]) taken[colour[u]] = 0;
+        colour[t] = uint32_t(c);
+        for (int n : v) around[size_t(n)].push_back(uint32_t(t));
+        if (c == colours) {
+            ++colours;
+            taken.push_back(0);
+        }
+    }
+    start.assign(colours + 1, 0);
+    for (size_t t = 0; t < T; ++t) ++start[size_t(colour[t]) + 1];
+    for (size_t c = 0; c < colours; ++c) start[c + 1] += start[c];
+    triangles.resize(T);
+    std::vector<size_t> next(start.begin(), start.end() - 1);
+    for (size_t t = 0; t < T; ++t) triangles[next[colour[t]]++] = uint32_t(t);
+}
 
 TriEdges triangleEdges(const TriMesh2D& mesh) {
     const size_t T = mesh.triangles.size(), N = mesh.nodes.size();
@@ -190,6 +245,7 @@ PrismMesh::PrismMesh(TriMesh2D s, std::vector<double> levels) : section(std::mov
     for (size_t l = 0; l + 1 < z.size(); ++l) require(z[l + 1] > z[l] && std::isfinite(z[l + 1]), "z levels must increase");
     topology = triangleEdges(section);
     for (size_t t = 0; t < section.triangles.size(); ++t) triangle(section, t); // orientation check
+    colourSection(section, colourTriangles, colourStart);
 }
 
 Vec PrismMesh::node(size_t i) const {
@@ -391,7 +447,7 @@ void auxiliaryMatrices(const PrismMesh& m, const Numbering& num, Sparse& G, Spar
 }
 
 // Weighted P1 prism Laplacian (nodes 0-2 bottom, 3-5 top), one weight per prism.
-Sparse nodalLaplacian(const PrismMesh& m, const Numbering& num, const std::vector<double>& weight) {
+Sparse nodalLaplacian(const PrismMesh& m, const Numbering& num, const std::vector<double>& weight, const Sparse* like = nullptr) {
     const size_t T = m.sectionTriangles(), N = m.sectionNodes();
     auto nodeDofs = [&](size_t p, std::array<int, 6>& d) {
         const size_t t = p % T, l = p / T;
@@ -400,11 +456,14 @@ Sparse nodalLaplacian(const PrismMesh& m, const Numbering& num, const std::vecto
             d[i + 3] = num.node[(l + 1) * N + size_t(m.section.triangles[t][i])];
         }
     };
-    Sparse laplacian = pattern<6>(m.prisms(), num.nn, nodeDofs);
-    byLayers(m.layers(), [&](size_t l) {
+    // `like`: a Laplacian of the same mesh, for its pattern
+    Sparse laplacian = like ? *like : pattern<6>(m.prisms(), num.nn, nodeDofs);
+    if (like) std::fill(laplacian.valuePtr(), laplacian.valuePtr() + laplacian.nonZeros(), 0.0);
+    forPrisms(m, [&](size_t l, const uint32_t* first, const uint32_t* last) {
         const double h = m.z[l + 1] - m.z[l];
         std::array<int, 6> d{};
-        for (size_t t = 0; t < T; ++t) {
+        for (const uint32_t* tp = first; tp != last; ++tp) {
+            const size_t t = *tp;
             const size_t p = l * T + t;
             const Triangle g = triangle(m.section, t);
             nodeDofs(p, d);
@@ -422,20 +481,24 @@ Sparse nodalLaplacian(const PrismMesh& m, const Numbering& num, const std::vecto
                 }
             }
         }
+        return 0.0;
     });
     return laplacian;
 }
 
 // CG on K x = rhs with the configured preconditioner; HX gets the weighted nodal Laplacian and the z-level and
 // layer blocks (or, without them, the per-layer vertical-edge subspace).
-krylov::Stats solveEdges(const PrismMesh& m, const Numbering& num, const Sparse& K, const Sparse& G, const Sparse& Pi,
-                         const std::vector<double>& weight, const MagnetoOptions& options, const Vector& rhs, Vector& x,
-                         double tolerance, double* setupSeconds = nullptr, double* krylovSeconds = nullptr) {
-    const auto start = Clock::now();
+// The system holds K by reference: K may change values afterwards (Newton tangents), the preconditioner stays.
+// `laplacianCopy`: the nodal Laplacian it was built with (for the pattern of krylov::EdgeSystem::refresh).
+std::unique_ptr<krylov::EdgeSystem> edgeSystem(const PrismMesh& m, const Numbering& num, const Sparse& K, const Sparse& G,
+                                               const Sparse& Pi, const std::vector<double>& weight, const MagnetoOptions& options,
+                                               Sparse* laplacianCopy = nullptr) {
     const bool hx = options.preconditioner == Preconditioner::HiptmairXu;
     Sparse laplacian;
     if (hx) laplacian = nodalLaplacian(m, num, weight);
-    krylov::EdgeSystem system(K, options.preconditioner, &G, &Pi, std::move(laplacian), options.gradientCorrection);
+    if (laplacianCopy) *laplacianCopy = laplacian;
+    auto out = std::make_unique<krylov::EdgeSystem>(K, options.preconditioner, &G, &Pi, std::move(laplacian), options.gradientCorrection);
+    krylov::EdgeSystem& system = *out;
     if (hx && options.layerBlocks) {
         // Block Gauss-Seidel around the auxiliary corrections: the horizontal edges of every z level, then the
         // vertical edges of every layer, each block solved exactly. Thin layers along z leave the horizontal
@@ -482,9 +545,17 @@ krylov::Stats solveEdges(const PrismMesh& m, const Numbering& num, const Sparse&
         Pv.makeCompressed();
         system.addSubspace(std::move(Pv));
     }
+    return out;
+}
+
+krylov::Stats solveEdges(const PrismMesh& m, const Numbering& num, const Sparse& K, const Sparse& G, const Sparse& Pi,
+                         const std::vector<double>& weight, const MagnetoOptions& options, const Vector& rhs, Vector& x,
+                         double tolerance, double* setupSeconds = nullptr, double* krylovSeconds = nullptr) {
+    const auto start = Clock::now();
+    const auto system = edgeSystem(m, num, K, G, Pi, weight, options);
     if (setupSeconds) *setupSeconds += seconds(start);
     const auto cg = Clock::now();
-    const krylov::Stats stats = system.solve(rhs, x, tolerance, options.maxIterations);
+    const krylov::Stats stats = system->solve(rhs, x, tolerance, options.maxIterations);
     if (krylovSeconds) *krylovSeconds += seconds(cg);
     return stats;
 }
@@ -496,14 +567,14 @@ bool laminated(const PrismModel& model, size_t p) {
 
 // B at every prism centroid and, with a linear model, its energy 1/2 int B . nu B (nuZ along z in laminated prisms).
 double centroidField(const PrismMesh& m, const std::vector<double>& a, const PrismModel* linear, std::vector<Vec>& out) {
-    const size_t T = m.sectionTriangles(), L = m.layers();
+    const size_t T = m.sectionTriangles();
     out.resize(m.prisms());
-    std::vector<double> layerEnergy(L, 0.0);
-    byLayers(L, [&](size_t l) {
+    const double energy = forPrisms(m, [&](size_t l, const uint32_t* first, const uint32_t* last) {
         const double h = m.z[l + 1] - m.z[l];
         Basis b;
         double sum = 0;
-        for (size_t t = 0; t < T; ++t) {
+        for (const uint32_t* tp = first; tp != last; ++tp) {
+            const size_t t = *tp;
             const size_t p = l * T + t;
             const Triangle g = triangle(m.section, t);
             const PrismDofs d = prismDofs(m, p);
@@ -527,10 +598,8 @@ double centroidField(const PrismMesh& m, const std::vector<double>& a, const Pri
                 for (int x = 0; x < 3; ++x) B[size_t(x)] += c[k] * b.curl[k][size_t(x)];
             out[p] = B;
         }
-        layerEnergy[l] = sum;
+        return sum;
     });
-    double energy = 0;
-    for (double e : layerEnergy) energy += e;
     return energy;
 }
 
@@ -549,15 +618,15 @@ struct LawOutputs {
 };
 double lawPass(const PrismModel& model, const Numbering& num, const std::vector<double>& a, const LawOutputs& out) {
     const PrismMesh& m = *model.mesh;
-    const size_t T = m.sectionTriangles(), L = m.layers();
+    const size_t T = m.sectionTriangles();
     if (out.K) std::fill(out.K->valuePtr(), out.K->valuePtr() + out.K->nonZeros(), 0.0);
     if (out.F) out.F->setZero();
-    std::vector<double> layerEnergy(L, 0.0);
-    byLayers(L, [&](size_t l) {
+    const double energy = forPrisms(m, [&](size_t l, const uint32_t* first, const uint32_t* last) {
         Basis b;
         const double h = m.z[l + 1] - m.z[l];
         double sum = 0;
-        for (size_t t = 0; t < T; ++t) {
+        for (const uint32_t* tp = first; tp != last; ++tp) {
+            const size_t t = *tp;
             const size_t p = l * T + t;
             const Triangle g = triangle(m.section, t);
             const PrismDofs d = prismDofs(m, p);
@@ -627,10 +696,8 @@ double lawPass(const PrismModel& model, const Numbering& num, const std::vector<
                     }
             }
         }
-        layerEnergy[l] = sum;
+        return sum;
     });
-    double energy = 0;
-    for (double e : layerEnergy) energy += e;
     return energy;
 }
 
@@ -657,12 +724,13 @@ void checkModel(const PrismModel& model) {
 
 // Edge mass matrix int w_i . w_j dV (unit weight) on the free edges; `only`: over these prisms alone.
 Sparse edgeMass(const PrismMesh& m, const Numbering& num, const std::vector<uint8_t>* only = nullptr) {
-    const size_t T = m.sectionTriangles(), L = m.layers();
+    const size_t T = m.sectionTriangles();
     Sparse M = edgePattern(m, num);
-    byLayers(L, [&](size_t l) {
+    forPrisms(m, [&](size_t l, const uint32_t* first, const uint32_t* last) {
         Basis b;
         const double h = m.z[l + 1] - m.z[l];
-        for (size_t t = 0; t < T; ++t) {
+        for (const uint32_t* tp = first; tp != last; ++tp) {
+            const size_t t = *tp;
             const size_t p = l * T + t;
             if (only && !(*only)[p]) continue;
             const Triangle g = triangle(m.section, t);
@@ -684,6 +752,7 @@ Sparse edgeMass(const PrismMesh& m, const Numbering& num, const std::vector<uint
                 }
             }
         }
+        return 0.0;
     });
     return M;
 }
@@ -845,17 +914,18 @@ void windingLinkages(const PrismModel& model, const Numbering& num, GradientPart
 PrismResult solveLinear(const PrismModel& model, const MagnetoOptions& options) {
     const auto setupStart = Clock::now();
     const PrismMesh& m = *model.mesh;
-    const size_t T = m.sectionTriangles(), L = m.layers(), NE = m.edges();
+    const size_t T = m.sectionTriangles(), NE = m.edges();
     const Numbering num = numbering(m, model.dirichletEnds);
     std::vector<double> aFull = boundaryValues(model, num);
 
     // Edge matrix and right-hand side (source, minus the coupling to the Dirichlet values).
     Sparse K = edgePattern(m, num);
     Vector rhs = Vector::Zero(num.ne);
-    byLayers(L, [&](size_t l) {
+    forPrisms(m, [&](size_t l, const uint32_t* first, const uint32_t* last) {
         Basis b;
         const double h = m.z[l + 1] - m.z[l];
-        for (size_t t = 0; t < T; ++t) {
+        for (const uint32_t* tp = first; tp != last; ++tp) {
+            const size_t t = *tp;
             const size_t p = l * T + t;
             const Triangle g = triangle(m.section, t);
             const PrismDofs d = prismDofs(m, p);
@@ -883,6 +953,7 @@ PrismResult solveLinear(const PrismModel& model, const MagnetoOptions& options) 
                 }
             }
         }
+        return 0.0;
     });
 
     Sparse G, Pi;
@@ -935,20 +1006,21 @@ PrismResult solveLinear(const PrismModel& model, const MagnetoOptions& options) 
 PrismResult solveNewton(const PrismModel& model, const MagnetoOptions& options, const NewtonOptions& newton) {
     require(newton.maxIterations >= 1 && newton.tolerance > 0 && newton.lineSearchC > 0 && newton.lineSearchC < 1 &&
                 newton.lineSearchSigma > 0 && newton.lineSearchSigma < 1 && newton.maxStep >= 1 && newton.lineSearchTrials >= 1 &&
-                newton.etaMax > 0 && newton.etaMax < 1 && newton.gamma > 0 && newton.alpha > 0,
+                newton.etaMax > 0 && newton.etaMax < 1 && newton.gamma > 0 && newton.alpha > 0 && newton.rebuildIterations >= 0,
             "Invalid Newton options");
     const auto setupStart = Clock::now();
     const PrismMesh& m = *model.mesh;
-    const size_t T = m.sectionTriangles(), L = m.layers(), NE = m.edges(), P = m.prisms();
+    const size_t T = m.sectionTriangles(), NE = m.edges(), P = m.prisms();
     const Numbering num = numbering(m, model.dirichletEnds);
     std::vector<double> a = boundaryValues(model, num);
 
     // Source vector (independent of the material), consistent after the projection.
     Vector f = Vector::Zero(num.ne);
-    byLayers(L, [&](size_t l) {
+    forPrisms(m, [&](size_t l, const uint32_t* first, const uint32_t* last) {
         Basis b;
         const double h = m.z[l + 1] - m.z[l];
-        for (size_t t = 0; t < T; ++t) {
+        for (const uint32_t* tp = first; tp != last; ++tp) {
+            const size_t t = *tp;
             const size_t p = l * T + t;
             const Triangle g = triangle(m.section, t);
             const PrismDofs d = prismDofs(m, p);
@@ -959,6 +1031,7 @@ PrismResult solveNewton(const PrismModel& model, const MagnetoOptions& options, 
                 if (ri >= 0) f[ri] += d.sign[i] * fl[i];
             }
         }
+        return 0.0;
     });
     Sparse G, Pi;
     auxiliaryMatrices(m, num, G, Pi);
@@ -1002,6 +1075,12 @@ PrismResult solveNewton(const PrismModel& model, const MagnetoOptions& options, 
     double rn = r.norm(), rPrev = 0, eta = newton.etaMax;
     std::vector<double> weight(P);
     bool converged = !(scale > 0);
+    // preconditioner kept over the iterations (NewtonOptions::reusePreconditioner) and its CG rate (decades of
+    // residual per iteration) right after it was built
+    std::unique_ptr<krylov::EdgeSystem> system;
+    Sparse laplacianPattern; // the nodal Laplacian of the first build, for the pattern of the refreshes
+    double builtRate = 0;
+    bool rebuild = true;
     int k = 0;
     for (; !converged; ++k) {
         result.residualHistory.push_back(rn / scale);
@@ -1029,8 +1108,46 @@ PrismResult solveNewton(const PrismModel& model, const MagnetoOptions& options, 
         lawPass(model, num, a, {&K, nullptr, nullptr, &weight, secant, peak});
         result.times.tangent += seconds(mark);
         Vector d;
-        const krylov::Stats stats = solveEdges(m, num, K, G, Pi, weight, options, -r, d, eta, &pcSetup, &result.times.krylov);
-        result.iterations += stats.iterations;
+        krylov::Stats stats;
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            const bool build = rebuild || !system || !newton.reusePreconditioner;
+            if (build) {
+                // rebuilt for this tangent: a refresh of the kept one (same patterns) when reusing, else a new one
+                const auto t = Clock::now();
+                if (system && newton.reusePreconditioner) {
+                    system->refresh(options.preconditioner == Preconditioner::HiptmairXu
+                                        ? nodalLaplacian(m, num, weight, &laplacianPattern) : Sparse());
+                } else {
+                    system.reset();
+                    system = edgeSystem(m, num, K, G, Pi, weight, options, newton.reusePreconditioner ? &laplacianPattern : nullptr);
+                }
+                pcSetup += seconds(t);
+                ++result.preconditionerBuilds;
+            }
+            // with a kept preconditioner, CG stops where a build and CG with a fresh one would have been as cheap
+            // (counted in CG iterations, so that the result does not depend on timings)
+            int maxIterations = options.maxIterations;
+            if (!build && builtRate > 0)
+                maxIterations = int(std::min<double>(maxIterations, std::ceil(-std::log10(std::max(eta, 1e-16)) / builtRate) +
+                                                                        newton.rebuildIterations + 1));
+            const auto t = Clock::now();
+            d.resize(0);
+            stats = system->solve(-r, d, eta, maxIterations, !build);
+            result.times.krylov += seconds(t);
+            result.iterations += stats.iterations;
+            const double decades = -std::log10(std::max(stats.relativeResidual, 1e-16));
+            if (build) {
+                if (stats.iterations > 0) builtRate = decades / stats.iterations;
+                rebuild = false;
+                break;
+            }
+            if (stats.converged && !stats.breakdown) {
+                const double fresh = builtRate > 0 ? std::ceil(decades / builtRate) : 0;
+                rebuild = stats.iterations > fresh + newton.rebuildIterations;
+                break;
+            }
+            rebuild = true; // the kept preconditioner failed or was too slow: build one for this tangent and solve again
+        }
         result.linearHistory.push_back(stats.iterations);
         result.relativeResidual = stats.relativeResidual;
 

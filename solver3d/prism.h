@@ -52,7 +52,14 @@ struct PrismMesh {
     Vec node(size_t i) const;
     std::array<size_t, 2> edgeNodes(size_t edge) const;
     Vec centroid(size_t prism) const;
+    // Section triangles by colour (no two triangles of a colour share a node; greedy in triangle order): colour c
+    // holds colourTriangles[colourStart[c] .. colourStart[c + 1]). Set by the constructor, for parallel assembly: a
+    // section edited afterwards needs a new PrismMesh (or colourSection again), else the assembly races.
+    std::vector<uint32_t> colourTriangles;
+    std::vector<size_t> colourStart;
 };
+// The colouring of PrismMesh::colourTriangles.
+void colourSection(const TriMesh2D& section, std::vector<uint32_t>& triangles, std::vector<size_t>& start);
 
 // A current distribution for flux linkage, for instance one coil side with unit current density along its
 // conductors: the current density of each listed prism.
@@ -125,6 +132,14 @@ struct NewtonOptions {
     // and a first step with the secant matrix at the peak permeability (the 2D FDM seed). Off by default.
     int secantSteps = 0;
     bool peakStart = false;
+    // The preconditioner of an earlier tangent (Hiptmair-Xu: nodal AMG, block factors, point diagonal) is kept over
+    // the Newton iterations, its smoother residuals taking the current tangent. It is refreshed for the next
+    // iteration (krylov::EdgeSystem::refresh) when the last CG with it took more than rebuildIterations beyond what a
+    // fresh one would have needed (its decades of residual per iteration right after the build), and at once when
+    // CG with it fails, breaks down or runs past that. rebuildIterations: the cost of a refresh in CG iterations
+    // (IEEJ-D: 3.5 on the 27-layer end model, 5 on 2 layers); counted, not timed, so results do not depend on timings.
+    bool reusePreconditioner = true;
+    int rebuildIterations = 4;
 };
 
 // Wall seconds of the parts of one solve (PrismResult::times).
@@ -157,6 +172,7 @@ struct PrismResult {
     // int w(B) with the energy density w of each material (1/2 nu |B|^2 when linear).
     int newtonIterations = 0;
     int lineSearchEvaluations = 0;       // residual evaluations in all line searches
+    int preconditionerBuilds = 0;        // Newton: preconditioners built (NewtonOptions::reusePreconditioner)
     double nonlinearResidual = 0;        // |R| / |f| at the end
     std::vector<double> residualHistory; // |R| / |f| at every Newton iterate
     std::vector<double> stepHistory;     // accepted step length alpha of every Newton step

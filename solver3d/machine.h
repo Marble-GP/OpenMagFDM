@@ -94,6 +94,7 @@ struct MachineSolution {
     bool converged = false;
     int iterations = 0;           // CG iterations (all Newton steps)
     int newtonIterations = 0;     // 0 for linear materials
+    int preconditionerBuilds = 0; // Newton: PrismResult::preconditionerBuilds
     double relativeResidual = 0;  // CG residual (linear) or Newton residual |R| / |f| (nonlinear)
     double sourceDivergence = 0;  // PrismResult::sourceDivergence (removed by the source projection)
     double seconds = 0;

@@ -513,6 +513,7 @@ MachineSolution QuasiStaticMachine::solve(const MachineState& state, bool warmSt
     out.converged = r.converged;
     out.iterations = r.iterations;
     out.newtonIterations = r.newtonIterations;
+    out.preconditionerBuilds = r.preconditionerBuilds;
     out.relativeResidual = nonlinear ? r.nonlinearResidual : r.relativeResidual;
     out.sourceDivergence = r.sourceDivergence;
     out.phaseLinkage.assign(size_t(phases_), 0.0);
