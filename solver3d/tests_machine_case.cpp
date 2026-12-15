@@ -1,11 +1,13 @@
 // The YAML front end (machine_case.h): the test machine (test_machine_model.h) as a polygon section and a YAML
 // against the same model built by hand, the 2D material formats, the image route, the result folder and the
-// errors. Leaves cli.yaml and bad.yaml in the fixture folder for the MagFEM3D command-line tests.
+// errors. Leaves cli.yaml, bad.yaml and the CAD route (cad.yaml, machine.stl, machine_parts.json) in the fixture
+// folder for the MagFEM3D command-line tests; `--compare` checks the CAD route's torque against the polygon case.
 #include "machine_case.h"
 #include "section_geometry.h"
 #include "test_machine_model.h"
 #include <fstream>
 #include <iostream>
+#include <map>
 #include <sstream>
 
 using namespace omfdm::d3;
@@ -123,6 +125,64 @@ const std::string kPolygons = "section:\n"
                               "    - {match: {winding: C+}, material: coil_C_pos}\n"
                               "    - {match: {winding: C-}, material: coil_C_neg}\n";
 
+// The test machine as an ASCII STL in mm: the section mesh of every part extruded over the stack (z 0..10 mm), one
+// closed shell per part in the polygon section's order (touching parts share their walls); partData gets the parts'
+// keys in that order (the part data of the CAD route).
+std::string machineStl(Json& partData) {
+    const SectionOutline o = polygonSection(machineJson());
+    BandSpec band;
+    band.rInner = .010;
+    band.rOuter = .0105;
+    band.sectors = 360;
+    const Arrangement arr = buildArrangement(o, &band);
+    SectionMeshOptions mo;
+    mo.maxSize = .002;
+    const TriMesh2D m = buildSectionMesh(arr, band, mo).mesh;
+    std::vector<int> part(m.triangles.size(), -1);
+    std::map<std::pair<int, int>, std::vector<size_t>> edges;
+    for (size_t t = 0; t < m.triangles.size(); ++t) {
+        const int f = m.region[t];
+        if (f >= 0 && f < int(arr.faces.size())) part[t] = arr.faces[size_t(f)].part;
+        for (int k = 0; k < 3; ++k) {
+            const int a = m.triangles[t][size_t(k)], b = m.triangles[t][size_t((k + 1) % 3)];
+            edges[{std::min(a, b), std::max(a, b)}].push_back(t);
+        }
+    }
+    std::ostringstream s;
+    s.precision(17);
+    s << "solid machine\n";
+    using P3 = std::array<double, 3>;
+    auto facet = [&](const P3& a, const P3& b, const P3& c) {
+        const P3 u{b[0] - a[0], b[1] - a[1], b[2] - a[2]}, v{c[0] - a[0], c[1] - a[1], c[2] - a[2]};
+        P3 n{u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]};
+        const double l = std::sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
+        s << "facet normal " << n[0] / l << ' ' << n[1] / l << ' ' << n[2] / l << "\nouter loop\n";
+        for (const P3* p : {&a, &b, &c}) s << "vertex " << (*p)[0] << ' ' << (*p)[1] << ' ' << (*p)[2] << '\n';
+        s << "endloop\nendfacet\n";
+    };
+    auto at = [&](int node, double z) { return P3{m.nodes[size_t(node)][0] * 1e3, m.nodes[size_t(node)][1] * 1e3, z}; };
+    partData = Json::array();
+    for (size_t p = 0; p < arr.parts.size(); ++p) {
+        partData.push_back(arr.parts[p]);
+        for (size_t t = 0; t < m.triangles.size(); ++t) {
+            if (part[t] != int(p)) continue;
+            const auto& v = m.triangles[t]; // counter-clockwise
+            facet(at(v[0], 10), at(v[1], 10), at(v[2], 10));
+            facet(at(v[0], 0), at(v[2], 0), at(v[1], 0));
+            for (int k = 0; k < 3; ++k) {
+                const int a = v[size_t(k)], b = v[size_t((k + 1) % 3)];
+                bool inner = false;
+                for (size_t o2 : edges[{std::min(a, b), std::max(a, b)}]) inner = inner || (o2 != t && part[o2] == int(p));
+                if (inner) continue;
+                facet(at(a, 0), at(b, 0), at(b, 10)); // outward: to the right of a -> b
+                facet(at(a, 0), at(b, 10), at(a, 10));
+            }
+        }
+    }
+    s << "endsolid machine\n";
+    return s.str();
+}
+
 int quietRun(const fs::path& yaml, const fs::path& out, const CaseHooks& hooks = {}, bool meshOnly = false) {
     std::ostringstream log;
     const int code = runMachineCase(yaml, out, hooks, meshOnly, log);
@@ -132,6 +192,21 @@ int quietRun(const fs::path& yaml, const fs::path& out, const CaseHooks& hooks =
 } // namespace
 
 int main(int argc, char** argv) {
+    // --compare a.csv b.csv rel: torque of the first step of two torque.csv files (the CAD route against the polygons)
+    if (argc >= 2 && std::string(argv[1]) == "--compare") {
+        if (argc != 5) {
+            std::cerr << "--compare needs a.csv b.csv rel\n";
+            return 2;
+        }
+        try {
+            const double a = csv(argv[2]).at(0)[2], b = csv(argv[3]).at(0)[2], e = std::abs(a / b - 1);
+            std::cout << "torque " << a << " N*m against " << b << " N*m: relative difference " << e << " (limit " << argv[4] << ")\n";
+            return e < std::stod(argv[4]) ? 0 : 1;
+        } catch (const std::exception& x) {
+            std::cout << "FAIL " << x.what() << '\n';
+            return 1;
+        }
+    }
     if (argc < 2) {
         std::cerr << "fixture folder argument required\n";
         return 2;
@@ -387,9 +462,21 @@ int main(int argc, char** argv) {
                   "two extra levels that would move the same mesh level: exit 1");
         }
 
-        // fixtures of the MagFEM3D command-line tests
+        // fixtures of the MagFEM3D command-line tests; the CAD route (an STL of the machine) runs where MagFEM3D reads
+        // CAD files and is compared with the polygon case (`out`)
         write(dir / "cli.yaml", machineYaml(kPolygons, 2));
         write(dir / "bad.yaml", machineYaml(kPolygons, 2) + "unknown_key: 1\n");
+        {
+            Json partData;
+            write(dir / "machine.stl", machineStl(partData));
+            writeJson(dir / "machine_parts.json", partData);
+            std::string cad = kPolygons;
+            const std::string poly = "  polygons: machine.json\n";
+            cad.replace(cad.find(poly), poly.size(),
+                        "  cad: {file: machine.stl, z: 0.005, box: [-0.03, -0.03, 0.03, 0.03], part_data: machine_parts.json, fit_tolerance: 5.0e-7}\n");
+            write(dir / "cad.yaml", machineYaml(cad, 1));
+            check(partData.size() == 10 && partData[1]["winding"] == "A+", "fixture: the STL's part data");
+        }
     } catch (const std::exception& e) {
         std::cout << "  FAIL exception: " << e.what() << '\n';
         ++failures;

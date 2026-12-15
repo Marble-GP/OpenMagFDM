@@ -228,5 +228,14 @@ if(OMFDM_BUILD_3D)
         cmake_policy(SET CMP0079 NEW)  # link a target made in another directory
         target_link_libraries(MagFEM3D PRIVATE omfdm_voxel_core)
         target_compile_definitions(MagFEM3D PRIVATE OMFDM3D_HAVE_CAD)
+        # the CAD route: MagFEM3D on an STL of the test machine (written by solver3d_machine_case), whose torque
+        # must equal that of the polygon section
+        if(BUILD_TESTING AND TARGET solver3d_machine_case_tests)
+            add_test(NAME solver3d_fem3d_cad COMMAND MagFEM3D ${OMFDM3D_CASE_DIR}/cad.yaml --output ${OMFDM3D_CASE_DIR}/cad-out)
+            set_tests_properties(solver3d_fem3d_cad PROPERTIES FIXTURES_REQUIRED omfdm3d_case FIXTURES_SETUP omfdm3d_cad)
+            add_test(NAME solver3d_fem3d_cad_torque COMMAND solver3d_machine_case_tests --compare
+                     ${OMFDM3D_CASE_DIR}/cad-out/Torque/torque.csv ${OMFDM3D_CASE_DIR}/out/Torque/torque.csv 1e-3)
+            set_tests_properties(solver3d_fem3d_cad_torque PROPERTIES FIXTURES_REQUIRED "omfdm3d_case;omfdm3d_cad")
+        endif()
     endif()
 endif()

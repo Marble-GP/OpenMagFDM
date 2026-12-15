@@ -1,0 +1,343 @@
+# OpenMagFDM 3D configuration reference (MagFEM3D)
+
+MagFEM3D analyses rotating machines in 3D. The machine section (a polygon
+section, a label image or the section of a CAD model) is meshed with
+triangles, extruded along z into prisms, and joined to a structured air-gap
+band that turns the rotor in whole band steps. The magnetic vector potential
+is solved with edge elements, with linear or nonlinear (B-H) iron, permanent
+magnets and current-driven windings; the torque comes from the Arkkio method
+in the band.
+
+The 3D solver is experimental (the `feature/v2-3d` branch). It is built only
+with `-DOMFDM_BUILD_3D=ON` and is not part of the 2D release packages.
+
+## Running
+
+```text
+MagFEM3D CONFIG.yaml --output FOLDER [--mesh-only]
+```
+
+- `CONFIG.yaml` is an analysis YAML with `dimension: 3`.
+- `--output` names the result folder. It must be new or empty: MagFEM3D
+  never overwrites results.
+- `--mesh-only` builds and checks the section mesh (`Mesh/`,
+  `fem_report.json`) without solving.
+
+Exit codes: `0` done, `2` a step did not converge (the results are written),
+`1` an error. Once the folder exists, an error is also written to
+`fem_report.json` (`status: error`, `error`).
+
+## Compatibility with the 2D YAML
+
+The 3D file uses the 2D format wherever the meaning carries over, so a 2D
+analysis can be turned into a 3D one by adding `dimension: 3`, the section and
+the 3D-only blocks.
+
+- Shared keys: `variables`, `omp`, `material_presets`, `materials`,
+  `flux_linkage` (the material form) and `transient` (`total_steps` and the
+  first slide).
+- 3D-only keys: `section`, `gap_band`, `section_mesh`, `stack`, `solver_3d`,
+  `torque`, `export`.
+- 2D-only keys (`coordinate_system`, `mesh`, `polar_domain`,
+  `boundary_conditions`, `polar_boundary_conditions`, `nonlinear_solver`,
+  `domain_decomposition`, `solver`) and 2D-only material keys (`calc_force`,
+  `fem_max_spacing`, `coarsen`, `coarsen_ratio`) give a warning and are
+  ignored. Any other unknown key is an error.
+- Lengths are metres. Angles carry `_deg` in their name, except the 2D names
+  that are radians (`theta_range`, `theta_offset`).
+- Numbers may be expressions (tinyexpr, as in 2D). `$name` stands for a user
+  variable from `variables` (variables may use each other), `$pi`, `$e`,
+  `$mu0`, or a runtime value: `$step` (the step, from 0) and `$A` (in `jz`:
+  the section area of the material [m^2]). `$N` and the pixel sizes of 2D are
+  not defined in 3D.
+
+## Top-level structure
+
+```yaml
+dimension: 3
+variables: {}
+omp: { threads: 0 }          # 0: all cores
+section: {}                  # polygons | image | cad, and parts rules
+gap_band: {}
+section_mesh: {}
+stack: {}
+material_presets: {}
+materials: {}
+flux_linkage: []
+transient: {}
+solver_3d: {}
+torque: {}
+export: {}
+```
+
+The rotation axis is the z axis: the section's origin is the centre of the
+rotor. The section's outer boundary and the bottom and top of the mesh carry
+tangential A = 0 (the flux runs parallel to them), as a Dirichlet A = 0
+boundary does in 2D.
+
+## Section
+
+`section` takes exactly one of `polygons`, `image` and `cad`. File paths are
+relative to the YAML's folder.
+
+### Polygon section
+
+```yaml
+section:
+  polygons: machine.json
+  parts:
+    - { match: { role: stator }, material: iron }
+    - { match: { role: magnet }, material: magnet }
+    - { match: { role: coil, phase: A+ }, material: coil_A_pos }
+```
+
+The polygon JSON gives lengths in `units` (`mm` or `m`, default `mm`), the
+domain (`box`, `circle` or `loop`) and the parts in paint order: a later part
+covers an earlier one. A part has closed `loops` of points `[x, y]` or
+`[x, y, bulge]` (the DXF bulge of the segment to the next point, `tan(sweep/4)`,
+so arcs are exact) and `circles` (`{center, radius}`); loops inside loops are
+holes (even-odd). Any other key of a part (`role`, `phase`, ...) is data for
+the `parts` rules.
+
+```json
+{"units": "mm", "domain": {"box": [-60, -60, 60, 60]},
+ "parts": [{"role": "stator", "circles": [{"center": [0, 0], "radius": 56},
+                                          {"center": [0, 0], "radius": 28}]},
+           {"role": "magnet", "loops": [[[10, -5], [14, -5, 0], [14, 5], [10, 5]]]}]}
+```
+
+### Parts to materials
+
+Each part of a polygon or CAD section takes the material named by its own
+`material` key, else the first rule of `section.parts` whose `match` keys all
+equal the part's values (strings, numbers or booleans). A part no rule matches
+is an error. Image sections use the materials' `rgb` instead.
+
+### Label image (square pixels)
+
+```yaml
+section:
+  image:
+    file: machine.png
+    pixel_size: 3.125e-5       # [m]
+    origin: [-0.06, -0.06]     # bottom-left corner [m]; default: the image centred on the axis
+    air_rgb: [255, 255, 255]   # default white
+    fit: true                  # fit lines and arcs (false: follow the pixel edges)
+    fit_tolerance: 0.75        # [pixels]
+```
+
+Image sections need MagFEM3D built with OpenCV (it reads the PNG); a build
+without OpenCV stops with an error. Every pixel holds the material whose `rgb` it has; air is `air_rgb` or the
+colour of any air material (see Materials). Colours that belong to no material are an error. The boundaries
+between colours are traced along the pixel edges, cut where three colours
+meet, and fitted with straight lines and circular arcs (arcs about the axis
+are made concentric and the band circles exact).
+
+Accuracy: an edge that runs along the pixel grid is known only to a pixel, so
+its position (and the torque that depends on it) moves with the raster's
+phase; tilted edges fit to about 0.01 pixel. For torque within about 0.5 %,
+use pixels of 1/16 of the air gap or finer (a 0.5 mm gap: 0.03125 mm). A
+coarser image gives a warning.
+
+### Polar label image
+
+The polar lattice of the 2D solver, over the full turn:
+
+```yaml
+section:
+  image:
+    file: machine_polar.png
+    polar:
+      r_start: 0.0
+      r_end: 0.06
+      r_orientation: horizontal   # r along the columns (vertical: along the rows)
+      theta_range: 2*pi           # the full turn (the default; a sector is an error)
+      theta_offset: 0.0           # [rad]
+    pixel_size: 3.0e-5            # optional, see below
+```
+
+Pixel (a, b), with a along r and b along theta and rows counted from the
+bottom, is centred at radius `r_start + a dr` and angle
+`theta_offset + b dtheta`, with `dr = (r_end - r_start) / (nr - 1)` and
+`dtheta = 2 pi / ntheta`, as in 2D. Outside `r_start..r_end` is air. The
+image is resampled onto square pixels (each takes the polar pixel nearest its
+centre; by default the polar pixel size at the band, `pixel_size` sets it) and
+then fitted as above.
+
+Radial lines and circles about the axis run along the polar lattice, so they
+are known only to a pixel (`dr`, or `dtheta` in angle). Sector images
+(`theta_range` below 2 pi, periodic or anti-periodic) are not supported:
+the 3D machine needs the full turn.
+
+### CAD section (STEP or STL)
+
+```yaml
+section:
+  cad:
+    file: motor.step           # .step/.stp or .stl
+    z: 0.030                   # the section plane [m]
+    box: [-0.06, -0.06, 0.06, 0.06]   # the section domain [m]; default: the model's extent and 5 % more
+    part_data: part_data.json  # one object per solid (role, phase, ...), in the model's order
+    deflection: 2.0e-7         # STEP curves other than lines and circles, as polylines [m]
+    fit_tolerance: 1.0e-7      # STL: arcs fitted to the slice [m]
+    corner_deg: 20             # STL: corners between fitted pieces
+    stl_unit: 1.0e-3           # STL: length unit of the file [m] (default mm)
+  parts:
+    - { match: { role: stator }, material: iron }
+```
+
+The section of every solid becomes a part (lines and circles of a STEP model
+exactly; an STL slice is fitted with lines and arcs). Parts carry `solid_id`,
+`material_id`, `volume_mm3`, `centroid_mm`, `z_range_mm` and the keys of their
+`part_data` entry, for the rules. The section is written to
+`Mesh/section_polygons.json`.
+
+The CAD route needs MagFEM3D built together with MagVoxelizer (the root
+CMake with `OMFDM_BUILD_3D=ON` and Open CASCADE). Elsewhere, write the section
+with `MagVoxelizer model.step --section-z Z --part-data part_data.json` and
+give the result as `section.polygons`.
+
+## Air-gap band and section mesh
+
+```yaml
+gap_band:
+  r_inner: 0.0275      # [m]; the band lies in the air gap, between rotor and stator
+  r_outer: 0.0280
+  layers: 4            # radial cells (>= 2); the rotor slides on the middle circle
+  sectors: 1440        # angular steps over the full turn: the rotor turns in these
+section_mesh:
+  gap_size: 0          # element size next to the band [m]; 0: the band's angular step
+  max_size: 0          # largest element [m]; 0: 16 gap_size
+  growth: 1.25         # size growth away from the band
+  min_angle_deg: 25    # triangle quality target (at most 33)
+  deflection: 1.0e-6   # largest distance of a curved boundary from its chords [m]
+  max_nodes: 2000000
+```
+
+The band may cover only air. Curved edges need a small deflection: a chord
+error of a few micrometres in the gap shifts the torque by a percent.
+
+## Stack
+
+```yaml
+stack:
+  z0: 0.0
+  z1: 0.06
+  layers: 2                  # or grading: { first: 0.002, ratio: 1.25 } (from both ends)
+  air: { layers: 0, ratio: 1.5, length: 0.02 }   # air layers above and below
+  part_ends: extended        # extended: every part spans the stack (a 2D problem)
+                             # actual: parts keep their own z range (z_range_mm, or z0/z1 in the polygons)
+  extra_levels: []           # z levels moved onto part ends [m]
+```
+
+With `part_ends: actual`, windings still span every layer. Two extra levels
+that would move the same mesh level are an error (add stack layers).
+
+## Materials
+
+Materials use the 2D format.
+
+```yaml
+material_presets:
+  pure_iron:
+    B-H: "($H/(40 + 0.52*$H) + 4*pi*1e-7*$H) * (1/(1 + exp(-0.1*($H - 40))))"
+materials:
+  air:    { rgb: [255, 255, 255], mu_r: 1 }
+  stator: { rgb: [128, 128, 128], preset: pure_iron }
+  magnet: { rgb: [255, 0, 0], mu_r: 1.05,
+            magnetization: { Br: 1.27, pattern: parallel_array, p: 4,
+                             orientation_offset: -45, direction: inward } }
+  coil_A_pos: { rgb: [200, 40, 40], jz: "$Je*cos($te)" }
+```
+
+- `mu_r`: a constant. An H-dependent `mu_r` and tables of `mu_r` are 2D only.
+- `B-H`: a formula of `$H` (B in T, H in A/m) or a table `[[H...], [B...]]`
+  with H >= 0. Demagnetisation curves (H < 0) are 2D only: give a magnet its
+  `Br` and recoil `mu_r`.
+- `preset`: merges a `material_presets` entry under the material's own keys.
+- `magnetization`: `Br` (M0 = Br / (mu0 mu_r)) or `Hc`, and the 2D patterns
+  `parallel` (`angle` [deg]), `radial`, `tangential` (`direction`:
+  outward | inward, centre `cx`, `cy`), `halbach_continuous`, `radial_array`,
+  `parallel_array` (`p` poles, `orientation_offset` [deg], `angle`),
+  `polar_anisotropy` (`p`, `R_pc`) and `custom` (`Mx`, `My` of `x`, `y`, `r`,
+  `theta`). The pattern is evaluated at each triangle's centroid with the
+  rotor at angle 0 and turns with the rotor. Coordinates are about the
+  rotation axis: a 2D Cartesian image measures `cx`, `cy` and the custom `x`,
+  `y` from the image corner, so shift them when reusing a 2D file.
+- `jz`: the current density [A/m^2] along z, a constant or an expression of
+  `$step` and `$A`. Each material with a `jz` expression, or used in
+  `flux_linkage`, is a winding group (a constant `jz: 0` is not).
+
+An air material has `mu_r: 1` and no B-H curve, magnetisation or winding. A material with a B-H curve is iron; a material with magnetisation is a
+magnet and needs a linear `mu_r`.
+
+## Flux linkage
+
+```yaml
+flux_linkage:
+  - { name: Phi_A, material_a: coil_A_pos, material_b: coil_A_neg }
+```
+
+The value is the mean of the integral of A_z over z across the section of
+`material_a`, minus the same over `material_b` [Wb], per turn: for a z-uniform
+machine, the 2D value times the stack length. Only the material form is read
+(point and path forms are 2D only). A winding or flux-linkage material with no
+section area gives a warning.
+
+## Rotor steps
+
+```yaml
+transient:
+  enabled: true
+  total_steps: 25
+  slides:
+    - { kind: band, angle_deg: 1.0 }   # the rotor turn per step
+```
+
+The turn per step (`angle_deg`, or `angle_rad`) must be a whole number of
+band steps (360 / `sectors` degrees). Without `transient`, one step is solved with the rotor at 0. Use
+`$step` in `jz` to advance the currents with the rotor, for example with
+2 pole pairs and 1 degree steps: `te: "$te0 + 2*$step*pi/180"`. Pixel-based
+slide keys of 2D give a warning and are ignored.
+
+## Solver
+
+```yaml
+solver_3d:
+  linear:
+    preconditioner: hx         # hx (Hiptmair-Xu) | jacobi
+    tolerance: 1.0e-8          # relative residual; tighter than 1e-10 may stall
+    max_iterations: 3000
+  newton:                      # used when a material has a B-H curve
+    tolerance: 1.0e-6          # |R| <= tolerance |f|
+    max_iterations: 30
+    eta_max: 0.1               # largest inner (CG) tolerance
+    line_search_sigma: 0.1
+    max_step: 4
+  warm_start: true             # start each step from the previous solution
+torque:
+  partition_virtual_work: false   # also the rotor torque by partition-of-unity virtual work
+```
+
+## Results folder
+
+| Path | Content |
+|------|---------|
+| `fem_report.json` | `dimension: 3`, `status` (`ok`, `not_converged`, `mesh_only`, `error`), `exit_code`, `warnings`, the section (source, faces, material areas, image fit), the mesh check, the steps and the solver summary |
+| `Torque/torque.csv` | per step: `rotor_angle_deg`, `torque_Nm` (Arkkio, whole stack), `torque_Nm_per_m`, the spread over band layers, `puvw_torque_Nm` (when enabled), `coenergy_J`, `energy_J`, `gap_rms_Br_T`, `converged`, `newton_iterations`, `cg_iterations`, `residual`, `seconds` |
+| `FluxLinkage/flux_linkage.csv` | `step` and one column per `flux_linkage` entry [Wb] (the 2D columns) |
+| `FluxLinkage/winding_linkage.csv` | per winding group: its current density and psi = integral of A . j over the group per unit current density [Wb m^2] |
+| `Fields/step_NNNN.vtu` | prisms with B, J (vectors), `B_magnitude` and `mu_r`; `export.fields: false` turns them off, `export.field_every: n` keeps every n-th step |
+| `Mesh/section.vtu` | the section triangles with their region |
+| `Mesh/mesh_check.json` | per face: the exact area, the mesh area and their difference; smallest angle; the band |
+| `Mesh/section_check.svg` | the section painted by material, face numbers, and a table of areas and mesh errors |
+| `Mesh/section_polygons.json` | CAD route: the section, in the polygon format |
+| `run-inputs.json`, `.inputs/` | copies of the YAML and the section files with their SHA-256; the run reads `.inputs/config.yaml` |
+
+Steps count from 0, as in 2D.
+
+## Not in 3D
+
+Sector models with periodic or anti-periodic boundaries, demagnetisation
+curves, H-dependent `mu_r`, point and path flux linkage, domain decomposition,
+2D boundary conditions, Amperian and Maxwell-stress forces, eddy currents.
