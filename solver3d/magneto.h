@@ -88,6 +88,11 @@ struct MagnetoOptions {
     // prism solver: remove the gradient part of the solution (discrete Coulomb gauge with unit weights).
     // B does not change; warm starts of a sequence of solves then do not accumulate null-space components.
     bool gaugeSolution = false;
+    // prism solver, a source with a divergence: project it and gauge the solution with the edge mass matrix (the
+    // physical Helmholtz projection: the removed current is a gradient field, decaying with distance) instead of unit
+    // weights (the graph Laplacian spreads a local divergence over node hops, through a few coarse layers deep into
+    // a stack: open coil ends on the test machine lost 58 % of the mid-stack gap B^2, 6 % with the mass matrix)
+    bool massProjection = true;
 };
 
 struct MagnetoResult {

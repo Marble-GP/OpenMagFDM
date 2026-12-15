@@ -316,8 +316,8 @@ int main() {
             const SectionMesh sa = buildSectionMesh(a, band, so), se = buildSectionMesh(e, band, so);
             MagnetoOptions opt;
             opt.tolerance = 1e-11;
-            QuasiStaticMachine mi(MachineModel{&sa, machineMaterials(a), {0, .005, .01}, true}, opt);
-            QuasiStaticMachine mo(MachineModel{&se, machineMaterials(e), {0, .005, .01}, true}, opt);
+            QuasiStaticMachine mi(MachineModel{&sa, machineMaterials(a), {0, .005, .01}}, opt);
+            QuasiStaticMachine mo(MachineModel{&se, machineMaterials(e), {0, .005, .01}}, opt);
             double worstT = 0, scale = 0;
             for (int st : {0, 7, 20}) {
                 const MachineState s = state(st, band.sectors, 5e6, .4, 1);

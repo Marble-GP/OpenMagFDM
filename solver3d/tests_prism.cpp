@@ -1,6 +1,7 @@
 // Gates for the prism edge-element solver: patch tests, a manufactured 3D solution, and the exact
 // match of a z-invariant model with the 2D P1 solution of the same triangulation.
 #include "prism.h"
+#include "bh.h"
 #include <Eigen/Sparse>
 #include <cmath>
 #include <iostream>
@@ -79,6 +80,75 @@ void patch() {
     }
 }
 
+// ---- Laminated material: tangential H continuous at an interface --------------------------------------------------
+// x < 0.5 laminated (in-plane law on |B_xy|, z law on B_z), x > 0.5 isotropic nu = 1, with B_y and B_z parallel to
+// the interface. Both components of H are continuous, so B is uniform on each side; A = (0, A_y(x), A_z(x)) is
+// piecewise linear with the kink on a mesh line and the discrete solution is exact.
+double invert(const BHCurve& c, double h) {
+    double lo = 0, hi = 10;
+    for (int k = 0; k < 200; ++k) {
+        const double mid = .5 * (lo + hi);
+        (c.h(mid) < h ? lo : hi) = mid;
+    }
+    return .5 * (lo + hi);
+}
+void laminatedInterface() {
+    std::cout << "laminated material (in-plane and axial laws) at an interface\n";
+    const BHCurve inPlane({50, 120, 400, 2000, 20000}, {.6, 1.1, 1.4, 1.6, 1.9}), axial({500, 3000, 20000}, {.3, .8, 1.2});
+    for (int variant = 0; variant < 2; ++variant) {
+        const bool nonlinear = variant == 1;
+        PrismMesh mesh(square(8, 0, 1, 0, 1, 0), levels(4, 0, 1, .3));
+        const size_t T = mesh.sectionTriangles();
+        PrismModel model;
+        model.mesh = &mesh;
+        model.nu.assign(mesh.prisms(), 1.0);
+        model.nuZ.assign(mesh.prisms(), 0.0);
+        if (nonlinear) {
+            model.curve.assign(mesh.prisms(), nullptr);
+            model.curveZ.assign(mesh.prisms(), nullptr);
+        }
+        const double nuXy = .2, nuZ = 7; // linear laminated side
+        for (size_t p = 0; p < mesh.prisms(); ++p) {
+            const auto& tr = mesh.section.triangles[p % T];
+            double cx = 0;
+            for (int k = 0; k < 3; ++k) cx += mesh.section.nodes[size_t(tr[size_t(k)])][0] / 3;
+            if (cx > .5) continue;
+            model.nu[p] = nuXy;
+            model.nuZ[p] = nuZ;
+            if (nonlinear) {
+                model.curve[p] = &inPlane;
+                model.curveZ[p] = &axial;
+            }
+        }
+        // isotropic side (nu = 1): By = 300, Bz = 900 -> H = (0, 300, 900) on both sides
+        const double Hy = 300, Hz = 900;
+        const double ByL = nonlinear ? invert(inPlane, Hy) : Hy / nuXy, BzL = nonlinear ? invert(axial, Hz) : Hz / nuZ;
+        const double ByR = Hy, BzR = Hz;
+        auto Ay = [&](double x) { return x < .5 ? BzL * x : BzL * .5 + BzR * (x - .5); };  // dA_y/dx = B_z
+        auto Az = [&](double x) { return x < .5 ? -ByL * x : -ByL * .5 - ByR * (x - .5); }; // dA_z/dx = -B_y
+        model.boundaryPotential = [&](const Vec& x) { return Vec{0, Ay(x[0]), Az(x[0])}; };
+        MagnetoOptions opt;
+        opt.tolerance = 1e-12;
+        NewtonOptions nw;
+        nw.tolerance = 1e-11;
+        const auto r = solvePrism(model, opt, nw);
+        double worst = 0;
+        for (size_t p = 0; p < mesh.prisms(); ++p) {
+            const auto& tr = mesh.section.triangles[p % T];
+            double cx = 0;
+            for (int k = 0; k < 3; ++k) cx += mesh.section.nodes[size_t(tr[size_t(k)])][0] / 3;
+            const Vec Bx = cx < .5 ? Vec{0, ByL, BzL} : Vec{0, ByR, BzR};
+            for (int a = 0; a < 3; ++a) worst = std::max(worst, std::abs(r.B[p][size_t(a)] - Bx[size_t(a)]) / BzR);
+        }
+        // energy: laminated side w_xy(By) + w_z(Bz), isotropic side 1/2 |B|^2, both on half the unit cube
+        const double wL = nonlinear ? inPlane.energy(ByL) + axial.energy(BzL) : .5 * (nuXy * ByL * ByL + nuZ * BzL * BzL);
+        const double energy = .5 * wL + .5 * .5 * (ByR * ByR + BzR * BzR);
+        std::cout << "    " << (nonlinear ? "nonlinear" : "linear") << ": B left (" << ByL << ", " << BzL << "), Newton " << r.newtonIterations << '\n';
+        check(r.converged && worst < 1e-8, std::string("B on both sides (") + (nonlinear ? "nonlinear" : "linear") + ")", worst, 1e-8);
+        check(std::abs(r.energy / energy - 1) < 1e-8, std::string("energy (") + (nonlinear ? "nonlinear" : "linear") + ")", std::abs(r.energy / energy - 1), 1e-8);
+    }
+}
+
 // ---- Manufactured solution: first-order convergence of B ------------------
 struct Manufactured {
     Vec c{1, 2, 3};
@@ -97,19 +167,36 @@ struct Manufactured {
                 3 * pi * pi * c[2] * s + c[0] * hxz + c[1] * hyz + c[2] * hxx};
     }
 };
-double manufacturedError(int n, int layers, double zScale, Preconditioner pc, int* iterations = nullptr, bool layerBlocks = true) {
+// nuZ > 0: a laminated (anisotropic) material, H = diag(1, 1, nuZ) B, with J = curl H by central differences
+double manufacturedError(int n, int layers, double zScale, Preconditioner pc, int* iterations = nullptr, bool layerBlocks = true,
+                         double nuZ = 0) {
     Manufactured mf;
     PrismMesh mesh(square(n, 0, 1, 0, 1, .2), levels(layers, 0, 1, .3));
     PrismModel model;
     model.mesh = &mesh;
     model.nu.assign(mesh.prisms(), 1.0);
+    if (nuZ > 0) model.nuZ.assign(mesh.prisms(), nuZ);
     // zScale stretches the problem along z (thin layers in-plane, long along z) with the same solution
     // in the scaled coordinate: A(x, y, z) evaluated at z / zScale on a box of height zScale.
     std::vector<double> z = mesh.z;
     for (double& v : z) v *= zScale;
     PrismMesh stretched(mesh.section, z);
     model.mesh = zScale == 1 ? &mesh : &stretched;
-    if (zScale == 1) model.currentField = [&](const Vec& x) { return mf.J(x); };
+    const auto H = [&](const Vec& x) { Vec h = mf.B(x); h[2] *= nuZ; return h; };
+    if (nuZ > 0)
+        model.currentField = [&](const Vec& x) {
+            const double d = 1e-5;
+            Vec dH[3]; // dH[a] = dH / dx_a
+            for (int a = 0; a < 3; ++a) {
+                Vec p = x, m = x;
+                p[size_t(a)] += d;
+                m[size_t(a)] -= d;
+                const Vec hp = H(p), hm = H(m);
+                for (int b = 0; b < 3; ++b) dH[a][size_t(b)] = (hp[size_t(b)] - hm[size_t(b)]) / (2 * d);
+            }
+            return Vec{dH[1][2] - dH[2][1], dH[2][0] - dH[0][2], dH[0][1] - dH[1][0]};
+        };
+    else if (zScale == 1) model.currentField = [&](const Vec& x) { return mf.J(x); };
     else model.currentField = [&](const Vec& x) { return mf.J({x[0], x[1], x[2] / zScale}); }; // not the exact source; iterations only
     MagnetoOptions opt;
     opt.preconditioner = pc;
@@ -139,6 +226,13 @@ void manufactured() {
     }
     check(e[0] / e[1] > 1.8 && e[1] / e[2] > 1.8, "first-order convergence of B (ratio per halving)", e[1] / e[2], 1.8);
     check(e[2] < 0.12, "error at n=16", e[2], 0.12);
+    double el[3];
+    for (int k = 0; k < 3; ++k) {
+        int it = 0;
+        el[k] = manufacturedError(n[k], n[k], 1, Preconditioner::HiptmairXu, &it, true, 5);
+        std::cout << "    laminated (nu_z = 5 nu): n=" << n[k] << "  |B-B*|/|B*| = " << el[k] << "  HX iterations " << it << '\n';
+    }
+    check(el[0] / el[1] > 1.8 && el[1] / el[2] > 1.8, "laminated: first-order convergence of B", el[1] / el[2], 1.8);
     // Thin layers along z: the z-level and layer blocks of the smoother keep the iterations flat (the point smoother
     // with the vertical-edge subspace grows with the aspect ratio); an exact level solve without its gauge stalls at
     // aspect 80 (residual 2e-2 after 5000 iterations).
@@ -266,6 +360,7 @@ void twoDimensional() {
 
 int main() {
     patch();
+    laminatedInterface();
     manufactured();
     twoDimensional();
     std::cout << (failures ? "FAILED " : "all passed ") << failures << '\n';

@@ -5,6 +5,8 @@
 #include <chrono>
 #include <climits>
 #include <limits>
+#include <stdexcept>
+#include <sstream>
 #include <cmath>
 
 namespace omfdm::d3 {
@@ -484,8 +486,13 @@ krylov::Stats solveEdges(const PrismMesh& m, const Numbering& num, const Sparse&
     return system.solve(rhs, x, tolerance, options.maxIterations);
 }
 
-// B at every prism centroid and, with `nu`, the energy 1/2 int nu |B|^2 (linear materials).
-double centroidField(const PrismMesh& m, const std::vector<double>& a, const std::vector<double>* nu, std::vector<Vec>& out) {
+// Laminated prism (PrismModel::nuZ / curveZ)?
+bool laminated(const PrismModel& model, size_t p) {
+    return (!model.nuZ.empty() && model.nuZ[p] > 0) || (!model.curveZ.empty() && model.curveZ[p]);
+}
+
+// B at every prism centroid and, with a linear model, its energy 1/2 int B . nu B (nuZ along z in laminated prisms).
+double centroidField(const PrismMesh& m, const std::vector<double>& a, const PrismModel* linear, std::vector<Vec>& out) {
     const size_t T = m.sectionTriangles(), L = m.layers();
     out.resize(m.prisms());
     std::vector<double> layerEnergy(L, 0.0);
@@ -499,15 +506,17 @@ double centroidField(const PrismMesh& m, const std::vector<double>& a, const std
             const PrismDofs d = prismDofs(m, p);
             std::array<double, 9> c{};
             for (size_t k = 0; k < 9; ++k) c[k] = d.sign[k] * a[d.edge[k]];
-            if (nu)
+            if (linear) {
+                const double nu = linear->nu[p], nuz = laminated(*linear, p) ? linear->nuZ[p] : nu;
                 for (const auto& lam : kBary)
                     for (double zeta : kZeta) {
                         basis(g, h, lam, zeta, b);
                         Vec B{};
                         for (size_t k = 0; k < 9; ++k)
                             for (int x = 0; x < 3; ++x) B[size_t(x)] += c[k] * b.curl[k][size_t(x)];
-                        sum += .5 * (*nu)[p] * dot(B, B) * g.area / 3 * h / 2;
+                        sum += .5 * (nu * (B[0] * B[0] + B[1] * B[1]) + nuz * B[2] * B[2]) * g.area / 3 * h / 2;
                     }
+            }
             const double centre[3] = {1. / 3, 1. / 3, 1. / 3};
             basis(g, h, centre, .5, b);
             Vec B{};
@@ -560,8 +569,12 @@ double lawPass(const PrismModel& model, const Numbering& num, const std::vector<
                     Vec B{};
                     for (size_t k = 0; k < 9; ++k)
                         for (int x = 0; x < 3; ++x) B[size_t(x)] += c[k] * b.curl[k][size_t(x)];
-                    const double bb = std::sqrt(dot(B, B));
-                    double nu, gamma = 0; // dH/dB = nu I + gamma B B^T
+                    // isotropic: H = nu B, dH/dB = nu I + gamma B B^T over all of B; laminated: the same over
+                    // B_xy (nu, gamma) and H_z = nuz B_z, dH_z/dB_z = slopeZ
+                    const bool lam = laminated(model, p);
+                    const Vec Bp = lam ? Vec{B[0], B[1], 0} : B;
+                    const double bb = std::sqrt(dot(Bp, Bp));
+                    double nu, gamma = 0;
                     if (curve) {
                         nu = out.peak ? curve->peakNu() : curve->nu(bb);
                         if (bb > 0 && !out.secant && !out.peak) gamma = curve->dnu(bb) / bb;
@@ -570,15 +583,32 @@ double lawPass(const PrismModel& model, const Numbering& num, const std::vector<
                         nu = model.nu[p];
                         sum += w * .5 * nu * bb * bb;
                     }
+                    double nuz = nu, slopeZ = 0;
+                    if (lam) {
+                        const BHCurve* cz = model.curveZ.empty() ? nullptr : model.curveZ[p];
+                        const double bz = std::abs(B[2]);
+                        if (cz) {
+                            nuz = out.peak ? cz->peakNu() : cz->nu(bz);
+                            slopeZ = out.secant || out.peak ? nuz : cz->slope(bz);
+                            sum += w * cz->energy(bz);
+                        } else {
+                            nuz = slopeZ = model.nuZ[p];
+                            sum += w * .5 * nuz * bz * bz;
+                        }
+                    }
                     nuSum += nu;
-                    weightSum += nu + gamma * bb * bb / 3;
+                    weightSum += lam ? (2 * nu + gamma * bb * bb + slopeZ) / 3 : nu + gamma * bb * bb / 3;
+                    const Vec H = lam ? Vec{nu * B[0], nu * B[1], nuz * B[2]} : Vec{nu * B[0], nu * B[1], nu * B[2]};
                     double Bc[9];
-                    for (size_t i = 0; i < 9; ++i) Bc[i] = dot(B, b.curl[i]);
+                    for (size_t i = 0; i < 9; ++i) Bc[i] = dot(Bp, b.curl[i]);
                     if (out.F)
-                        for (size_t i = 0; i < 9; ++i) Fl[i] += w * nu * Bc[i];
+                        for (size_t i = 0; i < 9; ++i) Fl[i] += w * dot(H, b.curl[i]);
                     if (out.K)
                         for (size_t i = 0; i < 9; ++i)
-                            for (size_t j = i; j < 9; ++j) Kl[i][j] += w * (nu * dot(b.curl[i], b.curl[j]) + gamma * Bc[i] * Bc[j]);
+                            for (size_t j = i; j < 9; ++j) {
+                                const double xy = b.curl[i][0] * b.curl[j][0] + b.curl[i][1] * b.curl[j][1], zz = b.curl[i][2] * b.curl[j][2];
+                                Kl[i][j] += w * (lam ? nu * xy + slopeZ * zz : nu * (xy + zz)) + w * gamma * Bc[i] * Bc[j];
+                            }
                 }
             if (out.nu) (*out.nu)[p] = nuSum / 6;
             if (out.weight) (*out.weight)[p] = weightSum / 6;
@@ -610,6 +640,10 @@ void checkModel(const PrismModel& model) {
     require(model.magnetization.empty() || model.magnetization.size() == P, "Magnetisation size mismatch");
     require(model.current.empty() || model.current.size() == P, "Current size mismatch");
     require(model.curve.empty() || model.curve.size() == P, "B-H curve list size mismatch");
+    require(model.nuZ.empty() || model.nuZ.size() == P, "Axial reluctivity size mismatch");
+    for (double v : model.nuZ) require(v >= 0 && std::isfinite(v), "Axial reluctivity must be finite and not negative");
+    require(model.curveZ.empty() || model.curveZ.size() == P, "Axial B-H curve list size mismatch");
+    require(model.conductor.empty() || model.conductor.size() == P, "Conductor mask size mismatch");
     require(model.initial == nullptr || model.initial->size() == m.edges(), "Initial guess size mismatch");
     for (const Winding& w : model.windings) {
         require(w.prisms.size() == w.current.size(), "Winding: one current density per prism");
@@ -618,21 +652,176 @@ void checkModel(const PrismModel& model) {
     require(m.edges() < size_t(INT_MAX) && m.nodes() < size_t(INT_MAX), "Mesh too large for 32-bit indices");
 }
 
+// Edge mass matrix int w_i . w_j dV (unit weight) on the free edges; `only`: over these prisms alone.
+Sparse edgeMass(const PrismMesh& m, const Numbering& num, const std::vector<uint8_t>* only = nullptr) {
+    const size_t T = m.sectionTriangles(), L = m.layers();
+    Sparse M = edgePattern(m, num);
+    byLayers(L, [&](size_t l) {
+        Basis b;
+        const double h = m.z[l + 1] - m.z[l];
+        for (size_t t = 0; t < T; ++t) {
+            const size_t p = l * T + t;
+            if (only && !(*only)[p]) continue;
+            const Triangle g = triangle(m.section, t);
+            const PrismDofs d = prismDofs(m, p);
+            double Ml[9][9] = {};
+            for (const auto& lam : kBary)
+                for (double zeta : kZeta) {
+                    basis(g, h, lam, zeta, b);
+                    const double w = g.area / 3 * h / 2;
+                    for (size_t i = 0; i < 9; ++i)
+                        for (size_t j = i; j < 9; ++j) Ml[i][j] += w * dot(b.value[i], b.value[j]);
+                }
+            for (size_t i = 0; i < 9; ++i) {
+                const int ri = num.edge[d.edge[i]];
+                if (ri < 0) continue;
+                for (size_t j = 0; j < 9; ++j) {
+                    const int rj = num.edge[d.edge[j]];
+                    if (rj >= 0) addTo(M, ri, rj, d.sign[i] * d.sign[j] * (i <= j ? Ml[i][j] : Ml[j][i]));
+                }
+            }
+        }
+    });
+    return M;
+}
+
+// The gradient part of sources and solutions (MagnetoOptions::projectSource, gaugeSolution, massProjection). With
+// unit weights: the source f - G L^-1 G^T f and the gauge x - G L^-1 G^T x, L = G^T G (the graph Laplacian); with
+// the mass matrix M: f - M G L^-1 G^T f (the current density minus grad phi, div of the rest zero: the physical
+// Helmholtz projection) and x - G L^-1 G^T M x (the discrete Coulomb gauge), L = G^T M G. Either way
+// (projected f) . x = f . (gauged x). The mass matrix is used only when the source has a divergence to remove.
+// With conductor prisms (PrismModel::conductor) the divergence is first removed inside them alone: phi lives on
+// their nodes (one pinned per connected conductor away from the Dirichlet boundary), M_c is their mass, so the
+// removed current stays in the copper; whatever divergence is left (outside them) goes to the global stage.
+// The gauge then applies the global step first and the conductor step after it (the transpose of the projection).
+struct GradientPart {
+    const PrismMesh& m;
+    const Numbering& num;
+    const Sparse &G, &Gt;
+    bool mass;
+    const std::vector<uint8_t>* conductor;
+    bool conductorGauge = false; // the conductor step is part of the gauge
+    Sparse M, L;                 // global stage
+    Sparse Mc, Sc, Lc;           // conductor stage: mass, node selection (free nodes -> conductor unknowns), S^T G^T Mc G S
+    GradientPart(const PrismMesh& mesh, const Numbering& n, const Sparse& g, const Sparse& gt, bool useMass,
+                 const std::vector<uint8_t>* conductorPrisms)
+        : m(mesh), num(n), G(g), Gt(gt), mass(useMass), conductor(conductorPrisms && !conductorPrisms->empty() ? conductorPrisms : nullptr) {}
+    void setup() {
+        if (L.rows() > 0 || G.cols() == 0) return;
+        if (mass) {
+            M = edgeMass(m, num);
+            L = Gt * (M * G);
+        } else {
+            L = Gt * G;
+        }
+    }
+    void setupConductor() {
+        if (Lc.rows() > 0 || !conductor) return;
+        const size_t T = m.sectionTriangles(), N = m.sectionNodes(), P = m.prisms(), nn = size_t(num.nn);
+        // connected conductors over their free nodes; a conductor touching a fixed node needs no pin
+        std::vector<int> parent(nn, -1);
+        std::vector<uint8_t> in(nn, 0), anchored(nn, 0);
+        const auto root = [&](int i) {
+            while (parent[size_t(i)] != i) i = parent[size_t(i)] = parent[size_t(parent[size_t(i)])];
+            return i;
+        };
+        for (size_t p = 0; p < P; ++p) {
+            if (!(*conductor)[p]) continue;
+            const size_t t = p % T, l = p / T;
+            int first = -1;
+            bool fixed = false;
+            for (size_t k = 0; k < 6; ++k) {
+                const int i = num.node[(l + k / 3) * N + size_t(m.section.triangles[t][k % 3])];
+                if (i < 0) { fixed = true; continue; }
+                if (!in[size_t(i)]) { in[size_t(i)] = 1; parent[size_t(i)] = i; }
+                if (first < 0) first = i;
+                else {
+                    const int a = root(first), b = root(i);
+                    if (a != b) parent[size_t(std::max(a, b))] = std::min(a, b);
+                }
+            }
+            if (fixed && first >= 0) anchored[size_t(root(first))] = 1;
+        }
+        for (size_t i = 0; i < nn; ++i)
+            if (in[i] && anchored[i]) anchored[size_t(root(int(i)))] = 1;
+        std::vector<Eigen::Triplet<double>> sel;
+        int nc = 0;
+        for (size_t i = 0; i < nn; ++i) {
+            if (!in[i]) continue;
+            const int r = root(int(i));
+            if (r == int(i) && !anchored[i]) continue; // the pinned node of a free-floating conductor
+            sel.emplace_back(int(i), nc++, 1.0);
+        }
+        Sc = Sparse(Eigen::Index(nn), nc);
+        Sc.setFromTriplets(sel.begin(), sel.end());
+        Mc = edgeMass(m, num, conductor);
+        const Sparse GS = G * Sc;
+        Lc = Sparse(GS.transpose()) * (Mc * GS);
+    }
+    void projectGlobal(Vector& f, double size, double before) {
+        setup();
+        const Vector phi = krylov::solveLaplacian(L, Gt * f);
+        f -= mass ? Vector(M * (G * phi)) : Vector(G * phi);
+        // the Laplacian solve reports no failure: check what it left (IEEJ-D end model: 5e-16 of max |f|), allowing
+        // for rounding in the source itself
+        const double left = (Gt * f).cwiseAbs().maxCoeff();
+        if (left > 1e-8 * before + 1e-12 * size) {
+            std::ostringstream msg;
+            msg << "Source projection did not converge (divergence " << before / size << " of max |f| before, " << left / size << " after)";
+            throw std::runtime_error(msg.str());
+        }
+    }
+    // returns whether the global stage ran
+    bool project(Vector& f) {
+        const double size = f.cwiseAbs().maxCoeff(), before = (Gt * f).cwiseAbs().maxCoeff();
+        if (conductor) {
+            setupConductor();
+            conductorGauge = true;
+            if (Lc.rows() > 0) {
+                const Vector phi = krylov::solveLaplacian(Lc, Vector(Sc.transpose() * (Gt * f)));
+                f -= Mc * (G * (Sc * phi));
+            }
+            if ((Gt * f).cwiseAbs().maxCoeff() <= 1e-8 * before + 1e-12 * size) return false;
+        }
+        projectGlobal(f, size, before);
+        return true;
+    }
+    void gauge(Vector& x) {
+        setup();
+        x -= G * krylov::solveLaplacian(L, mass ? Vector(Gt * (M * x)) : Vector(Gt * x));
+        if (conductorGauge && conductor) {
+            setupConductor();
+            if (Lc.rows() > 0) x -= G * (Sc * krylov::solveLaplacian(Lc, Vector(Sc.transpose() * (Gt * (Mc * x)))));
+        }
+    }
+};
+
 // Removes the discrete divergence G^T rhs (the part no edge field can balance); returns its size
-// relative to max |rhs| before the projection.
-double projectSource(Vector& rhs, const Sparse& G, const Sparse& Gt, bool project) {
+// relative to max |rhs| before the projection. keep (PrismModel::divergentWindings): the gauge keeps the weights
+// and the conductor step of a projection even when nothing is projected (a step without load), so that the windings'
+// linkages are measured in one gauge.
+double projectSource(Vector& rhs, GradientPart& gp, bool project, bool keep) {
     const double scale = std::max(rhs.cwiseAbs().maxCoeff(), 1e-300);
-    const Vector divergence = Gt * rhs;
+    const Vector divergence = gp.Gt * rhs;
     const double relative = divergence.size() ? divergence.cwiseAbs().maxCoeff() / scale : 0;
-    if (project && G.cols() > 0 && relative > 1e-14) rhs -= G * krylov::solveLaplacian(Gt * G, divergence);
+    if (project && gp.G.cols() > 0 && relative > 1e-14) {
+        // only the conductor stage ran: the total source is divergence-free, but a single winding's projected current
+        // need not be (a free-floating ring keeps its net divergence at the pinned node), so its linkage depends on the
+        // global gauge too: keep the weights a step whose global stage runs would use (unbalanced or unequal sides),
+        // so that every step is measured in one gauge; unit weights (cheaper) otherwise
+        if (!gp.project(rhs)) gp.mass = gp.mass && keep;
+    } else {
+        gp.mass = gp.mass && keep; // unit weights for the gauge (cheaper, as before) unless kept
+        gp.conductorGauge = keep && gp.conductor;
+    }
     return relative;
 }
 
 // PrismResult::linkage from the final free unknowns x and all edge values a (the same field). With the
-// projected winding source f_w - G L^-1 G^T f_w (L = G^T G) the linkage is f_w . (x - G L^-1 G^T x): the plain
-// linkage of the gauged solution. `gauge` asks for that gauge step; it is not needed when x is already gauged
+// projected winding source (GradientPart::project: unit weights or the mass matrix) the linkage is f_w . (gauged x,
+// GradientPart::gauge with the same weights): the plain linkage of the gauged solution. `gauge` asks for that gauge step; it is not needed when x is already gauged
 // (MagnetoOptions::gaugeSolution) or when the sources are not projected.
-void windingLinkages(const PrismModel& model, const Numbering& num, const Sparse& G, const Sparse& Gt, bool gauge, const Vector& x,
+void windingLinkages(const PrismModel& model, const Numbering& num, GradientPart& gp, bool gauge, const Vector& x,
                      const std::vector<double>& a, PrismResult& result) {
     result.linkage.clear();
     if (model.windings.empty()) return;
@@ -640,7 +829,8 @@ void windingLinkages(const PrismModel& model, const Numbering& num, const Sparse
     const std::vector<double>* field = &a;
     std::vector<double> gauged;
     if (gauge && num.nn > 0) {
-        const Vector y = x - G * krylov::solveLaplacian(Gt * G, Gt * x);
+        Vector y = x;
+        gp.gauge(y);
         gauged = a;
         for (size_t e = 0; e < m.edges(); ++e)
             if (num.edge[e] >= 0) gauged[e] = y[num.edge[e]];
@@ -668,13 +858,14 @@ PrismResult solveLinear(const PrismModel& model, const MagnetoOptions& options) 
             const PrismDofs d = prismDofs(m, p);
             double Kl[9][9] = {};
             double fl[9] = {};
-            const double nu = model.nu[p];
+            const double nu = model.nu[p], nuz = laminated(model, p) ? model.nuZ[p] : nu;
             for (const auto& lam : kBary)
                 for (double zeta : kZeta) {
                     basis(g, h, lam, zeta, b);
                     const double w = g.area / 3 * h / 2;
                     for (size_t i = 0; i < 9; ++i)
-                        for (size_t j = i; j < 9; ++j) Kl[i][j] += w * nu * dot(b.curl[i], b.curl[j]);
+                        for (size_t j = i; j < 9; ++j)
+                            Kl[i][j] += w * (nu * (b.curl[i][0] * b.curl[j][0] + b.curl[i][1] * b.curl[j][1]) + nuz * b.curl[i][2] * b.curl[j][2]);
                 }
             elementSource(model, p, g, m.z[l], h, b, fl);
             for (size_t i = 0; i < 9; ++i) {
@@ -697,7 +888,8 @@ PrismResult solveLinear(const PrismModel& model, const MagnetoOptions& options) 
     PrismResult result;
     result.unknowns = size_t(num.ne);
     result.nonzeros = size_t(K.nonZeros());
-    result.sourceDivergence = projectSource(rhs, G, Gt, options.projectSource && num.nn > 0);
+    GradientPart gp(m, num, G, Gt, options.massProjection, &model.conductor);
+    result.sourceDivergence = projectSource(rhs, gp, options.projectSource && num.nn > 0, model.divergentWindings);
     result.setupSeconds = seconds(setupStart);
 
     Vector x;
@@ -708,20 +900,23 @@ PrismResult solveLinear(const PrismModel& model, const MagnetoOptions& options) 
     }
     double pcSetup = 0;
     const auto solveStart = Clock::now();
-    const krylov::Stats stats = solveEdges(m, num, K, G, Pi, model.nu, options, rhs, x, options.tolerance, &pcSetup);
+    std::vector<double> weight = model.nu; // the mean eigenvalue of the reluctivity tensor
+    for (size_t p = 0; p < weight.size(); ++p)
+        if (laminated(model, p)) weight[p] = (2 * model.nu[p] + model.nuZ[p]) / 3;
+    const krylov::Stats stats = solveEdges(m, num, K, G, Pi, weight, options, rhs, x, options.tolerance, &pcSetup);
     result.converged = stats.converged;
     result.iterations = stats.iterations;
     result.relativeResidual = stats.relativeResidual;
     result.coenergy = .5 * rhs.dot(x);
-    if (options.gaugeSolution && num.nn > 0) x -= G * krylov::solveLaplacian(Gt * G, Gt * x);
+    if (options.gaugeSolution && num.nn > 0) gp.gauge(x);
     result.setupSeconds += pcSetup;
     result.solveSeconds = seconds(solveStart) - pcSetup;
 
     for (size_t e = 0; e < NE; ++e)
         if (num.edge[e] >= 0) aFull[e] = x[num.edge[e]];
-    windingLinkages(model, num, G, Gt, options.projectSource && !options.gaugeSolution, x, aFull, result);
+    windingLinkages(model, num, gp, options.projectSource && !options.gaugeSolution, x, aFull, result);
     result.a = std::move(aFull);
-    result.energy = centroidField(m, result.a, &model.nu, result.B);
+    result.energy = centroidField(m, result.a, &model, result.B);
     result.nu = model.nu;
     return result;
 }
@@ -761,7 +956,8 @@ PrismResult solveNewton(const PrismModel& model, const MagnetoOptions& options, 
     PrismResult result;
     result.unknowns = size_t(num.ne);
     result.nonzeros = size_t(K.nonZeros());
-    result.sourceDivergence = projectSource(f, G, Gt, options.projectSource && num.nn > 0);
+    GradientPart gp(m, num, G, Gt, options.massProjection, &model.conductor);
+    result.sourceDivergence = projectSource(f, gp, options.projectSource && num.nn > 0, model.divergentWindings);
     result.setupSeconds = seconds(setupStart);
     const auto solveStart = Clock::now();
     double pcSetup = 0;
@@ -889,9 +1085,9 @@ PrismResult solveNewton(const PrismModel& model, const MagnetoOptions& options, 
     result.nonlinearResidual = scale > 0 ? rn / scale : 0;
     // before the gauge, as in solveLinear: f.x changes under x -= G phi unless G^T f = 0 (projectSource)
     result.coenergy = f.dot(x) - W; // W' = f.a - int w(B): stationary value of the energy functional, negated
-    if (options.gaugeSolution && num.nn > 0) x -= G * krylov::solveLaplacian(Gt * G, Gt * x);
+    if (options.gaugeSolution && num.nn > 0) gp.gauge(x);
     setFree(x);
-    windingLinkages(model, num, G, Gt, options.projectSource && !options.gaugeSolution, x, a, result);
+    windingLinkages(model, num, gp, options.projectSource && !options.gaugeSolution, x, a, result);
     result.energy = W;
     result.nu.assign(P, 0.0);
     lawPass(model, num, a, {nullptr, nullptr, &result.nu});
@@ -905,7 +1101,8 @@ PrismResult solveNewton(const PrismModel& model, const MagnetoOptions& options, 
 
 PrismResult solvePrism(const PrismModel& model, const MagnetoOptions& options, const NewtonOptions& newton) {
     checkModel(model);
-    const bool nonlinear = std::any_of(model.curve.begin(), model.curve.end(), [](const BHCurve* c) { return c != nullptr; });
+    const auto some = [](const std::vector<const BHCurve*>& v) { return std::any_of(v.begin(), v.end(), [](const BHCurve* c) { return c != nullptr; }); };
+    const bool nonlinear = some(model.curve) || some(model.curveZ);
     return nonlinear ? solveNewton(model, options, newton) : solveLinear(model, options);
 }
 } // namespace omfdm::d3

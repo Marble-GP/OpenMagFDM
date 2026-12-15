@@ -177,7 +177,7 @@ CaseMaterial readMaterial(const std::string& name, const YAML::Node& n, const Ex
     CaseMaterial m;
     m.name = name;
     const std::string where = "materials." + name;
-    checkKeys(n, where, {"rgb", "preset", "mu_r", "B-H", "jz", "magnetization"}, {"calc_force", "fem_max_spacing", "coarsen", "coarsen_ratio"},
+    checkKeys(n, where, {"rgb", "preset", "mu_r", "B-H", "jz", "magnetization", "lamination"}, {"calc_force", "fem_max_spacing", "coarsen", "coarsen_ratio"},
               warnings);
     if (n["rgb"]) {
         require(n["rgb"].IsSequence() && n["rgb"].size() == 3, where + ".rgb: three integers 0..255");
@@ -217,6 +217,19 @@ CaseMaterial readMaterial(const std::string& name, const YAML::Node& n, const Ex
     if (n["magnetization"]) {
         require(!m.bh, where + ": a magnet needs a linear mu_r (its recoil permeability), not a B-H curve");
         m.magnetization = magnetizationPattern(n["magnetization"], m.mur, ex, where + ".magnetization", warnings);
+    }
+    if (const YAML::Node lam = n["lamination"]) {
+        checkKeys(lam, where + ".lamination", {"stacking_factor", "in_plane"}, {}, warnings);
+        require(bool(lam["stacking_factor"]), where + ".lamination.stacking_factor is required");
+        m.stackingFactor = ex.value(lam["stacking_factor"], {}, where + ".lamination.stacking_factor");
+        require(m.stackingFactor > 0 && m.stackingFactor <= 1, where + ".lamination.stacking_factor must be in (0, 1]");
+        if (lam["in_plane"]) {
+            bool v = true;
+            require(lam["in_plane"].IsScalar() && YAML::convert<bool>::decode(lam["in_plane"], v), where + ".lamination.in_plane must be true or false");
+            m.laminateInPlane = v;
+        }
+        // a winding (jz expression or flux_linkage) is rejected once the windings are known (readMachineCase)
+        require(!m.magnetization, where + ".lamination: only iron (or a linear mu_r) can be laminated");
     }
     return m;
 }
@@ -471,7 +484,7 @@ MachineCase readMachineCase(const fs::path& yamlPath) {
     // the stack
     const YAML::Node st = y["stack"];
     require(st && st.IsMap(), "stack is required: z0, z1 [m]");
-    checkKeys(st, "stack", {"z0", "z1", "layers", "grading", "air", "part_ends", "extra_levels"}, {}, w);
+    checkKeys(st, "stack", {"z0", "z1", "layers", "grading", "air", "part_ends", "coil_ends", "extra_levels"}, {}, w);
     c.z0 = num(st["z0"], "stack.z0");
     c.z1 = num(st["z1"], "stack.z1");
     require(c.z1 > c.z0, "stack: z1 > z0");
@@ -496,6 +509,17 @@ MachineCase readMachineCase(const fs::path& yamlPath) {
         require(e == "extended" || e == "actual", "stack.part_ends: extended (every part spans the stack) or actual (the parts' own z range)");
         c.actualEnds = e == "actual";
         require(!c.actualEnds || c.sectionKind != "image", "stack.part_ends: actual needs parts with a z range (polygons or cad)");
+    }
+    if (const YAML::Node ce = st["coil_ends"]) {
+        checkKeys(ce, "stack.coil_ends", {"type", "overhang", "ring_length"}, {}, w);
+        const std::string t = str(ce["type"], "stack.coil_ends.type");
+        require(t == "extended" || t == "confined" || t == "ring", "stack.coil_ends.type: extended, confined or ring");
+        c.coilEnds = t == "ring" ? MachineModel::CoilEnds::Ring : t == "confined" ? MachineModel::CoilEnds::Confined : MachineModel::CoilEnds::Extended;
+        c.coilOverhang = numOr(ce["overhang"], 0, "stack.coil_ends.overhang");
+        c.ringLength = numOr(ce["ring_length"], c.ringLength, "stack.coil_ends.ring_length");
+        require(c.coilOverhang >= 0 && c.ringLength > 0, "stack.coil_ends: overhang >= 0, ring_length > 0");
+        if (t == "extended" && (ce["overhang"] || ce["ring_length"])) w.push_back("stack.coil_ends: overhang and ring_length are not used with type extended");
+        if (t == "confined" && ce["ring_length"]) w.push_back("stack.coil_ends: ring_length is not used with type confined");
     }
     if (st["extra_levels"]) c.extraLevels = list(st["extra_levels"], 0, "stack.extra_levels");
 
@@ -547,6 +571,8 @@ MachineCase readMachineCase(const fs::path& yamlPath) {
         const double j0 = ex.value(m.jz, {{"step", 0}, {"A", 1}}, "materials." + m.name + ".jz");
         if (j0 != 0 || m.jz.find('$') != std::string::npos) m.winding = true;
     }
+    for (const auto& m : c.materials)
+        require(!m.winding || m.stackingFactor == 1, "materials." + m.name + ".lamination: a winding or flux_linkage material cannot be laminated");
 
     // rotor steps
     if (const YAML::Node t = y["transient"]) {
@@ -1011,6 +1037,9 @@ int runMachineCase(const fs::path& yaml, const fs::path& output, const CaseHooks
         model.section = &sm;
         model.levels = levels;
         model.virtualWork = c.virtualWork;
+        model.coilEnds = c.coilEnds;
+        model.coilOverhang = c.coilOverhang;
+        model.ringLength = c.ringLength;
         model.materials.resize(arr.faces.size());
         for (size_t f = 0; f < arr.faces.size(); ++f) {
             MachineMaterial& mm = model.materials[f];
@@ -1019,6 +1048,8 @@ int runMachineCase(const fs::path& yaml, const fs::path& output, const CaseHooks
             mm.mur = cm.mur;
             mm.bh = cm.bh;
             mm.magnetization = cm.magnetization;
+            mm.stackingFactor = cm.stackingFactor;
+            mm.laminateInPlane = cm.laminateInPlane;
             mm.phase = groupOf[size_t(faceMaterial[f])];
             mm.z0 = c.z0;
             mm.z1 = c.z1;

@@ -227,11 +227,38 @@ stack:
   air: { layers: 0, ratio: 1.5, length: 0.02 }   # air layers above and below
   part_ends: extended        # extended: every part spans the stack (a 2D problem)
                              # actual: parts keep their own z range (z_range_mm, or z0/z1 in the polygons)
+  coil_ends: { type: extended }  # extended | confined | ring (below)
   extra_levels: []           # z levels moved onto part ends [m]
 ```
 
-With `part_ends: actual`, windings still span every layer. Two extra levels
-that would move the same mesh level are an error (add stack layers).
+Two extra levels that would move the same mesh level are an error (add stack
+layers).
+
+`coil_ends` says how the windings close outside their z range (the stack, or
+their own range with `part_ends: actual`):
+
+- `extended` (default): the coil sides run straight through every layer to the
+  end planes. There is no end-winding field: the closest to a 2D model.
+- `confined`: the coil sides stop `overhang` [m] past their z range, with open
+  ends. Only the solver's source projection closes them (a gradient current
+  through the whole volume), so this is a rough bound, not a model.
+- `ring`: as `confined`, closed above and below by an end ring `ring_length`
+  [m] long (default 0.01): an air annulus over the radii of the coil sections
+  that carries a circumferential current. Each coil side's current enters the
+  ring at its angle and spreads evenly round it, with no net circulating
+  current. The current that turns from a coil side into the ring is closed
+  inside the ring, so the coil sides keep their exact current. The closure is
+  exact when the winding currents add up to zero at every step (balanced phases
+  with coil sides of equal area); every coil side must be on the stator side
+  and have the same z range, and the rings must not overlap iron or magnets.
+  The flux linkage then includes the end rings.
+
+```yaml
+  coil_ends: { type: ring, overhang: 0.005, ring_length: 0.01 }
+```
+
+The ring layers are the z layers whose middle lies in the ring; put air layers
+(and, if needed, `extra_levels`) there.
 
 ## Materials
 
@@ -248,6 +275,8 @@ materials:
             magnetization: { Br: 1.27, pattern: parallel_array, p: 4,
                              orientation_offset: -45, direction: inward } }
   coil_A_pos: { rgb: [200, 40, 40], jz: "$Je*cos($te)" }
+  core:   { rgb: [100, 100, 100], preset: pure_iron,
+            lamination: { stacking_factor: 0.95, in_plane: true } }
 ```
 
 - `mu_r`: a constant. An H-dependent `mu_r` and tables of `mu_r` are 2D only.
@@ -267,6 +296,12 @@ materials:
 - `jz`: the current density [A/m^2] along z, a constant or an expression of
   `$step` and `$A`. Each material with a `jz` expression, or used in
   `flux_linkage`, is a winding group (a constant `jz: 0` is not).
+- `lamination`: iron of sheets stacked along z with `stacking_factor` kf in
+  (0, 1]. Along z the sheets and the gaps between them are in series,
+  H_z = kf h(B_z) + (1 - kf) B_z / mu0 (h the B-H law or mu_r); in-plane in
+  parallel, B = kf B(H) + (1 - kf) mu0 H. With `in_plane: false` the in-plane
+  law is used as given (it already describes the stack, as a 2D model without
+  a stacking factor assumes) and only the axial law changes. Iron only.
 
 An air material has `mu_r: 1` and no B-H curve, magnetisation or winding. A material with a B-H curve is iron; a material with magnetisation is a
 magnet and needs a linear `mu_r`.
@@ -280,7 +315,8 @@ flux_linkage:
 
 The value is the mean of the integral of A_z over z across the section of
 `material_a`, minus the same over `material_b` [Wb], per turn: for a z-uniform
-machine, the 2D value times the stack length. Only the material form is read
+machine, the 2D value times the stack length. With `coil_ends: ring` each
+material's share of the end rings is included. Only the material form is read
 (point and path forms are 2D only). A winding or flux-linkage material with no
 section area gives a warning.
 

@@ -35,7 +35,7 @@ int main() {
         const int S = band.sectors;
 
         // Cogging (no current), extruded 10 mm with Dirichlet ends.
-        MachineModel model{&sm, materials(1), {0, .005, .01}, true};
+        MachineModel model{&sm, materials(1), {0, .005, .01}};
         QuasiStaticMachine cog(model, opt);
         std::cout << "cogging torque over one period (60 deg), every 5 deg\n";
         std::vector<double> T;
@@ -108,7 +108,7 @@ int main() {
 
         // Air ends: the stack (z 0..10 mm) between 10 mm air layers, coils extended to the end planes.
         std::cout << "extruded stack with air ends\n";
-        MachineModel ends{&sm, materials(1), {-.01, -.004, -.001, 0, .001, .005, .009, .01, .011, .014, .02}, true};
+        MachineModel ends{&sm, materials(1), {-.01, -.004, -.001, 0, .001, .005, .009, .01, .011, .014, .02}};
         for (auto& m : ends.materials) { m.z0 = 0; m.z1 = .01; }
         QuasiStaticMachine endMachine(ends, opt);
         const MachineState s = state(30, S, je, pi / 2, 1);
@@ -121,6 +121,72 @@ int main() {
               std::abs(vw / e.torque.total - 1), 2e-2);
         check(std::abs(e.torque.total / x.torque.total - 1) < .3, "air ends change the torque by less than 30 %",
               std::abs(e.torque.total / x.torque.total - 1), .3);
+
+        // Coil ends: a 60 mm stack between 20 mm of air. Straight coil sides to the end planes (the 2D-like
+        // reference), open ends at the stack (closed only by the source projection) and end rings 5 mm long.
+        // Phase A alone (no magnets) for the flux linkages, then the loaded torque with the magnets.
+        std::cout << "coil ends on a 60 mm stack: extended, confined (open), end rings\n";
+        const std::vector<double> longStack{-.02, -.01, -.005, -.002, 0, .002, .005, .01, .02, .03, .04, .05, .055, .058, .06, .062, .065, .07, .08};
+        const size_t mid = 9; // z layer .03 .. .04
+        struct Ends { double midBr2, Laa, torque; };
+        const auto coilEnds = [&](MachineModel::CoilEnds mode, double overhang) {
+            MachineModel cm{&sm, materials(1), longStack};
+            for (auto& m : cm.materials) { m.z0 = 0; m.z1 = .06; }
+            cm.coilEnds = mode;
+            cm.coilOverhang = overhang;
+            cm.ringLength = .005;
+            cm.virtualWork = true;
+            MachineModel air = cm;
+            for (auto& m : air.materials) m.br = 0;
+            // the open coil's projected source leaves the singular CG a floor near 1e-10: a looser tolerance
+            const bool open = mode == MachineModel::CoilEnds::Confined;
+            MagnetoOptions o = opt;
+            if (open) o.tolerance = 1e-8;
+            QuasiStaticMachine mc(air, o);
+            const MachineSolution a = mc.solve({15, {je, 0, 0}}, false);
+            const double Laa = a.phaseLinkage[0] / je;
+            if (open) {
+                std::cout << "    confined: mid-stack gap Br^2 " << a.torque.gapBrSquared[mid] << " T^2, " << a.iterations << " iterations\n";
+                return Ends{a.torque.gapBrSquared[mid], Laa, 0};
+            }
+            const MachineSolution b = mc.solve({15, {0, je, 0}}, false);
+            const double Lab = a.phaseLinkage[1] / je, Lba = b.phaseLinkage[0] / je;
+            QuasiStaticMachine loaded(cm, o);
+            const MachineSolution l = loaded.solve(state(30, S, je, pi / 2, 1), false);
+            std::cout << "    " << (mode == MachineModel::CoilEnds::Extended ? "extended" : "rings")
+                      << " overhang " << overhang * 1e3 << " mm: mid-stack gap Br^2 " << a.torque.gapBrSquared[mid] << " T^2, L_AA " << Laa
+                      << ", loaded torque " << l.torque.total << " N*m (virtual work " << l.virtualWork[0].torque[2] << "), " << a.iterations
+                      << " iterations\n";
+            check(std::abs(Lab - Lba) < 1e-8 * Laa, "  reciprocity L_AB = L_BA (/ L_AA)", std::abs(Lab - Lba) / Laa, 1e-8);
+            check(std::abs(2 * a.coenergy / (je * je) / Laa - 1) < 1e-10, "  L_AA equals 2 W' / J^2 (the rings' linkage matches their source)",
+                  std::abs(2 * a.coenergy / (je * je) / Laa - 1), 1e-10);
+            check(std::abs(l.virtualWork[0].torque[2] / l.torque.total - 1) < 1e-2, "  loaded: Arkkio against the virtual work",
+                  std::abs(l.virtualWork[0].torque[2] / l.torque.total - 1), 1e-2);
+            if (mode == MachineModel::CoilEnds::Ring && overhang == 0) {
+                // magnet flux linkage without load and with a vanishing load: the same gauge (each side's own ring
+                // current has a divergence, so a gauge change between no-load and loaded steps would show here)
+                const MachineSolution n0 = loaded.solve(state(30, S, 0, pi / 2, 1), false), n1 = loaded.solve(state(30, S, 1e-6 * je, pi / 2, 1), false);
+                double worst = 0, scale = 0;
+                for (size_t k = 0; k < n0.sideLinkage.size(); ++k) {
+                    worst = std::max(worst, std::abs(n1.sideLinkage[k] - n0.sideLinkage[k]));
+                    scale = std::max(scale, std::abs(n0.sideLinkage[k]));
+                }
+                check(worst < 1e-6 * scale, "  side flux linkages: no load = vanishing load (one gauge)", worst / scale, 1e-6);
+            }
+            return Ends{a.torque.gapBrSquared[mid], Laa, l.torque.total};
+        };
+        const Ends ext = coilEnds(MachineModel::CoilEnds::Extended, 0), open = coilEnds(MachineModel::CoilEnds::Confined, 0),
+                   ring = coilEnds(MachineModel::CoilEnds::Ring, 0), ring5 = coilEnds(MachineModel::CoilEnds::Ring, .005);
+        // Ampere in the mid plane: with the side currents intact, the mid-stack gap field is the extended coil's. The
+        // junction divergence closed through the whole volume cost 2 % here (19 % with unit weights), through the
+        // sides and rings 5 %; inside the rings alone 0.06 %. The open coil loses 6 % (58 % with unit weights).
+        check(std::abs(ring.midBr2 / ext.midBr2 - 1) < 5e-3, "end rings: mid-stack gap Br^2 within 0.5 % of the extended coil",
+              std::abs(ring.midBr2 / ext.midBr2 - 1), 5e-3);
+        check(std::abs(open.midBr2 / ext.midBr2 - 1) > 2 * std::abs(ring.midBr2 / ext.midBr2 - 1),
+              "open ends lose more than twice as much (the projection closes them through the stack)", std::abs(open.midBr2 / ext.midBr2 - 1));
+        check(ring.torque < ext.torque && ring.torque > .9 * ext.torque, "end rings: torque a little below the extended coil's (end effect)",
+              ring.torque / ext.torque);
+        check(ring5.Laa > ring.Laa, "a coil overhang adds inductance", ring5.Laa / ring.Laa);
     } catch (const std::exception& e) {
         std::cout << "  FAIL exception: " << e.what() << '\n';
         ++failures;

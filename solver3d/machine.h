@@ -22,6 +22,12 @@ struct MachineMaterial {
     int phase = -1;           // coil: phase index, -1 for no current
     double phaseSign = 1;     // coil: current density along +z per unit phase current density
     double turns = 1;         // coil: series turns of this coil side (MachineSolution::fluxLinkage)
+    // Laminated iron (sheets stacked along z) with this stacking factor (1: solid, isotropic). Along z the sheets and
+    // the gaps between them are in series, H_z = kf h(B_z) + (1 - kf) B_z / mu0 (h: the B-H law, or mur); in-plane in
+    // parallel, B = kf B(H) + (1 - kf) mu0 H, unless laminateInPlane is false: the law then already describes the
+    // stack in-plane (as a 2D model without a stacking factor assumes) and only the axial law changes.
+    double stackingFactor = 1;
+    bool laminateInPlane = true;
     double z0 = -std::numeric_limits<double>::infinity(); // axial extent [m]; outside it the prism is air
     double z1 = std::numeric_limits<double>::infinity();
 };
@@ -30,9 +36,25 @@ struct MachineModel {
     const SectionMesh* section = nullptr;
     std::vector<MachineMaterial> materials; // per arrangement face (section region)
     std::vector<double> levels;             // z levels [m]
-    // Coils carry their current through every layer (a straight extension to the end planes, the
-    // stand-in for end windings); false confines them to [z0, z1] like the other parts.
-    bool extendCoils = true;
+    // How the coil sides close outside the stack:
+    //   Extended: straight through every layer to the end planes (the 2D-like stand-in, no end-winding field);
+    //   Confined: only in (z0 - coilOverhang, z1 + coilOverhang), open ends (the source projection closes them);
+    //   Ring: as Confined, closed by an end ring above and below: an annulus over the radii of the coil sections
+    //     (every stator-side triangle with its centroid there), ringLength long in z right after the coil sides,
+    //     carrying a circumferential current. Every coil side's current enters the ring at its angle and leaves
+    //     it spread evenly round the ring, with no net circulating current; with balanced phases (each phase's
+    //     sides of equal area and opposite sign) the even parts cancel. Where a side ends under its ring the ring
+    //     current has no axial part; that divergence is removed inside the rings (PrismModel::conductor), so the
+    //     coil sides keep their exact current.
+    //     All coil sides need the same z0 and z1; the ring is air (it must miss every iron or magnet range).
+    // With Ring, each coil side's winding (flux linkage) includes its share of the rings.
+    enum class CoilEnds { Extended, Confined, Ring };
+    CoilEnds coilEnds = CoilEnds::Extended;
+    double coilOverhang = 0;  // [m], Confined and Ring
+    double ringLength = 0.01; // [m], Ring
+    // Ring: remove the junction divergence inside the rings (true), or through the whole volume (false: the
+    // source projection alone; it leaks deep into the stack, test machine mid-stack gap B^2 -2 %; kept for comparison)
+    bool closeRingsInside = true;
     // Also evaluate the rotor force and torque by partition-of-unity virtual work (force.h): everything on the
     // rotor side of the band is the body; the stator-side parts, the coils and the outer boundary are the rest; the
     // weight varies in the band and the stator-side air.
@@ -63,9 +85,11 @@ struct MachineSolution {
     int iterations = 0;           // CG iterations (all Newton steps)
     int newtonIterations = 0;     // 0 for linear materials
     double relativeResidual = 0;  // CG residual (linear) or Newton residual |R| / |f| (nonlinear)
+    double sourceDivergence = 0;  // PrismResult::sourceDivergence (removed by the source projection)
     double seconds = 0;
     // Per phase (index 0 .. largest coil phase), from int A . J dV over the coils (PrismResult::linkage), with
-    // psi_f = int A_z dV over coil side f (its prisms that carry current), S_f its section area:
+    // psi_f = int A_z dV over coil side f (its prisms that carry current; with end rings plus
+    // int A . j_f dV over the rings, j_f its ring current per unit current density of the side), S_f its section area:
     //   phaseLinkage_k = sum_f phaseSign_f psi_f [Wb m^2]: the co-energy's derivative by the phase current
     //     density, dW' = sum_k phaseLinkage_k dJ_k + T dtheta. Mean torque over a period of the currents:
     //     <T> = <sum_k J_k dphaseLinkage_k/dtheta> (no stored energy change over a period).
@@ -95,6 +119,8 @@ public:
     const std::vector<double>& faceArea() const { return faceArea_; }
 
 private:
+    void setupRings();
+
     MachineModel model_;
     MagnetoOptions options_;
     NewtonOptions newton_;
@@ -102,6 +128,15 @@ private:
     std::vector<int> coilFaces_;         // faces with a phase, in face order
     std::vector<double> faceArea_;       // section area per face [m^2]
     std::vector<std::array<double, 2>> magnet0_; // per section triangle: M0 at rotor angle 0 [A/m]
+    // per material, laminated ones only: in-plane and axial laws (curves when nonlinear, else reluctivities [m/H])
+    std::vector<std::shared_ptr<const BHCurve>> inPlane_, axial_;
+    std::vector<double> nuInPlane_, nuAxial_;
+    // CoilEnds::Ring: the ring's section triangles; per z layer 1 / (ring length) for the top ring, minus that for
+    // the bottom ring, else 0 [1/m]; per coil side the circumferential current per unit ring length in each ring
+    // triangle per unit current density of the side [A/m^2 m] (times ringScale_: the current density)
+    std::vector<size_t> ringTriangles_;
+    std::vector<double> ringScale_;
+    std::vector<std::vector<double>> ringCurrent_;
     int phases_ = 0;
     PrismMesh mesh_;
     PrismResult field_;

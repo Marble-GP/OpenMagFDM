@@ -35,6 +35,8 @@ struct CaseMaterial {
     std::function<std::array<double, 2>(const std::array<double, 2>&)> magnetization;
     std::string jz;       // current density along +z [A/m^2]: an expression of $step and $A (the material's section area)
     bool winding = false; // a group of coil sides with its current (jz) and flux linkage
+    double stackingFactor = 1;   // laminated iron (MachineMaterial::stackingFactor)
+    bool laminateInPlane = true;
     bool air() const { return mur == 1 && !bh && !magnetization && !winding; }
 };
 
@@ -75,7 +77,9 @@ struct MachineCase {
     double gradeFirst = 0, gradeRatio = 1; // graded stack layers (gradeFirst > 0 replaces `layers`)
     int airLayers = 0;
     double airRatio = 1.5, airLength = 0;
-    bool actualEnds = false;               // parts keep their own z range (part data), coils still span every layer
+    bool actualEnds = false;               // parts keep their own z range (part data); coils as coilEnds
+    MachineModel::CoilEnds coilEnds = MachineModel::CoilEnds::Extended;
+    double coilOverhang = 0, ringLength = 0.01;
     std::vector<double> extraLevels;
 
     std::vector<CaseMaterial> materials;

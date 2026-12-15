@@ -396,7 +396,7 @@ void machine(const std::shared_ptr<const BHCurve>& iron) {
     opt.tolerance = 1e-11;
     NewtonOptions nw;
     nw.tolerance = 1e-9;
-    MachineModel linear{&sm, materials(1), {0, .005, .01}, true}, saturated = linear;
+    MachineModel linear{&sm, materials(1), {0, .005, .01}}, saturated = linear;
     saturated.materials[0].bh = iron;
     saturated.materials[2].bh = iron;
     QuasiStaticMachine lin(linear, opt), nl(saturated, opt, nw);

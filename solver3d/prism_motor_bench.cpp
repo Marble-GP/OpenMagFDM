@@ -18,11 +18,20 @@
 //     zpad=0,1.5 padlen=20                 air layers above and below (count, growth ratio), their length [mm]
 //     zextra=a,b                           move the nearest levels onto these z [mm] (part ends)
 //     ends=ext|real                        ext: every part spans the stack (2D problem);
-//                                          real: parts keep their z range (parts z0/z1), coils extend
+//                                          real: parts keep their z range (parts z0/z1), coils as `coil_ends`
+//     coil_ends=extend|confined|ring overhang=0 ring_len=10   ends=real: coil sides straight to the end planes,
+//                                          or ending `overhang` [mm] past their z range (open, or closed by end
+//                                          rings `ring_len` [mm] long; zextra can put levels on the ring ends)
+//     ring_close=1                         rings: close the side-to-ring junction inside the rings (0: through the
+//                                          whole volume by the source projection, for comparison)
 //     je=5e6 theta_e=0 steps=0             current density [A/m^2], electrical angle [deg], rotor steps
 //     mu_iron=1000 br=1.27 mur_mag=1.05 pc=hx|jacobi tol=1e-8 maxit=3000
 //     blocks=1 layersub=1                  HX smoother: exact z-level and layer blocks (blocks=0: point Gauss-Seidel
 //                                          and, with layersub=1, the per-layer vertical-edge subspace)
+//     massproj=1                           project a divergent source (open or ring coil ends) with the edge mass
+//                                          matrix (massproj=0: unit weights, the graph Laplacian)
+//     kf=1 kf_inplane=1                    laminated stator and rotor iron: stacking factor (axial law in series; the
+//                                          in-plane law in parallel unless kf_inplane=0)
 //     bh=none|pure_iron                    stator and rotor iron: linear mu_iron, or the pure-iron B-H curve of
 //                                          the 2D IEEJ-D benchmark (Newton iteration, R2)
 //     newton_tol=1e-6 newton_maxit=30 eta_max=0.1   Newton tolerance |R|/|f|, iterations, largest CG tolerance
@@ -270,6 +279,8 @@ int main(int argc, char** argv) {
             if (role == "stator" || role == "rotor") {
                 m.mur = muIron;
                 m.bh = iron;
+                m.stackingFactor = args.num("kf", 1);
+                m.laminateInPlane = args.num("kf_inplane", 1) != 0;
             } else if (role == "magnet") {
                 m.mur = murMag;
                 m.br = br;
@@ -283,6 +294,13 @@ int main(int argc, char** argv) {
             }
         }
         model.virtualWork = args.num("puvw", 0) != 0;
+        const std::string ends = args.str("coil_ends", "extend");
+        require(ends == "extend" || ends == "confined" || ends == "ring", "coil_ends=extend|confined|ring");
+        model.coilEnds = ends == "ring" ? MachineModel::CoilEnds::Ring
+                         : ends == "confined" ? MachineModel::CoilEnds::Confined : MachineModel::CoilEnds::Extended;
+        model.coilOverhang = args.num("overhang", 0) * mm;
+        model.ringLength = args.num("ring_len", 10) * mm;
+        model.closeRingsInside = args.num("ring_close", 1) != 0;
         MagnetoOptions opt;
         const std::string pc = args.str("pc", "hx");
         require(pc == "hx" || pc == "jacobi", "pc=hx|jacobi");
@@ -291,6 +309,7 @@ int main(int argc, char** argv) {
         opt.maxIterations = int(args.num("maxit", 3000));
         opt.layerSubspace = args.num("layersub", 1) != 0;
         opt.layerBlocks = args.num("blocks", 1) != 0;
+        opt.massProjection = args.num("massproj", 1) != 0;
         NewtonOptions newton;
         newton.tolerance = args.num("newton_tol", 1e-6);
         newton.maxIterations = int(args.num("newton_maxit", 30));

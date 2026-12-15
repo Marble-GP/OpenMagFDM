@@ -52,9 +52,33 @@ QuasiStaticMachine::QuasiStaticMachine(MachineModel model, MagnetoOptions option
     int faces = 0;
     for (int r : sm.mesh.region) faces = std::max(faces, r + 1);
     require(model_.materials.size() >= size_t(faces), "Machine model: a material for every face of the section");
-    for (const auto& m : model_.materials) {
+    const size_t M = model_.materials.size();
+    inPlane_.assign(M, nullptr);
+    axial_.assign(M, nullptr);
+    nuInPlane_.assign(M, 0.0);
+    nuAxial_.assign(M, 0.0);
+    for (size_t k = 0; k < M; ++k) {
+        const MachineMaterial& m = model_.materials[k];
         require(m.mur > 0 && std::isfinite(m.mur), "Relative permeability must be positive");
         require(m.turns > 0 && std::isfinite(m.turns), "Coil turns must be positive");
+        require(m.stackingFactor > 0 && m.stackingFactor <= 1, "Stacking factor must be in (0, 1]");
+        if (m.stackingFactor == 1) continue;
+        require(m.br == 0 && !m.magnetization && m.phase < 0, "Only soft iron can be laminated (not magnets or coils)");
+        const double kf = m.stackingFactor;
+        if (m.bh) {
+            // the laws at the table points: in-plane B -> kf B + (1 - kf) mu0 H, axial H -> kf H + (1 - kf) B / mu0;
+            // both keep the slope 1/mu0 above the table
+            std::vector<double> H = m.bh->tableH(), B = m.bh->tableB(), Hx(H.size()), Bp(B.size());
+            for (size_t i = 0; i < H.size(); ++i) {
+                Bp[i] = m.laminateInPlane ? kf * B[i] + (1 - kf) * kMu0 * H[i] : B[i];
+                Hx[i] = kf * H[i] + (1 - kf) * B[i] / kMu0;
+            }
+            inPlane_[k] = m.laminateInPlane ? std::make_shared<const BHCurve>(H, Bp, m.bh->interpolation()) : m.bh;
+            axial_[k] = std::make_shared<const BHCurve>(Hx, B, m.bh->interpolation());
+        } else {
+            nuInPlane_[k] = m.laminateInPlane ? 1 / (kMu0 * (kf * m.mur + 1 - kf)) : 1 / (kMu0 * m.mur);
+            nuAxial_[k] = (kf / m.mur + 1 - kf) / kMu0;
+        }
     }
     rotorTriangle_.assign(sm.mesh.triangles.size(), 0);
     faceArea_.assign(model_.materials.size(), 0.0);
@@ -87,6 +111,110 @@ QuasiStaticMachine::QuasiStaticMachine(MachineModel model, MagnetoOptions option
         if (f == sm.bandFace || model_.materials[size_t(f)].phase < 0) continue;
         coilFaces_.push_back(f);
         phases_ = std::max(phases_, model_.materials[size_t(f)].phase + 1);
+    }
+    require(model_.coilOverhang >= 0 && std::isfinite(model_.coilOverhang), "Coil overhang must be >= 0");
+    if (model_.coilEnds == MachineModel::CoilEnds::Ring && !coilFaces_.empty()) setupRings();
+}
+
+void QuasiStaticMachine::setupRings() {
+    const SectionMesh& sm = *model_.section;
+    const auto& nodes = sm.mesh.nodes;
+    const auto& tris = sm.mesh.triangles;
+    require(model_.ringLength > 0 && std::isfinite(model_.ringLength), "End ring length must be positive");
+    // the coil sides' common z range (part ends agree only to rounding)
+    const double z0 = model_.materials[size_t(coilFaces_[0])].z0, z1 = model_.materials[size_t(coilFaces_[0])].z1;
+    require(std::isfinite(z0) && std::isfinite(z1), "End rings need coil sides with a finite z range");
+    const double tol = 1e-9 * (z1 - z0);
+    for (int f : coilFaces_)
+        require(std::abs(model_.materials[size_t(f)].z0 - z0) <= tol && std::abs(model_.materials[size_t(f)].z1 - z1) <= tol,
+                "End rings need every coil side with the same z range");
+    // ring layers: centroid in [z1 + overhang, z1 + overhang + length] (top) and the mirror range below z0
+    const double ov = model_.coilOverhang, len = model_.ringLength;
+    const size_t L = model_.levels.size() - 1;
+    ringScale_.assign(L, 0.0);
+    double top = 0, bottom = 0;
+    for (size_t l = 0; l < L; ++l) {
+        const double zc = .5 * (model_.levels[l] + model_.levels[l + 1]), h = model_.levels[l + 1] - model_.levels[l];
+        // >= / <=: a layer whose middle is exactly at the coil end belongs to the ring (the coil sides carry only
+        // zc < z1 + ov), else neither would take it and the sides would end a layer short of their ring
+        if (zc >= z1 + ov && zc < z1 + ov + len) { ringScale_[l] = 1; top += h; }
+        if (zc <= z0 - ov && zc > z0 - ov - len) { ringScale_[l] = -1; bottom += h; }
+    }
+    require(top > 0 && bottom > 0, "End rings: no z layer inside a ring (add levels or air layers past the coil ends)");
+    for (double& v : ringScale_) v = v > 0 ? v / top : v < 0 ? v / bottom : 0;
+
+    // the annulus: the radii the coil sections span
+    double rIn = std::numeric_limits<double>::infinity(), rOut = 0;
+    std::vector<int> sideOf(model_.materials.size(), -1);
+    for (size_t k = 0; k < coilFaces_.size(); ++k) sideOf[size_t(coilFaces_[k])] = int(k);
+    const auto centroid = [&](size_t t) {
+        std::array<double, 2> c{0, 0};
+        for (int i = 0; i < 3; ++i)
+            for (int a = 0; a < 2; ++a) c[size_t(a)] += nodes[size_t(tris[t][size_t(i)])][size_t(a)] / 3;
+        return c;
+    };
+    const auto area = [&](size_t t) {
+        const auto &p0 = nodes[size_t(tris[t][0])], &p1 = nodes[size_t(tris[t][1])], &p2 = nodes[size_t(tris[t][2])];
+        return .5 * std::abs((p1[0] - p0[0]) * (p2[1] - p0[1]) - (p2[0] - p0[0]) * (p1[1] - p0[1]));
+    };
+    const auto angle = [](const std::array<double, 2>& c) {
+        const double a = std::atan2(c[1], c[0]);
+        return a < 0 ? a + 2 * kPi : a;
+    };
+    // per side: its triangles' angles (sorted) with the cumulative area fraction
+    std::vector<std::vector<std::pair<double, double>>> side(coilFaces_.size());
+    for (size_t t = 0; t < tris.size(); ++t) {
+        const int f = sm.mesh.region[t];
+        if (f == sm.bandFace || sideOf[size_t(f)] < 0) continue;
+        // the ring is fixed on the stator side with the sides' angles at step 0: rotor coils would turn away from it
+        require(!rotorTriangle_[t], "End rings need every coil side on the stator side of the band");
+        for (int i = 0; i < 3; ++i) {
+            const auto& p = nodes[size_t(tris[t][size_t(i)])];
+            const double r = std::hypot(p[0], p[1]);
+            rIn = std::min(rIn, r);
+            rOut = std::max(rOut, r);
+        }
+        side[size_t(sideOf[size_t(f)])].push_back({angle(centroid(t)), area(t)});
+    }
+    std::vector<double> sideArea(side.size(), 0.0);
+    for (size_t k = 0; k < side.size(); ++k) {
+        auto& s = side[k];
+        std::sort(s.begin(), s.end());
+        for (auto& [a, w] : s) { sideArea[k] += w; w = sideArea[k]; } // cumulative area up to and including
+    }
+    std::vector<double> theta, weight;
+    double ringArea = 0;
+    for (size_t t = 0; t < tris.size(); ++t) {
+        if (sm.mesh.region[t] == sm.bandFace || rotorTriangle_[t]) continue;
+        const auto c = centroid(t);
+        const double r = std::hypot(c[0], c[1]);
+        if (r < rIn || r > rOut) continue;
+        ringTriangles_.push_back(t);
+        theta.push_back(angle(c));
+        weight.push_back(area(t));
+        ringArea += weight.back();
+    }
+    // current per unit ring length across a half plane theta = const for a uniform density over the annulus
+    const double width = ringArea / (kPi * (rIn + rOut));
+    const size_t R = ringTriangles_.size();
+    ringCurrent_.assign(coilFaces_.size(), std::vector<double>(R, 0.0));
+    for (size_t k = 0; k < side.size(); ++k) {
+        const auto& s = side[k];
+        if (!(sideArea[k] > 0)) continue; // a side with no section area carries no current into the ring
+        std::vector<double> g(R);
+        double mean = 0;
+        for (size_t i = 0; i < R; ++i) {
+            // area fraction of the side at angles below theta_i (a side triangle at theta_i itself counts half)
+            const auto lo = std::lower_bound(s.begin(), s.end(), std::make_pair(theta[i], -1.0));
+            const auto hi = std::upper_bound(s.begin(), s.end(), std::make_pair(theta[i], std::numeric_limits<double>::infinity()));
+            const double below = lo == s.begin() ? 0 : std::prev(lo)->second;
+            const double upto = hi == s.begin() ? 0 : std::prev(hi)->second;
+            g[i] = .5 * (below + upto) / sideArea[k] - theta[i] / (2 * kPi);
+            mean += weight[i] * g[i];
+        }
+        mean /= ringArea;
+        // per unit current density the side carries sideArea [A]
+        for (size_t i = 0; i < R; ++i) ringCurrent_[k][i] = sideArea[k] * (g[i] - mean) / width;
     }
 }
 
@@ -126,6 +254,8 @@ MachineSolution QuasiStaticMachine::solve(const MachineState& state, bool warmSt
     pm.current.assign(P, Vec{0, 0, 0});
     if (std::any_of(model_.materials.begin(), model_.materials.end(), [](const MachineMaterial& m) { return m.bh != nullptr; }))
         pm.curve.assign(P, nullptr);
+    if (std::any_of(axial_.begin(), axial_.end(), [](const auto& c) { return c != nullptr; })) pm.curveZ.assign(P, nullptr);
+    if (std::any_of(nuAxial_.begin(), nuAxial_.end(), [](double v) { return v > 0; })) pm.nuZ.assign(P, 0.0);
     // One winding per coil side (unit current density along +z in its prisms that carry current), and for the
     // virtual work the class of every prism: 2 the rotor, everything on the rotor side of the band (it turns
     // rigidly, so its air pockets need no weight gradient: IEEJ-D 0.38 % from Arkkio, 0.59 % with the pockets as
@@ -141,7 +271,8 @@ MachineSolution QuasiStaticMachine::solve(const MachineState& state, bool warmSt
         const MachineMaterial& m = model_.materials[size_t(f)];
         const double zc = .5 * (mesh.z[p / T] + mesh.z[p / T + 1]);
         const bool inside = zc > m.z0 && zc < m.z1;
-        const bool carries = m.phase >= 0 && (inside || model_.extendCoils);
+        const bool carries = m.phase >= 0 && (model_.coilEnds == MachineModel::CoilEnds::Extended ||
+                                              (zc > m.z0 - model_.coilOverhang && zc < m.z1 + model_.coilOverhang));
         if (carries) {
             require(size_t(m.phase) < state.phaseCurrentDensity.size(), "Phase current missing for a coil");
             pm.current[p] = {0, 0, m.phaseSign * state.phaseCurrentDensity[size_t(m.phase)]};
@@ -156,12 +287,58 @@ MachineSolution QuasiStaticMachine::solve(const MachineState& state, bool warmSt
         if (!inside) continue;
         pm.nu[p] = 1 / (kMu0 * m.mur);
         if (m.bh) pm.curve[p] = m.bh.get();
+        if (axial_[size_t(f)]) {
+            pm.curve[p] = inPlane_[size_t(f)].get();
+            pm.curveZ[p] = axial_[size_t(f)].get();
+        } else if (nuAxial_[size_t(f)] > 0) {
+            pm.nu[p] = nuInPlane_[size_t(f)];
+            pm.nuZ[p] = nuAxial_[size_t(f)];
+        }
         if (magnet)
             pm.magnetization[p] = rotorTriangle_[t] ? Vec{c * m0[0] - s * m0[1], s * m0[0] + c * m0[1], 0} : Vec{m0[0], m0[1], 0};
     }
+    // end rings: circumferential current in the ring layers (air, stator side), from every coil side
+    std::vector<size_t> ringPrisms; // per ring layer and ring triangle, layer-major
+    std::vector<Vec> ringDirection;
+    if (!ringTriangles_.empty())
+        for (int f : coilFaces_)
+            require(size_t(model_.materials[size_t(f)].phase) < state.phaseCurrentDensity.size(), "Phase current missing for a coil");
+    for (size_t l = 0; l < ringScale_.size(); ++l) {
+        if (ringScale_[l] == 0) continue;
+        for (size_t i = 0; i < ringTriangles_.size(); ++i) {
+            const size_t p = l * T + ringTriangles_[i];
+            const MachineMaterial& m = model_.materials[size_t(mesh.section.region[ringTriangles_[i]])];
+            const double zc = .5 * (mesh.z[l] + mesh.z[l + 1]);
+            const bool magnet = magnet0_[ringTriangles_[i]][0] != 0 || magnet0_[ringTriangles_[i]][1] != 0;
+            require(!(zc > m.z0 && zc < m.z1 && (m.mur != 1 || m.bh || magnet)), "End ring inside an iron or magnet part");
+            const Vec x = mesh.centroid(p);
+            const double r = std::hypot(x[0], x[1]);
+            const Vec dir{-x[1] / r * ringScale_[l], x[0] / r * ringScale_[l], 0};
+            double j = 0;
+            for (size_t k = 0; k < coilFaces_.size(); ++k) {
+                const MachineMaterial& mk = model_.materials[size_t(coilFaces_[k])];
+                j += mk.phaseSign * state.phaseCurrentDensity[size_t(mk.phase)] * ringCurrent_[k][i];
+            }
+            for (int a = 0; a < 3; ++a) pm.current[p][size_t(a)] += j * dir[size_t(a)];
+            ringPrisms.push_back(p);
+            ringDirection.push_back(dir);
+            if (model_.virtualWork) forceClass[p] = 1;
+        }
+    }
+    pm.divergentWindings = model_.coilEnds != MachineModel::CoilEnds::Extended;
+    // rings: the rings are the conductors of the source projection. The ring current has no axial part where a coil
+    // side ends under it, so the junction leaves a divergence (a z dipole the length of the ring); closed inside the
+    // rings the coil sides keep their exact current. Closed through the whole volume it leaked deep into the stack
+    // (test machine, 60 mm stack: mid-stack gap B^2 -2 %, -19 % with unit weights); closed in the sides and rings
+    // it ran down the sides from ring to ring (-5 %, falling only like 1 / length). Rings alone: 0.06 %.
+    if (model_.coilEnds == MachineModel::CoilEnds::Ring && model_.closeRingsInside) {
+        pm.conductor.assign(P, 0);
+        for (size_t p : ringPrisms) pm.conductor[p] = 1;
+    }
     if (!initial.empty()) pm.initial = &initial;
     // as solvePrism decides: Newton only when some prism carries a curve (a B-H part may miss every layer)
-    const bool nonlinear = std::any_of(pm.curve.begin(), pm.curve.end(), [](const BHCurve* c) { return c != nullptr; });
+    const auto some = [](const std::vector<const BHCurve*>& v) { return std::any_of(v.begin(), v.end(), [](const BHCurve* c) { return c != nullptr; }); };
+    const bool nonlinear = some(pm.curve) || some(pm.curveZ);
     PrismResult r = solvePrism(pm, options_, newton_);
 
     MachineSolution out;
@@ -174,12 +351,25 @@ MachineSolution QuasiStaticMachine::solve(const MachineState& state, bool warmSt
     out.iterations = r.iterations;
     out.newtonIterations = r.newtonIterations;
     out.relativeResidual = nonlinear ? r.nonlinearResidual : r.relativeResidual;
+    out.sourceDivergence = r.sourceDivergence;
     out.phaseLinkage.assign(size_t(phases_), 0.0);
     out.fluxLinkage.assign(size_t(phases_), 0.0);
     out.sideLinkage.assign(coilFaces_.size(), 0.0);
+    // the rings' share of every side's linkage: int A . e_theta over each ring prism, weighted per side
+    // (the solution is gauged, see the constructor, so the plain integral is the projected source's linkage)
+    std::vector<double> ringPsi(coilFaces_.size(), 0.0);
+    if (!ringPrisms.empty()) {
+        const size_t R = ringTriangles_.size();
+        std::vector<double> q(ringPrisms.size());
+#pragma omp parallel for schedule(static)
+        for (std::ptrdiff_t i = 0; i < std::ptrdiff_t(q.size()); ++i)
+            q[size_t(i)] = windingLinkage(mesh, r.a, Winding{{ringPrisms[size_t(i)]}, {ringDirection[size_t(i)]}});
+        for (size_t k = 0; k < coilFaces_.size(); ++k)
+            for (size_t i = 0; i < q.size(); ++i) ringPsi[k] += ringCurrent_[k][i % R] * q[i];
+    }
     for (size_t k = 0; k < coilFaces_.size(); ++k) {
         const MachineMaterial& m = model_.materials[size_t(coilFaces_[k])];
-        const double psi = r.linkage[k], area = faceArea_[size_t(coilFaces_[k])];
+        const double psi = r.linkage[k] + ringPsi[k], area = faceArea_[size_t(coilFaces_[k])];
         out.sideLinkage[k] = psi;
         out.phaseLinkage[size_t(m.phase)] += m.phaseSign * psi;
         if (m.phaseSign != 0 && area > 0) out.fluxLinkage[size_t(m.phase)] += (m.phaseSign > 0 ? 1 : -1) * m.turns * psi / area;

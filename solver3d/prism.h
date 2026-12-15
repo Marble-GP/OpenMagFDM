@@ -84,8 +84,21 @@ struct PrismModel {
     // Optional nonlinear material per prism (nullptr: the linear nu above). Any curve makes the solve a
     // Newton iteration (NewtonOptions); the curves must outlive the call.
     std::vector<const BHCurve*> curve;
+    // Optional laminated prisms (sheets stacked along z): their own law along z, the law above (nu or curve) then
+    // acting on the in-plane part, H_xy = nu(|B_xy|) B_xy and H_z = nuZ B_z, or h(|B_z|) of curveZ when given.
+    // The energy density is w_xy(|B_xy|) + w_z(|B_z|). Empty, 0 or nullptr: isotropic. A curveZ makes the solve
+    // a Newton iteration like a curve.
+    std::vector<double> nuZ;
+    std::vector<const BHCurve*> curveZ;
     // Optional windings whose linkage int A . J dV the solve reports (PrismResult::linkage).
     std::vector<Winding> windings;
+    // Some winding's own current has a divergence (coils with open or ring ends: only their sum closes). Its linkage
+    // depends on the gauge, so with MagnetoOptions::massProjection the solution is gauged with the mass matrix even
+    // when the total source has no divergence (no load), as in the steps whose source is projected.
+    bool divergentWindings = false;
+    // Optional, per prism: the conductors (coil sides and their end rings). A source divergence is then removed inside
+    // them first, so the current that closes it stays in the copper (MagnetoOptions::projectSource).
+    std::vector<uint8_t> conductor;
 };
 
 // Newton iteration of the nonlinear problem R(a) = int H(B) . curl N - f = 0 with the exact tangent

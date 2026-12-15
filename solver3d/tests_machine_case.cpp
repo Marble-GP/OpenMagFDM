@@ -260,7 +260,7 @@ int main(int argc, char** argv) {
             }
             MagnetoOptions opt;
             opt.tolerance = 1e-11;
-            QuasiStaticMachine m(MachineModel{&sm, mat, {0, .005, .01}, true}, opt);
+            QuasiStaticMachine m(MachineModel{&sm, mat, {0, .005, .01}}, opt);
             double worstT = 0, worstW = 0, worstPhi = 0, scaleT = 0, scalePhi = 0;
             for (int i = 0; i < 3 && i < int(rows.size()); ++i) {
                 const MachineSolution r = m.solve(state(7 * i, 360, 5e6, .4, 1));
@@ -443,6 +443,18 @@ int main(int argc, char** argv) {
                     "two section sources", "exactly one");
             rejects([&] { readMachineCase(with("bad3.yaml", "angle_deg: 7", "angle_deg: 7.5")); }, "rotor turn between band steps", "whole number of band steps");
             rejects([&] { readMachineCase(with("bad4.yaml", "mu_r: 1000}", "B-H: [[-900000, 0], [0, 1.2]]}")); }, "demagnetisation curve", "2D only");
+            {
+                const MachineCase lc = readMachineCase(with("lam.yaml", "mu_r: 1000}", "mu_r: 1000, lamination: {stacking_factor: 0.95, in_plane: false}}"));
+                const CaseMaterial& li = lc.materials[size_t(lc.material("iron"))];
+                check(li.stackingFactor == .95 && !li.laminateInPlane, "lamination: stacking factor and in-plane flag");
+                const MachineCase rc = readMachineCase(
+                    with("ring.yaml", "layers: 2}", "layers: 2, coil_ends: {type: ring, overhang: 0.002, ring_length: 0.004}}"));
+                check(rc.coilEnds == MachineModel::CoilEnds::Ring && rc.coilOverhang == .002 && rc.ringLength == .004, "stack.coil_ends: ring");
+            }
+            rejects([&] { readMachineCase(with("bad5.yaml", "mu_r: 1000}", "mu_r: 1000, lamination: {stacking_factor: 1.2}}")); }, "stacking factor above 1",
+                    "(0, 1]");
+            rejects([&] { readMachineCase(with("bad6.yaml", "layers: 2}", "layers: 2, coil_ends: {type: rings}}")); }, "coil ends type",
+                    "extended, confined or ring");
             rejects([&] { readMachineCase(with("bad5.yaml", "-$Je*cos", "$N*cos")); }, "$N in jz", "2D only");
             rejects([&] { readMachineCase(with("bad6.yaml", "pattern: parallel,", "pattern: spiral,")); }, "unknown pattern", "unknown pattern spiral");
             rejects([&] { readMachineCase(with("bad7.yaml", "material: magnet}", "material: magnets}")); }, "rule naming no material", "unknown material magnets");

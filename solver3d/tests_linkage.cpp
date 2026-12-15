@@ -182,7 +182,7 @@ Bench bench() {
 
 void machineInductance(const Bench& b) {
     std::cout << "test machine without magnets, linear: inductance matrix\n";
-    MachineModel model{&b.sm, materials(1), {0, .005, .01}, true};
+    MachineModel model{&b.sm, materials(1), {0, .005, .01}};
     for (size_t k : {10, 11}) model.materials[k].br = 0;
     MagnetoOptions opt;
     opt.tolerance = 1e-11;
@@ -207,7 +207,7 @@ void machineInductance(const Bench& b) {
 void powerBalance(const Bench& b, const std::shared_ptr<const BHCurve>& iron, double je) {
     const int stride = 5, window = 60;
     std::cout << (iron ? "saturated" : "linear") << " test machine, synchronous currents " << je << " A/m^2, 0.." << window << " deg every " << stride << " deg\n";
-    MachineModel model{&b.sm, materials(1), {0, .005, .01}, true};
+    MachineModel model{&b.sm, materials(1), {0, .005, .01}};
     model.virtualWork = true;
     if (iron) model.materials[0].bh = model.materials[2].bh = iron;
     MagnetoOptions opt;
@@ -245,7 +245,7 @@ void powerBalance(const Bench& b, const std::shared_ptr<const BHCurve>& iron, do
 // dW'/dJ_A at fixed position by a central difference of the co-energy, against psi_A (saturated machine).
 void coenergyDerivative(const Bench& b, const std::shared_ptr<const BHCurve>& iron) {
     std::cout << "saturated test machine: co-energy derivative by the phase current density\n";
-    MachineModel model{&b.sm, materials(1), {0, .005, .01}, true};
+    MachineModel model{&b.sm, materials(1), {0, .005, .01}};
     model.materials[0].bh = model.materials[2].bh = iron;
     MagnetoOptions opt;
     opt.tolerance = 1e-11;
