@@ -97,7 +97,7 @@ struct Manufactured {
                 3 * pi * pi * c[2] * s + c[0] * hxz + c[1] * hyz + c[2] * hxx};
     }
 };
-double manufacturedError(int n, int layers, double zScale, Preconditioner pc, int* iterations = nullptr) {
+double manufacturedError(int n, int layers, double zScale, Preconditioner pc, int* iterations = nullptr, bool layerBlocks = true) {
     Manufactured mf;
     PrismMesh mesh(square(n, 0, 1, 0, 1, .2), levels(layers, 0, 1, .3));
     PrismModel model;
@@ -113,6 +113,7 @@ double manufacturedError(int n, int layers, double zScale, Preconditioner pc, in
     else model.currentField = [&](const Vec& x) { return mf.J({x[0], x[1], x[2] / zScale}); }; // not the exact source; iterations only
     MagnetoOptions opt;
     opt.preconditioner = pc;
+    opt.layerBlocks = layerBlocks;
     opt.tolerance = 1e-10;
     opt.maxIterations = 5000;
     const auto r = solvePrism(model, opt);
@@ -138,12 +139,17 @@ void manufactured() {
     }
     check(e[0] / e[1] > 1.8 && e[1] / e[2] > 1.8, "first-order convergence of B (ratio per halving)", e[1] / e[2], 1.8);
     check(e[2] < 0.12, "error at n=16", e[2], 0.12);
-    std::cout << "  HX iterations, n=16 in-plane, 8 layers stretched along z:\n";
+    // Thin layers along z: the z-level and layer blocks of the smoother keep the iterations flat (the point smoother
+    // with the vertical-edge subspace grows with the aspect ratio); an exact level solve without its gauge stalls at
+    // aspect 80 (residual 2e-2 after 5000 iterations).
+    std::cout << "  HX iterations, n=16 in-plane, 8 layers stretched along z (z-level and layer blocks / point smoother):\n";
     for (double s : {1.0, 8.0, 40.0}) {
-        int it = 0;
+        int it = 0, point = 0;
         manufacturedError(16, 8, s, Preconditioner::HiptmairXu, &it);
-        std::cout << "    layer aspect " << s * 16 / 8 << "  iterations " << it << '\n';
-        check(it > 0, "HX converges at layer aspect " + std::to_string(int(s * 2)));
+        manufacturedError(16, 8, s, Preconditioner::HiptmairXu, &point, false);
+        std::cout << "    layer aspect " << s * 16 / 8 << "  iterations " << it << " / " << point << '\n';
+        check(it > 0 && it <= 15, "HX with layer blocks at layer aspect " + std::to_string(int(s * 2)), it, 15);
+        check(point > 0, "HX with the point smoother converges at layer aspect " + std::to_string(int(s * 2)));
     }
 }
 
@@ -251,6 +257,7 @@ void twoDimensional() {
         }
     std::cout << "    3D: " << r.unknowns << " unknowns, " << r.iterations << " HX iterations; max |B| " << scale << " T\n";
     check(r.converged && worst / scale < 1e-7, "B of every prism equals the 2D triangle", worst / scale, 1e-7);
+    check(r.iterations <= 1, "one sweep of the layer blocks solves a z-invariant model", r.iterations, 1);
     check(std::abs(r.energy / height / energy2 - 1) < 1e-8, "energy per length equals 2D", std::abs(r.energy / height / energy2 - 1), 1e-8);
     check(r.linkage.size() == 1 && std::abs(r.linkage[0] / linkage2 - 1) < 1e-8, "coil linkage int A.J dV equals 2D int A_z dS times the height",
           std::abs(r.linkage[0] / linkage2 - 1), 1e-8);

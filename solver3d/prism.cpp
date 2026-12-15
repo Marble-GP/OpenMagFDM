@@ -424,8 +424,8 @@ Sparse nodalLaplacian(const PrismMesh& m, const Numbering& num, const std::vecto
     return laplacian;
 }
 
-// CG on K x = rhs with the configured preconditioner; HX gets the weighted nodal Laplacian and, when
-// enabled, the per-layer vertical-edge subspace.
+// CG on K x = rhs with the configured preconditioner; HX gets the weighted nodal Laplacian and the z-level and
+// layer blocks (or, without them, the per-layer vertical-edge subspace).
 krylov::Stats solveEdges(const PrismMesh& m, const Numbering& num, const Sparse& K, const Sparse& G, const Sparse& Pi,
                          const std::vector<double>& weight, const MagnetoOptions& options, const Vector& rhs, Vector& x,
                          double tolerance, double* setupSeconds = nullptr) {
@@ -434,7 +434,38 @@ krylov::Stats solveEdges(const PrismMesh& m, const Numbering& num, const Sparse&
     Sparse laplacian;
     if (hx) laplacian = nodalLaplacian(m, num, weight);
     krylov::EdgeSystem system(K, options.preconditioner, &G, &Pi, std::move(laplacian), options.gradientCorrection);
-    if (options.layerSubspace && hx) {
+    if (hx && options.layerBlocks) {
+        // Block Gauss-Seidel around the auxiliary corrections: the horizontal edges of every z level, then the
+        // vertical edges of every layer, each block solved exactly. Thin layers along z leave the horizontal
+        // edges of one level coupled strongly in-plane and weakly to the next level (an error the point
+        // smoother and Pi barely reduce); a layer's vertical edges carry the 2D A_z problem, so a z-invariant
+        // model is solved by one sweep. Levels two apart and the layers' vertical edges do not couple, so each
+        // group's blocks run in parallel.
+        const size_t E = m.topology.edges.size(), H = m.horizontalEdges(), N = m.sectionNodes();
+        // A level's 2D gradients cost only the weak coupling to the next levels, so the exact level solve
+        // amplifies them by about the squared aspect ratio, mostly as 3D gradients (the null space): each level's
+        // correction is gauged by its own nodes (krylov::EdgeSystem::addBlockSmoother).
+        std::vector<std::vector<std::vector<int>>> groups(3), gauge(3);
+        for (size_t l = 0; l <= m.layers(); ++l) {
+            std::vector<int> b, nodes;
+            for (size_t e = 0; e < E; ++e)
+                if (num.edge[l * E + e] >= 0) b.push_back(num.edge[l * E + e]);
+            for (size_t i = 0; i < N; ++i)
+                if (num.node[l * N + i] >= 0) nodes.push_back(num.node[l * N + i]);
+            if (b.empty()) continue;
+            groups[l % 2].push_back(std::move(b));
+            gauge[l % 2].push_back(std::move(nodes));
+        }
+        for (size_t l = 0; l < m.layers(); ++l) {
+            std::vector<int> b;
+            for (size_t i = 0; i < N; ++i)
+                if (num.edge[H + l * N + i] >= 0) b.push_back(num.edge[H + l * N + i]);
+            if (b.empty()) continue;
+            groups[2].push_back(std::move(b));
+            gauge[2].emplace_back();
+        }
+        system.addBlockSmoother(std::move(groups), std::move(gauge));
+    } else if (hx && options.layerSubspace) {
         // Vertical edges of every layer: block-diagonal nu-weighted 2D Laplacians (A_z per node and layer).
         // In iron (nu small) a flux loop of one layer (A_z offset inside an iron ring) costs almost no
         // energy and is not smooth along z, so neither the smoother nor Pi reaches it.

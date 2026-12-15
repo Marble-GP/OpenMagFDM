@@ -1,4 +1,5 @@
 #include "krylov.h"
+#include <algorithm>
 #include <amgcl/adapter/crs_tuple.hpp>
 #include <amgcl/amg.hpp>
 #include <amgcl/backend/builtin.hpp>
@@ -6,6 +7,7 @@
 #include <amgcl/make_solver.hpp>
 #include <amgcl/relaxation/spai0.hpp>
 #include <amgcl/solver/cg.hpp>
+#include <Eigen/SparseCholesky>
 
 namespace omfdm::d3::krylov {
 namespace {
@@ -78,7 +80,138 @@ EdgeSystem::EdgeSystem(const Sparse& K, Preconditioner preconditioner, const Spa
     }
 }
 
+struct EdgeSystem::Block {
+    std::vector<int> index, nodes;
+    Eigen::SimplicialLDLT<Eigen::SparseMatrix<double>> ldlt, gauge; // the block, G_b^T G_b
+    Eigen::SparseMatrix<double> Gb;                                 // G on the block's rows and `nodes`
+};
+
 EdgeSystem::~EdgeSystem() = default;
+
+void EdgeSystem::addBlockSmoother(std::vector<std::vector<std::vector<int>>> groups, std::vector<std::vector<std::vector<int>>> gauge) {
+    require(pc_ == Preconditioner::HiptmairXu, "Block smoother: only used by Hiptmair-Xu");
+    require(gauge.empty() || (gauge.size() == groups.size() && G_), "Block smoother: one gauge list per group, and G");
+    const int n = int(K_.rows());
+    const int nn = G_ ? int(G_->cols()) : 0;
+    // index within its block, the block, the block whose gauge correction writes the unknown
+    std::vector<int> local(size_t(n), -1), owner(size_t(n), -1), writer(size_t(n), -1);
+    std::vector<char> covered(size_t(n), 0);
+    blocks_.clear();
+    blockNonZeros_ = 0;
+    // the checks inside the loops set flags (require builds its message on every call)
+    bool inRange = true, disjoint = true, nodeInRange = true, separate = true;
+    for (size_t gi = 0; gi < groups.size(); ++gi) {
+        auto& group = groups[gi];
+        require(gauge.empty() || gauge[gi].size() == group.size(), "Block smoother: one gauge node list per block");
+        std::vector<std::unique_ptr<Block>> made(group.size());
+        for (size_t b = 0; b < group.size(); ++b) {
+            auto blk = std::make_unique<Block>();
+            blk->index = std::move(group[b]);
+            if (!gauge.empty()) blk->nodes = std::move(gauge[gi][b]);
+            for (size_t i = 0; i < blk->index.size(); ++i) {
+                if (blk->index[i] < 0 || blk->index[i] >= n) {
+                    inRange = false;
+                    continue;
+                }
+                const size_t u = size_t(blk->index[i]);
+                disjoint = disjoint && owner[u] < 0;
+                local[u] = int(i);
+                owner[u] = int(b);
+                covered[u] = 1;
+            }
+            for (int node : blk->nodes) {
+                if (node < 0 || node >= nn) {
+                    nodeInRange = false;
+                    continue;
+                }
+                for (Sparse::InnerIterator it(Gt_, node); it; ++it) {
+                    int& w = writer[size_t(it.col())];
+                    separate = separate && (w < 0 || w == int(b));
+                    w = int(b);
+                }
+            }
+            made[b] = std::move(blk);
+        }
+        require(inRange && nodeInRange, "Block smoother: unknown or gauge node out of range");
+        require(disjoint, "Block smoother: the blocks of a group must be disjoint");
+        require(separate, "Block smoother: gauge corrections of one group overlap");
+        int coupled = 0, failed = 0;
+#pragma omp parallel reduction(+ : coupled, failed)
+        {
+        std::vector<int> column; // gauge node -> local column, per thread, reset after each block
+#pragma omp for schedule(dynamic, 1)
+        for (int b = 0; b < int(made.size()); ++b) {
+            Block& blk = *made[size_t(b)];
+            const int m = int(blk.index.size());
+            std::vector<Eigen::Triplet<double>> t;
+            for (int i = 0; i < m; ++i) {
+                const int r = blk.index[size_t(i)];
+                for (Sparse::InnerIterator it(K_, r); it; ++it) {
+                    const size_t u = size_t(it.col());
+                    if (owner[u] == b) t.emplace_back(i, local[u], it.value());
+                    else if (it.value() != 0 && (owner[u] >= 0 || (writer[u] >= 0 && writer[u] != b))) ++coupled;
+                }
+            }
+            Eigen::SparseMatrix<double> A(m, m);
+            A.setFromTriplets(t.begin(), t.end());
+            blk.ldlt.compute(A);
+            if (blk.ldlt.info() != Eigen::Success) ++failed;
+            if (!blk.nodes.empty()) {
+                if (column.empty()) column.assign(size_t(nn), -1);
+                for (size_t j = 0; j < blk.nodes.size(); ++j) column[size_t(blk.nodes[j])] = int(j);
+                std::vector<Eigen::Triplet<double>> g;
+                for (int i = 0; i < m; ++i)
+                    for (Sparse::InnerIterator it(*G_, blk.index[size_t(i)]); it; ++it)
+                        if (column[size_t(it.col())] >= 0) g.emplace_back(i, column[size_t(it.col())], it.value());
+                blk.Gb.resize(m, int(blk.nodes.size()));
+                blk.Gb.setFromTriplets(g.begin(), g.end());
+                for (int node : blk.nodes) column[size_t(node)] = -1;
+                blk.gauge.compute(Eigen::SparseMatrix<double>(blk.Gb.transpose() * blk.Gb));
+                if (blk.gauge.info() != Eigen::Success) ++failed;
+            }
+        }
+        }
+        require(coupled == 0, "Block smoother: blocks of one group are coupled");
+        require(failed == 0, "Block smoother: factorisation failed");
+        for (const auto& blk : made) {
+            blockNonZeros_ += size_t(blk->ldlt.matrixL().nestedExpression().nonZeros());
+            if (!blk->nodes.empty()) blockNonZeros_ += size_t(blk->gauge.matrixL().nestedExpression().nonZeros());
+            for (int i : blk->index) local[size_t(i)] = owner[size_t(i)] = -1;
+            for (int node : blk->nodes)
+                for (Sparse::InnerIterator it(Gt_, node); it; ++it) writer[size_t(it.col())] = -1;
+        }
+        blocks_.push_back(std::move(made));
+    }
+    require(std::find(covered.begin(), covered.end(), char(0)) == covered.end(), "Block smoother: the blocks must cover every unknown");
+}
+
+void EdgeSystem::blockSweep(const Vector& r, Vector& z, bool forward) const {
+    const int ng = int(blocks_.size());
+    for (int gi = 0; gi < ng; ++gi) {
+        const auto& group = blocks_[size_t(forward ? gi : ng - 1 - gi)];
+#pragma omp parallel for schedule(dynamic, 1)
+        for (int b = 0; b < int(group.size()); ++b) {
+            const Block& blk = *group[size_t(b)];
+            const int m = int(blk.index.size());
+            Eigen::VectorXd res(m);
+            for (int i = 0; i < m; ++i) {
+                const int row = blk.index[size_t(i)];
+                double s = r[row];
+                for (Sparse::InnerIterator it(K_, row); it; ++it) s -= it.value() * z[it.col()];
+                res[i] = s;
+            }
+            const Eigen::VectorXd d = blk.ldlt.solve(res);
+            for (int i = 0; i < m; ++i) z[blk.index[size_t(i)]] += d[i];
+            if (!blk.nodes.empty()) {
+                // z -= G phi: the block's rows and the other edges at these nodes (rows no other block of the
+                // group reads or writes when the gauge nodes touch only the block and its own neighbours)
+                const Eigen::VectorXd phi = blk.gauge.solve(blk.Gb.transpose() * d);
+                for (size_t j = 0; j < blk.nodes.size(); ++j)
+                    for (Sparse::InnerIterator it(Gt_, blk.nodes[j]); it; ++it) z[it.col()] -= it.value() * phi[Eigen::Index(j)];
+            }
+        }
+    }
+}
 
 void EdgeSystem::addSubspace(Sparse P) {
     require(P.rows() == K_.rows(), "Subspace size mismatch");
@@ -99,10 +232,12 @@ void EdgeSystem::apply(const Vector& r, Vector& z) const {
         gaussSeidel(K_, diag_, r, z, false);
         break;
     case Preconditioner::HiptmairXu: {
-        // Forward GS, auxiliary-space corrections on the new residual, backward GS.
+        // Forward GS, auxiliary-space corrections on the new residual, backward GS. The block smoother, when
+        // set, covers every unknown and replaces the point sweeps.
         const Eigen::Index nn = G_->cols();
         z.setZero(ne);
-        gaussSeidel(K_, diag_, r, z, true);
+        if (blocks_.empty()) gaussSeidel(K_, diag_, r, z, true);
+        else blockSweep(r, z, true);
         const Vector residual = r - K_ * z;
         if (gradient_ && amg_) {
             Vector nodal;
@@ -124,7 +259,8 @@ void EdgeSystem::apply(const Vector& r, Vector& z) const {
             amgP_->apply(Pt_ * residual, c);
             z += P_ * c;
         }
-        gaussSeidel(K_, diag_, r, z, false);
+        if (blocks_.empty()) gaussSeidel(K_, diag_, r, z, false);
+        else blockSweep(r, z, false);
         break;
     }
     }

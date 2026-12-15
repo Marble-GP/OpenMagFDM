@@ -21,6 +21,8 @@
 //                                          real: parts keep their z range (parts z0/z1), coils extend
 //     je=5e6 theta_e=0 steps=0             current density [A/m^2], electrical angle [deg], rotor steps
 //     mu_iron=1000 br=1.27 mur_mag=1.05 pc=hx|jacobi tol=1e-8 maxit=3000
+//     blocks=1 layersub=1                  HX smoother: exact z-level and layer blocks (blocks=0: point Gauss-Seidel
+//                                          and, with layersub=1, the per-layer vertical-edge subspace)
 //     bh=none|pure_iron                    stator and rotor iron: linear mu_iron, or the pure-iron B-H curve of
 //                                          the 2D IEEJ-D benchmark (Newton iteration, R2)
 //     newton_tol=1e-6 newton_maxit=30 eta_max=0.1   Newton tolerance |R|/|f|, iterations, largest CG tolerance
@@ -287,6 +289,8 @@ int main(int argc, char** argv) {
         opt.preconditioner = pc == "jacobi" ? Preconditioner::Jacobi : Preconditioner::HiptmairXu;
         opt.tolerance = args.num("tol", 1e-8);
         opt.maxIterations = int(args.num("maxit", 3000));
+        opt.layerSubspace = args.num("layersub", 1) != 0;
+        opt.layerBlocks = args.num("blocks", 1) != 0;
         NewtonOptions newton;
         newton.tolerance = args.num("newton_tol", 1e-6);
         newton.maxIterations = int(args.num("newton_maxit", 30));

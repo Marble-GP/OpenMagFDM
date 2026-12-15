@@ -1,6 +1,7 @@
 #pragma once
 #include <Eigen/Sparse>
 #include <memory>
+#include <vector>
 #include "magneto.h"
 
 // Preconditioned CG for the singular (consistent) edge systems of the hexahedral and the prism
@@ -36,6 +37,17 @@ public:
     Stats solve(const Vector& rhs, Vector& x, double tolerance, int maxIterations) const;
     // Extra subspace correction P (P^T K P)^-1 P^T, applied with the auxiliary spaces (one AMG V-cycle).
     void addSubspace(Sparse P);
+    // Block Gauss-Seidel in place of the point sweeps around the auxiliary corrections (Hiptmair-Xu): every block
+    // (a list of unknowns; together they must cover all) is solved exactly (sparse LDL^T of its diagonal block
+    // of K). Groups run in order (in reverse after the corrections); the blocks of one group must not couple and
+    // run in parallel.
+    // `gauge` (optional, shaped like `groups`): per block, columns of G (nodes). After the block solve, the
+    // least-squares gradient of those nodes is taken out of the correction, d -= G phi with
+    // phi = (G_b^T G_b)^-1 G_b^T d (G_b: G on the block's rows and these columns). K G = 0, so the preconditioner
+    // is unchanged up to the null space, which would otherwise grow and stall CG through rounding.
+    void addBlockSmoother(std::vector<std::vector<std::vector<int>>> groups,
+                          std::vector<std::vector<std::vector<int>>> gauge = {});
+    size_t blockFactorNonZeros() const { return blockNonZeros_; } // stored entries of the block factors
 
 private:
     struct Amg;
@@ -49,5 +61,9 @@ private:
     bool gradient_ = false;
     Sparse P_, Pt_;
     std::unique_ptr<Amg> amgP_;
+    struct Block;
+    std::vector<std::vector<std::unique_ptr<Block>>> blocks_;
+    void blockSweep(const Vector& r, Vector& z, bool forward) const;
+    size_t blockNonZeros_ = 0;
 };
 } // namespace omfdm::d3::krylov

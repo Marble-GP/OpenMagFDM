@@ -80,7 +80,10 @@ struct MagnetoOptions {
     double tolerance = 1e-8;     // relative residual of the reduced system
     int maxIterations = 3000;
     bool projectSource = true;   // remove the discrete divergence of the source
-    bool layerSubspace = true;   // prism solver: per-layer vertical-edge subspace in Hiptmair-Xu
+    // prism solver, Hiptmair-Xu: exact block Gauss-Seidel over the z levels (horizontal edges) and the layers
+    // (vertical edges). Without it, layerSubspace adds the per-layer vertical-edge subspace (one AMG cycle).
+    bool layerBlocks = true;
+    bool layerSubspace = true;
     bool gradientCorrection = false; // Hiptmair-Xu gradient correction (see krylov::EdgeSystem; off for these singular systems)
     // prism solver: remove the gradient part of the solution (discrete Coulomb gauge with unit weights).
     // B does not change; warm starts of a sequence of solves then do not accumulate null-space components.
