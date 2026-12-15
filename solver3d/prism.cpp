@@ -430,7 +430,7 @@ Sparse nodalLaplacian(const PrismMesh& m, const Numbering& num, const std::vecto
 // layer blocks (or, without them, the per-layer vertical-edge subspace).
 krylov::Stats solveEdges(const PrismMesh& m, const Numbering& num, const Sparse& K, const Sparse& G, const Sparse& Pi,
                          const std::vector<double>& weight, const MagnetoOptions& options, const Vector& rhs, Vector& x,
-                         double tolerance, double* setupSeconds = nullptr) {
+                         double tolerance, double* setupSeconds = nullptr, double* krylovSeconds = nullptr) {
     const auto start = Clock::now();
     const bool hx = options.preconditioner == Preconditioner::HiptmairXu;
     Sparse laplacian;
@@ -483,7 +483,10 @@ krylov::Stats solveEdges(const PrismMesh& m, const Numbering& num, const Sparse&
         system.addSubspace(std::move(Pv));
     }
     if (setupSeconds) *setupSeconds += seconds(start);
-    return system.solve(rhs, x, tolerance, options.maxIterations);
+    const auto cg = Clock::now();
+    const krylov::Stats stats = system.solve(rhs, x, tolerance, options.maxIterations);
+    if (krylovSeconds) *krylovSeconds += seconds(cg);
+    return stats;
 }
 
 // Laminated prism (PrismModel::nuZ / curveZ)?
@@ -888,8 +891,11 @@ PrismResult solveLinear(const PrismModel& model, const MagnetoOptions& options) 
     PrismResult result;
     result.unknowns = size_t(num.ne);
     result.nonzeros = size_t(K.nonZeros());
+    result.times.assemble = seconds(setupStart);
+    auto mark = Clock::now();
     GradientPart gp(m, num, G, Gt, options.massProjection, &model.conductor);
     result.sourceDivergence = projectSource(rhs, gp, options.projectSource && num.nn > 0, model.divergentWindings);
+    result.times.projection = seconds(mark);
     result.setupSeconds = seconds(setupStart);
 
     Vector x;
@@ -903,14 +909,18 @@ PrismResult solveLinear(const PrismModel& model, const MagnetoOptions& options) 
     std::vector<double> weight = model.nu; // the mean eigenvalue of the reluctivity tensor
     for (size_t p = 0; p < weight.size(); ++p)
         if (laminated(model, p)) weight[p] = (2 * model.nu[p] + model.nuZ[p]) / 3;
-    const krylov::Stats stats = solveEdges(m, num, K, G, Pi, weight, options, rhs, x, options.tolerance, &pcSetup);
+    const krylov::Stats stats = solveEdges(m, num, K, G, Pi, weight, options, rhs, x, options.tolerance, &pcSetup, &result.times.krylov);
+    result.times.preconditioner = pcSetup;
     result.converged = stats.converged;
     result.iterations = stats.iterations;
     result.relativeResidual = stats.relativeResidual;
     result.coenergy = .5 * rhs.dot(x);
+    mark = Clock::now();
     if (options.gaugeSolution && num.nn > 0) gp.gauge(x);
+    result.times.projection += seconds(mark);
     result.setupSeconds += pcSetup;
     result.solveSeconds = seconds(solveStart) - pcSetup;
+    mark = Clock::now();
 
     for (size_t e = 0; e < NE; ++e)
         if (num.edge[e] >= 0) aFull[e] = x[num.edge[e]];
@@ -918,6 +928,7 @@ PrismResult solveLinear(const PrismModel& model, const MagnetoOptions& options) 
     result.a = std::move(aFull);
     result.energy = centroidField(m, result.a, &model, result.B);
     result.nu = model.nu;
+    result.times.post = seconds(mark);
     return result;
 }
 
@@ -956,8 +967,11 @@ PrismResult solveNewton(const PrismModel& model, const MagnetoOptions& options, 
     PrismResult result;
     result.unknowns = size_t(num.ne);
     result.nonzeros = size_t(K.nonZeros());
+    result.times.assemble = seconds(setupStart);
+    auto mark = Clock::now();
     GradientPart gp(m, num, G, Gt, options.massProjection, &model.conductor);
     result.sourceDivergence = projectSource(f, gp, options.projectSource && num.nn > 0, model.divergentWindings);
+    result.times.projection = seconds(mark);
     result.setupSeconds = seconds(setupStart);
     const auto solveStart = Clock::now();
     double pcSetup = 0;
@@ -974,12 +988,16 @@ PrismResult solveNewton(const PrismModel& model, const MagnetoOptions& options, 
     Vector F(num.ne);
     double scale = f.norm();
     if (!(scale > 0)) {
+        mark = Clock::now();
         lawPass(model, num, a, {nullptr, &F});
+        result.times.residual += seconds(mark);
         scale = F.norm();
         if (!(scale > 0)) x.setZero(); // no source and no boundary data: the solution is zero
     }
     setFree(x);
+    mark = Clock::now();
     double W = lawPass(model, num, a, {nullptr, &F});
+    result.times.residual += seconds(mark);
     Vector r = F - f;
     double rn = r.norm(), rPrev = 0, eta = newton.etaMax;
     std::vector<double> weight(P);
@@ -1007,9 +1025,11 @@ PrismResult solveNewton(const PrismModel& model, const MagnetoOptions& options, 
         }
         const bool secant = k < newton.secantSteps;
         const bool peak = k == 0 && !model.initial && newton.peakStart;
+        mark = Clock::now();
         lawPass(model, num, a, {&K, nullptr, nullptr, &weight, secant, peak});
+        result.times.tangent += seconds(mark);
         Vector d;
-        const krylov::Stats stats = solveEdges(m, num, K, G, Pi, weight, options, -r, d, eta, &pcSetup);
+        const krylov::Stats stats = solveEdges(m, num, K, G, Pi, weight, options, -r, d, eta, &pcSetup, &result.times.krylov);
         result.iterations += stats.iterations;
         result.linearHistory.push_back(stats.iterations);
         result.relativeResidual = stats.relativeResidual;
@@ -1029,7 +1049,9 @@ PrismResult solveNewton(const PrismModel& model, const MagnetoOptions& options, 
         for (int trial = 0; trial < newton.lineSearchTrials && g0 < 0; ++trial) {
             xt = x + alpha * d;
             setFree(xt);
+            mark = Clock::now();
             Wt = lawPass(model, num, a, {nullptr, &Ft});
+            result.times.residual += seconds(mark);
             ++result.lineSearchEvaluations;
             const double phi = Wt - f.dot(xt), g = (Ft - f).dot(d);
             const bool decrease = phi <= pi0 + newton.lineSearchC * alpha * g0 + noise;
@@ -1085,7 +1107,11 @@ PrismResult solveNewton(const PrismModel& model, const MagnetoOptions& options, 
     result.nonlinearResidual = scale > 0 ? rn / scale : 0;
     // before the gauge, as in solveLinear: f.x changes under x -= G phi unless G^T f = 0 (projectSource)
     result.coenergy = f.dot(x) - W; // W' = f.a - int w(B): stationary value of the energy functional, negated
+    mark = Clock::now();
     if (options.gaugeSolution && num.nn > 0) gp.gauge(x);
+    result.times.projection += seconds(mark);
+    result.times.preconditioner = pcSetup;
+    mark = Clock::now();
     setFree(x);
     windingLinkages(model, num, gp, options.projectSource && !options.gaugeSolution, x, a, result);
     result.energy = W;
@@ -1095,6 +1121,7 @@ PrismResult solveNewton(const PrismModel& model, const MagnetoOptions& options, 
     result.solveSeconds = seconds(solveStart) - pcSetup;
     result.a = std::move(a);
     centroidField(m, result.a, nullptr, result.B);
+    result.times.post = seconds(mark);
     return result;
 }
 } // namespace

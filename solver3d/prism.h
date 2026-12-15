@@ -127,6 +127,17 @@ struct NewtonOptions {
     bool peakStart = false;
 };
 
+// Wall seconds of the parts of one solve (PrismResult::times).
+struct PrismTimes {
+    double assemble = 0;       // numbering, source vector, G and Pi (and K when linear)
+    double projection = 0;     // the source projection and the gauge (mass matrix, Laplacian solves)
+    double tangent = 0;        // Newton: the law passes that assemble the tangent K
+    double preconditioner = 0; // Hiptmair-Xu setup (nodal Laplacian and AMG, block factors)
+    double krylov = 0;         // CG
+    double residual = 0;       // Newton: residual and energy evaluations (first residual and line searches)
+    double post = 0;           // linkages, reluctivities, centroid fields
+};
+
 struct PrismResult {
     std::vector<double> a;     // line integrals of A on all edges [Wb]
     std::vector<Vec> B;        // flux density at each prism centroid [T]
@@ -140,6 +151,7 @@ struct PrismResult {
     // currents.
     double coenergy = 0;
     double setupSeconds = 0, solveSeconds = 0;
+    PrismTimes times;
     // Nonlinear solves: `iterations` sums the CG iterations of all Newton steps, `relativeResidual` is the
     // last CG residual, `converged` refers to the Newton tolerance. coenergy = f.a - int w(B) and energy =
     // int w(B) with the energy density w of each material (1/2 nu |B|^2 when linear).

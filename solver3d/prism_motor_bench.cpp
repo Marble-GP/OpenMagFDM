@@ -36,10 +36,15 @@
 //                                          the 2D IEEJ-D benchmark (Newton iteration, R2)
 //     newton_tol=1e-6 newton_maxit=30 eta_max=0.1   Newton tolerance |R|/|f|, iterations, largest CG tolerance
 //     ls_sigma=0.1 max_step=4              line search: accept at |phi'| <= sigma |phi'(0)|, longest step
+//     band_path=1                          sweeps: new band edges start from paths of old edges (0: from zero)
+//     extrap=0 band_spread=0               sweeps, tried (no gain): warm start extrapolated from the last two solutions;
+//                                          the rotor turn spread over the band
 //     section_vtu=path vtu=path
 //   quasi-static sweep (R1): rotor positions first + i*stride band steps, i < count; phase currents
 //     J_k = je cos(theta_e + sync * pole_pairs * theta_m - 2 pi k / 3)
 //     sweep=first,count,stride pole_pairs=2 sync=1 warm=1 csv=path
+//     times=1                              print each step's time breakdown (the sweep's mean is always printed)
+//     newton_log=1                         print each step's Newton residuals |R|/|f| and accepted step lengths
 //     vw=1                                 also solve at +-1 step with the same currents: virtual-work torque
 //                                          dW'/dtheta from the co-energy, against Arkkio
 //   flux linkage (R3): per phase psi_k = int A . j_k dV (j_k the current density per unit phase current density,
@@ -300,6 +305,9 @@ int main(int argc, char** argv) {
                          : ends == "confined" ? MachineModel::CoilEnds::Confined : MachineModel::CoilEnds::Extended;
         model.coilOverhang = args.num("overhang", 0) * mm;
         model.ringLength = args.num("ring_len", 10) * mm;
+        model.bandPathStart = args.num("band_path", 1) != 0;
+        model.extrapolate = args.num("extrap", 0) != 0;
+        model.spreadBandTurn = args.num("band_spread", 0) != 0;
         model.closeRingsInside = args.num("ring_close", 1) != 0;
         MagnetoOptions opt;
         const std::string pc = args.str("pc", "hx");
@@ -326,9 +334,37 @@ int main(int argc, char** argv) {
             return MachineState{st, {je * std::cos(te), je * std::cos(te - 2 * kPi / 3), je * std::cos(te + 2 * kPi / 3)}};
         };
         const auto sweep = args.list("sweep", {});
+        const bool showTimes = args.num("times", 0) != 0;
+        const bool showNewton = args.num("newton_log", 0) != 0;
+        MachineSolution::Times sumTimes;
+        const auto addTimes = [](MachineSolution::Times& to, const MachineSolution::Times& t) {
+            to.mesh += t.mesh;
+            to.warmStart += t.warmStart;
+            to.model += t.model;
+            to.solve += t.solve;
+            to.post += t.post;
+            PrismTimes& a = to.prism;
+            const PrismTimes& b = t.prism;
+            a.assemble += b.assemble;
+            a.projection += b.projection;
+            a.tangent += b.tangent;
+            a.preconditioner += b.preconditioner;
+            a.krylov += b.krylov;
+            a.residual += b.residual;
+            a.post += b.post;
+        };
+        // wall seconds (divided by n): machine parts, then the solve's parts
+        const auto printTimes = [](const char* what, const MachineSolution::Times& t, double n) {
+            const PrismTimes& p = t.prism;
+            std::cout << what << " [s]: mesh " << t.mesh / n << ", warm start " << t.warmStart / n << ", model " << t.model / n << ", solve "
+                      << t.solve / n << " (assemble " << p.assemble / n << ", projection+gauge " << p.projection / n << ", tangent "
+                      << p.tangent / n << ", preconditioner " << p.preconditioner / n << ", CG " << p.krylov / n << ", residuals "
+                      << p.residual / n << ", post " << p.post / n << "), after " << t.post / n << "\n";
+        };
         const bool warm = args.num("warm", 1) != 0, vw = args.num("vw", 0) != 0;
         if (sweep.empty()) {
             const MachineSolution r = machine.solve(state(steps));
+            printTimes("time", r.times, 1);
             const PrismMesh& mesh = machine.mesh();
             std::cout << "prism mesh: " << mesh.layers() << " layers, " << mesh.prisms() << " prisms, " << mesh.edges() << " edges\n";
             const PrismResult& f = machine.field();
@@ -404,6 +440,16 @@ int main(int argc, char** argv) {
             const int st = int(sweep[0]) + i * int(sweep[2]);
             const MachineState ms = state(st);
             const MachineSolution r = machine.solve(ms, warm);
+            addTimes(sumTimes, r.times);
+            if (showTimes) printTimes("    time", r.times, 1);
+            if (showNewton) {
+                const PrismResult& f = machine.field();
+                std::cout << "    |R|/|f|:";
+                for (double x : f.residualHistory) std::cout << ' ' << x;
+                std::cout << "\n    steps:";
+                for (double x : f.stepHistory) std::cout << ' ' << x;
+                std::cout << '\n';
+            }
             allConverged = allConverged && r.converged;
             totalIts += r.iterations;
             totalNewton += r.newtonIterations;
@@ -461,6 +507,7 @@ int main(int argc, char** argv) {
         if (vw) std::cout << ", max |vw - Arkkio| " << vwErr / length << " N*m/m (" << vwErr / std::max(vwScale, 1e-300) << " of max |T|)";
         if (model.virtualWork) std::cout << ", max |puvw - Arkkio| " << puErr / length << " N*m/m";
         std::cout << ", total " << since(t0) << " s\n";
+        printTimes(vw ? "time per step (without the vw solves)" : "time per step", sumTimes, sweep[1]);
         if (closedSweep || openSweep)
             std::cout << "power balance over " << std::lround(perStep * (sweep[1] - (closedSweep ? 1 : 0))) << " period(s) of the currents: mean Arkkio "
                       << arkkioMean / wsum / length << " N*m/m, -<sum psi_k dJ_k/dtheta> " << balanceMean / wsum / length << " N*m/m\n";

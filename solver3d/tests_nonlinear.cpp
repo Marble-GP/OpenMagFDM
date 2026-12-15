@@ -426,6 +426,31 @@ void machine(const std::shared_ptr<const BHCurve>& iron) {
     check(std::abs(vw / cold.torque.total - 1) < 2e-2, "Arkkio against the co-energy virtual work", std::abs(vw / cold.torque.total - 1), 2e-2);
     check(next.newtonIterations < nextCold.newtonIterations, "warm start saves Newton iterations", next.newtonIterations, nextCold.newtonIterations);
     check(again.newtonIterations == 0, "warm start from the solution of the same position", again.newtonIterations, 0);
+
+    // Warm starts with air ends (the field is not z-invariant, the band edges carry in-plane A): a synchronous sweep
+    // of 1 deg steps, the band edges new after each turn started from paths of old edges or from zero.
+    std::cout << "  stack with air ends, synchronous sweep of 6 steps of 1 deg: new band edges from paths or from zero\n";
+    int newton[2] = {0, 0};
+    double worst = 0, scale = 0;
+    std::vector<double> torque;
+    for (int e = 0; e < 2; ++e) {
+        MachineModel mm{&sm, materials(1), {-.01, -.004, -.001, 0, .001, .005, .009, .01, .011, .014, .02}};
+        for (auto& m : mm.materials) { m.z0 = 0; m.z1 = .01; }
+        mm.materials[0].bh = iron;
+        mm.materials[2].bh = iron;
+        mm.bandPathStart = e == 0;
+        QuasiStaticMachine q(mm, opt, nw);
+        for (int st = 40; st < 46; ++st) {
+            const MachineSolution r = q.solve(state(st, S, je, pi / 2, 1));
+            if (st > 40) newton[e] += r.newtonIterations;
+            if (e == 0) torque.push_back(r.torque.total);
+            else worst = std::max(worst, std::abs(r.torque.total - torque[size_t(st - 40)]));
+            scale = std::max(scale, std::abs(r.torque.total));
+        }
+    }
+    std::cout << "    Newton iterations over the 5 warm steps: from paths " << newton[0] << ", from zero " << newton[1] << "\n";
+    check(newton[0] <= .85 * newton[1], "band edges from paths save Newton iterations (17 against 22)", double(newton[0]) / newton[1], .85);
+    check(worst < 1e-6 * scale, "the same torques (/ largest)", worst / scale, 1e-6);
 }
 } // namespace
 

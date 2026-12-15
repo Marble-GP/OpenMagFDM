@@ -55,6 +55,16 @@ struct MachineModel {
     // Ring: remove the junction divergence inside the rings (true), or through the whole volume (false: the
     // source projection alone; it leaks deep into the stack, test machine mid-stack gap B^2 -2 %; kept for comparison)
     bool closeRingsInside = true;
+    // Warm starts: the band edges that reach the sliding circle from the rotor side are new after a turn; they start
+    // from the line integral of the last solution along a path of old edges through the sliding circle (true) or from
+    // zero (false: IEEJ-D end model 24.8 Newton iterations per 1-degree step against 7.5).
+    bool bandPathStart = true;
+    // Tried for warm starts, off: extrapolation from the last two solutions (rotor steps, or the phase currents at a
+    // fixed position; IEEJ-D 2 layers 6.9 -> 7.25 Newton iterations per step, end model 7.5 -> 8.3), and the rotor turn
+    // spread linearly over the band (A_z of the band nodes from the last solution on their circle; first residual
+    // 2.7 -> 2.1, Newton iterations unchanged).
+    bool extrapolate = false;
+    bool spreadBandTurn = false;
     // Also evaluate the rotor force and torque by partition-of-unity virtual work (force.h): everything on the
     // rotor side of the band is the body; the stator-side parts, the coils and the outer boundary are the rest; the
     // weight varies in the band and the stator-side air.
@@ -87,6 +97,13 @@ struct MachineSolution {
     double relativeResidual = 0;  // CG residual (linear) or Newton residual |R| / |f| (nonlinear)
     double sourceDivergence = 0;  // PrismResult::sourceDivergence (removed by the source projection)
     double seconds = 0;
+    // Where `seconds` went: the rotated section and prism mesh, the warm start (mapping the previous solution),
+    // the prism model (materials, currents, rings), the solve (PrismResult::times), and the evaluation after it
+    // (Arkkio, linkages, virtual work).
+    struct Times {
+        double mesh = 0, warmStart = 0, model = 0, solve = 0, post = 0;
+        PrismTimes prism;
+    } times;
     // Per phase (index 0 .. largest coil phase), from int A . J dV over the coils (PrismResult::linkage), with
     // psi_f = int A_z dV over coil side f (its prisms that carry current; with end rings plus
     // int A . j_f dV over the rings, j_f its ring current per unit current density of the side), S_f its section area:
@@ -141,5 +158,12 @@ private:
     PrismMesh mesh_;
     PrismResult field_;
     bool solved_ = false;
+    // the state of the last solve, and the solution before it carried to the last mesh (the last warm start) with
+    // its known entries, for the extrapolated warm start
+    MachineState last_;
+    std::vector<double> before_;
+    std::vector<uint8_t> beforeKnown_;
+    MachineState beforeState_;
+    bool hasBefore_ = false;
 };
 } // namespace omfdm::d3
