@@ -457,6 +457,36 @@ LabelImage labelImage(int width, int height, const unsigned char* rgb, const std
     return im;
 }
 
+LabelImage squareFromPolar(const LabelImage& polar, const PolarGrid& g, double pixel) {
+    const int nr = g.rOnColumns ? polar.width : polar.height, nt = g.rOnColumns ? polar.height : polar.width;
+    require(polar.label.size() == size_t(polar.width) * size_t(polar.height) && nr >= 2 && nt >= 8, "Invalid polar label image");
+    require(g.rStart >= 0 && g.rEnd > g.rStart && pixel > 0, "Invalid polar image grid");
+    const double dr = (g.rEnd - g.rStart) / (nr - 1), dt = kTwoPi / nt;
+    const double side = 2 * (std::ceil(g.rEnd / pixel) + 2);
+    require(side * side <= 2.5e8, "The polar image on square pixels of " + std::to_string(pixel) + " m would have " + std::to_string(side) + " x " +
+                                      std::to_string(side) + " pixels: give a larger pixel size");
+    const int half = int(side / 2);
+    LabelImage sq;
+    sq.width = sq.height = 2 * half;
+    sq.pixel = pixel;
+    sq.origin = {-half * pixel, -half * pixel};
+    sq.label.assign(size_t(sq.width) * size_t(sq.height), -1);
+    for (int row = 0; row < sq.height; ++row) {
+        const double y = (half - row - .5) * pixel;
+        for (int i = 0; i < sq.width; ++i) {
+            const double x = (i - half + .5) * pixel, r = std::hypot(x, y);
+            if (r < g.rStart || r > g.rEnd) continue;
+            const int a = std::clamp(int(std::floor((r - g.rStart) / dr + .5)), 0, nr - 1);
+            const double t = (std::atan2(y, x) - g.thetaOffset) / dt;
+            long long b = (long long)std::floor(t + .5) % nt;
+            if (b < 0) b += nt;
+            const int column = g.rOnColumns ? a : int(b), fromBottom = g.rOnColumns ? int(b) : a;
+            sq.label[size_t(row) * size_t(sq.width) + size_t(i)] = polar.at(column, polar.height - 1 - fromBottom);
+        }
+    }
+    return sq;
+}
+
 SectionOutline imageSection(const LabelImage& image, std::vector<SectionPart> parts, const ImageFitOptions& o, ImageFitReport* report) {
     const int W = image.width, H = image.height;
     require(W > 0 && H > 0 && image.pixel > 0 && image.label.size() == size_t(W) * size_t(H), "Invalid label image");
@@ -734,6 +764,36 @@ SectionOutline imageSection(const LabelImage& image, std::vector<SectionPart> pa
             if (std::abs(r - bandPx[b]) <= 1e-9 * bandPx[b]) return b;
         return -1;
     };
+    // a piece shorter than a quarter pixel goes: its ends meet at the one that is a junction, else at their midpoint
+    // (on the band circle when both are on it). The fit cannot place corners that finely, and the mesher keeps a
+    // sliver at such a piece (polar images: steps of more than a square pixel far from the axis).
+    for (Chain& ch : chains) {
+        const size_t n = ch.pieces.size();
+        if (n == 0 || (ch.cycle && n == 1 && ch.pieces[0].closed)) continue;
+        for (size_t k = 0; k < n; ++k) {
+            P2 &A = ch.join[k], &B = ch.join[k + 1];
+            if (dist(A, B) >= .25 || dist(A, B) == 0) continue;
+            const Prim& p = ch.pieces[k];
+            if (p.fitted && p.arc && p.r * std::abs(p.sweep) >= .25) continue; // a long arc whose ends are close
+            const bool fixedA = k == 0 && !ch.cycle, fixedB = k + 1 == n && !ch.cycle;
+            if (fixedA && fixedB) continue;
+            const int bA = onBandCircle(A), bB = onBandCircle(B);
+            // an end on a band circle stays on it
+            if ((fixedA && bA < 0 && bB >= 0) || (fixedB && bB < 0 && bA >= 0)) continue;
+            P2 m = fixedA ? A : fixedB ? B : times(.5, plus(A, B));
+            if (!fixedA && !fixedB) {
+                if (bA >= 0 && bA == bB)
+                    m = plus(centre, times(bandPx[bA] / dist(m, centre), minus(m, centre)));
+                else if (bA >= 0)
+                    m = A;
+                else if (bB >= 0)
+                    m = B;
+            }
+            A = B = m;
+            if (ch.cycle && k == 0) ch.join[n] = m;
+            if (ch.cycle && k + 1 == n) ch.join[0] = m;
+        }
+    }
     ImageFitReport rep;
     rep.chains = int(chains.size());
     rep.junctions = int(junctionCorner.size());
@@ -836,6 +896,7 @@ SectionOutline imageSection(const LabelImage& image, std::vector<SectionPart> pa
         for (size_t k = 0; k < n; ++k) {
             const Prim& p = ch.pieces[k];
             const P2 A = clip(ch.join[k]), B = clip(ch.join[k + 1]);
+            if ((p.fitted || o.fit) && dist(A, B) < 1e-9) continue; // collapsed above: no curve, not counted
             if (p.fitted) {
                 rep.worstDeviation = std::max(rep.worstDeviation, p.dev);
                 rep.concentric += p.concentric;

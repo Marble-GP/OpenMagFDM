@@ -51,8 +51,10 @@ struct MachineCase {
     Expressions expressions;
     std::string sectionKind; // "polygons", "image" or "cad"
     fs::path sectionFile;
-    // image route
+    // image route (polar: a polar label image, resampled onto square pixels of `pixel`; 0 = the polar pixel at the band)
     double pixel = 0;
+    bool polar = false;
+    PolarGrid polarGrid;
     bool hasOrigin = false;
     std::array<double, 2> origin{};
     std::array<int, 3> airRgb{255, 255, 255};

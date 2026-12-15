@@ -250,6 +250,37 @@ int main() {
                 e = std::max(e, relErr(m[p], area));
             }
             check(e < 1.5e-3, "slot areas", e, 1.5e-3);
+
+            // the same slots on the polar lattice of the 2D solver, 0.1 mm along r and 256 angles (steps of up to two
+            // square pixels across the slots), resampled onto 0.1 mm square pixels
+            std::cout << "polar image of the slots: no piece shorter than a quarter pixel\n";
+            PolarGrid g;
+            g.rStart = 0;
+            g.rEnd = 9.9 * mm;
+            const int nr = 100, nt = 256;
+            LabelImage polar;
+            polar.width = nr;
+            polar.height = nt;
+            polar.pixel = 1;
+            polar.label.assign(size_t(nr) * nt, -1);
+            for (int b = 0; b < nt; ++b)
+                for (int i = 0; i < nr; ++i) {
+                    const double r = g.rStart + i * .1 * mm, th = 2 * pi * b / nt;
+                    polar.label[size_t(nt - 1 - b) * nr + size_t(i)] = std::max(partAt(o, {r * std::cos(th), r * std::sin(th)}), -1);
+                }
+            const LabelImage square = squareFromPolar(polar, g, .1 * mm);
+            ImageFitReport prep;
+            const SectionOutline po = imageSection(square, roles(o), {}, &prep);
+            double shortest = 1e300;
+            for (const auto& chain : po.boundaries)
+                for (const Curve& c : chain)
+                    if (!(c.arc && std::abs(c.sweep) >= 2 * pi - 1e-9)) shortest = std::min(shortest, std::hypot(c.q[0] - c.p[0], c.q[1] - c.p[1]) / (.1 * mm));
+            std::cout << "    lines " << prep.lines << ", arcs " << prep.arcs << ", short " << prep.short_ << ", shortest piece " << shortest << " px\n";
+            check(shortest >= .25, "shortest piece [px]", shortest, .25);
+            auto pm = byPart(buildArrangement(po, nullptr));
+            double pe = 0;
+            for (int p = 1; p <= 2; ++p) pe = std::max(pe, relErr(pm[p], area));
+            check(pe < 6e-3, "slot areas from the polar image", pe, 6e-3);
         }
         {
             using namespace omfdm::d3::testmodel;

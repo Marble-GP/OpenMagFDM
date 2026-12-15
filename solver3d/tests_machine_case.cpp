@@ -282,6 +282,60 @@ int main(int argc, char** argv) {
                 check(code == 1 && bad["error"].get<std::string>().find("share the rgb") != std::string::npos,
                       "image: an air material in the colour of a part is an error");
             }
+
+            // A boundary along the polar lattice (a radius or a circle about the axis) is known only to the pixel, as an
+            // edge along the pixels of a square image. Every boundary of the test machine is one, so the lattice puts
+            // them on pixel edges (radii r_start + (a + 1/2) dr, angles theta_offset + (b + 1/2) dtheta), where the
+            // raster is exact. r along the columns (or the rows), rows counted from the bottom; `shift` rows of turn,
+            // undone by theta_offset.
+            std::cout << "polar image route (the 2D polar lattice: 600 radii from 0.025 mm by 0.05 mm, 1260 angles from -dtheta/2)\n";
+            static constexpr int nr = 600, nt = 1260;
+            static constexpr double r0 = 2.5e-5, dr = 5e-5;
+            auto polarHooks = [&](bool rOnColumns, int shift) {
+                CaseHooks hk;
+                hk.readImage = [&o, &colour, rOnColumns, shift](const fs::path&, int& w, int& h) {
+                    w = rOnColumns ? nr : nt;
+                    h = rOnColumns ? nt : nr;
+                    std::vector<unsigned char> rgb(size_t(w) * size_t(h) * 3, 255);
+                    for (int a = 0; a < nr; ++a)
+                        for (int b = 0; b < nt; ++b) {
+                            const double r = r0 + a * dr, t = 2 * kPi * (b - .5) / nt;
+                            const int p = partAt(o, {r * std::cos(t), r * std::sin(t)});
+                            if (p < 0) continue;
+                            const int bs = (b + shift) % nt, column = rOnColumns ? a : bs, row = h - 1 - (rOnColumns ? bs : a);
+                            for (int k = 0; k < 3; ++k) rgb[3 * (size_t(row) * size_t(w) + size_t(column)) + size_t(k)] = colour[size_t(p)][size_t(k)];
+                        }
+                    return rgb;
+                };
+                return hk;
+            };
+            auto polarYaml = [&](const std::string& extra) {
+                return machineYaml("section:\n  image: {file: machine.png, polar: {r_start: 2.5e-5, r_end: 0.029975" + extra + "}}\n", 1);
+            };
+            write(dir / "polar.yaml", polarYaml(", theta_offset: \"-pi/1260\""));
+            write(dir / "polar-v.yaml", polarYaml(", theta_offset: \"-pi/1260\", r_orientation: vertical"));
+            write(dir / "polar-s.yaml", polarYaml(", theta_offset: \"-pi/1260 - 5*2*pi/1260\""));
+            check(quietRun(dir / "polar.yaml", dir / "out-polar", polarHooks(true, 0)) == 0 &&
+                      quietRun(dir / "polar-v.yaml", dir / "out-polar-v", polarHooks(false, 0)) == 0 &&
+                      quietRun(dir / "polar-s.yaml", dir / "out-polar-s", polarHooks(true, 5)) == 0,
+                  "polar cases run (r along the columns, along the rows, turned by theta_offset)");
+            const double tp = csv(dir / "out-polar" / "Torque" / "torque.csv").at(0)[2];
+            const double ep = std::abs(tp / rows[0][2] - 1);
+            check(ep < 1e-3, "polar image torque against the polygon section", ep, 1e-3);
+            const double ev = std::abs(csv(dir / "out-polar-v" / "Torque" / "torque.csv").at(0)[2] / tp - 1);
+            check(ev < 1e-12, "r_orientation vertical: the same section", ev, 1e-12);
+            const double es = std::abs(csv(dir / "out-polar-s" / "Torque" / "torque.csv").at(0)[2] / tp - 1);
+            check(es < 1e-9, "theta_offset undoes a turned image", es, 1e-9);
+            const Json rp = readJson(dir / "out-polar" / "fem_report.json");
+            check(rp["section"]["image"]["polar"]["nr"] == nr && rp["section"]["image"]["polar"]["ntheta"] == nt &&
+                      std::abs(rp["section"]["image"]["pixel_size"].get<double>() / dr - 1) < 1e-9,
+                  "polar report: lattice and the square pixel (dr)");
+            rejects([&] { write(dir / "polar-bad1.yaml", polarYaml(", theta_range: pi")); readMachineCase(dir / "polar-bad1.yaml"); },
+                    "a polar sector", "whole turn");
+            rejects([&] {
+                write(dir / "polar-bad2.yaml", machineYaml("section:\n  image: {file: machine.png, origin: [0, 0], polar: {r_start: 0, r_end: 0.03}}\n", 1));
+                readMachineCase(dir / "polar-bad2.yaml");
+            }, "a polar image with an origin", "centred on the rotation axis");
         }
 
         std::cout << "materials in the 2D format\n";

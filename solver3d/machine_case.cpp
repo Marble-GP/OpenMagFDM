@@ -374,10 +374,29 @@ MachineCase readMachineCase(const fs::path& yamlPath) {
         c.sectionFile = file(s["polygons"], "section.polygons");
     } else if (const YAML::Node im = s["image"]) {
         c.sectionKind = "image";
-        checkKeys(im, "section.image", {"file", "pixel_size", "origin", "air_rgb", "fit", "fit_tolerance"}, {}, w);
+        checkKeys(im, "section.image", {"file", "pixel_size", "origin", "air_rgb", "fit", "fit_tolerance", "polar"}, {}, w);
         c.sectionFile = file(im["file"], "section.image.file");
-        c.pixel = num(im["pixel_size"], "section.image.pixel_size");
-        require(c.pixel > 0, "section.image.pixel_size must be positive");
+        if (const YAML::Node pg = im["polar"]) {
+            // the polar lattice of the 2D solver (polar_domain), the full turn
+            checkKeys(pg, "section.image.polar", {"r_start", "r_end", "r_orientation", "theta_range", "theta_offset"}, {}, w);
+            c.polar = true;
+            c.polarGrid.rStart = num(pg["r_start"], "section.image.polar.r_start");
+            c.polarGrid.rEnd = num(pg["r_end"], "section.image.polar.r_end");
+            require(c.polarGrid.rStart >= 0 && c.polarGrid.rEnd > c.polarGrid.rStart, "section.image.polar: 0 <= r_start < r_end");
+            const std::string orientation = pg["r_orientation"] ? str(pg["r_orientation"], "section.image.polar.r_orientation") : "horizontal";
+            require(orientation == "horizontal" || orientation == "vertical", "section.image.polar.r_orientation: horizontal or vertical");
+            c.polarGrid.rOnColumns = orientation == "horizontal";
+            const double range = numOr(pg["theta_range"], 2 * kPi, "section.image.polar.theta_range");
+            require(std::abs(range - 2 * kPi) <= 1e-9 * 2 * kPi,
+                    "section.image.polar.theta_range: the 3D machine needs the whole turn (2*pi); a sector image is not supported");
+            c.polarGrid.thetaOffset = numOr(pg["theta_offset"], 0, "section.image.polar.theta_offset");
+            require(!im["origin"], "section.image.origin: a polar image is centred on the rotation axis");
+            c.pixel = numOr(im["pixel_size"], 0, "section.image.pixel_size");
+            require(c.pixel >= 0, "section.image.pixel_size must not be negative (0: the polar pixel at the band)");
+        } else {
+            c.pixel = num(im["pixel_size"], "section.image.pixel_size");
+            require(c.pixel > 0, "section.image.pixel_size must be positive");
+        }
         if (im["origin"]) {
             const auto o = list(im["origin"], 2, "section.image.origin");
             c.hasOrigin = true;
@@ -859,19 +878,36 @@ int runMachineCase(const fs::path& yaml, const fs::path& output, const CaseHooks
                         rgb[p + 1] = (unsigned char)c.airRgb[1];
                         rgb[p + 2] = (unsigned char)c.airRgb[2];
                     }
-            const P2 origin = c.hasOrigin ? c.origin : P2{-.5 * width * c.pixel, -.5 * height * c.pixel};
-            const LabelImage image = labelImage(width, height, rgb.data(), colours, c.airRgb, c.pixel, origin);
+            LabelImage image;
+            double pixel = c.pixel, coarsest = c.pixel; // the square pixel, and the coarsest pixel size across the band
+            Json polarReport;
+            if (c.polar) {
+                const PolarGrid& g = c.polarGrid;
+                const int nr = g.rOnColumns ? width : height, nt = g.rOnColumns ? height : width;
+                require(nr >= 2 && nt >= 8, "section.image.polar: too few pixels along r or theta");
+                const double dr = (g.rEnd - g.rStart) / (nr - 1), dt = 2 * kPi / nt, rBand = .5 * (c.band.rInner + c.band.rOuter);
+                require(g.rStart < c.band.rInner && g.rEnd > c.band.rOuter, "section.image.polar: r_start..r_end must contain the gap band");
+                if (pixel == 0) pixel = std::min(dr, rBand * dt);
+                coarsest = std::max({pixel, dr, rBand * dt});
+                image = squareFromPolar(labelImage(width, height, rgb.data(), colours, c.airRgb, 1, {0, 0}), g, pixel);
+                polarReport = {{"nr", nr}, {"ntheta", nt}, {"dr", dr}, {"dtheta", dt}, {"square_pixel_size", pixel}, {"square_width", image.width}};
+                log << "polar image " << nr << " x " << nt << " (dr " << dr << " m, dtheta " << dt << " rad) on square pixels of " << pixel << " m\n";
+            } else {
+                const P2 origin = c.hasOrigin ? c.origin : P2{-.5 * width * c.pixel, -.5 * height * c.pixel};
+                image = labelImage(width, height, rgb.data(), colours, c.airRgb, c.pixel, origin);
+            }
             ImageFitOptions fo = c.fit;
             fo.centre = {0, 0};
             fo.band = {c.band.rInner, c.band.rOuter};
             ImageFitReport rep;
             outline = imageSection(image, parts, fo, &rep);
-            log << "image " << width << " x " << height << " pixels of " << c.pixel << " m: " << rep.lines << " lines, " << rep.arcs << " arcs, " << rep.circles
+            log << "image " << image.width << " x " << image.height << " pixels of " << pixel << " m: " << rep.lines << " lines, " << rep.arcs << " arcs, " << rep.circles
                 << " circles, worst deviation " << rep.worstDeviation << " px\n";
-            sectionReport["image"] = {{"width", width},          {"height", height},       {"pixel_size", c.pixel}, {"fitted", fo.fit},
+            sectionReport["image"] = {{"width", width},          {"height", height},       {"pixel_size", pixel},    {"fitted", fo.fit},
                                       {"lines", rep.lines},      {"arcs", rep.arcs},       {"circles", rep.circles}, {"junctions", rep.junctions},
                                       {"worst_deviation_px", rep.worstDeviation}};
-            const double gapPixels = (c.band.rOuter - c.band.rInner) / c.pixel;
+            if (c.polar) sectionReport["image"]["polar"] = polarReport;
+            const double gapPixels = (c.band.rOuter - c.band.rInner) / coarsest;
             if (gapPixels < 16) {
                 std::ostringstream m;
                 m << "section.image: " << gapPixels << " pixels across the gap band; for torque within 0.5 % use pixels of 1/16 of the air gap or finer";
