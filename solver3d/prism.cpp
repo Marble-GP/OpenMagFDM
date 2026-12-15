@@ -9,6 +9,8 @@
 #include <stdexcept>
 #include <sstream>
 #include <cmath>
+#include <Eigen/Eigenvalues>
+#include <Eigen/SparseCholesky>
 
 namespace omfdm::d3 {
 namespace {
@@ -722,10 +724,11 @@ void checkModel(const PrismModel& model) {
     require(m.edges() < size_t(INT_MAX) && m.nodes() < size_t(INT_MAX), "Mesh too large for 32-bit indices");
 }
 
-// Edge mass matrix int w_i . w_j dV (unit weight) on the free edges; `only`: over these prisms alone.
-Sparse edgeMass(const PrismMesh& m, const Numbering& num, const std::vector<uint8_t>* only = nullptr) {
+// M v with the edge mass matrix M = int w_i . w_j dV (unit weight) on the free edges, element by element (no matrix);
+// `only`: over these prisms alone.
+Vector massApply(const PrismMesh& m, const Numbering& num, const Vector& v, const std::vector<uint8_t>* only = nullptr) {
     const size_t T = m.sectionTriangles();
-    Sparse M = edgePattern(m, num);
+    Vector y = Vector::Zero(v.size());
     forPrisms(m, [&](size_t l, const uint32_t* first, const uint32_t* last) {
         Basis b;
         const double h = m.z[l + 1] - m.z[l];
@@ -743,19 +746,124 @@ Sparse edgeMass(const PrismMesh& m, const Numbering& num, const std::vector<uint
                     for (size_t i = 0; i < 9; ++i)
                         for (size_t j = i; j < 9; ++j) Ml[i][j] += w * dot(b.value[i], b.value[j]);
                 }
+            double vl[9];
+            for (size_t j = 0; j < 9; ++j) {
+                const int rj = num.edge[d.edge[j]];
+                vl[j] = rj >= 0 ? d.sign[j] * v[rj] : 0.0;
+            }
             for (size_t i = 0; i < 9; ++i) {
                 const int ri = num.edge[d.edge[i]];
                 if (ri < 0) continue;
-                for (size_t j = 0; j < 9; ++j) {
-                    const int rj = num.edge[d.edge[j]];
-                    if (rj >= 0) addTo(M, ri, rj, d.sign[i] * d.sign[j] * (i <= j ? Ml[i][j] : Ml[j][i]));
-                }
+                double s = 0;
+                for (size_t j = 0; j < 9; ++j) s += (i <= j ? Ml[i][j] : Ml[j][i]) * vl[j];
+                y[ri] += d.sign[i] * s;
             }
         }
         return 0.0;
     });
-    return M;
+    return y;
 }
+
+// The unit-weight nodal Laplacian (G^T M G, see GradientPart) of a prism mesh is a tensor product:
+// L = K2 (x) Mz + M2 (x) Kz, section P1 times z P1, on free nodes that are the free section nodes times the free levels,
+// numbered level by level. With Kz V = Mz V Lambda, V^T Mz V = I, it splits into one section problem per z mode,
+// (K2 + lambda_j M2) w_j = (b V)_j, u = w V^T, each factored directly: an exact solve for a few 2D factorizations
+// (IEEJ-D 27-layer end model: AMG-CG took 4-6 s per solve at the tolerance the gauge needs).
+class SeparableLaplacian {
+public:
+    // false when the free nodes are not such a product
+    bool setup(const PrismMesh& m, const Numbering& num) {
+        const size_t N = m.sectionNodes(), levels = m.z.size();
+        const auto& bN = m.topology.boundaryNode;
+        std::vector<int> sec(N, -1), lev(levels, -1);
+        int ns = 0, nl = 0;
+        for (size_t s = 0; s < N; ++s)
+            if (!bN[s]) sec[s] = ns++;
+        if (ns == 0) return false;
+        const size_t s0 = size_t(std::find_if(sec.begin(), sec.end(), [](int i) { return i >= 0; }) - sec.begin());
+        for (size_t l = 0; l < levels; ++l)
+            if (num.node[l * N + s0] >= 0) lev[l] = nl++;
+        if (nl == 0) return false;
+        for (size_t l = 0; l < levels; ++l)
+            for (size_t s = 0; s < N; ++s)
+                if (num.node[l * N + s] != (lev[l] >= 0 && sec[s] >= 0 ? lev[l] * ns + sec[s] : -1)) return false;
+        n2 = ns;
+        nz = nl;
+        Eigen::MatrixXd Kz = Eigen::MatrixXd::Zero(nz, nz), Mz = Eigen::MatrixXd::Zero(nz, nz);
+        for (size_t l = 0; l + 1 < levels; ++l) {
+            const double h = m.z[l + 1] - m.z[l];
+            for (size_t a = 0; a < 2; ++a)
+                for (size_t b = 0; b < 2; ++b) {
+                    const int i = lev[l + a], j = lev[l + b];
+                    if (i < 0 || j < 0) continue;
+                    Kz(i, j) += (a == b ? 1 : -1) / h;
+                    Mz(i, j) += h * (a == b ? 1. / 3 : 1. / 6);
+                }
+        }
+        const Eigen::GeneralizedSelfAdjointEigenSolver<Eigen::MatrixXd> modes(Kz, Mz);
+        require(modes.info() == Eigen::Success, "z modes of the nodal Laplacian failed");
+        V = modes.eigenvectors(); // V^T Mz V = I
+        std::vector<Eigen::Triplet<double>> k2, m2;
+        for (size_t t = 0; t < m.sectionTriangles(); ++t) {
+            const Triangle g = triangle(m.section, t);
+            for (size_t i = 0; i < 3; ++i)
+                for (size_t j = 0; j < 3; ++j) {
+                    const int a = sec[size_t(m.section.triangles[t][i])], b = sec[size_t(m.section.triangles[t][j])];
+                    if (a < 0 || b < 0) continue;
+                    k2.emplace_back(a, b, g.area * (g.grad[i][0] * g.grad[j][0] + g.grad[i][1] * g.grad[j][1]));
+                    m2.emplace_back(a, b, g.area / 12 * (i == j ? 2 : 1));
+                }
+        }
+        K2 = Section(n2, n2);
+        M2 = Section(n2, n2);
+        K2.setFromTriplets(k2.begin(), k2.end());
+        M2.setFromTriplets(m2.begin(), m2.end());
+        lambda = modes.eigenvalues();
+        return true;
+    }
+    // Each mode is factored here and dropped (one factor per thread in memory: a solve or two per nonlinear step).
+    Vector solve(const Vector& b) const {
+        Eigen::MatrixXd w = product(Eigen::Map<const Eigen::MatrixXd>(b.data(), n2, nz), V);
+        int failed = 0;
+#pragma omp parallel for schedule(dynamic, 1) reduction(+ : failed)
+        for (int j = 0; j < nz; ++j) {
+            try { // no exception may leave an OpenMP region
+                const Eigen::SimplicialLDLT<Section> f(Section(K2 + lambda[j] * M2));
+                if (f.info() != Eigen::Success) {
+                    ++failed;
+                    continue;
+                }
+                const Vector c = f.solve(Vector(w.col(j)));
+                w.col(j) = c;
+            } catch (...) {
+                ++failed;
+            }
+        }
+        require(failed == 0, "Section factorization of the nodal Laplacian failed");
+        const Eigen::MatrixXd u = product(w, V.transpose());
+        return Eigen::Map<const Vector>(u.data(), u.size());
+    }
+
+private:
+    using Section = Eigen::SparseMatrix<double>;
+    int n2 = 0, nz = 0;
+    Eigen::MatrixXd V;
+    Eigen::VectorXd lambda;
+    Section K2, M2;
+    // a (n2 x nz) times v (nz x nz), each entry summed in a fixed order (Eigen's threaded product blocks by the thread
+    // count: results must not depend on it)
+    static Eigen::MatrixXd product(const Eigen::MatrixXd& a, const Eigen::MatrixXd& v) {
+        Eigen::MatrixXd r(a.rows(), v.cols());
+#pragma omp parallel for schedule(static)
+        for (std::ptrdiff_t i = 0; i < std::ptrdiff_t(a.rows()); ++i)
+            for (Eigen::Index j = 0; j < v.cols(); ++j) {
+                double sum = 0;
+                for (Eigen::Index k = 0; k < a.cols(); ++k) sum += a(i, k) * v(k, j);
+                r(i, j) = sum;
+            }
+        return r;
+    }
+};
 
 // The gradient part of sources and solutions (MagnetoOptions::projectSource, gaugeSolution, massProjection). With
 // unit weights: the source f - G L^-1 G^T f and the gauge x - G L^-1 G^T x, L = G^T G (the graph Laplacian); with
@@ -773,19 +881,27 @@ struct GradientPart {
     bool mass;
     const std::vector<uint8_t>* conductor;
     bool conductorGauge = false; // the conductor step is part of the gauge
-    Sparse M, L;                 // global stage
-    Sparse Mc, Sc, Lc;           // conductor stage: mass, node selection (free nodes -> conductor unknowns), S^T G^T Mc G S
+    // global stage: G^T M G (mass) or G^T G. The edge space holds the gradients of the nodal (P1 x P1) space exactly
+    // and the mass quadrature is exact, so G^T M G is the unit nodal stiffness matrix: solved by z modes
+    // (SeparableLaplacian), else assembled directly; M is applied element by element (massApply).
+    Sparse L;
+    std::unique_ptr<SeparableLaplacian> separable;
+    bool separableTried = false;
+    Sparse Sc, Lc; // conductor stage: node selection (free nodes -> conductor unknowns), S^T G^T Mc G S
     GradientPart(const PrismMesh& mesh, const Numbering& n, const Sparse& g, const Sparse& gt, bool useMass,
                  const std::vector<uint8_t>* conductorPrisms)
         : m(mesh), num(n), G(g), Gt(gt), mass(useMass), conductor(conductorPrisms && !conductorPrisms->empty() ? conductorPrisms : nullptr) {}
-    void setup() {
-        if (L.rows() > 0 || G.cols() == 0) return;
-        if (mass) {
-            M = edgeMass(m, num);
-            L = Gt * (M * G);
-        } else {
-            L = Gt * G;
+    Vector applyMass(const Vector& v, const std::vector<uint8_t>* only = nullptr) const { return massApply(m, num, v, only); }
+    // L^-1 b on the free nodes
+    Vector solveGlobal(const Vector& b) {
+        if (mass && !separableTried) {
+            separableTried = true;
+            auto s = std::make_unique<SeparableLaplacian>();
+            if (s->setup(m, num)) separable = std::move(s);
         }
+        if (separable) return separable->solve(b);
+        if (L.rows() == 0) L = mass ? nodalLaplacian(m, num, std::vector<double>(m.prisms(), 1.0)) : Sparse(Gt * G);
+        return krylov::solveLaplacian(L, b);
     }
     void setupConductor() {
         if (Lc.rows() > 0 || !conductor) return;
@@ -826,14 +942,13 @@ struct GradientPart {
         }
         Sc = Sparse(Eigen::Index(nn), nc);
         Sc.setFromTriplets(sel.begin(), sel.end());
-        Mc = edgeMass(m, num, conductor);
-        const Sparse GS = G * Sc;
-        Lc = Sparse(GS.transpose()) * (Mc * GS);
+        std::vector<double> inside(m.prisms(), 0.0);
+        for (size_t p = 0; p < P; ++p) inside[p] = (*conductor)[p] ? 1.0 : 0.0;
+        Lc = Sparse(Sc.transpose()) * (nodalLaplacian(m, num, inside) * Sc);
     }
     void projectGlobal(Vector& f, double size, double before) {
-        setup();
-        const Vector phi = krylov::solveLaplacian(L, Gt * f);
-        f -= mass ? Vector(M * (G * phi)) : Vector(G * phi);
+        const Vector phi = solveGlobal(Gt * f);
+        f -= mass ? applyMass(G * phi) : Vector(G * phi);
         // the Laplacian solve reports no failure: check what it left (IEEJ-D end model: 5e-16 of max |f|), allowing
         // for rounding in the source itself
         const double left = (Gt * f).cwiseAbs().maxCoeff();
@@ -851,7 +966,7 @@ struct GradientPart {
             conductorGauge = true;
             if (Lc.rows() > 0) {
                 const Vector phi = krylov::solveLaplacian(Lc, Vector(Sc.transpose() * (Gt * f)));
-                f -= Mc * (G * (Sc * phi));
+                f -= applyMass(G * (Sc * phi), conductor);
             }
             if ((Gt * f).cwiseAbs().maxCoeff() <= 1e-8 * before + 1e-12 * size) return false;
         }
@@ -859,11 +974,10 @@ struct GradientPart {
         return true;
     }
     void gauge(Vector& x) {
-        setup();
-        x -= G * krylov::solveLaplacian(L, mass ? Vector(Gt * (M * x)) : Vector(Gt * x));
+        x -= G * solveGlobal(mass ? Vector(Gt * applyMass(x)) : Vector(Gt * x));
         if (conductorGauge && conductor) {
             setupConductor();
-            if (Lc.rows() > 0) x -= G * (Sc * krylov::solveLaplacian(Lc, Vector(Sc.transpose() * (Gt * (Mc * x)))));
+            if (Lc.rows() > 0) x -= G * (Sc * krylov::solveLaplacian(Lc, Vector(Sc.transpose() * (Gt * applyMass(x, conductor)))));
         }
     }
 };
