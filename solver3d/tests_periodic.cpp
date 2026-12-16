@@ -3,9 +3,11 @@
 // model's solution has the symmetry, so on the first copy it equals the sector's: edge values of the gauged solution,
 // flux densities, energy and co-energy (n times the sector's), winding linkages. Annular sectors and sectors around
 // the axis, z-invariant and 3D (natural ends, a source with a divergence, a magnet magnetised along z), linear and
-// with a B-H curve. Also the checks of the side pairs.
+// with a B-H curve. Also the checks of the side pairs, and sector meshes of a machine section (sectorOutline,
+// buildSectionMesh with a sector, rotatedSection) against their full models and against the full section meshed whole.
 #include "prism.h"
 #include "bh.h"
+#include "section_geometry.h"
 #include <algorithm>
 #include <cmath>
 #include <iostream>
@@ -292,6 +294,151 @@ void pairChecks() {
     }
     check(sides == 4 && boundary == 8, "4 copy edges; the boundary is the two arcs (8 edges)", double(sides));
 }
+
+// ---- sector meshes of a machine section
+const double mm = 1e-3;
+using P2 = std::array<double, 2>;
+P2 polar(double r, double deg) { return {r * mm * std::cos(deg * pi / 180), r * mm * std::sin(deg * pi / 180)}; }
+std::vector<Curve> annular(double r0, double r1, double a, double b) {
+    return {Curve::line(polar(r0, a), polar(r1, a)), Curve::arcAbout({0, 0}, r1 * mm, a * pi / 180, (b - a) * pi / 180),
+            Curve::line(polar(r1, b), polar(r0, b)), Curve::arcAbout({0, 0}, r0 * mm, b * pi / 180, (a - b) * pi / 180)};
+}
+// A 4-pole 12-slot section in a box of +-40 mm: stator iron 21..32 mm with open slots (9..21 deg + 30 k, to 28 mm),
+// rotor iron within 18 mm, surface magnets 18..19.5 mm over +-35 deg about 90 k; the band 20..20.5 mm in 1.25 deg steps.
+SectionOutline machine() {
+    SectionOutline o;
+    const P2 c[4] = {{-.04, -.04}, {.04, -.04}, {.04, .04}, {-.04, .04}};
+    for (int i = 0; i < 4; ++i) o.domain.push_back(Curve::line(c[i], c[(i + 1) % 4]));
+    auto part = [&](const std::string& role, std::vector<std::vector<Curve>> loops) {
+        SectionPart q;
+        q.role = role;
+        q.loops = std::move(loops);
+        o.parts.push_back(std::move(q));
+    };
+    part("stator", {{Curve::circle({0, 0}, 32 * mm)}, {Curve::circle({0, 0}, 21 * mm)}});
+    for (int k = 0; k < 12; ++k) part("slot", {annular(21, 28, 9 + 30 * k, 21 + 30 * k)});
+    part("rotor", {{Curve::circle({0, 0}, 18 * mm)}});
+    for (int k = 0; k < 4; ++k) part("magnet", {annular(18, 19.5, 90 * k - 35, 90 * k + 35)});
+    return o;
+}
+BandSpec machineBand() {
+    BandSpec b;
+    b.rInner = 20 * mm;
+    b.rOuter = 20.5 * mm;
+    b.layers = 2;
+    b.sectors = 288;
+    return b;
+}
+
+// Linear iron, radial magnets alternating by pole on the rotor turned by `rotation`, the slot currents of a three-phase
+// winding (A, -C, B, -A, C, -B per 6 slots): the sources are anti-periodic over a quarter turn, periodic over a half.
+PrismModel machineModel(const PrismMesh& pm, const Arrangement& arr, double rotation) {
+    PrismModel md;
+    md.mesh = &pm;
+    md.dirichletEnds = true;
+    md.nu.assign(pm.prisms(), 1 / mu0);
+    md.magnetization.assign(pm.prisms(), Vec{0, 0, 0});
+    md.current.assign(pm.prisms(), Vec{0, 0, 0});
+    const double alpha = .4, phase[3] = {std::cos(alpha), std::cos(alpha - 2 * pi / 3), std::cos(alpha + 2 * pi / 3)};
+    const double pattern[6] = {phase[0], -phase[2], phase[1], -phase[0], phase[2], -phase[1]};
+    const size_t T = pm.sectionTriangles();
+    for (size_t l = 0; l < pm.layers(); ++l)
+        for (size_t t = 0; t < T; ++t) {
+            const size_t p = l * T + t;
+            double x = 0, y = 0;
+            for (int i : pm.section.triangles[t]) {
+                x += pm.section.nodes[size_t(i)][0] / 3;
+                y += pm.section.nodes[size_t(i)][1] / 3;
+            }
+            const double theta = std::atan2(y, x);
+            const std::string& role = arr.faces[size_t(pm.section.region[t])].role;
+            if (role == "stator" || role == "rotor") {
+                md.nu[p] = 1 / (1000 * mu0);
+            } else if (role == "magnet") {
+                md.nu[p] = 1 / (1.05 * mu0);
+                const long pole = std::lround((theta - rotation) / (pi / 2));
+                const double m0 = (pole % 2 ? -1 : 1) * 1.2 / (1.05 * mu0);
+                md.magnetization[p] = {m0 * std::cos(theta), m0 * std::sin(theta), 0};
+            } else if (role == "slot") {
+                const int k = int(std::floor((theta < 0 ? theta + 2 * pi : theta) / (pi / 6))) % 12;
+                md.current[p] = {0, 0, 5e6 * pattern[k % 6]};
+            }
+        }
+    return md;
+}
+
+std::map<std::string, double> roleAreas(const Arrangement& a) {
+    std::map<std::string, double> m;
+    for (const auto& f : a.faces) m[f.role] += f.area;
+    return m;
+}
+std::map<std::string, double> meshAreas(const TriMesh2D& mesh, const Arrangement& a) {
+    std::map<std::string, double> m;
+    for (size_t t = 0; t < mesh.triangles.size(); ++t) {
+        const auto &p = mesh.nodes[size_t(mesh.triangles[t][0])], &q = mesh.nodes[size_t(mesh.triangles[t][1])], &r = mesh.nodes[size_t(mesh.triangles[t][2])];
+        m[a.faces[size_t(mesh.region[t])].role] += .5 * ((q[0] - p[0]) * (r[1] - p[1]) - (r[0] - p[0]) * (q[1] - p[1]));
+    }
+    return m;
+}
+
+// The sector's arrangement and mesh against the full section's; at each rotor position the sector model against its
+// full model (exact) and against the full section meshed whole (the meshes differ).
+void sectorMesh(int count, bool anti, double startDeg, const std::vector<int>& positions) {
+    std::cout << "sector mesh: " << (anti ? "anti-periodic" : "periodic") << " 1/" << count << " of a 4-pole 12-slot section from " << startDeg << " deg\n";
+    const SectionOutline full = machine();
+    SectorSpec spec;
+    spec.count = count;
+    spec.anti = anti;
+    spec.start = startDeg * pi / 180;
+    const BandSpec band = machineBand();
+    const Arrangement fa = buildArrangement(full, &band), sa = buildArrangement(sectorOutline(full, spec), &band);
+    const auto fr = roleAreas(fa);
+    auto sr = roleAreas(sa);
+    double aerr = 0;
+    for (const auto& [role, area] : fr) aerr = std::max(aerr, std::abs(sr[role] * count / area - 1));
+    check(aerr < 1e-9, "arrangement: count x the sector's area per role", aerr, 1e-9);
+    SectionMeshOptions opt;
+    const SectionMesh fm = buildSectionMesh(fa, band, opt);
+    opt.sector = spec;
+    const SectionMesh sm = buildSectionMesh(sa, band, opt);
+    auto smr = meshAreas(sm.mesh, sa), fmr = meshAreas(fm.mesh, fa);
+    double merr = 0, ferr = 0;
+    for (const auto& [role, area] : fr) {
+        merr = std::max(merr, std::abs(smr[role] * count / area - 1));
+        ferr = std::max(ferr, std::abs(fmr[role] / area - 1));
+    }
+    std::cout << "    sector mesh " << sm.mesh.nodes.size() << " nodes, " << sm.mesh.periodic.pairs.size() << " pairs, min angle " << sm.minAngleDeg
+              << " deg; full mesh " << fm.mesh.nodes.size() << " nodes, min angle " << fm.minAngleDeg << " deg\n";
+    // the chords of curved boundaries (deflection 1 um) leave the full mesh's areas off by about as much
+    check(merr < 2 * ferr + 1e-5, "mesh: count x the sector's area per role (chords: about the full mesh's error)", merr, 2 * ferr + 1e-5);
+    check(sm.minAngleDeg > opt.minAngleDeg - .5, "mesh: the refinement's smallest angle (the sides split alike)", sm.minAngleDeg, opt.minAngleDeg - .5);
+    check(sm.steps == band.sectors / count && sm.slideRotor.size() == size_t(sm.steps) + 1 && sm.slideStator.size() == size_t(sm.steps) + 1,
+          "band: a sector's steps, its nodes at both sides");
+    for (int steps : positions) {
+        const double rotation = 2 * pi / band.sectors * steps;
+        const TriMesh2D rm = rotatedSection(sm, steps);
+        const Full f = replicate(rm);
+        const PrismMesh ms(rm, levels(1)), mf(f.mesh, levels(1)), mw(rotatedSection(fm, steps), levels(1));
+        const PrismModel ps = machineModel(ms, sa, rotation), pf = machineModel(mf, sa, rotation), pw = machineModel(mw, fa, rotation);
+        MagnetoOptions mo;
+        mo.tolerance = 1e-11;
+        mo.maxIterations = 5000;
+        mo.gaugeSolution = true;
+        const PrismResult rs = solvePrism(ps, mo), rf = solvePrism(pf, mo), rw = solvePrism(pw, mo);
+        const double eFull = std::abs(rs.energy * count / rf.energy - 1), eWhole = std::abs(rs.energy * count / rw.energy - 1);
+        const double cWhole = std::abs(rs.coenergy * count / rw.coenergy - 1);
+        double bmax = 0, berr = 0;
+        for (const Vec& b : rf.B) bmax = std::max(bmax, std::sqrt(b[0] * b[0] + b[1] * b[1] + b[2] * b[2]));
+        for (size_t t = 0; t < ms.sectionTriangles(); ++t)
+            for (int i = 0; i < 3; ++i) berr = std::max(berr, std::abs(rs.B[t][size_t(i)] - rf.B[t][size_t(i)]));
+        std::cout << "    rotor " << steps << " steps: " << rm.periodic.pairs.size() << " pairs, energy x count " << rs.energy * count << " J/m (full "
+                  << rf.energy << ", whole " << rw.energy << ", co-energy " << rs.coenergy * count << " / " << rw.coenergy << ")\n";
+        check(rs.converged && rf.converged && rw.converged, "converged");
+        check(eFull < 1e-9, "energy: count x the sector's, its full model", eFull, 1e-9);
+        check(berr < 1e-8 * bmax, "flux density on the first copy (/ max |B|)", berr / bmax, 1e-8);
+        check(eWhole < 2e-3 && cWhole < 2e-3, "energy and co-energy: the section meshed whole", std::max(eWhole, cWhole), 2e-3);
+    }
+}
 } // namespace
 
 int main() {
@@ -302,6 +449,8 @@ int main() {
         compare({"periodic third around the axis, 3D, natural ends, linear", 3, false, 0, 3, false, false, true});
         compare({"anti-periodic sixth, annulus, 3D, natural ends, B-H curve", 6, true, .01, 3, false, true, true});
         compare({"anti-periodic half around the axis, z-invariant, B-H curve", 2, true, 0, 1, true, true, false});
+        sectorMesh(4, true, 7.5, {0, 5, 71, 77});
+        sectorMesh(2, false, 0, {0, 13, 157});
     } catch (const std::exception& e) {
         std::cout << "  FAIL exception: " << e.what() << '\n';
         ++failures;

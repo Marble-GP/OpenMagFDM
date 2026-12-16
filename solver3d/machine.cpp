@@ -73,6 +73,7 @@ QuasiStaticMachine::QuasiStaticMachine(MachineModel model, MagnetoOptions option
     options_.gaugeSolution = true;
     require(model_.section != nullptr, "Machine model without a section");
     const SectionMesh& sm = *model_.section;
+    require(sm.sector.count == 0, "Sector models are not available for machines yet (torque, linkages and the sweep assume the full turn)");
     require(model_.levels.size() >= 2, "Machine model needs at least one z layer");
     for (size_t i = 1; i < model_.levels.size(); ++i) require(model_.levels[i] > model_.levels[i - 1], "z levels must increase");
     int faces = 0;

@@ -5,6 +5,8 @@
 #include <cstring>
 #include <fstream>
 #include <memory>
+#include <sstream>
+#include <stdexcept>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -348,21 +350,51 @@ SectionMesh buildSectionMesh(const Arrangement& arr, const BandSpec& band, const
         }
     require(out.bandFace >= 0, "Arrangement has no band face");
 
+    // A sector: its band steps from j0, the rays of its sides, the turn from the master side to the copy side.
+    const SectorSpec& sec = opt.sector;
+    const bool sector = sec.count > 0;
+    int j0 = 0, steps = S;
+    P2 side[2] = {{1, 0}, {1, 0}};
+    double turnC = 1, turnS = 0;
+    if (sector) {
+        require(sec.count >= 2 && S % sec.count == 0, "The band sectors must be a multiple of the sector count");
+        const double js = sec.start / step;
+        j0 = int(std::lround(js));
+        require(std::abs(js - j0) < 1e-6, "A sector must start at a band step (a multiple of 360 / sectors degrees)");
+        steps = S / sec.count;
+        turnC = std::cos(2 * kPi / sec.count);
+        turnS = std::sin(2 * kPi / sec.count);
+        side[0] = {std::cos(j0 * step), std::sin(j0 * step)};
+        side[1] = {std::cos((j0 + steps) * step), std::sin((j0 + steps) * step)};
+    }
+    out.sector = sec;
+    out.firstStep = j0;
+    out.steps = steps;
+    auto turn = [&](const P2& x) { return P2{turnC * x[0] - turnS * x[1], turnS * x[0] + turnC * x[1]}; };
+    const int nb = sector ? steps + 1 : S; // band nodes per circle
+    auto angle = [&](int j) { return (j0 + j) * step; };
+
     // Band nodes on the two circles; arrangement vertices on them take the nearest node.
     std::vector<P2> pts;
-    std::vector<int> innerId(static_cast<size_t>(S)), outerId(static_cast<size_t>(S)), vertexId(arr.vertices.size(), -1);
-    for (int j = 0; j < S; ++j) { innerId[size_t(j)] = int(pts.size()); pts.push_back({band.rInner * std::cos(j * step), band.rInner * std::sin(j * step)}); }
-    for (int j = 0; j < S; ++j) { outerId[size_t(j)] = int(pts.size()); pts.push_back({band.rOuter * std::cos(j * step), band.rOuter * std::sin(j * step)}); }
-    std::vector<int> innerTaken(static_cast<size_t>(S), -1), outerTaken(static_cast<size_t>(S), -1);
+    std::vector<int> innerId(static_cast<size_t>(nb)), outerId(static_cast<size_t>(nb)), vertexId(arr.vertices.size(), -1);
+    for (int j = 0; j < nb; ++j) { innerId[size_t(j)] = int(pts.size()); pts.push_back({band.rInner * std::cos(angle(j)), band.rInner * std::sin(angle(j))}); }
+    for (int j = 0; j < nb; ++j) { outerId[size_t(j)] = int(pts.size()); pts.push_back({band.rOuter * std::cos(angle(j)), band.rOuter * std::sin(angle(j))}); }
+    std::vector<int> innerTaken(static_cast<size_t>(nb), -1), outerTaken(static_cast<size_t>(nb), -1);
     for (size_t v = 0; v < arr.vertices.size(); ++v) {
         const P2& q = arr.vertices[v];
         const double r = norm(q);
         for (int c = 0; c < 2; ++c) {
             const double R = c ? band.rOuter : band.rInner;
             if (std::abs(r - R) > tolR) continue;
-            double t = std::atan2(q[1], q[0]) / step;
-            int j = int(std::lround(t));
-            j = ((j % S) + S) % S;
+            double t = std::atan2(q[1], q[0]) / step - j0;
+            int j;
+            if (!sector) {
+                j = int(std::lround(t));
+                j = ((j % S) + S) % S;
+            } else {
+                j = int(std::lround(std::remainder(t, double(S))));
+                require(j >= 0 && j <= steps, "An arrangement vertex on a band circle lies outside the sector");
+            }
             auto& taken = c ? outerTaken : innerTaken;
             require(taken[size_t(j)] < 0, "Two arrangement vertices take the same band node: raise the band sectors");
             taken[size_t(j)] = int(v);
@@ -377,139 +409,264 @@ SectionMesh buildSectionMesh(const Arrangement& arr, const BandSpec& band, const
         }
     }
     for (int c = 0; c < 2; ++c) // snapped nodes keep their order around the circle
-        for (int j = 0; j < S; ++j) {
+        for (int j = 0; j < (sector ? nb - 1 : nb); ++j) {
             const auto& ids = c ? outerId : innerId;
-            const P2 &a = pts[size_t(ids[size_t(j)])], &b = pts[size_t(ids[size_t((j + 1) % S)])];
+            const P2 &a = pts[size_t(ids[size_t(j)])], &b = pts[size_t(ids[size_t((j + 1) % nb)])];
             require(a[0] * b[1] - a[1] * b[0] > 0.2 * step * norm(a) * norm(b), "Band circle nodes out of order after snapping: raise the band sectors");
         }
 
-    // Constraints: band circles, and every other arrangement edge resampled to the local size.
-    std::vector<std::pair<int, int>> cons;
-    for (int j = 0; j < S; ++j) {
-        cons.emplace_back(innerId[size_t(j)], innerId[size_t((j + 1) % S)]);
-        cons.emplace_back(outerId[size_t(j)], outerId[size_t((j + 1) % S)]);
-    }
-    for (size_t ei = 0; ei < arr.edges.size(); ++ei) {
-        const auto& e = arr.edges[ei];
-        bool onCircle[2] = {true, true};
-        for (const P2& p : e.points) {
-            onCircle[0] = onCircle[0] && std::abs(norm(p) - band.rInner) <= tolR;
-            onCircle[1] = onCircle[1] && std::abs(norm(p) - band.rOuter) <= tolR;
+    // Constraints, interior seeds, triangulation and refinement. A sector's sides (arrangement edges along the ray of
+    // side k): the copy side's edges are meshed as the master side's turned (chains: the master edges' node ids, ends
+    // included; pairs: (master, copy) point ids). The refinement may split the sides in a pass; the next pass samples
+    // both sides at every radius either was split at, until a pass splits none (the last of kSidePasses keeps them).
+    auto onSide = [&](const P2& p, int k) { return std::abs(side[k][0] * p[1] - side[k][1] * p[0]) <= tolR && side[k][0] * p[0] + side[k][1] * p[1] >= -tolR; };
+    auto sideOf = [&](const Arrangement::Edge& e) {
+        for (int k = 0; k < 2; ++k)
+            if (std::all_of(e.points.begin(), e.points.end(), [&](const P2& p) { return onSide(p, k); })) return k;
+        return -1;
+    };
+    const size_t basePoints = pts.size();
+    const int kSidePasses = 4;
+    std::vector<std::pair<int, int>> sidePairs;
+    std::vector<double> sideRadii; // radii the refinement split the sides at in earlier passes
+    std::unique_ptr<CDT::Triangulation<double>> cdt;
+    for (int pass = 0;; ++pass) {
+        const bool keepSides = sector && pass + 1 == kSidePasses;
+        pts.resize(basePoints);
+        sidePairs.clear();
+        std::vector<double> sampled; // radii of the side samples
+        // band circles, and every other arrangement edge resampled to the local size
+        std::vector<std::pair<int, int>> cons;
+        for (int j = 0; j < (sector ? nb - 1 : nb); ++j) {
+            cons.emplace_back(innerId[size_t(j)], innerId[size_t((j + 1) % nb)]);
+            cons.emplace_back(outerId[size_t(j)], outerId[size_t((j + 1) % nb)]);
         }
-        if (onCircle[0] || onCircle[1]) continue; // replaced by the band nodes
-        const auto& P = e.points;
-        // cumulative integral of ds / h; on curved stretches h also keeps the chord within the deflection
-        // (chord length sqrt(8 R deflection), curvature 1/R from the turning angle of the fine polyline)
-        std::vector<double> c(P.size(), 0.0), len(P.size(), 0.0);
-        for (size_t i = 1; i < P.size(); ++i) len[i] = std::hypot(P[i][0] - P[i - 1][0], P[i][1] - P[i - 1][1]);
-        auto turning = [&](size_t i) { // curvature at fine vertex i (0 at the ends)
-            if (i == 0 || i + 1 >= P.size() || len[i] <= 0 || len[i + 1] <= 0) return 0.0;
-            const double ux = P[i][0] - P[i - 1][0], uy = P[i][1] - P[i - 1][1], vx = P[i + 1][0] - P[i][0], vy = P[i + 1][1] - P[i][1];
-            return std::abs(std::atan2(ux * vy - uy * vx, ux * vx + uy * vy)) / (.5 * (len[i] + len[i + 1]));
-        };
-        for (size_t i = 1; i < P.size(); ++i) {
-            const P2 m{.5 * (P[i][0] + P[i - 1][0]), .5 * (P[i][1] + P[i - 1][1])};
-            double h = std::min(size(m), ruleBound(rules.onEdge(ei, m, size(m)), m));
-            const double kappa = std::max(turning(i - 1), turning(i));
-            if (kappa > 0 && opt.deflection > 0) h = std::min(h, std::sqrt(8 * opt.deflection / kappa));
-            c[i] = c[i - 1] + len[i] / h;
-        }
-        const int n = std::max(e.a == e.b ? 3 : 1, int(std::ceil(c.back() - 1e-9)));
-        int prev = vertexId[size_t(e.a)];
-        size_t seg = 1;
-        for (int k = 1; k < n; ++k) {
-            const double target = c.back() * k / n;
-            while (seg + 1 < P.size() && c[seg] < target) ++seg;
-            const double t = (target - c[seg - 1]) / std::max(c[seg] - c[seg - 1], 1e-300);
-            const int id = int(pts.size());
-            pts.push_back({P[seg - 1][0] + t * (P[seg][0] - P[seg - 1][0]), P[seg - 1][1] + t * (P[seg][1] - P[seg - 1][1])});
-            cons.emplace_back(prev, id);
-            prev = id;
-        }
-        cons.emplace_back(prev, vertexId[size_t(e.b)]);
-    }
-
-    // Interior seeds: rings around the band with the local size, kept away from the constraints.
-    {
-        // bounding box of the whole arrangement (a closed curve has a single vertex, so the edge points count)
-        double x0 = 1e300, y0 = 1e300, x1 = -1e300, y1 = -1e300;
-        auto extend = [&](const P2& q) { x0 = std::min(x0, q[0]); y0 = std::min(y0, q[1]); x1 = std::max(x1, q[0]); y1 = std::max(y1, q[1]); };
-        for (const P2& q : arr.vertices) extend(q);
-        for (const auto& e : arr.edges)
-            for (const P2& q : e.points) extend(q);
-        const double rMax = std::max({std::hypot(x0, y0), std::hypot(x1, y0), std::hypot(x0, y1), std::hypot(x1, y1)});
-        const SegmentGrid grid(pts, cons, 2 * gap);
-        auto ring = [&](double r, int k) {
-            const double h = size({r, 0});
-            const int n = std::max(6, int(std::lround(2 * kPi * r / h)));
-            for (int i = 0; i < n; ++i) {
-                const double t = (i + .5 * (k % 2)) * 2 * kPi / n;
-                const P2 q{r * std::cos(t), r * std::sin(t)};
-                if (q[0] < x0 + .5 * h || q[0] > x1 - .5 * h || q[1] < y0 + .5 * h || q[1] > y1 - .5 * h) continue;
-                if (grid.near(q, .6 * h)) continue;
+        std::vector<std::pair<size_t, std::vector<int>>> masterChains;
+        std::vector<size_t> copyEdges;
+        for (size_t ei = 0; ei < arr.edges.size(); ++ei) {
+            const auto& e = arr.edges[ei];
+            bool onCircle[2] = {true, true}, inBand = true;
+            for (const P2& p : e.points) {
+                onCircle[0] = onCircle[0] && std::abs(norm(p) - band.rInner) <= tolR;
+                onCircle[1] = onCircle[1] && std::abs(norm(p) - band.rOuter) <= tolR;
+                inBand = inBand && norm(p) >= band.rInner - tolR && norm(p) <= band.rOuter + tolR;
+            }
+            if (onCircle[0] || onCircle[1]) continue; // replaced by the band nodes
+            const int sideK = sector ? sideOf(e) : -1;
+            if (sector && inBand) continue; // a side across the band: the band's own nodes
+            if (sideK == 1) {
+                copyEdges.push_back(ei);
+                continue;
+            }
+            const auto& P = e.points;
+            // cumulative integral of ds / h; on curved stretches h also keeps the chord within the deflection
+            // (chord length sqrt(8 R deflection), curvature 1/R from the turning angle of the fine polyline)
+            std::vector<double> c(P.size(), 0.0), len(P.size(), 0.0);
+            for (size_t i = 1; i < P.size(); ++i) len[i] = std::hypot(P[i][0] - P[i - 1][0], P[i][1] - P[i - 1][1]);
+            auto turning = [&](size_t i) { // curvature at fine vertex i (0 at the ends)
+                if (i == 0 || i + 1 >= P.size() || len[i] <= 0 || len[i + 1] <= 0) return 0.0;
+                const double ux = P[i][0] - P[i - 1][0], uy = P[i][1] - P[i - 1][1], vx = P[i + 1][0] - P[i][0], vy = P[i + 1][1] - P[i][1];
+                return std::abs(std::atan2(ux * vy - uy * vx, ux * vx + uy * vy)) / (.5 * (len[i] + len[i + 1]));
+            };
+            for (size_t i = 1; i < P.size(); ++i) {
+                const P2 m{.5 * (P[i][0] + P[i - 1][0]), .5 * (P[i][1] + P[i - 1][1])};
+                double h = std::min(size(m), ruleBound(rules.onEdge(ei, m, size(m)), m));
+                const double kappa = std::max(turning(i - 1), turning(i));
+                if (kappa > 0 && opt.deflection > 0) h = std::min(h, std::sqrt(8 * opt.deflection / kappa));
+                c[i] = c[i - 1] + len[i] / h;
+            }
+            const int n = std::max(e.a == e.b ? 3 : 1, int(std::ceil(c.back() - 1e-9)));
+            std::vector<P2> inner;
+            size_t seg = 1;
+            for (int k = 1; k < n; ++k) {
+                const double target = c.back() * k / n;
+                while (seg + 1 < P.size() && c[seg] < target) ++seg;
+                const double t = (target - c[seg - 1]) / std::max(c[seg] - c[seg - 1], 1e-300);
+                inner.push_back({P[seg - 1][0] + t * (P[seg][0] - P[seg - 1][0]), P[seg - 1][1] + t * (P[seg][1] - P[seg - 1][1])});
+            }
+            if (sideK == 0 && !sideRadii.empty()) { // the radii of earlier splits, in order from e.a
+                const double ra = norm(arr.vertices[size_t(e.a)]), rb = norm(arr.vertices[size_t(e.b)]);
+                std::vector<double> r;
+                for (const P2& q : inner) r.push_back(norm(q));
+                for (double x : sideRadii)
+                    if (x > std::min(ra, rb) + tolR && x < std::max(ra, rb) - tolR) r.push_back(x);
+                std::sort(r.begin(), r.end());
+                if (ra > rb) std::reverse(r.begin(), r.end());
+                inner.clear();
+                for (double x : r)
+                    if (inner.empty() || std::abs(x - norm(inner.back())) > tolR) inner.push_back({side[0][0] * x, side[0][1] * x});
+            }
+            std::vector<int> chain{vertexId[size_t(e.a)]};
+            for (const P2& q : inner) {
+                cons.emplace_back(chain.back(), int(pts.size()));
+                chain.push_back(int(pts.size()));
                 pts.push_back(q);
             }
-        };
-        int k = 0;
-        for (double r = band.rOuter + .866 * size({band.rOuter, 0}); r < rMax; r += .866 * size({r, 0})) ring(r, k++);
-        k = 0;
-        double r = band.rInner - .866 * size({band.rInner, 0});
-        for (; r > .5 * size({r, 0}); r -= .866 * size({r, 0})) ring(r, k++);
-        if (!grid.near({0, 0}, .6 * size({0, 0}))) pts.push_back({0, 0});
-    }
+            cons.emplace_back(chain.back(), vertexId[size_t(e.b)]);
+            chain.push_back(vertexId[size_t(e.b)]);
+            if (sideK == 0) {
+                for (int id : chain) sampled.push_back(norm(pts[size_t(id)]));
+                masterChains.emplace_back(ei, std::move(chain));
+            }
+        }
+        // The copy side: each edge the turn of a master edge, its points the master's turned.
+        if (sector) {
+            require(copyEdges.size() == masterChains.size(), "The section is not periodic: its two sector sides are cut differently");
+            std::vector<uint8_t> used(masterChains.size(), 0);
+            for (size_t ei : copyEdges) {
+                const auto& e = arr.edges[ei];
+                const P2 &pa = arr.vertices[size_t(e.a)], &pb = arr.vertices[size_t(e.b)];
+                int found = -1;
+                bool reversed = false;
+                for (size_t k = 0; k < masterChains.size() && found < 0; ++k) {
+                    if (used[k]) continue;
+                    const auto& me = arr.edges[masterChains[k].first];
+                    const P2 ma = turn(arr.vertices[size_t(me.a)]), mb = turn(arr.vertices[size_t(me.b)]);
+                    const double tol = 100 * tolR;
+                    if (norm({ma[0] - pa[0], ma[1] - pa[1]}) <= tol && norm({mb[0] - pb[0], mb[1] - pb[1]}) <= tol) found = int(k);
+                    else if (norm({ma[0] - pb[0], ma[1] - pb[1]}) <= tol && norm({mb[0] - pa[0], mb[1] - pa[1]}) <= tol) found = int(k), reversed = true;
+                }
+                if (found < 0) {
+                    std::ostringstream msg;
+                    msg << "The section is not periodic: the sector's copy side has an edge from r = " << norm(pa) * 1e3 << " to " << norm(pb) * 1e3
+                        << " mm that its master side has not";
+                    throw std::runtime_error(msg.str());
+                }
+                used[size_t(found)] = 1;
+                std::vector<int> chain = masterChains[size_t(found)].second;
+                if (reversed) std::reverse(chain.begin(), chain.end());
+                std::vector<int> ids{vertexId[size_t(e.a)]};
+                for (size_t k = 1; k + 1 < chain.size(); ++k) {
+                    ids.push_back(int(pts.size()));
+                    pts.push_back(turn(pts[size_t(chain[k])]));
+                }
+                ids.push_back(vertexId[size_t(e.b)]);
+                for (size_t k = 0; k < ids.size(); ++k) {
+                    if (k + 1 < ids.size()) cons.emplace_back(ids[k], ids[k + 1]);
+                    sidePairs.emplace_back(chain[k], ids[k]);
+                }
+            }
+            sidePairs.emplace_back(innerId.front(), innerId.back());
+            sidePairs.emplace_back(outerId.front(), outerId.back());
+            std::sort(sidePairs.begin(), sidePairs.end());
+            sidePairs.erase(std::unique(sidePairs.begin(), sidePairs.end()), sidePairs.end());
+            for (const auto& [mi, ci] : sidePairs)
+                if (mi != ci) pts[size_t(ci)] = turn(pts[size_t(mi)]); // exactly the turn (arrangement points differ by its tolerance)
+        }
 
-    // Constrained Delaunay triangulation and refinement outside the band.
-    CDT::Triangulation<double> tri(CDT::VertexInsertionOrder::Auto, CDT::IntersectingConstraintEdges::NotAllowed, 1e-9 * gap);
-    {
-        std::vector<CDT::V2d<double>> verts;
-        verts.reserve(pts.size());
-        for (const P2& q : pts) verts.push_back(CDT::V2d<double>(q[0], q[1]));
-        tri.insertVertices(verts);
-        std::vector<CDT::Edge> edges;
-        std::unordered_set<uint64_t> seen;
-        for (const auto& c : cons)
-            if (c.first != c.second && seen.insert(key(c.first, c.second)).second) edges.emplace_back(CDT::VertInd(c.first), CDT::VertInd(c.second));
-        tri.insertEdges(edges);
+        // Interior seeds: rings around the band with the local size, kept away from the constraints (and in the sector).
+        {
+            // bounding box of the whole arrangement (a closed curve has a single vertex, so the edge points count)
+            double x0 = 1e300, y0 = 1e300, x1 = -1e300, y1 = -1e300;
+            auto extend = [&](const P2& q) { x0 = std::min(x0, q[0]); y0 = std::min(y0, q[1]); x1 = std::max(x1, q[0]); y1 = std::max(y1, q[1]); };
+            for (const P2& q : arr.vertices) extend(q);
+            for (const auto& e : arr.edges)
+                for (const P2& q : e.points) extend(q);
+            const double rMax = std::max({std::hypot(x0, y0), std::hypot(x1, y0), std::hypot(x0, y1), std::hypot(x1, y1)});
+            const SegmentGrid grid(pts, cons, 2 * gap);
+            auto ring = [&](double r, int k) {
+                const double h = size({r, 0});
+                const int n = std::max(6, int(std::lround(2 * kPi * r / h)));
+                for (int i = 0; i < n; ++i) {
+                    const double t = (i + .5 * (k % 2)) * 2 * kPi / n;
+                    const P2 q{r * std::cos(t), r * std::sin(t)};
+                    if (q[0] < x0 + .5 * h || q[0] > x1 - .5 * h || q[1] < y0 + .5 * h || q[1] > y1 - .5 * h) continue;
+                    if (sector && !(side[0][0] * q[1] - side[0][1] * q[0] > 0 && side[1][0] * q[1] - side[1][1] * q[0] < 0)) continue;
+                    if (grid.near(q, .6 * h)) continue;
+                    pts.push_back(q);
+                }
+            };
+            int k = 0;
+            for (double r = band.rOuter + .866 * size({band.rOuter, 0}); r < rMax; r += .866 * size({r, 0})) ring(r, k++);
+            k = 0;
+            double r = band.rInner - .866 * size({band.rInner, 0});
+            for (; r > .5 * size({r, 0}); r -= .866 * size({r, 0})) ring(r, k++);
+            if (!grid.near({0, 0}, .6 * size({0, 0}))) pts.push_back({0, 0});
+        }
+        // Outside each side, points half the local size off its samples: the triangles there are erased, but without them
+        // the side's samples (collinear only to rounding) lie on the convex hull with slivers outside that no split fits.
+        if (sector)
+            for (const auto& [mi, ci] : sidePairs)
+                for (int k = 0; k < 2; ++k) {
+                    const P2 q = pts[size_t(k ? ci : mi)];
+                    if (norm(q) <= tolR) continue;
+                    const double d = .5 * size(q), sg = k ? 1 : -1;
+                    pts.push_back({q[0] - sg * d * side[k][1], q[1] + sg * d * side[k][0]});
+                }
+
+        // Constrained Delaunay triangulation and refinement outside the band.
+        cdt = std::make_unique<CDT::Triangulation<double>>(CDT::VertexInsertionOrder::Auto, CDT::IntersectingConstraintEdges::NotAllowed, 1e-9 * gap);
+        auto& tri = *cdt;
+        {
+            std::vector<CDT::V2d<double>> verts;
+            verts.reserve(pts.size());
+            for (const P2& q : pts) verts.push_back(CDT::V2d<double>(q[0], q[1]));
+            tri.insertVertices(verts);
+            std::vector<CDT::Edge> edges;
+            std::unordered_set<uint64_t> seen;
+            for (const auto& c : cons)
+                if (c.first != c.second && seen.insert(key(c.first, c.second)).second) edges.emplace_back(CDT::VertInd(c.first), CDT::VertInd(c.second));
+            tri.insertEdges(edges);
+        }
+        // Outside the outermost boundary (with a convex outer boundary that holds every point: the triangles at the
+        // super-triangle), and the band annulus.
+        CDT::TriIndUSet erase = tri.collectOuterTriangles();
+        for (CDT::TriInd t = 0; t < CDT::TriInd(tri.triangles.size()); ++t) {
+            if (erase.count(t)) continue;
+            const auto& v = tri.triangles[t].vertices;
+            double cx = 0, cy = 0;
+            for (int i = 0; i < 3; ++i) { cx += tri.vertices[v[size_t(i)]].x / 3; cy += tri.vertices[v[size_t(i)]].y / 3; }
+            const double r = std::hypot(cx, cy);
+            if (r > band.rInner && r < band.rOuter) erase.insert(t);
+        }
+        // node budget: only vertices of the domain count (seeds beyond a curved outer boundary are dropped)
+        int domainVertices = 0;
+        {
+            std::vector<uint8_t> inside(tri.vertices.size(), 0);
+            for (CDT::TriInd t = 0; t < CDT::TriInd(tri.triangles.size()); ++t)
+                if (!erase.count(t))
+                    for (const auto v : tri.triangles[t].vertices) inside[size_t(v)] = 1;
+            for (uint8_t u : inside) domainVertices += u;
+        }
+        const size_t budget = size_t(std::max(0, opt.maxNodes - domainVertices));
+        // With rules, the band circles stay whole (their nodes are the band's): a triangle whose circumcenter encroaches on
+        // them is kept. Without, the refinement is as before: a split circle is an error (often a misfit near the band).
+        if (rules.active || keepSides)
+            tri.keepFixedEdge = [&, keepSides](const CDT::V2d<double>& p, const CDT::V2d<double>& q) {
+                for (int k = 0; k < 2 && keepSides; ++k)
+                    if (onSide({p.x, p.y}, k) && onSide({q.x, q.y}, k)) return true;
+                if (!rules.active) return false;
+                const double rp = std::hypot(p.x, p.y), rq = std::hypot(q.x, q.y);
+                // a band segment spans one step (snapping moves its ends by at most half a step): longer chords are not the band's
+                if (std::hypot(p.x - q.x, p.y - q.y) > 2 * step * std::max(rp, rq)) return false;
+                return (std::abs(rp - band.rInner) <= tolR && std::abs(rq - band.rInner) <= tolR) || (std::abs(rp - band.rOuter) <= tolR && std::abs(rq - band.rOuter) <= tolR);
+            };
+        if (rules.active)
+            tri.refinementSize = [&](const CDT::V2d<double>& c) {
+                const P2 p{c.x, c.y};
+                const double h = ruleBound(rules.at(p, size(p)), p);
+                return h < FaceSizes::kNone ? h : 0.0;
+            };
+        tri.refineTriangles(CDT::VertInd(budget), CDT::RefinementCriterion::SmallestAngle, CDT::degToRad(opt.minAngleDeg), &erase,
+                            .05 * std::min(gap, rules.smallestRule), CDT::RefinementOrder::WorstFirst);
+        tri.finalizeTriangulation(erase);
+        if (!sector || keepSides) break;
+        // the radii the refinement split either side at (both sides were sampled alike)
+        std::sort(sampled.begin(), sampled.end());
+        std::vector<double> split;
+        for (const auto& e : tri.fixedEdges) {
+            const P2 p{tri.vertices[e.v1()].x, tri.vertices[e.v1()].y}, q{tri.vertices[e.v2()].x, tri.vertices[e.v2()].y};
+            for (int k = 0; k < 2; ++k)
+                if (onSide(p, k) && onSide(q, k))
+                    for (double r : {norm(p), norm(q)}) {
+                        const auto it = std::lower_bound(sampled.begin(), sampled.end(), r - tolR);
+                        if (it == sampled.end() || *it > r + tolR) split.push_back(r);
+                    }
+        }
+        if (split.empty()) break;
+        sideRadii.insert(sideRadii.end(), split.begin(), split.end());
     }
-    // Outside the outermost boundary (with a convex outer boundary that holds every point: the triangles at the
-    // super-triangle), and the band annulus.
-    CDT::TriIndUSet erase = tri.collectOuterTriangles();
-    for (CDT::TriInd t = 0; t < CDT::TriInd(tri.triangles.size()); ++t) {
-        if (erase.count(t)) continue;
-        const auto& v = tri.triangles[t].vertices;
-        double cx = 0, cy = 0;
-        for (int i = 0; i < 3; ++i) { cx += tri.vertices[v[size_t(i)]].x / 3; cy += tri.vertices[v[size_t(i)]].y / 3; }
-        const double r = std::hypot(cx, cy);
-        if (r > band.rInner && r < band.rOuter) erase.insert(t);
-    }
-    // node budget: only vertices of the domain count (seeds beyond a curved outer boundary are dropped)
-    int domainVertices = 0;
-    {
-        std::vector<uint8_t> inside(tri.vertices.size(), 0);
-        for (CDT::TriInd t = 0; t < CDT::TriInd(tri.triangles.size()); ++t)
-            if (!erase.count(t))
-                for (const auto v : tri.triangles[t].vertices) inside[size_t(v)] = 1;
-        for (uint8_t u : inside) domainVertices += u;
-    }
-    const size_t budget = size_t(std::max(0, opt.maxNodes - domainVertices));
-    // With rules, the band circles stay whole (their nodes are the band's): a triangle whose circumcenter encroaches on
-    // them is kept. Without, the refinement is as before: a split circle is an error (often a misfit near the band).
-    if (rules.active)
-        tri.keepFixedEdge = [&](const CDT::V2d<double>& p, const CDT::V2d<double>& q) {
-            const double rp = std::hypot(p.x, p.y), rq = std::hypot(q.x, q.y);
-            // a band segment spans one step (snapping moves its ends by at most half a step): longer chords are not the band's
-            if (std::hypot(p.x - q.x, p.y - q.y) > 2 * step * std::max(rp, rq)) return false;
-            return (std::abs(rp - band.rInner) <= tolR && std::abs(rq - band.rInner) <= tolR) || (std::abs(rp - band.rOuter) <= tolR && std::abs(rq - band.rOuter) <= tolR);
-        };
-    if (rules.active)
-        tri.refinementSize = [&](const CDT::V2d<double>& c) {
-            const P2 p{c.x, c.y};
-            const double h = ruleBound(rules.at(p, size(p)), p);
-            return h < FaceSizes::kNone ? h : 0.0;
-        };
-    tri.refineTriangles(CDT::VertInd(budget), CDT::RefinementCriterion::SmallestAngle, CDT::degToRad(opt.minAngleDeg), &erase,
-                        .05 * std::min(gap, rules.smallestRule), CDT::RefinementOrder::WorstFirst);
-    tri.finalizeTriangulation(erase);
+    auto& tri = *cdt;
 
     // Interior seeds beyond a curved outer boundary belong to no triangle now: drop them (keep maps the CDT
     // vertices to the section nodes; the band circles stay, the band triangles use them).
@@ -526,13 +683,18 @@ SectionMesh buildSectionMesh(const Arrangement& arr, const BandSpec& band, const
         for (int& id : innerId) id = keep[size_t(id)];
         for (int& id : outerId) id = keep[size_t(id)];
     }
+    for (auto& [mi, ci] : sidePairs) {
+        mi = keep[size_t(mi)];
+        ci = keep[size_t(ci)];
+        require(mi >= 0 && ci >= 0, "A sector side node left the section mesh");
+    }
     std::unordered_set<uint64_t> fixedEdges;
     for (const auto& e : tri.fixedEdges) {
         const int a = keep[size_t(e.v1())], b = keep[size_t(e.v2())];
         if (a >= 0 && b >= 0) fixedEdges.insert(key(a, b));
     }
-    for (int j = 0; j < S; ++j) {
-        require(fixedEdges.count(key(innerId[size_t(j)], innerId[size_t((j + 1) % S)])) && fixedEdges.count(key(outerId[size_t(j)], outerId[size_t((j + 1) % S)])),
+    for (int j = 0; j < (sector ? nb - 1 : nb); ++j) {
+        require(fixedEdges.count(key(innerId[size_t(j)], innerId[size_t((j + 1) % nb)])) && fixedEdges.count(key(outerId[size_t(j)], outerId[size_t((j + 1) % nb)])),
                 "The refinement split a band circle segment: lower the band sectors or the minimum angle");
     }
 
@@ -571,12 +733,13 @@ SectionMesh buildSectionMesh(const Arrangement& arr, const BandSpec& band, const
     for (int i = 1; i < Lb; ++i) {
         const double r = band.rInner + (band.rOuter - band.rInner) * i / Lb;
         for (int copy = 0; copy < (i == s ? 2 : 1); ++copy) {
-            std::vector<int> ids(static_cast<size_t>(S));
-            for (int j = 0; j < S; ++j) {
+            std::vector<int> ids(static_cast<size_t>(nb));
+            for (int j = 0; j < nb; ++j) {
                 ids[size_t(j)] = int(m.nodes.size());
-                m.nodes.push_back({r * std::cos(j * step), r * std::sin(j * step)});
+                m.nodes.push_back({r * std::cos(angle(j)), r * std::sin(angle(j))});
                 out.rotorSide.push_back(i < s || (i == s && copy == 0));
             }
+            if (sector) sidePairs.emplace_back(ids.front(), ids.back());
             if (i == s && copy == 1) out.slideStator = ids;
             else level[size_t(i)] = ids; // the rotor copy for the sliding level
         }
@@ -586,8 +749,8 @@ SectionMesh buildSectionMesh(const Arrangement& arr, const BandSpec& band, const
         // layer i spans levels i and i + 1; level[s] holds the rotor copy, the stator side starts at layer s
         const auto& lo = i == s ? out.slideStator : level[size_t(i)];
         const auto& hi = level[size_t(i + 1)];
-        for (int j = 0; j < S; ++j) {
-            const int jn = (j + 1) % S;
+        for (int j = 0; j < (sector ? nb - 1 : nb); ++j) {
+            const int jn = (j + 1) % nb;
             const int A = lo[size_t(j)], B = hi[size_t(j)], C = hi[size_t(jn)], D = lo[size_t(jn)];
             if ((i + j) % 2 == 0) {
                 m.triangles.push_back({A, B, C});
@@ -601,17 +764,28 @@ SectionMesh buildSectionMesh(const Arrangement& arr, const BandSpec& band, const
         }
     }
     out.bandTriangles = m.triangles.size() - out.cdtTriangles;
+    if (sector) {
+        m.periodic.count = sec.count;
+        m.periodic.anti = sec.anti;
+        for (const auto& [mi, ci] : sidePairs) {
+            m.periodic.pairs.push_back({mi, ci});
+            if (mi != ci) m.nodes[size_t(ci)] = turn(m.nodes[size_t(mi)]);
+        }
+    }
     return out;
 }
 
 TriMesh2D rotatedSection(const SectionMesh& sm, int steps) {
     const int S = sm.band.sectors;
-    const double phi = 2 * kPi / S * steps, c = std::cos(phi), s = std::sin(phi);
+    const bool sector = sm.sector.count > 0;
+    const int period = sector ? sm.steps : S, k = ((steps % period) + period) % period;
+    const double phi = 2 * kPi / S * (sector ? k : steps), c = std::cos(phi), s = std::sin(phi);
     const size_t N = sm.mesh.nodes.size();
     std::vector<int> map(N, -1);
     std::vector<uint8_t> dropped(N, 0);
-    const int k = ((steps % S) + S) % S;
-    for (int j = 0; j < S; ++j) dropped[size_t(sm.slideRotor[size_t(j)])] = 1;
+    // rotor sliding node j merges with stator sliding node j + k; in a sector the ones past its end stay
+    const int merged = sector ? sm.steps - k + 1 : S;
+    for (int j = 0; j < merged; ++j) dropped[size_t(sm.slideRotor[size_t(j)])] = 1;
     TriMesh2D out;
     for (size_t i = 0; i < N; ++i) {
         if (dropped[i]) continue;
@@ -619,10 +793,23 @@ TriMesh2D rotatedSection(const SectionMesh& sm, int steps) {
         const auto& p = sm.mesh.nodes[i];
         out.nodes.push_back(sm.rotorSide[i] ? std::array<double, 2>{c * p[0] - s * p[1], s * p[0] + c * p[1]} : p);
     }
-    for (int j = 0; j < S; ++j) map[size_t(sm.slideRotor[size_t(j)])] = map[size_t(sm.slideStator[size_t((j + k) % S)])];
+    for (int j = 0; j < merged; ++j) map[size_t(sm.slideRotor[size_t(j)])] = map[size_t(sm.slideStator[size_t((j + k) % S)])];
     out.triangles.reserve(sm.mesh.triangles.size());
     for (const auto& t : sm.mesh.triangles) out.triangles.push_back({map[size_t(t[0])], map[size_t(t[1])], map[size_t(t[2])]});
     out.region = sm.mesh.region;
+    if (sector) {
+        // the side pairs (both turn with the rotor or neither), and a rotor sliding node past the stator's copy side the
+        // copy of the stator sliding node a sector back
+        out.periodic = sm.mesh.periodic;
+        out.periodic.pairs.clear();
+        std::vector<std::array<int, 2>> pairs;
+        for (const auto& pr : sm.mesh.periodic.pairs) pairs.push_back({map[size_t(pr[0])], map[size_t(pr[1])]});
+        for (int j = merged; j <= sm.steps; ++j)
+            pairs.push_back({map[size_t(sm.slideStator[size_t(j + k - sm.steps)])], map[size_t(sm.slideRotor[size_t(j)])]});
+        std::sort(pairs.begin(), pairs.end());
+        pairs.erase(std::unique(pairs.begin(), pairs.end()), pairs.end());
+        out.periodic.pairs = std::move(pairs);
+    }
     return out;
 }
 

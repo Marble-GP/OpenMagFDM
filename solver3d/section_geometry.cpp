@@ -688,6 +688,92 @@ Arrangement buildArrangement(const SectionOutline& outline, const BandSpec* band
     return out;
 }
 
+SectionOutline sectorOutline(const SectionOutline& outline, const SectorSpec& sector) {
+    require(sector.count >= 2, "A sector needs a count of 2 or more sectors in the full turn");
+    require(!outline.domain.empty(), "The section has no domain boundary");
+    // the domain counter-clockwise
+    std::vector<Curve> loop = outline.domain;
+    double area = 0;
+    for (const Curve& g : loop) area += .5 * green(g);
+    if (area < 0) {
+        std::reverse(loop.begin(), loop.end());
+        for (Curve& g : loop) g = g.arc ? Curve::arcAbout(g.c, g.r, g.t0 + g.sweep, -g.sweep) : Curve::line(g.q, g.p);
+    }
+    require(inside({loop}, {0, 0}), "A sector model needs the axis (the origin) inside the domain");
+    double extent = 0;
+    for (const Curve& g : loop)
+        for (const P2& x : {g.p, g.q, g.c}) extent = std::max(extent, length(x) + (g.arc ? g.r : 0));
+    const double tol = 1e-9 * extent;
+    // where the ray at angle t leaves the domain: the curve and its parameter (once only: a star-shaped domain)
+    struct Hit {
+        size_t curve = 0;
+        double s = 0;
+        P2 x{};
+    };
+    auto leave = [&](double t) {
+        const P2 u{std::cos(t), std::sin(t)};
+        std::vector<Hit> hits;
+        auto add = [&](size_t k, double s, double r) {
+            if (r <= tol || s < -1e-12 || s > 1 + 1e-12) return;
+            hits.push_back({k, std::clamp(s, 0.0, 1.0), times(r, u)});
+        };
+        for (size_t k = 0; k < loop.size(); ++k) {
+            const Curve& g = loop[k];
+            if (!g.arc) { // r u = p + s (q - p)
+                const P2 d = minus(g.q, g.p);
+                const double det = crossz(u, d);
+                if (std::abs(det) <= 1e-15 * length(d)) continue; // parallel
+                add(k, crossz(g.p, u) / det, crossz(g.p, d) / det);
+                continue;
+            }
+            const double b = dot(u, g.c), q = b * b - (dot(g.c, g.c) - g.r * g.r);
+            if (q < 0) continue;
+            for (double r : {b - std::sqrt(q), b + std::sqrt(q)}) {
+                const P2 x = times(r, u);
+                const double a = std::atan2(x[1] - g.c[1], x[0] - g.c[0]);
+                const double off = g.sweep > 0 ? wrap(a - g.t0) : wrap(g.t0 - a);
+                double s = off / std::abs(g.sweep);
+                if (std::abs(g.sweep) >= kTwoPi * (1 - 1e-12) && s > 1 - 1e-12) s = 0; // a full circle: its start
+                if (s > 1 && (kTwoPi - off) * g.r <= tol) s = 0;                        // just before the start
+                add(k, s, r);
+            }
+        }
+        std::vector<Hit> distinct;
+        for (const Hit& h : hits)
+            if (std::none_of(distinct.begin(), distinct.end(), [&](const Hit& o) { return dist(o.x, h.x) <= 1e3 * tol; })) distinct.push_back(h);
+        require(distinct.size() == 1, "A sector side must meet the domain boundary once (the domain must be star-shaped about the axis)");
+        return distinct.front();
+    };
+    const double t0 = sector.start, t1 = t0 + kTwoPi / sector.count;
+    const Hit a = leave(t0), b = leave(t1);
+    // the piece of curve k from parameter s0 to s1
+    auto piece = [&](size_t k, double s0, double s1, std::vector<Curve>& out) {
+        const Curve& g = loop[k];
+        if (s1 - s0 <= 1e-12) return;
+        if (g.arc) out.push_back(Curve::arcAbout(g.c, g.r, g.t0 + s0 * g.sweep, (s1 - s0) * g.sweep));
+        else out.push_back(Curve::line(g.at(s0), g.at(s1)));
+    };
+    SectionOutline out = outline;
+    out.domain.clear();
+    out.domain.push_back(Curve::line({0, 0}, a.x));
+    std::vector<Curve> boundary;
+    if (a.curve == b.curve && b.s > a.s) {
+        piece(a.curve, a.s, b.s, boundary);
+    } else {
+        piece(a.curve, a.s, 1, boundary);
+        for (size_t k = (a.curve + 1) % loop.size(); k != b.curve; k = (k + 1) % loop.size()) boundary.push_back(loop[k]);
+        piece(b.curve, 0, b.s, boundary);
+    }
+    require(!boundary.empty(), "Degenerate sector");
+    // the pieces join the rays exactly
+    if (!boundary.front().arc) boundary.front().p = a.x;
+    if (!boundary.back().arc) boundary.back().q = b.x;
+    out.domain.insert(out.domain.end(), boundary.begin(), boundary.end());
+    out.domain.push_back(Curve::line(boundary.back().q, {0, 0}));
+    out.domain.front().q = boundary.front().p;
+    return out;
+}
+
 int partAt(const SectionOutline& o, const P2& x) {
     if (!inside({o.domain}, x)) return -2;
     for (size_t p = o.parts.size(); p-- > 0;)

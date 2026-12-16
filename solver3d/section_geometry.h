@@ -41,6 +41,11 @@ struct SectionOutline {
     std::function<int(const std::array<double, 2>&)> labelAt;
 };
 
+// The outline of one sector (SectorSpec in section_mesh.h): the domain becomes its part between the two rays from the
+// origin at sector.start and sector.start + 2 pi / count (the domain must hold the origin and meet each ray once); the
+// parts are cut by the arrangement. The full model is the sector repeated (its outer boundary too).
+SectionOutline sectorOutline(const SectionOutline& outline, const SectorSpec& sector);
+
 // The part painted at x (the last part whose loops contain it), -1 for air, -2 outside the domain.
 int partAt(const SectionOutline& outline, const std::array<double, 2>& x);
 

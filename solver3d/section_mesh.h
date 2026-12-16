@@ -35,6 +35,15 @@ struct BandSpec {
     int sectors = 1440;            // angular steps over the full turn
 };
 
+// One of `count` equal sectors of the full turn: from `start` [rad], a whole number of band steps, counter-clockwise
+// through 2 pi / count, the field periodic or anti-periodic (`anti`) from sector to sector (TriMesh2D::periodic).
+// count 0: the full turn.
+struct SectorSpec {
+    int count = 0;
+    bool anti = false;
+    double start = 0;
+};
+
 struct SectionMeshOptions {
     double gapSize = 0;      // element size next to the band [m]; 0: the band's angular step at rOuter
     double maxSize = 0;      // largest element size [m]; 0: 16 gapSize
@@ -47,14 +56,21 @@ struct SectionMeshOptions {
     // size is the smallest of these and the band's; next to the band circles it stays at least the band step (the
     // refinement must not split them), the bound shrinking by max(growth - 1, 0.25) per unit distance.
     std::vector<double> faceMaxSize, faceEdgeSize;
+    // A sector model: the arrangement is the sector's (sectorOutline in section_geometry.h), the band spans the sector's
+    // band steps, and the copy side is meshed as the master side turned (a refinement that splits either side is redone
+    // with both sampled at every radius split).
+    SectorSpec sector;
 };
 
 struct SectionMesh {
     TriMesh2D mesh;                       // region = arrangement face index (the band face for band triangles)
     BandSpec band;
+    SectorSpec sector;                    // a sector model (mesh.periodic holds its side pairs)
+    int firstStep = 0, steps = 0;         // the band nodes on a circle are at (firstStep + j) 2 pi / band.sectors, j < steps
+                                          // around the full turn, j <= steps in a sector (steps = band.sectors / count)
     int bandFace = -1;
     int slideLevel = 0;
-    // band node indices per sector on the sliding circle: rotor copy and stator copy
+    // band node indices per band step on the sliding circle (from firstStep): rotor copy and stator copy
     std::vector<int> slideRotor, slideStator;
     std::vector<uint8_t> rotorSide;       // per node: turns with the rotor
     double minAngleDeg = 0;               // smallest triangle angle outside the band
@@ -63,7 +79,10 @@ struct SectionMesh {
 SectionMesh buildSectionMesh(const Arrangement& arrangement, const BandSpec& band, const SectionMeshOptions& options);
 
 // The section with the rotor side turned by `steps` band steps (counter-clockwise): rotor-side nodes
-// rotate, the rotor copy of the sliding circle merges with the stator copy `steps` further on.
+// rotate, the rotor copy of the sliding circle merges with the stator copy `steps` further on. In a sector the
+// rotor turns by steps mod the sector's steps (a whole sector is the same section, with the rotor's sources of the
+// other sign when anti-periodic): the rotor nodes that pass the stator's copy side become copies of the stator's
+// sliding nodes that far from its master side.
 TriMesh2D rotatedSection(const SectionMesh& section, int steps);
 
 // VTK XML unstructured grid (.vtu, raw appended binary) of the section (triangles, region) or of a
