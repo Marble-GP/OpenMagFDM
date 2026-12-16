@@ -177,7 +177,7 @@ CaseMaterial readMaterial(const std::string& name, const YAML::Node& n, const Ex
     CaseMaterial m;
     m.name = name;
     const std::string where = "materials." + name;
-    checkKeys(n, where, {"rgb", "preset", "mu_r", "B-H", "jz", "magnetization", "lamination", "calc_force"}, {"fem_max_spacing", "coarsen", "coarsen_ratio"},
+    checkKeys(n, where, {"rgb", "preset", "mu_r", "B-H", "jz", "magnetization", "lamination", "calc_force"}, {"fem_max_spacing", "coarsen", "coarsen_ratio", "dmu_r_extrapolation"},
               warnings);
     if (n["rgb"]) {
         require(n["rgb"].IsSequence() && n["rgb"].size() == 3, where + ".rgb: three integers 0..255");
@@ -188,12 +188,16 @@ CaseMaterial readMaterial(const std::string& name, const YAML::Node& n, const Ex
         }
         m.hasRgb = true;
     }
+    // H-dependence: $H itself, also through a user variable ($Hsat, a variable named H..., is not $H)
+    auto usesH = [&](const std::string& text, const std::string& w) {
+        return ex.substitute(text, {{"H", 1.0}}, w) != ex.substitute(text, {{"H", 2.0}}, w);
+    };
     if (n["B-H"]) {
         if (n["mu_r"]) warnings.push_back(where + ": both B-H and mu_r given, B-H used");
         const YAML::Node bh = n["B-H"];
         if (bh.IsScalar()) {
             const std::string text = bh.as<std::string>();
-            require(text.find("$H") != std::string::npos, where + ".B-H: a formula of $H (B in T, H in A/m) or [[H...], [B...]]");
+            require(usesH(text, where + ".B-H"), where + ".B-H: a formula of $H (B in T, H in A/m) or [[H...], [B...]]");
             m.bh = std::make_shared<const BHCurve>(BHCurve::fromFunction([&](double h) { return ex.value(text, {{"H", h}}, where + ".B-H"); }));
         } else {
             require(bh.IsSequence() && bh.size() == 2 && bh[0].IsSequence() && bh[1].IsSequence() && bh[0].size() == bh[1].size() && bh[0].size() >= 2,
@@ -207,11 +211,40 @@ CaseMaterial readMaterial(const std::string& name, const YAML::Node& n, const Ex
             m.bh = std::make_shared<const BHCurve>(H, B);
         }
     } else if (n["mu_r"]) {
-        require(n["mu_r"].IsScalar(), where + ".mu_r: tables of mu_r are 2D only; give the B-H curve");
-        const std::string text = n["mu_r"].as<std::string>();
-        require(text.find("$H") == std::string::npos, where + ".mu_r: an H-dependent mu_r is 2D only; give the B-H curve");
-        m.mur = ex.value(text, {}, where + ".mu_r");
-        require(m.mur > 0, where + ".mu_r must be positive");
+        // mu_r is the secant permeability B / (mu0 H), as in 2D: a constant, a formula of $H or a table
+        // [[H...], [mu_r...]]; an H-dependent one becomes the B-H curve B = mu0 mu_r(H) H (above the table
+        // B continues with slope mu0, as BHCurve and the 2D table do).
+        const YAML::Node mu = n["mu_r"];
+        if (mu.IsScalar() && !usesH(mu.as<std::string>(), where + ".mu_r")) {
+            m.mur = ex.value(mu.as<std::string>(), {}, where + ".mu_r");
+            require(m.mur > 0, where + ".mu_r must be positive");
+        } else if (mu.IsScalar()) {
+            const std::string text = mu.as<std::string>();
+            // mu_r below 1 is taken as 1 (as the 2D solvers do); a non-finite value is an error, not 1
+            m.bh = std::make_shared<const BHCurve>(BHCurve::fromFunction([&](double h) {
+                const double mr = ex.value(text, {{"H", h}}, where + ".mu_r");
+                require(std::isfinite(mr), where + ".mu_r is not finite at H = " + std::to_string(h) + " A/m");
+                return kMu0 * std::max(1.0, mr) * h;
+            }));
+        } else {
+            require(mu.IsSequence() && mu.size() == 2 && mu[0].IsSequence() && mu[1].IsSequence() && mu[0].size() == mu[1].size() && mu[0].size() >= 2,
+                    where + ".mu_r: a number, a formula of $H or [[H...], [mu_r...]] of equal length (at least 2)");
+            std::vector<double> H, B;
+            for (size_t k = 0; k < mu[0].size(); ++k) {
+                const double h = ex.value(mu[0][k], {}, where + ".mu_r"), mr = ex.value(mu[1][k], {}, where + ".mu_r");
+                require(h >= 0 && (H.empty() || h > H.back()), where + ".mu_r: the H values must be nonnegative and increasing");
+                require(mr > 0, where + ".mu_r: the mu_r values must be positive");
+                if (h == 0) continue; // B = 0 there; the curve starts at the origin
+                H.push_back(h);
+                B.push_back(kMu0 * std::max(1.0, mr) * h); // mu_r below 1 is taken as 1, as in 2D
+                require(B.size() < 2 || B.back() > B[B.size() - 2],
+                        where + ".mu_r: B = mu0 mu_r H must increase with H (mu_r falls faster than 1/H near H = " + std::to_string(h) + " A/m)");
+            }
+            require(!H.empty(), where + ".mu_r: the table needs a point with H > 0");
+            // one point besides H = 0 is still a curve: above it B rises with slope mu0
+            if (H.size() == 1) m.bh = std::make_shared<const BHCurve>(std::vector<double>{0.0, H[0]}, std::vector<double>{0.0, B[0]});
+            else m.bh = std::make_shared<const BHCurve>(H, B);
+        }
     }
     if (n["jz"]) m.jz = str(n["jz"], where + ".jz");
     if (n["calc_force"]) {

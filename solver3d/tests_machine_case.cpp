@@ -514,6 +514,34 @@ int main(int argc, char** argv) {
             rejects([&] { readMachineCase(with("bad3.yaml", "angle_deg: 7", "angle_deg: 7.5")); }, "rotor turn between band steps", "whole number of band steps");
             rejects([&] { readMachineCase(with("bad4.yaml", "mu_r: 1000}", "B-H: [[-900000, 0], [0, 1.2]]}")); }, "demagnetisation curve", "2D only");
             {
+                // mu_r(H) is the secant permeability B / (mu0 H), as in 2D: a formula and a table become B-H curves
+                auto worstRatio = [](const BHCurve& a, const BHCurve& b) {
+                    double w = 0;
+                    for (double t : {.05, .3, .9, 1.4, 1.8, 2.2, 3.0}) w = std::max(w, std::abs(a.h(t) / b.h(t) - 1));
+                    return w;
+                };
+                const MachineCase cf = readMachineCase(with("mur-formula.yaml", "mu_r: 1000}", "mu_r: \"1 + 2000/(1 + $H*$H/90000)\"}"));
+                const auto& bf = cf.materials[size_t(cf.material("iron"))].bh;
+                const BHCurve rf = BHCurve::fromFunction([](double h) { return 4e-7 * kPi * (1 + 2000 / (1 + h * h / 90000)) * h; });
+                const double wf = bf ? worstRatio(*bf, rf) : 1;
+                check(wf < 1e-12, "mu_r formula of $H = the B-H curve mu0 mu_r(H) H", wf, 1e-12);
+                const MachineCase ct = readMachineCase(with("mur-table.yaml", "mu_r: 1000}", "mu_r: [[0, 100, 1000, 10000], [3000, 4000, 1500, 200]]}"));
+                const auto& bt = ct.materials[size_t(ct.material("iron"))].bh;
+                const BHCurve rt({100, 1000, 10000}, {4e-7 * kPi * 4000 * 100, 4e-7 * kPi * 1500 * 1000, 4e-7 * kPi * 200 * 10000});
+                const double wt = bt ? worstRatio(*bt, rt) : 1;
+                check(wt < 1e-12, "mu_r table [[H], [mu_r]] = the B-H table of mu0 mu_r H", wt, 1e-12);
+                const MachineCase c1 = readMachineCase(with("mur-one.yaml", "mu_r: 1000}", "mu_r: [[0, 1000], [2000, 2000]]}"));
+                const auto& b1 = c1.materials[size_t(c1.material("iron"))].bh;
+                const double b1end = 4e-7 * kPi * 2000 * 1000;
+                check(b1 && std::abs(b1->h(b1end + 1) - (1000 + 1 / (4e-7 * kPi))) < 1e-6, "a one-point mu_r table saturates above its point");
+                rejects([&] { readMachineCase(with("bad-mur3.yaml", "mu_r: 1000}", "mu_r: \"1 + 2000*sqrt(1 - $H/5000)\"}")); }, "a mu_r formula that is not finite",
+                        "materials.iron.mu_r");
+                rejects([&] { readMachineCase(with("bad-mur.yaml", "mu_r: 1000}", "mu_r: [[100, 1000], [4000, 100]]}")); }, "a mu_r table with B falling",
+                        "must increase");
+                rejects([&] { readMachineCase(with("bad-mur2.yaml", "mu_r: 1.05, magnetization", "mu_r: \"1.05 + 0*$H\", magnetization")); },
+                        "an H-dependent mu_r on a magnet", "linear mu_r");
+            }
+            {
                 const MachineCase lc = readMachineCase(with("lam.yaml", "mu_r: 1000}", "mu_r: 1000, lamination: {stacking_factor: 0.95, in_plane: false}}"));
                 const CaseMaterial& li = lc.materials[size_t(lc.material("iron"))];
                 check(li.stackingFactor == .95 && !li.laminateInPlane, "lamination: stacking factor and in-plane flag");

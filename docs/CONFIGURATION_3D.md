@@ -296,7 +296,11 @@ materials:
             lamination: { stacking_factor: 0.95, in_plane: true } }
 ```
 
-- `mu_r`: a constant. An H-dependent `mu_r` and tables of `mu_r` are 2D only.
+- `mu_r`: a constant, a formula of `$H` or a table `[[H...], [mu_r...]]`
+  (H >= 0, increasing). As in 2D, `mu_r` is B / (mu0 H): an H-dependent `mu_r`
+  is the B-H curve B = mu0 mu_r(H) H, and values below 1 count as 1. Above the last table point B rises with slope mu0;
+  `dmu_r_extrapolation` is 2D only (ignored with a warning). A magnet needs a
+  constant `mu_r`.
 - `B-H`: a formula of `$H` (B in T, H in A/m) or a table `[[H...], [B...]]`
   with H >= 0. Demagnetisation curves (H < 0) are 2D only: give a magnet its
   `Br` and recoil `mu_r`.
@@ -434,6 +438,6 @@ Steps count from 0, as in 2D.
 ## Not in 3D
 
 Sector models with periodic or anti-periodic boundaries, demagnetisation
-curves, H-dependent `mu_r`, point and path flux linkage, domain decomposition,
+curves, `dmu_r_extrapolation`, point and path flux linkage, domain decomposition,
 2D boundary conditions, Amperian and Maxwell-stress force estimators (3D forces
 are virtual work), eddy currents.
