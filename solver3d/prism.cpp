@@ -1363,4 +1363,42 @@ PrismResult solvePrism(const PrismModel& model, const MagnetoOptions& options, c
     const bool nonlinear = some(model.curve) || some(model.curveZ);
     return nonlinear ? solveNewton(model, options, newton) : solveLinear(model, options);
 }
+
+void prismStress(const PrismModel& model, size_t p, const Vec& B, double T[3][3]) {
+    // the law as lawPass evaluates it: isotropic over all of B, or laminated (in-plane law over B_xy, axial over B_z)
+    const BHCurve* curve = model.curve.empty() ? nullptr : model.curve[p];
+    const bool lam = laminated(model, p);
+    const Vec Bp = lam ? Vec{B[0], B[1], 0} : B;
+    const double bb = std::sqrt(dot(Bp, Bp));
+    double nu, e;
+    if (curve) {
+        nu = curve->nu(bb);
+        e = curve->energy(bb);
+    } else {
+        nu = model.nu[p];
+        e = .5 * nu * bb * bb;
+    }
+    double nuz = nu;
+    if (lam) {
+        const BHCurve* cz = model.curveZ.empty() ? nullptr : model.curveZ[p];
+        const double bz = std::abs(B[2]);
+        if (cz) {
+            nuz = cz->nu(bz);
+            e += cz->energy(bz);
+        } else {
+            nuz = model.nuZ[p];
+            e += .5 * nuz * bz * bz;
+        }
+    }
+    const Vec H = lam ? Vec{nu * B[0], nu * B[1], nuz * B[2]} : Vec{nu * B[0], nu * B[1], nu * B[2]};
+    const double coenergy = dot(H, B) - e;
+    for (int i = 0; i < 3; ++i)
+        for (int j = 0; j < 3; ++j) T[i][j] = H[size_t(i)] * B[size_t(j)] - (i == j ? coenergy : 0);
+    if (model.magnetization.empty()) return;
+    const Vec& M = model.magnetization[p];
+    if (M[0] == 0 && M[1] == 0 && M[2] == 0) return;
+    const double mb = dot(M, B);
+    for (int i = 0; i < 3; ++i)
+        for (int j = 0; j < 3; ++j) T[i][j] += -M[size_t(i)] * B[size_t(j)] - B[size_t(i)] * M[size_t(j)] + (i == j ? mb : 0);
+}
 } // namespace omfdm::d3

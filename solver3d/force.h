@@ -50,4 +50,27 @@ struct PrismVirtualWorkOptions {
 // rest (class-1 prisms and the walls); all of them add up to zero up to rounding.
 std::vector<BodyForce> partitionVirtualWork(const PrismMesh& mesh, const std::vector<double>& a, const std::vector<int>& prismClass,
                                             int bodies, const PrismVirtualWorkOptions& options = {}, size_t* contacts = nullptr);
+
+// Bodies that may touch each other and the boundary, every solid in some body (no "rest" of solids). The weight of a
+// body is 1 on its nodes and 0 on the other bodies' nodes; where bodies meet, the magnetised ones (iron, magnets)
+// among them share the node equally, or all of them when none is magnetised (a coil against iron leaves the node to
+// the iron); a node of the boundary that no body touches is the boundary's (an extra seed, so the boundary under a
+// body moves with it: it is the body's outer surface, with no field beyond). The weight then varies inside solids
+// too, so every prism is integrated with its material's stress T = H (x) B - w' I (`stress`, prismStress in prism.h),
+// the derivative of its energy under the deformation:
+//   F_C = - sum over prisms of int T grad(g_C) dV.
+// In the continuum this is, for every body, the jump of T across each interface of the body times the body's weight
+// there (1 against air, a coil or the boundary; the share at a contact) plus its Lorentz force int J x B; the jump
+// between two parts of one material vanishes, so a cut through iron carries no force. Bodies surrounded by air get
+// partitionVirtualWork's value for the same seeds (up to rounding).
+struct ContactVirtualWorkOptions {
+    Vec torqueCentre{0, 0, 0}; // torque reference point [m]
+    bool wallEnds = false;     // the bottom and top planes are boundary too (no body may reach them; see above)
+    // T_ij of prism `prism` at B: the force direction i against the weight gradient j (required)
+    std::function<void(size_t prism, const Vec& B, double T[3][3])> stress;
+};
+// prismBody: per prism, -1 for air, else its body in [0, bodies); magnetic: per prism, iron or magnet. Returns
+// bodies + 1 entries, the bodies and then the boundary; all of them add up to zero up to rounding.
+std::vector<BodyForce> contactVirtualWork(const PrismMesh& mesh, const std::vector<double>& a, const std::vector<int>& prismBody,
+                                          const std::vector<uint8_t>& magnetic, int bodies, const ContactVirtualWorkOptions& options);
 } // namespace omfdm::d3

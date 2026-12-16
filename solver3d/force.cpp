@@ -3,6 +3,7 @@
 #include <cmath>
 #include <functional>
 #include <limits>
+#include <map>
 #include <queue>
 
 namespace omfdm::d3 {
@@ -135,39 +136,23 @@ std::vector<BodyForce> partitionVirtualWork(const MagnetoModel& model, const Mag
     return out;
 }
 
-std::vector<BodyForce> partitionVirtualWork(const PrismMesh& m, const std::vector<double>& a, const std::vector<int>& prismClass,
-                                            int bodies, const PrismVirtualWorkOptions& options, size_t* contacts) {
-    require(bodies >= 0, "Negative body count");
-    require(prismClass.size() == m.prisms(), "Prism class size mismatch");
-    require(a.size() == m.edges(), "Edge vector size mismatch");
-    const size_t N = m.sectionNodes(), T = m.sectionTriangles(), L = m.layers(), NN = m.nodes(), P = m.prisms();
-    const int rest = bodies, seeds = bodies + 1;
-    std::vector<BodyForce> out(static_cast<size_t>(seeds));
+namespace {
+// Owners of the prism nodes: a node with entries [start[i], start[i + 1]) is fixed, each listed seed taking its share
+// (the shares add up to 1); a node without entries is free.
+struct NodeOwners {
+    std::vector<size_t> start;
+    std::vector<std::pair<int, double>> entries;
+};
+using StressFn = std::function<void(size_t prism, const Vec& B, double T[3][3])>;
 
-    // Node seeds: bodies win over the rest; the walls are rest unless a body touches there.
-    std::vector<int> seedOf(NN, -1);
-    size_t contact = 0;
-    for (size_t p = 0; p < P; ++p) {
-        const int c = prismClass[p];
-        require(c >= 0 && c < bodies + 2, "Prism class out of range");
-        if (c == 0) continue;
-        const int s = c == 1 ? rest : c - 2;
-        const size_t t = p % T, l = p / T;
-        for (size_t k = 0; k < 6; ++k) {
-            int& slot = seedOf[(l + k / 3) * N + size_t(m.section.triangles[t][k % 3])];
-            if (slot == -1) slot = s;
-            else if (slot != s) {
-                ++contact;
-                if (slot == rest) slot = s;
-            }
-        }
-    }
-    for (size_t i = 0; i < NN; ++i) {
-        const size_t l = i / N;
-        const bool wall = m.topology.boundaryNode[i % N] || (options.wallEnds && (l == 0 || l == L));
-        if (wall && seedOf[i] == -1) seedOf[i] = rest;
-    }
-    if (contacts) *contacts = contact;
+// The partition-of-unity virtual work of every seed: fixed nodes carry their shares, a free node
+//   g_s = (1 / d_s) / sum_k (1 / d_k),
+// d_k the distance along mesh edges from the nodes where seed k has a share. The prisms that `integrated` admits add
+// -int T grad(g_s) dV with the stress T of `stress` (six-point rule); the torque is taken about `o`.
+std::vector<BodyForce> prismVirtualWork(const PrismMesh& m, const std::vector<double>& a, const NodeOwners& own, int seeds,
+                                        const std::function<bool(size_t)>& integrated, const StressFn& stress, const Vec& o) {
+    const size_t N = m.sectionNodes(), T = m.sectionTriangles(), L = m.layers(), NN = m.nodes(), P = m.prisms();
+    std::vector<BodyForce> out(static_cast<size_t>(seeds));
 
     // Distance from every seed along the mesh edges (Dijkstra).
     std::vector<std::vector<std::pair<size_t, double>>> adjacent(N);
@@ -185,7 +170,8 @@ std::vector<BodyForce> partitionVirtualWork(const PrismMesh& m, const std::vecto
         using Item = std::pair<double, size_t>;
         std::priority_queue<Item, std::vector<Item>, std::greater<>> pq;
         for (size_t i = 0; i < NN; ++i)
-            if (seedOf[i] == s) { d[i] = 0; pq.push({0.0, i}); }
+            for (size_t k = own.start[i]; k < own.start[i + 1]; ++k)
+                if (own.entries[k].first == s && own.entries[k].second > 0) { d[i] = 0; pq.push({0.0, i}); }
         auto relax = [&](double du, size_t v, double len) {
             if (du + len < d[v]) { d[v] = du + len; pq.push({du + len, v}); }
         };
@@ -199,30 +185,34 @@ std::vector<BodyForce> partitionVirtualWork(const PrismMesh& m, const std::vecto
             if (l < L) relax(du, u + N, m.z[l + 1] - m.z[l]);
         }
     }
+    std::vector<double> sum(NN, 0.0);
+    #pragma omp parallel for schedule(static)
+    for (std::ptrdiff_t i = 0; i < std::ptrdiff_t(NN); ++i)
+        if (own.start[size_t(i)] == own.start[size_t(i) + 1])
+            for (int k = 0; k < seeds; ++k) sum[size_t(i)] += 1.0 / dist[size_t(k)][size_t(i)];
     auto weight = [&](int s, size_t node) -> double {
-        const int q = seedOf[node];
-        if (q >= 0) return q == s ? 1.0 : 0.0;
-        double sum = 0;
-        for (int k = 0; k < seeds; ++k) sum += 1.0 / dist[size_t(k)][node];
-        return sum > 0 ? (1.0 / dist[size_t(s)][node]) / sum : 0.0;
+        if (own.start[node] != own.start[node + 1]) {
+            for (size_t k = own.start[node]; k < own.start[node + 1]; ++k)
+                if (own.entries[k].first == s) return own.entries[k].second;
+            return 0.0;
+        }
+        return sum[node] > 0 ? (1.0 / dist[size_t(s)][node]) / sum[node] : 0.0;
     };
 
-    // Stress of the air prisms against the weight gradients, in fixed chunks summed in order (the result does
-    // not depend on the thread count).
+    // Stress against the weight gradients, in fixed chunks summed in order (the result does not depend on the thread
+    // count).
     const double kBary[3][3] = {{.5, .5, 0}, {0, .5, .5}, {.5, 0, .5}};
     const double kZeta[2] = {.5 - 0.28867513459481288225, .5 + 0.28867513459481288225};
     const size_t chunk = 1024;
     const int chunks = int((P + chunk - 1) / chunk);
     std::vector<std::vector<BodyForce>> partial(static_cast<size_t>(chunks), std::vector<BodyForce>(static_cast<size_t>(seeds)));
-    const double nu = options.airReluctivity;
-    const Vec& o = options.torqueCentre;
     #pragma omp parallel for schedule(dynamic, 4)
     for (int c = 0; c < chunks; ++c) {
         auto& acc = partial[size_t(c)];
         std::vector<double> gv(static_cast<size_t>(seeds) * 6);
         std::vector<uint8_t> active(static_cast<size_t>(seeds));
         for (size_t p = size_t(c) * chunk; p < std::min(P, size_t(c + 1) * chunk); ++p) {
-            if (prismClass[p] != 0) continue;
+            if (!integrated(p)) continue;
             const size_t t = p % T, l = p / T;
             const auto& v = m.section.triangles[t];
             bool any = false;
@@ -249,10 +239,8 @@ std::vector<BodyForce> partitionVirtualWork(const PrismMesh& m, const std::vecto
                     const Vec B = prismB(m, a, p, lam[0], lam[1], zeta);
                     const Vec x{lam[0] * q[0][0] + lam[1] * q[1][0] + lam[2] * q[2][0], lam[0] * q[0][1] + lam[1] * q[1][1] + lam[2] * q[2][1],
                                 m.z[l] + zeta * h};
-                    const double b2 = .5 * (B[0] * B[0] + B[1] * B[1] + B[2] * B[2]);
                     double S[3][3];
-                    for (int i = 0; i < 3; ++i)
-                        for (int j = 0; j < 3; ++j) S[i][j] = nu * (B[size_t(i)] * B[size_t(j)] - (i == j ? b2 : 0));
+                    stress(p, B, S);
                     const Vec r{x[0] - o[0], x[1] - o[1], x[2] - o[2]};
                     for (int s = 0; s < seeds; ++s) {
                         if (!active[size_t(s)]) continue;
@@ -286,5 +274,112 @@ std::vector<BodyForce> partitionVirtualWork(const PrismMesh& m, const std::vecto
             b.scale += acc[size_t(s)].scale;
         }
     return out;
+}
+
+bool wallNode(const PrismMesh& m, size_t i, bool wallEnds) {
+    const size_t N = m.sectionNodes(), l = i / N;
+    return m.topology.boundaryNode[i % N] || (wallEnds && (l == 0 || l == m.layers()));
+}
+} // namespace
+
+std::vector<BodyForce> partitionVirtualWork(const PrismMesh& m, const std::vector<double>& a, const std::vector<int>& prismClass,
+                                            int bodies, const PrismVirtualWorkOptions& options, size_t* contacts) {
+    require(bodies >= 0, "Negative body count");
+    require(prismClass.size() == m.prisms(), "Prism class size mismatch");
+    require(a.size() == m.edges(), "Edge vector size mismatch");
+    const size_t N = m.sectionNodes(), T = m.sectionTriangles(), NN = m.nodes(), P = m.prisms();
+    const int rest = bodies, seeds = bodies + 1;
+
+    // Node seeds: bodies win over the rest; the walls are rest unless a body touches there.
+    std::vector<int> seedOf(NN, -1);
+    size_t contact = 0;
+    for (size_t p = 0; p < P; ++p) {
+        const int c = prismClass[p];
+        require(c >= 0 && c < bodies + 2, "Prism class out of range");
+        if (c == 0) continue;
+        const int s = c == 1 ? rest : c - 2;
+        const size_t t = p % T, l = p / T;
+        for (size_t k = 0; k < 6; ++k) {
+            int& slot = seedOf[(l + k / 3) * N + size_t(m.section.triangles[t][k % 3])];
+            if (slot == -1) slot = s;
+            else if (slot != s) {
+                ++contact;
+                if (slot == rest) slot = s;
+            }
+        }
+    }
+    for (size_t i = 0; i < NN; ++i)
+        if (seedOf[i] == -1 && wallNode(m, i, options.wallEnds)) seedOf[i] = rest;
+    if (contacts) *contacts = contact;
+    NodeOwners own;
+    own.start.resize(NN + 1, 0);
+    for (size_t i = 0; i < NN; ++i) {
+        if (seedOf[i] >= 0) own.entries.push_back({seedOf[i], 1.0});
+        own.start[i + 1] = own.entries.size();
+    }
+    // the air prisms alone, with the Maxwell stress of air
+    const double nu = options.airReluctivity;
+    return prismVirtualWork(
+        m, a, own, seeds, [&](size_t p) { return prismClass[p] == 0; },
+        [nu](size_t, const Vec& B, double S[3][3]) {
+            const double b2 = .5 * (B[0] * B[0] + B[1] * B[1] + B[2] * B[2]);
+            for (int i = 0; i < 3; ++i)
+                for (int j = 0; j < 3; ++j) S[i][j] = nu * (B[size_t(i)] * B[size_t(j)] - (i == j ? b2 : 0));
+        },
+        options.torqueCentre);
+}
+
+std::vector<BodyForce> contactVirtualWork(const PrismMesh& m, const std::vector<double>& a, const std::vector<int>& prismBody,
+                                          const std::vector<uint8_t>& magnetic, int bodies, const ContactVirtualWorkOptions& options) {
+    require(bodies >= 0, "Negative body count");
+    require(prismBody.size() == m.prisms() && magnetic.size() == m.prisms(), "Prism body size mismatch");
+    require(a.size() == m.edges(), "Edge vector size mismatch");
+    require(bool(options.stress), "contactVirtualWork needs the material stress");
+    const size_t N = m.sectionNodes(), T = m.sectionTriangles(), NN = m.nodes(), P = m.prisms();
+    const int boundary = bodies, seeds = bodies + 1;
+
+    // The bodies touching every node (with whether they are magnetised there), in prism order; most nodes touch one.
+    std::vector<int> first(NN, -1);
+    std::vector<uint8_t> firstMagnetic(NN, 0);
+    std::map<size_t, std::vector<std::pair<int, uint8_t>>> more;
+    for (size_t p = 0; p < P; ++p) {
+        const int b = prismBody[p];
+        if (b < 0) continue;
+        require(b < bodies, "Prism body out of range");
+        const size_t t = p % T, l = p / T;
+        for (size_t k = 0; k < 6; ++k) {
+            const size_t i = (l + k / 3) * N + size_t(m.section.triangles[t][k % 3]);
+            if (first[i] == -1 || first[i] == b) {
+                first[i] = b;
+                firstMagnetic[i] = firstMagnetic[i] || magnetic[p];
+                continue;
+            }
+            auto& list = more[i];
+            auto it = std::find_if(list.begin(), list.end(), [b](const auto& e) { return e.first == b; });
+            if (it == list.end()) list.push_back({b, magnetic[p]});
+            else it->second = it->second || magnetic[p];
+        }
+    }
+    // Owners: a node where bodies meet is shared equally by the magnetised ones among them, else by all of them; a
+    // node of the boundary that no body touches is the boundary's.
+    NodeOwners own;
+    own.start.resize(NN + 1, 0);
+    for (size_t i = 0; i < NN; ++i) {
+        if (first[i] >= 0) {
+            std::vector<std::pair<int, uint8_t>> touching{{first[i], firstMagnetic[i]}};
+            if (const auto it = more.find(i); it != more.end()) touching.insert(touching.end(), it->second.begin(), it->second.end());
+            std::sort(touching.begin(), touching.end());
+            const bool anyMagnetic = std::any_of(touching.begin(), touching.end(), [](const auto& e) { return e.second != 0; });
+            size_t owners = 0;
+            for (const auto& e : touching) owners += !anyMagnetic || e.second ? 1 : 0;
+            for (const auto& e : touching)
+                if (!anyMagnetic || e.second) own.entries.push_back({e.first, 1.0 / double(owners)});
+        } else if (wallNode(m, i, options.wallEnds)) {
+            own.entries.push_back({boundary, 1.0});
+        }
+        own.start[i + 1] = own.entries.size();
+    }
+    // every prism where a weight varies, with its material's stress
+    return prismVirtualWork(m, a, own, seeds, [](size_t) { return true; }, options.stress, options.torqueCentre);
 }
 } // namespace omfdm::d3

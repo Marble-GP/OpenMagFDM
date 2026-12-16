@@ -194,6 +194,15 @@ PrismResult solvePrism(const PrismModel& model, const MagnetoOptions& options = 
 // Flux density inside a prism at barycentric (l0, l1, 1 - l0 - l1) and zeta in [0, 1].
 Vec prismB(const PrismMesh& mesh, const std::vector<double>& a, size_t prism, double l0, double l1, double zeta);
 
+// Stress of prism p at flux density B for the virtual work of a deformation (force.h, contactVirtualWork): the
+// derivative of its energy int e(B) dV with B carried like a flux (B -> F B / det F under x -> x + u, F = I + grad u),
+//   T_ij = H_i B_j - w' delta_ij,   H = de/dB,   w' = H . B - e,
+// for the prism's law e(B) (linear nu, B-H curve, laminated: in-plane and axial laws), and for a magnet
+// (e = e_law - M0 . B with M0 carried like B: the moment moves with the material)
+//   T_ij = H_law,i B_j - M0_i B_j - B_i M0_j - (w'_law - M0 . B) delta_ij.
+// For air T is the Maxwell stress nu0 (B B - |B|^2 I / 2). A current density carried like B adds nothing.
+void prismStress(const PrismModel& model, size_t prism, const Vec& B, double T[3][3]);
+
 // Six-point rule (triangle edge midpoints x two-point Gauss in z), exact for the products of two
 // fields of the element: f(prism, point, weight, B at the point).
 void forEachQuadraturePoint(const PrismMesh& mesh, const std::vector<double>& a,

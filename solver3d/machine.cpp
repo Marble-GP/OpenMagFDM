@@ -79,6 +79,11 @@ QuasiStaticMachine::QuasiStaticMachine(MachineModel model, MagnetoOptions option
     for (int r : sm.mesh.region) faces = std::max(faces, r + 1);
     require(model_.materials.size() >= size_t(faces), "Machine model: a material for every face of the section");
     const size_t M = model_.materials.size();
+    require(model_.bodies >= 0, "Machine model: negative body count");
+    if (model_.bodies > 0) {
+        require(model_.faceBody.size() == M, "Machine model: a body (or -1) for every face");
+        for (int b : model_.faceBody) require(b >= -1 && b < model_.bodies, "Machine model: face body out of range");
+    }
     inPlane_.assign(M, nullptr);
     axial_.assign(M, nullptr);
     nuInPlane_.assign(M, 0.0);
@@ -424,6 +429,10 @@ MachineSolution QuasiStaticMachine::solve(const MachineState& state, bool warmSt
     for (size_t k = 0; k < coilFaces_.size(); ++k) windingOf[size_t(coilFaces_[k])] = int(k);
     pm.windings.resize(coilFaces_.size());
     std::vector<int> forceClass(model_.virtualWork ? P : 0, 0);
+    // body forces: every solid prism in a body (the faces' bodies, the others in body `bodies`), iron and magnets flagged
+    const bool bodies = model_.bodies > 0;
+    std::vector<int> prismBody(bodies ? P : 0, -1);
+    std::vector<uint8_t> prismMagnetic(bodies ? P : 0, 0);
     for (size_t p = 0; p < P; ++p) {
         const size_t t = p % T;
         const int f = mesh.section.region[t];
@@ -442,8 +451,13 @@ MachineSolution QuasiStaticMachine::solve(const MachineState& state, bool warmSt
         }
         const std::array<double, 2>& m0 = magnet0_[t];
         const bool magnet = m0[0] != 0 || m0[1] != 0;
-        if (model_.virtualWork && (rotorTriangle_[t] || carries || (inside && (m.mur != 1 || m.bh || magnet))))
+        const bool magnetised = inside && (m.mur != 1 || m.bh || magnet);
+        if (model_.virtualWork && (rotorTriangle_[t] || carries || magnetised))
             forceClass[p] = rotorTriangle_[t] ? 2 : 1;
+        if (bodies && (carries || magnetised)) {
+            prismBody[p] = model_.faceBody[size_t(f)] >= 0 ? model_.faceBody[size_t(f)] : model_.bodies;
+            prismMagnetic[p] = magnetised;
+        }
         if (!inside) continue;
         pm.nu[p] = 1 / (kMu0 * m.mur);
         if (m.bh) pm.curve[p] = m.bh.get();
@@ -483,6 +497,7 @@ MachineSolution QuasiStaticMachine::solve(const MachineState& state, bool warmSt
             ringPrisms.push_back(p);
             ringDirection.push_back(dir);
             if (model_.virtualWork) forceClass[p] = 1;
+            if (bodies) prismBody[p] = model_.bodies;
         }
     }
     pm.divergentWindings = model_.coilEnds != MachineModel::CoilEnds::Extended;
@@ -539,6 +554,17 @@ MachineSolution QuasiStaticMachine::solve(const MachineState& state, bool warmSt
         if (m.phaseSign != 0 && area > 0) out.fluxLinkage[size_t(m.phase)] += (m.phaseSign > 0 ? 1 : -1) * m.turns * psi / area;
     }
     if (model_.virtualWork) out.virtualWork = partitionVirtualWork(mesh, r.a, forceClass, 1);
+    if (bodies) {
+        // the end planes are boundary when no iron or magnet reaches them (air layers; coil sides may run through them,
+        // as Extended coils do, and keep their own end faces); an extruded model, its iron through the ends, leaves them free
+        ContactVirtualWorkOptions vo;
+        const size_t L = mesh.layers();
+        vo.wallEnds = true;
+        for (size_t t = 0; t < T && vo.wallEnds; ++t)
+            vo.wallEnds = !prismMagnetic[t] && !prismMagnetic[(L - 1) * T + t];
+        vo.stress = [&pm](size_t p, const Vec& B, double S[3][3]) { prismStress(pm, p, B, S); };
+        out.bodyForces = contactVirtualWork(mesh, r.a, prismBody, prismMagnetic, model_.bodies + 1, vo);
+    }
     mesh_ = std::move(mesh);
     field_ = std::move(r);
     last_ = state;

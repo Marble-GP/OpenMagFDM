@@ -177,7 +177,7 @@ CaseMaterial readMaterial(const std::string& name, const YAML::Node& n, const Ex
     CaseMaterial m;
     m.name = name;
     const std::string where = "materials." + name;
-    checkKeys(n, where, {"rgb", "preset", "mu_r", "B-H", "jz", "magnetization", "lamination"}, {"calc_force", "fem_max_spacing", "coarsen", "coarsen_ratio"},
+    checkKeys(n, where, {"rgb", "preset", "mu_r", "B-H", "jz", "magnetization", "lamination", "calc_force"}, {"fem_max_spacing", "coarsen", "coarsen_ratio"},
               warnings);
     if (n["rgb"]) {
         require(n["rgb"].IsSequence() && n["rgb"].size() == 3, where + ".rgb: three integers 0..255");
@@ -214,6 +214,11 @@ CaseMaterial readMaterial(const std::string& name, const YAML::Node& n, const Ex
         require(m.mur > 0, where + ".mu_r must be positive");
     }
     if (n["jz"]) m.jz = str(n["jz"], where + ".jz");
+    if (n["calc_force"]) {
+        bool v = false;
+        require(n["calc_force"].IsScalar() && YAML::convert<bool>::decode(n["calc_force"], v), where + ".calc_force must be true or false");
+        m.calcForce = v;
+    }
     if (n["magnetization"]) {
         require(!m.bh, where + ": a magnet needs a linear mu_r (its recoil permeability), not a B-H curve");
         m.magnetization = magnetizationPattern(n["magnetization"], m.mur, ex, where + ".magnetization", warnings);
@@ -582,8 +587,10 @@ MachineCase readMachineCase(const fs::path& yamlPath) {
         const double j0 = ex.value(m.jz, {{"step", 0}, {"A", 1}}, "materials." + m.name + ".jz");
         if (j0 != 0 || m.jz.find('$') != std::string::npos) m.winding = true;
     }
-    for (const auto& m : c.materials)
+    for (const auto& m : c.materials) {
         require(!m.winding || m.stackingFactor == 1, "materials." + m.name + ".lamination: a winding or flux_linkage material cannot be laminated");
+        if (m.calcForce && m.air()) w.push_back("materials." + m.name + ".calc_force: an air material is no body (no force reported)");
+    }
 
     // rotor steps
     if (const YAML::Node t = y["transient"]) {
@@ -1097,6 +1104,47 @@ int runMachineCase(const fs::path& yaml, const fs::path& output, const CaseHooks
                 }
             }
         }
+        // forces: a body per solid material and side of the band, every solid in one (so a material's row does not
+        // depend on which other materials report theirs); the calc_force ones are written, the rest summed in _other
+        std::vector<std::string> bodyName;
+        std::vector<uint8_t> bodyReported;
+        bool forces = std::any_of(c.materials.begin(), c.materials.end(), [](const CaseMaterial& m) { return m.calcForce && !m.air(); });
+        if (forces) {
+            std::vector<int> faceSide(arr.faces.size(), -1); // 1 rotor side, 0 stator side
+            for (size_t t = 0; t < sm.mesh.triangles.size(); ++t) {
+                const int f = sm.mesh.region[t];
+                if (f == sm.bandFace || faceSide[size_t(f)] >= 0) continue;
+                const auto& v = sm.mesh.triangles[t];
+                faceSide[size_t(f)] = sm.rotorSide[size_t(v[0])] && sm.rotorSide[size_t(v[1])] && sm.rotorSide[size_t(v[2])] ? 1 : 0;
+            }
+            std::vector<std::array<uint8_t, 2>> has(c.materials.size(), {0, 0});
+            for (size_t f = 0; f < arr.faces.size(); ++f)
+                if (faceMaterial[f] >= 0 && faceSide[f] >= 0 && !c.materials[size_t(faceMaterial[f])].air())
+                    has[size_t(faceMaterial[f])][size_t(faceSide[f])] = 1;
+            std::vector<std::array<int, 2>> bodyOf(c.materials.size(), {-1, -1});
+            for (size_t m = 0; m < c.materials.size(); ++m) {
+                const CaseMaterial& cm = c.materials[m];
+                if (cm.calcForce && !cm.air() && !has[m][0] && !has[m][1]) {
+                    const std::string text = "materials." + cm.name + ".calc_force: the material has no face in the section (no force reported)";
+                    report["warnings"].push_back(text);
+                    log << "warning: " << text << '\n';
+                }
+                for (int side : {1, 0})
+                    if (has[m][size_t(side)]) {
+                        bodyOf[m][size_t(side)] = int(bodyName.size());
+                        bodyName.push_back(cm.name + (has[m][0] && has[m][1] ? (side ? "@rotor" : "@stator") : ""));
+                        bodyReported.push_back(cm.calcForce);
+                    }
+            }
+            // no calc_force material has a face (warned above): no bodies, no Forces output
+            forces = std::any_of(bodyReported.begin(), bodyReported.end(), [](uint8_t r) { return r != 0; });
+            if (forces) {
+                model.faceBody.assign(arr.faces.size(), -1);
+                for (size_t f = 0; f < arr.faces.size(); ++f)
+                    if (faceMaterial[f] >= 0 && faceSide[f] >= 0) model.faceBody[f] = bodyOf[size_t(faceMaterial[f])][size_t(faceSide[f])];
+                model.bodies = int(bodyName.size());
+            }
+        }
         QuasiStaticMachine machine(model, c.linear, c.newton);
         const bool nonlinear = std::any_of(c.materials.begin(), c.materials.end(), [](const CaseMaterial& m) { return m.bh != nullptr; });
         const double length = c.z1 - c.z0, dphi = 2 * kPi / c.band.sectors;
@@ -1106,6 +1154,12 @@ int runMachineCase(const fs::path& yaml, const fs::path& output, const CaseHooks
         std::ofstream torque = openCsv(output / "Torque" / "torque.csv");
         torque << "step,rotor_angle_deg,torque_Nm,torque_Nm_per_m,band_layer_min_Nm,band_layer_max_Nm" << (c.virtualWork ? ",puvw_torque_Nm" : "")
                << ",coenergy_J,energy_J,gap_rms_Br_T,converged,newton_iterations,cg_iterations,residual,seconds\n";
+        std::ofstream forcesCsv;
+        if (forces) {
+            fs::create_directories(output / "Forces");
+            forcesCsv = openCsv(output / "Forces" / "forces.csv");
+            forcesCsv << "step,rotor_angle_deg,body,force_x_N,force_y_N,force_z_N,torque_x_Nm,torque_y_Nm,torque_z_Nm\n";
+        }
         std::ofstream flux, windings;
         if (!c.flux.empty() || !groups.empty()) {
             fs::create_directories(output / "FluxLinkage");
@@ -1155,6 +1209,28 @@ int runMachineCase(const fs::path& yaml, const fs::path& output, const CaseHooks
             torque << ',' << r.coenergy << ',' << r.energy << ',' << std::sqrt(br2 / hz) << ',' << (r.converged ? 1 : 0) << ',' << r.newtonIterations << ','
                    << r.iterations << ',' << r.relativeResidual << ',' << r.seconds << '\n'
                    << std::flush;
+            if (forcesCsv.is_open()) {
+                auto row = [&](const std::string& name, const Vec& f, const Vec& t) {
+                    forcesCsv << step << ',' << r.angle * 180 / kPi << ',' << name;
+                    for (double x : f) forcesCsv << ',' << x;
+                    for (double x : t) forcesCsv << ',' << x;
+                    forcesCsv << '\n';
+                };
+                Vec otherForce{0, 0, 0}, otherTorque{0, 0, 0};
+                for (size_t k = 0; k < r.bodyForces.size(); ++k) {
+                    const BodyForce& b = r.bodyForces[k];
+                    if (k < bodyName.size() && bodyReported[k]) {
+                        row(bodyName[k], b.force, b.torque);
+                        continue;
+                    }
+                    for (size_t i = 0; i < 3; ++i) {
+                        otherForce[i] += b.force[i];
+                        otherTorque[i] += b.torque[i];
+                    }
+                }
+                row("_other", otherForce, otherTorque);
+                forcesCsv << std::flush;
+            }
             if (flux.is_open() || windings.is_open()) {
                 std::vector<double> psiSum(c.materials.size(), 0), areaSum(c.materials.size(), 0), groupPsi(groups.size(), 0);
                 for (size_t k = 0; k < coilFaces.size(); ++k) {
@@ -1208,6 +1284,14 @@ int runMachineCase(const fs::path& yaml, const fs::path& output, const CaseHooks
         report["mesh"]["edges"] = machine.mesh().edges();
         report["solver"] = {{"nonlinear", nonlinear},      {"converged", allConverged}, {"max_newton_iterations", maxNewton},
                             {"max_cg_iterations", maxCg}, {"max_residual", maxResidual}};
+        if (forces) {
+            Json reported = Json::array(), other = Json::array();
+            for (size_t k = 0; k < bodyName.size(); ++k) (bodyReported[k] ? reported : other).push_back(bodyName[k]);
+            report["forces"] = {{"bodies", reported},
+                                {"other_bodies", other},
+                                {"method", "virtual work (partition of unity; contacts shared by the magnetised parts, the boundary under a body moves with it)"},
+                                {"details", "Forces/forces.csv"}};
+        }
         report["steps"] = {{"total", c.totalSteps},
                            {"solved", solved},
                            {"converged", convergedSteps},

@@ -69,6 +69,12 @@ struct MachineModel {
     // rotor side of the band is the body; the stator-side parts, the coils and the outer boundary are the rest; the
     // weight varies in the band and the stator-side air.
     bool virtualWork = false;
+    // Forces on bodies (force.h, contactVirtualWork), with bodies > 0: per face (arrangement face index) its body in
+    // [0, bodies), -1 for none. The solid prisms of a face (iron or magnet inside its axial extent, a coil side where it
+    // carries current) belong to the face's body; solid prisms of faces without one and the end rings form one more body
+    // (index `bodies`). Bodies may touch each other and the boundary (MachineSolution::bodyForces).
+    std::vector<int> faceBody;
+    int bodies = 0;
 };
 
 struct MachineState {
@@ -119,6 +125,9 @@ struct MachineSolution {
     std::vector<double> sideLinkage;
     // With MachineModel::virtualWork: the rotor, then the rest (force.h); torque about the z axis.
     std::vector<BodyForce> virtualWork;
+    // With MachineModel::bodies > 0: per body, then the other solids, then the boundary (force.h, contactVirtualWork);
+    // torques about the origin. They add up to zero.
+    std::vector<BodyForce> bodyForces;
 };
 
 // The solution of every step is gauged (MagnetoOptions::gaugeSolution) so that warm starts stay clean.

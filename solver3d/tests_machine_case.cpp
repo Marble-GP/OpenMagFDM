@@ -9,6 +9,7 @@
 #include <iostream>
 #include <map>
 #include <sstream>
+#include <stdexcept>
 
 using namespace omfdm::d3;
 
@@ -297,6 +298,75 @@ int main(int argc, char** argv) {
             check(std::abs(wl[0][1] / (5e6 * std::cos(.4)) - 1) < 1e-12, "winding current density of step 0");
             const std::string svg = read(dir / "out" / "Mesh" / "section_check.svg");
             check(svg.find("coil_A_pos") != std::string::npos && svg.find("</svg>") != std::string::npos, "section check figure with the material table");
+        }
+        std::cout << "forces on the materials with calc_force\n";
+        {
+            // rows of Forces/forces.csv: body name -> force and torque, per step
+            auto forceRows = [](const fs::path& path) {
+                std::vector<std::map<std::string, std::vector<double>>> steps;
+                std::ifstream f(path);
+                std::string line;
+                std::getline(f, line);
+                while (std::getline(f, line)) {
+                    std::stringstream s(line);
+                    std::string cell, name;
+                    std::vector<double> values;
+                    for (int k = 0; std::getline(s, cell, ','); ++k) {
+                        if (k == 2) name = cell;
+                        else if (k > 2) values.push_back(std::stod(cell));
+                        else if (k == 0 && size_t(std::stoi(cell)) >= steps.size()) steps.resize(size_t(std::stoi(cell)) + 1);
+                    }
+                    steps.back()[name] = values;
+                }
+                return steps;
+            };
+            std::string all = machineYaml(kPolygons, 2), only = all;
+            auto mark = [](std::string& y, const std::string& key) {
+                const size_t at = y.find("  " + key + ": {");
+                if (at == std::string::npos) throw std::runtime_error("forces test: no material " + key + " in the YAML");
+                y.insert(y.rfind('}', y.find('\n', at)), ", calc_force: true");
+            };
+            for (const char* key : {"iron", "magnet", "coil_A_pos", "air"}) mark(all, key);
+            mark(only, "magnet");
+            write(dir / "forces.yaml", all);
+            write(dir / "forces-magnet.yaml", only);
+            check(quietRun(dir / "forces.yaml", dir / "out-forces") == 0 && quietRun(dir / "forces-magnet.yaml", dir / "out-forces-magnet") == 0,
+                  "cases with calc_force run");
+            check(header(dir / "out-forces" / "Forces" / "forces.csv") ==
+                      "step,rotor_angle_deg,body,force_x_N,force_y_N,force_z_N,torque_x_Nm,torque_y_Nm,torque_z_Nm",
+                  "forces.csv columns");
+            const auto f = forceRows(dir / "out-forces" / "Forces" / "forces.csv");
+            const auto g = forceRows(dir / "out-forces-magnet" / "Forces" / "forces.csv");
+            const auto t = csv(dir / "out-forces" / "Torque" / "torque.csv");
+            check(f.size() == 2 && f[0].size() == 5 && f[0].count("iron@rotor") && f[0].count("iron@stator") && f[0].count("magnet") &&
+                      f[0].count("coil_A_pos") && f[0].count("_other"),
+                  "rows: iron on both sides of the band (iron@rotor, iron@stator), magnet, coil_A_pos and _other (air has none)");
+            check(g.size() == 2 && g[0].size() == 2 && g[0].count("magnet") && g[0].count("_other"), "only the magnet: magnet and _other");
+            double balance = 0, rotorErr = 0, peak = 0, sameErr = 0;
+            for (size_t i = 0; i < f.size() && i < t.size(); ++i) {
+                std::vector<double> sum(6, 0.0);
+                double size = 0;
+                for (const auto& [name, v] : f[i])
+                    for (size_t k = 0; k < 6; ++k) {
+                        sum[k] += v[k];
+                        size = std::max(size, std::abs(v[k]) * (k < 3 ? 0.02 : 1));
+                    }
+                for (size_t k = 0; k < 6; ++k) balance = std::max(balance, std::abs(sum[k]) * (k < 3 ? 0.02 : 1) / size);
+                const double rotor = f[i].at("iron@rotor")[5] + f[i].at("magnet")[5];
+                rotorErr = std::max(rotorErr, std::abs(rotor - t[i][2]));
+                peak = std::max(peak, std::abs(t[i][2]));
+                for (size_t k = 0; k < 6; ++k) sameErr = std::max(sameErr, std::abs(f[i].at("magnet")[k] - g[i].at("magnet")[k]) / (k < 3 ? 1 / 0.02 : 1) / size);
+                std::cout << "    step " << i << ": Arkkio " << t[i][2] << " N*m, iron@rotor + magnet " << rotor << ", iron@stator "
+                          << f[i].at("iron@stator")[5] << ", coil_A_pos " << f[i].at("coil_A_pos")[5] << "\n";
+            }
+            check(balance < 1e-9, "the rows and _other add up to zero", balance, 1e-9);
+            check(rotorErr < 1e-2 * peak, "rotor rows against Arkkio (/ peak)", rotorErr / peak, 1e-2);
+            check(sameErr < 1e-12, "the magnet row does not depend on which other materials report theirs", sameErr, 1e-12);
+            const Json report = readJson(dir / "out-forces" / "fem_report.json");
+            check(report["forces"]["bodies"].size() == 4 && report["forces"]["details"] == "Forces/forces.csv", "fem_report: forces");
+            bool airWarning = false;
+            for (const auto& w : report["warnings"]) airWarning = airWarning || w.get<std::string>().find("materials.air.calc_force") != std::string::npos;
+            check(airWarning, "calc_force on air gives a warning");
         }
 
         std::cout << "2D magnetisation pattern (parallel_array) and mesh only\n";

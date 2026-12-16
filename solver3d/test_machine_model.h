@@ -12,9 +12,11 @@ constexpr double pi = 3.14159265358979323846;
 // Faces: 0 rotor iron r < 8 mm | 1 band 10..10.5 | 2 stator iron 10.5..20 | 3..8 slots (r 10.5..14,
 // +-10 deg around 30 + 60 k deg) | 9 air in a 60 mm box | 10, 11 magnet arcs (r 8..10, +-60 deg around
 // 0 and 180 deg, both magnetised along +x: north pole at 0) | 12, 13 air between the magnets.
+// Without the box (box = false) the stator's outer circle is the boundary and the faces after 8 move down by one
+// (magnets 9, 10, air 11, 12).
 constexpr int kSlots = 6;
 constexpr double kSlotHalf = 10 * pi / 180, kSlotDepth = 14;
-inline Arrangement machineSection() {
+inline Arrangement machineSection(bool box = true) {
     const double mm = 1e-3;
     Arrangement a;
     auto vertex = [&](double r, double t) { a.vertices.push_back({r * std::cos(t) * mm, r * std::sin(t) * mm}); return int(a.vertices.size() - 1); };
@@ -32,8 +34,10 @@ inline Arrangement machineSection() {
         e.points.back() = a.vertices[size_t(vb)];
         a.edges.push_back(e);
     };
-    a.vertices = {{-.03, -.03}, {.03, -.03}, {.03, .03}, {-.03, .03}};
-    for (int k = 0; k < 4; ++k) line(k, (k + 1) % 4);
+    if (box) {
+        a.vertices = {{-.03, -.03}, {.03, -.03}, {.03, .03}, {-.03, .03}};
+        for (int k = 0; k < 4; ++k) line(k, (k + 1) % 4);
+    }
     const int vOuter = vertex(20, 0);
     arc(vOuter, vOuter, 20, 0, 2 * pi);
     const double pole[4] = {-60 * pi / 180, 60 * pi / 180, 120 * pi / 180, 240 * pi / 180};
@@ -73,7 +77,7 @@ inline Arrangement machineSection() {
     face("band", 10.25, .1, pi * (10.5 * 10.5 - 100));
     face("stator", 17, 0, pi * (400 - 10.5 * 10.5) - kSlots * slotArea);
     for (int k = 0; k < kSlots; ++k) face("slot", 12.25, (30 + 60 * k) * pi / 180, slotArea);
-    face("air", 25 * std::sqrt(2.), pi / 4, 3600 - pi * 400);
+    if (box) face("air", 25 * std::sqrt(2.), pi / 4, 3600 - pi * 400);
     const double arcArea = pi / 3 * (100 - 64); // a 120 deg sector of the ring 8..10 mm
     face("magnet", 9, 0, arcArea);
     face("magnet", 9, pi, arcArea);

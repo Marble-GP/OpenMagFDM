@@ -40,8 +40,8 @@ the 3D-only blocks.
   `torque`, `export`.
 - 2D-only keys (`coordinate_system`, `mesh`, `polar_domain`,
   `boundary_conditions`, `polar_boundary_conditions`, `nonlinear_solver`,
-  `domain_decomposition`, `solver`) and 2D-only material keys (`calc_force`,
-  `fem_max_spacing`, `coarsen`, `coarsen_ratio`) give a warning and are
+  `domain_decomposition`, `solver`) and 2D-only material keys
+  (`fem_max_spacing`, `coarsen`, `coarsen_ratio`) give a warning and are
   ignored. Any other unknown key is an error.
 - Lengths are metres. Angles carry `_deg` in their name, except the 2D names
   that are radians (`theta_range`, `theta_offset`).
@@ -319,6 +319,8 @@ materials:
   parallel, B = kf B(H) + (1 - kf) mu0 H. With `in_plane: false` the in-plane
   law is used as given (it already describes the stack, as a 2D model without
   a stacking factor assumes) and only the axial law changes. Iron only.
+- `calc_force: true`: report the force and torque on the material in
+  `Forces/forces.csv` (see Forces below).
 
 An air material has `mu_r: 1` and no B-H curve, magnetisation or winding. A material with a B-H curve is iron; a material with magnetisation is a
 magnet and needs a linear `mu_r`.
@@ -336,6 +338,45 @@ machine, the 2D value times the stack length. With `coil_ends: ring` each
 material's share of the end rings is included. Only the material form is read
 (point and path forms are 2D only). A winding or flux-linkage material with no
 section area gives a warning.
+
+## Forces
+
+Every material with `calc_force: true` gets a row per step, whether it
+touches other parts or the boundary:
+
+```yaml
+materials:
+  magnet: { mu_r: 1.05, magnetization: { Br: 1.27, pattern: parallel }, calc_force: true }
+  rotor_core: { preset: pure_iron, calc_force: true }
+```
+
+The force is the virtual work of moving the material's parts rigidly
+(partition of unity): the weight of a body is 1 on its parts and 0 on the
+other parts, and varies in between. All solids (iron, magnets, coils) are
+bodies, one per material and side of the air-gap band; a material on both
+sides gets two rows, `name@rotor` and `name@stator`. Rows are the whole
+stack [N, N m], torques about the origin (the rotation axis is z).
+
+- A body surrounded by air gets the force of the field around it.
+- Where two magnetised parts (iron, magnets) touch, the force on their common
+  surface is shared equally; where iron or a magnet touches a coil, it goes
+  to the iron or magnet. A cut through one material carries no force, so a
+  tooth made a material of its own gets the force on its surfaces in air.
+- The boundary under a body is the body's outer surface, with no field
+  beyond it: it moves with the body. A stator whose outer circle is the
+  boundary gets its whole force.
+- The bottom and top planes are boundary when the air layers keep the iron and
+  magnets off them (coil sides may run through them, as `extended` coil ends
+  do); iron that reaches them (an extruded model) leaves them free.
+- A coil's row is the Lorentz force on its current, ring ends excluded.
+- `_other` is the sum of the materials without `calc_force`, the end rings
+  and the boundary: all rows of a step add up to zero.
+
+Parts in contact share their surface force by the rule above, so a row is a
+share of an assembly's force, not the force needed to pull the part away.
+The sum of the rows of an assembly (for example the rotor core and its
+magnets) is the assembly's force; the rotor's torque agrees with the Arkkio
+torque of `Torque/torque.csv` to the mesh error.
 
 ## Rotor steps
 
@@ -376,8 +417,9 @@ torque:
 
 | Path | Content |
 |------|---------|
-| `fem_report.json` | `dimension: 3`, `status` (`ok`, `not_converged`, `mesh_only`, `error`), `exit_code`, `warnings`, the section (source, faces, material areas, image fit), the mesh check, the steps and the solver summary |
+| `fem_report.json` | `dimension: 3`, `status` (`ok`, `not_converged`, `mesh_only`, `error`), `exit_code`, `warnings`, the section (source, faces, material areas, image fit), the mesh check, the steps, the solver summary and the force bodies (`forces`) |
 | `Torque/torque.csv` | per step: `rotor_angle_deg`, `torque_Nm` (Arkkio, whole stack), `torque_Nm_per_m`, the spread over band layers, `puvw_torque_Nm` (when enabled), `coenergy_J`, `energy_J`, `gap_rms_Br_T`, `converged`, `newton_iterations`, `cg_iterations`, `residual`, `seconds` |
+| `Forces/forces.csv` | per step and `calc_force` body: `step`, `rotor_angle_deg`, `body`, `force_x_N`, `force_y_N`, `force_z_N`, `torque_x_Nm`, `torque_y_Nm`, `torque_z_Nm` (whole stack, about the origin), then `_other` |
 | `FluxLinkage/flux_linkage.csv` | `step` and one column per `flux_linkage` entry [Wb] (the 2D columns) |
 | `FluxLinkage/winding_linkage.csv` | per winding group: its current density and psi = integral of A . j over the group per unit current density [Wb m^2] |
 | `Fields/step_NNNN.vtu` | prisms with B, J (vectors), `B_magnitude` and `mu_r`; `export.fields: false` turns them off, `export.field_every: n` keeps every n-th step |
@@ -393,4 +435,5 @@ Steps count from 0, as in 2D.
 
 Sector models with periodic or anti-periodic boundaries, demagnetisation
 curves, H-dependent `mu_r`, point and path flux linkage, domain decomposition,
-2D boundary conditions, Amperian and Maxwell-stress forces, eddy currents.
+2D boundary conditions, Amperian and Maxwell-stress force estimators (3D forces
+are virtual work), eddy currents.

@@ -37,6 +37,7 @@ struct CaseMaterial {
     bool winding = false; // a group of coil sides with its current (jz) and flux linkage
     double stackingFactor = 1;   // laminated iron (MachineMaterial::stackingFactor)
     bool laminateInPlane = true;
+    bool calcForce = false;      // report the force on this material (Forces/forces.csv)
     bool air() const { return mur == 1 && !bh && !magnetization && !winding; }
 };
 
