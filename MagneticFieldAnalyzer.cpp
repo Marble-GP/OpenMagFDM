@@ -1,4 +1,5 @@
 #include "AmperianForce.h"
+#include "ContactForce.h"
 #include "MagneticFieldAnalyzer.h"
 #include "PolarMagnetizationCurl.h"
 #include "PolarGridAccess.h"
@@ -421,6 +422,13 @@ void MagneticFieldAnalyzer::loadConfig(const std::string& config_path) {
         config = YAML::LoadFile(config_path);
         this->config_path = config_path;  // retained for DD sub-domain base-config reload
         std::cout << "Configuration loaded from: " << config_path << std::endl;
+
+        // Refuse a bad force method before the solve, not after it.
+        if (config["solver"] && config["solver"]["fdm"] && config["solver"]["fdm"]["force_method"]) {
+            const std::string method = config["solver"]["fdm"]["force_method"].as<std::string>();
+            if (method != "virtual_work" && method != "amperian")
+                throw std::invalid_argument("solver.fdm.force_method must be virtual_work or amperian, not '" + method + "'");
+        }
 
         // Phase N: the transient block is parsed in a deferred pass
         // (parseTransientConfig, called from the constructor after
@@ -10167,6 +10175,7 @@ void MagneticFieldAnalyzer::calculateForceDistributedAmperian(int step, double s
     if (sigma_smooth != 0.0)
         throw std::invalid_argument("Amperian force no longer supports Gaussian smoothing; use mesh refinement instead");
     force_results_amperian.clear();
+    force_method_used = "amperian";
     if (step < 0 || current_field_step != step) {
         if (coordinate_system == "polar") calculateMagneticFieldPolar();
         else calculateMagneticField();
@@ -10329,6 +10338,140 @@ void MagneticFieldAnalyzer::calculateForceGroupsAmperian(const Eigen::MatrixXd& 
         std::cout << "  " << result.material_name << ": Fx=" << load.fx << " N/m, Fy=" << load.fy
                   << " N/m, torque=" << load.torque << " N*m/m\n";
         force_results_amperian.push_back(result);
+    }
+}
+
+void MagneticFieldAnalyzer::calculateForces(int step) {
+    std::string method = "virtual_work";
+    if (config["solver"] && config["solver"]["fdm"] && config["solver"]["fdm"]["force_method"])
+        method = config["solver"]["fdm"]["force_method"].as<std::string>();
+    if (method == "virtual_work") calculateForceContactVirtualWork(step);
+    else if (method == "amperian") calculateForceDistributedAmperian(step, 0.0);
+    else throw std::invalid_argument("solver.fdm.force_method must be virtual_work or amperian, not '" + method + "'");
+}
+
+void MagneticFieldAnalyzer::calculateForceContactVirtualWork(int step) {
+    force_results_amperian.clear();
+    force_method_used = "virtual_work";
+    if (step < 0 || current_field_step != step) {
+        if (coordinate_system == "polar") calculateMagneticFieldPolar();
+        else calculateMagneticField();
+        current_field_step = step;
+    }
+    using namespace openmagfdm::detail;
+    ContactGrid g;
+    g.polar = coordinate_system == "polar";
+    g.h1 = g.polar ? dr : dx; g.h2 = g.polar ? dtheta : dy;
+    g.rStart = r_start; g.thetaOffset = theta_offset;
+    g.periodic1 = !g.polar && bc_left.type == "periodic" && bc_right.type == "periodic";
+    g.periodic2 = g.polar
+        ? bc_theta_min.type == "periodic" && bc_theta_max.type == "periodic"
+        : bc_bottom.type == "periodic" && bc_top.type == "periodic";
+    g.anti1 = g.periodic1 && (bc_left.value < 0 || bc_right.value < 0);
+    g.anti2 = g.periodic2 && (g.polar ? (bc_theta_min.value < 0 || bc_theta_max.value < 0)
+                                      : (bc_bottom.value < 0 || bc_top.value < 0));
+    const bool transpose = g.polar && r_orientation == "vertical";
+    auto normalized = [&](const Eigen::MatrixXd& m) -> Eigen::MatrixXd {
+        if (transpose) return m.transpose().eval();
+        return m;
+    };
+    // Pixels whose side runs through their centres (the stencil's boundary
+    // rows): a Dirichlet or Cartesian Robin row, a polar radial Neumann
+    // mirror. A Cartesian Neumann side and the polar Robin and theta-Neumann
+    // rows balance the flux of a whole cell.
+    auto halfCell = [&](const BoundaryCondition& b, bool radial) {
+        if (b.type == "dirichlet") return true;
+        if (b.type == "robin") return !g.polar;
+        return b.type == "neumann" && g.polar && radial;
+    };
+    if (g.polar) {
+        g.half1[0] = r_start > 1e-12 && halfCell(bc_inner, true);
+        g.half1[1] = halfCell(bc_outer, true);
+        if (!g.periodic2) { g.half2[0] = halfCell(bc_theta_min, false); g.half2[1] = halfCell(bc_theta_max, false); }
+    } else {
+        if (!g.periodic1) { g.half1[0] = halfCell(bc_left, false); g.half1[1] = halfCell(bc_right, false); }
+        if (!g.periodic2) { g.half2[0] = halfCell(bc_bottom, false); g.half2[1] = halfCell(bc_top, false); }
+    }
+    ContactInput in;
+    in.az = normalized(Az);
+    in.b1 = normalized(g.polar ? Br : Bx);
+    in.b2 = normalized(g.polar ? Btheta : By);
+    const int rows = static_cast<int>(in.az.rows()), cols = static_cast<int>(in.az.cols());
+    in.nu = Eigen::MatrixXd::Zero(rows, cols);
+    in.mx = in.nu; in.my = in.nu;
+    in.material.assign(static_cast<size_t>(rows) * cols, -1);
+    in.solid.assign(in.material.size(), 0);
+    struct Mat { std::string name; std::array<int,3> rgb; bool currentOfStep; };
+    std::vector<Mat> mats;
+    for (const auto& material : config["materials"]) {
+        const auto& props = material.second;
+        const auto rgb = props["rgb"].as<std::vector<int>>(std::vector<int>{255,255,255});
+        Mat m{material.first.as<std::string>(), {rgb[0], rgb[1], rgb[2]}, false};
+        // A current given per step (formula or array) makes a body in every step.
+        if (props["jz"]) {
+            try { m.currentOfStep = props["jz"].as<double>() != 0.0; } catch (...) { m.currentOfStep = true; }
+        }
+        in.calcForce.push_back(props["calc_force"].as<bool>(false) ? 1 : 0);
+        mats.push_back(m);
+    }
+    // No calc_force material: no rows, and no distance fields to build.
+    if (std::none_of(in.calcForce.begin(), in.calcForce.end(), [](char c) { return c != 0; })) return;
+    const bool magnetized = Mx_map.rows() == mu_map.rows() && Mx_map.cols() == mu_map.cols();
+    cv::Mat flipped;
+    cv::flip(image, flipped, 0);
+    std::vector<int> pixels(mats.size(), 0);
+    for (int y = 0; y < rows; ++y) for (int x = 0; x < cols; ++x) {
+        const int row = transpose ? x : y, col = transpose ? y : x;
+        const size_t k = static_cast<size_t>(y) * cols + x;
+        const cv::Vec3b pixel = flipped.at<cv::Vec3b>(row, col);
+        for (size_t m = 0; m < mats.size(); ++m)
+            if (pixel[0] == mats[m].rgb[0] && pixel[1] == mats[m].rgb[1] && pixel[2] == mats[m].rgb[2]) {
+                in.material[k] = (int)m; ++pixels[m]; break;
+            }
+        const double mu = mu_map(row, col);
+        if (!(mu > 0) || !std::isfinite(mu)) throw std::runtime_error("Invalid permeability in the force calculation");
+        in.nu(y, x) = 1.0 / mu;
+        if (magnetized) { in.mx(y, x) = Mx_map(row, col); in.my(y, x) = My_map(row, col); }
+        in.solid[k] = std::fabs(mu / MU_0 - 1.0) > 1e-9 || jz_map(row, col) != 0.0
+                   || in.mx(y, x) != 0.0 || in.my(y, x) != 0.0
+                   || (in.material[k] >= 0 && mats[in.material[k]].currentOfStep);
+    }
+    const ContactResult res = contactVirtualWork(in, g);
+    const double cx = g.polar ? 0 : (cols - 1) * g.h1 / 2, cy = g.polar ? 0 : (rows - 1) * g.h2 / 2;
+    auto row = [&](const std::string& name, const std::array<int,3>& rgb, int count, const ContactLoad& l) {
+        ForceResult r{};
+        r.material_name = name;
+        r.rgb = cv::Scalar(rgb[0], rgb[1], rgb[2]);
+        r.pixel_count = count;
+        r.force_x = l.fx; r.force_y = l.fy;
+        r.force_radial = std::hypot(l.fx, l.fy); // legacy magnitude column
+        r.torque = r.torque_origin = l.torque;
+        r.torque_center = l.torque - (cx * l.fy - cy * l.fx);
+        std::cout << "  " << name << ": Fx=" << l.fx << " N/m, Fy=" << l.fy << " N/m, torque=" << l.torque << " N*m/m\n";
+        force_results_amperian.push_back(r);
+    };
+    std::cout << "\n=== Forces: contact virtual work ===\n";
+    for (size_t m = 0; m < mats.size(); ++m)
+        if (in.calcForce[m]) row(mats[m].name, mats[m].rgb, pixels[m], res.body[m]);
+    // _GROUP rows: touching bodies with a calc_force material, keyed by their
+    // materials (clusters of the same materials add up), the sum of their rows.
+    std::map<std::vector<int>, std::pair<int, ContactLoad>> groups;
+    for (const auto& cl : res.clusters) {
+        if (!cl.force || cl.materials.size() < 2) continue;
+        auto& grp = groups[cl.materials];
+        grp.first += cl.pixels;
+        grp.second.fx += cl.load.fx; grp.second.fy += cl.load.fy; grp.second.torque += cl.load.torque;
+    }
+    for (const auto& kv : groups) {
+        std::string name = "_GROUP:";
+        std::array<int,3> rgb{};
+        bool coloured = false;
+        for (size_t i = 0; i < kv.first.size(); ++i) {
+            const auto& m = mats[kv.first[i]];
+            name += (i ? "+" : "") + m.name;
+            if (!coloured && in.calcForce[kv.first[i]]) { rgb = m.rgb; coloured = true; }
+        }
+        row(name, rgb, kv.second.first, kv.second.second);
     }
 }
 
@@ -10527,17 +10670,23 @@ void MagneticFieldAnalyzer::exportForcesToCSV(const std::string& output_path) co
     file << "# Torque_Center: Cartesian nodal-grid midpoint, or polar origin\n";
     file << "# _SYSTEM_TOTAL: Existing co-energy diagnostic; derivatives require fixed excitation and consistent PM energy\n";
     file << "# Boundary_Pixels: number of selected material nodes (legacy column name)\n";
-    file << "# Force calculation method: Amperian, J = J_free + curl(M_source) + div((nu_body-nu0_body) grad(Az)), F = integral(J x B)\n";
+    if (force_method_used == "amperian") {
+        file << "# Force calculation method: Amperian, J = J_free + curl(M_source) + div((nu_body-nu0_body) grad(Az)), F = integral(J x B)\n";
+    } else if (force_method_used == "virtual_work") {
+        file << "# Force calculation method: contact virtual work: each calc_force material gets the virtual work of a rigid motion of its pixels (touching bodies and sides included; all bodies and sides balance exactly)\n";
+    }
 
     file << "# Per-material Magnetic_Energy is not evaluated (legacy zero placeholder); use _SYSTEM_TOTAL only\n";
-    file << "# Touching-material rows are an additive source decomposition, not contact tractions\n";
-    file << "# _GROUP:a+b: touching bodies with a calc_force member, as one rigid body (the sum of all its equivalent currents)\n";
+    if (force_method_used == "amperian") {
+        file << "# Touching-material rows are an additive source decomposition, not contact tractions\n";
+        file << "# _GROUP:a+b: touching bodies with a calc_force member, as one rigid body (the sum of all its equivalent currents)\n";
+    } else if (force_method_used == "virtual_work") {
+        file << "# _GROUP:a+b: touching bodies with a calc_force member, as one rigid body (all its pixels: the sum of its rows when every member has calc_force)\n";
+    }
     file << "# Rows starting with _ are not bodies of their own: do not add them to the material rows\n";
     file << std::scientific << std::setprecision(15);
 
-    // Output body-local Amperian force results (default method)
-    // This uses bound current from magnetization: J_b = ∇×M, F = ∫J_b × B dV
-    // Key advantage: No ghost force (M = 0 exactly in air where μ_r = 1)
+    // Forces rows of force_method_used (contact virtual work or Amperian)
     for (const auto& result : force_results_amperian) {
         double force_mag = std::sqrt(result.force_x * result.force_x + result.force_y * result.force_y);
 
@@ -13529,11 +13678,8 @@ void MagneticFieldAnalyzer::performTransientAnalysis(const std::string& output_d
         auto prof_t_force = std::chrono::high_resolution_clock::now();
         // <<PROFILING_TIMER_END>>
 
-        // 3. Calculate force using Distributed Amperian Force method (DEFAULT)
-        // This method uses bound current from magnetization: J_b = ∇×M, F = ∫J_b × B dV
-        // Key advantage: No ghost force (M = 0 exactly in air where μ_r = 1)
-        // This is the recommended and default force calculation method.
-        calculateForceDistributedAmperian(step, 0.0);  // No smoothing (sigma = 0)
+        // 3. Forces of the configured method (contact virtual work by default)
+        calculateForces(step);
 
         // <<PROFILING_TIMER_BEGIN>>
         prof_d_force = std::chrono::duration_cast<std::chrono::milliseconds>(

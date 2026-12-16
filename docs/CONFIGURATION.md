@@ -315,10 +315,32 @@ Known limits:
 ## Force, flux and output
 
 `calc_force: true` selects materials for the force calculation in both static
-and transient analyses: the Distributed Amperian force in the FDM (a
-magnetised `calc_force` body there must not touch a non-periodic side), the
-virtual work above in the FEM. Legacy Maxwell-stress
-implementations remain research APIs but are not the default export path.
+and transient analyses. In both engines every `calc_force` material gets the
+virtual work of a rigid motion of it (its pixels in the FDM, its elements in
+the FEM above), whether it touches other bodies, a side of the domain or a
+periodic seam or not. Touching bodies are also reported together as a
+`_GROUP:a+b` row, the force on them as one rigid body (the sum of their
+rows when every member has `calc_force`).
+
+FDM forces:
+
+- Between touching bodies the row is the force across a vanishing air gap.
+- On a side the boundary under the body moves with it; on a periodic or
+  anti-periodic seam the body continues on the other side (a sector rotor on
+  the inner radius gets its torque).
+- The air pixels touching a body move with it, and the weight of the motion
+  changes in the air between bodies. Across an air gap of one pixel it
+  changes on the body surfaces and across two pixels in one step, where the
+  row is less accurate: give a gap three pixels or more.
+- All rows, the other bodies and the sides balance exactly. A row does not
+  depend on which other materials have `calc_force`, nor on the thread count.
+- `solver.fdm.force_method: amperian` gives the Distributed Amperian rows of
+  v1.8 instead (`virtual_work` is the default). There a magnetised
+  `calc_force` body must not touch a non-periodic side, and the rows of
+  touching materials are a decomposition of their `_GROUP` row.
+
+Legacy Maxwell-stress implementations remain research APIs but are not the
+default export path.
 
 `flux_linkage` supports a point/path form and an area-averaged material form in
 both Cartesian and polar coordinates. In polar coordinates the average uses the

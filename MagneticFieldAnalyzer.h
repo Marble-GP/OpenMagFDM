@@ -215,14 +215,14 @@ public:
     /**
      * @brief Calculate Maxwell stress and electromagnetic forces (Sobel-based)
      * @param step Step number for field caching (-1 for static analysis)
-     * @deprecated Use calculateForceDistributedAmperian() instead (default method)
+     * @deprecated Use calculateForces() instead (default method)
      */
     void calculateMaxwellStress(int step = -1);
 
     /**
      * @brief Calculate Maxwell stress using edge-based integration (more robust)
      * @param step Step number for field caching (-1 for static analysis)
-     * @deprecated Use calculateForceDistributedAmperian() instead (default method)
+     * @deprecated Use calculateForces() instead (default method)
      *
      * This method uses cell-edge-based integration which is more accurate
      * than Sobel-based normal estimation, especially for:
@@ -235,7 +235,7 @@ public:
     /**
      * @brief Calculate electromagnetic force using volume integral method
      * @param step Step number for field caching (-1 for static analysis)
-     * @deprecated Use calculateForceDistributedAmperian() instead (default method)
+     * @deprecated Use calculateForces() instead (default method)
      *
      * This method uses volume integral of force density:
      *   f = J×B + (M·∇)B
@@ -254,7 +254,7 @@ public:
     /**
      * @brief Calculate electromagnetic force using face-flux method (Maxwell stress divergence)
      * @param step Step number for field caching (-1 for static analysis)
-     * @deprecated Use calculateForceDistributedAmperian() instead (default method)
+     * @deprecated Use calculateForces() instead (default method)
      *
      * This method uses face-flux discretization of Maxwell stress tensor divergence:
      *   F = ∫_V ∇·T dV = Σ_faces (T·n) * A_face
@@ -274,7 +274,7 @@ public:
      * @brief Calculate electromagnetic force using Shell Volume Integration method
      * @param step Step number for field caching (-1 for static analysis)
      * @param shell_thickness Number of pixels for shell thickness (default: 3)
-     * @deprecated Use calculateForceDistributedAmperian() instead (default method)
+     * @deprecated Use calculateForces() instead (default method)
      *
      * This method uses weighted volume integration in the air shell surrounding
      * the material, avoiding direct boundary calculations:
@@ -306,6 +306,20 @@ public:
      * No neighbouring time steps, smoothing or additional field solves are used.
      */
     void calculateForceDistributedAmperian(int step = -1, double sigma_smooth = 0.0);
+
+    /**
+     * Contact virtual work (default; ContactForce.h): every calc_force
+     * material gets the virtual work of its own rigid motion, touching other
+     * bodies, a side or a periodic seam or not; between touching bodies the
+     * force across a vanishing air gap. Rows, other bodies and sides balance.
+     */
+    void calculateForceContactVirtualWork(int step = -1);
+
+    /**
+     * The Forces rows of the configured method, solver.fdm.force_method:
+     * virtual_work (default) or amperian (calculateForceDistributedAmperian).
+     */
+    void calculateForces(int step = -1);
 
     /**
      * @brief Calculate total magnetic co-energy of the system
@@ -702,7 +716,8 @@ private:
     std::vector<ForceResult> force_results_volume;    // Results from volume integral (f = J×B + (M·∇)B)
     std::vector<ForceResult> force_results_flux;      // Results from face-flux method (∇·T with T=B⊗H-(1/2)(B·H)I)
     std::vector<ForceResult> force_results_shell;     // Results from shell volume integration (T·∇G in air shell)
-    std::vector<ForceResult> force_results_amperian;  // Results from distributed Amperian force (J_b × B)
+    std::vector<ForceResult> force_results_amperian;  // Forces rows (contact virtual work or Amperian, see force_method_used)
+    std::string force_method_used;   // method of force_results_amperian (empty: none computed)
     std::vector<BoundaryStressPoint> boundary_stress_vectors;  // Stress vectors at boundaries
     cv::Mat boundary_image;  // Cached boundary detection visualization
     double system_total_energy;  // Total magnetic energy of the entire system [J/m]

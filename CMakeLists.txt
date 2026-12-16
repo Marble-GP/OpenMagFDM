@@ -141,6 +141,10 @@ if(BUILD_TESTING)
     target_link_libraries(amperian_force_test PRIVATE omfdm_core)
     add_test(NAME amperian_force COMMAND amperian_force_test
         ${CMAKE_CURRENT_BINARY_DIR}/amperian_force_fixture)
+    add_executable(contact_force_test tests/contact_force_test.cpp)
+    target_link_libraries(contact_force_test PRIVATE omfdm_core)
+    add_test(NAME contact_force COMMAND contact_force_test
+        ${CMAKE_CURRENT_BINARY_DIR}/contact_force_fixture)
     add_executable(chunk_threads_test tests/chunk_threads_test.cpp)
     target_link_libraries(chunk_threads_test PRIVATE omfdm_core)
     add_test(NAME chunk_threads COMMAND chunk_threads_test

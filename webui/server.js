@@ -3637,7 +3637,7 @@ app.get('/api/solver/info', async (req, res) => {
                 features: [
                     'amgcl_multigrid', 'domain_decomposition',
                     'transient', 'parallel_chunks', 'sliding_mesh',
-                    'distributed_amperian_force', 'tiff_async_export'
+                    'distributed_amperian_force', 'contact_virtual_work_force', 'tiff_async_export'
                 ]
             },
             build: {
