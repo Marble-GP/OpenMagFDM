@@ -155,8 +155,9 @@ inline void addTo(Sparse& A, int r, int c, double v) {
 // one colour): the groups run in order, each in parallel as items of up to kChunk triangles of one layer,
 // f(l, first, last, item) over the triangles [first, last) of layer l. A shared edge or node gets its contributions
 // in a fixed order, so the result does not depend on the thread count. Returns the sum of f's results (energies),
-// added in item order.
-constexpr size_t kChunk = 1024;
+// added in item order. 128 triangles an item: a group of a 2-layer model is one layer of one colour (IEEJ-D: a few
+// thousand triangles), so larger items left most threads idle (1024: Newton tangent and residual passes 2.5x slower).
+constexpr size_t kChunk = 128;
 template <class F>
 double forPrisms(const PrismMesh& m, F f) {
     std::vector<uint32_t> ownTriangles;

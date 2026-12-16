@@ -43,7 +43,12 @@ struct EdgeSystem::Amg {
         ptr.assign(A.outerIndexPtr(), A.outerIndexPtr() + n + 1);
         col.assign(A.innerIndexPtr(), A.innerIndexPtr() + A.nonZeros());
         val.assign(A.valuePtr(), A.valuePtr() + A.nonZeros());
-        precond = std::make_unique<AmgPrecond>(std::tie(n, ptr, col, val));
+        // The coarsest level is factored (skyline LU) at every setup and refresh: at most 1000 unknowns. amgcl's 3000
+        // made a half sector of IEEJ-D (its level 1: 2850 unknowns, the sides coupled) set up 5x slower than the whole
+        // section, whose level 1 (5700) was coarsened once more.
+        AmgPrecond::params prm;
+        prm.coarse_enough = 1000;
+        precond = std::make_unique<AmgPrecond>(std::tie(n, ptr, col, val), prm);
     }
     // New values on the same pattern: the coarse operators and smoothers again, the transfer operators kept.
     void rebuild(Sparse matrix) {

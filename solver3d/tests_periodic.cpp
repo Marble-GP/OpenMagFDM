@@ -247,7 +247,11 @@ void compare(const Case& c) {
     // conditioning (tighter, the singular CG stalls near 1e-12 and the gauge cannot clean what it leaves)
     const double limit = c.nonlinear && c.threeD ? 1e-6 : 1e-8;
     check(berr < limit * bmax, "flux density on the first two copies (/ max |B|)", berr / bmax, limit);
-    // gauged edge values of every sector edge (the copy side's on the next copy's master side)
+    // gauged edge values of every sector edge (the copy side's on the next copy's master side), against the mean of the
+    // full model's copies with their sign. An annulus with natural ends also holds a curl-free field that is no gradient
+    // of the free nodes (phi 1 on the outer circle, 0 on the inner one), the same in every copy: the full model's CG
+    // leaves some of it (as much as the preconditioner's lack of symmetry puts in), an anti-periodic sector cannot hold
+    // it, and the signed mean removes it.
     std::map<std::pair<int, int>, size_t> fullEdge;
     for (size_t e = 0; e < mf.topology.edges.size(); ++e) fullEdge[{mf.topology.edges[e][0], mf.topology.edges[e][1]}] = e;
     const size_t Es = ms.topology.edges.size(), Ef = mf.topology.edges.size(), Ns = ms.sectionNodes(), Nf = mf.sectionNodes();
@@ -255,13 +259,19 @@ void compare(const Case& c) {
     for (double v : rf.a) amax = std::max(amax, std::abs(v));
     for (size_t lev = 0; lev < ms.z.size(); ++lev)
         for (size_t e = 0; e < Es; ++e) {
-            const int a = f.node[0][size_t(ms.topology.edges[e][0])], b = f.node[0][size_t(ms.topology.edges[e][1])];
-            const size_t fe = fullEdge.at({std::min(a, b), std::max(a, b)});
-            aerr = std::max(aerr, std::abs(rs.a[lev * Es + e] - (a < b ? 1 : -1) * rf.a[lev * Ef + fe]));
+            double mean = 0, sk = 1;
+            for (size_t k = 0; k < size_t(c.count); ++k, sk *= sg) {
+                const int a = f.node[k][size_t(ms.topology.edges[e][0])], b = f.node[k][size_t(ms.topology.edges[e][1])];
+                mean += sk * (a < b ? 1 : -1) * rf.a[lev * Ef + fullEdge.at({std::min(a, b), std::max(a, b)})];
+            }
+            aerr = std::max(aerr, std::abs(rs.a[lev * Es + e] - mean / c.count));
         }
     for (size_t l = 0; l < ms.layers(); ++l)
-        for (size_t n = 0; n < Ns; ++n)
-            aerr = std::max(aerr, std::abs(rs.a[ms.horizontalEdges() + l * Ns + n] - rf.a[mf.horizontalEdges() + l * Nf + size_t(f.node[0][n])]));
+        for (size_t n = 0; n < Ns; ++n) {
+            double mean = 0, sk = 1;
+            for (size_t k = 0; k < size_t(c.count); ++k, sk *= sg) mean += sk * rf.a[mf.horizontalEdges() + l * Nf + size_t(f.node[k][n])];
+            aerr = std::max(aerr, std::abs(rs.a[ms.horizontalEdges() + l * Ns + n] - mean / c.count));
+        }
     check(aerr < limit * amax, "gauged edge values of the sector (/ max |a|)", aerr / amax, limit);
     const double lerr = std::abs(rs.linkage[0] - rf.linkage[0]) / std::abs(rf.linkage[0]);
     check(lerr < limit, "linkage of a coil side", lerr, limit);
