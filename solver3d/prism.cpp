@@ -9,6 +9,8 @@
 #include <stdexcept>
 #include <sstream>
 #include <cmath>
+#include <numeric>
+#include <unordered_map>
 #include <Eigen/Eigenvalues>
 #include <Eigen/SparseCholesky>
 
@@ -185,14 +187,19 @@ double forPrisms(const PrismMesh& m, F f) {
 } // namespace
 
 void colourSection(const TriMesh2D& section, std::vector<uint32_t>& triangles, std::vector<size_t>& start) {
-    const size_t T = section.triangles.size();
+    const size_t T = section.triangles.size(), N = section.nodes.size();
+    // a periodic copy is its master: their rows are one
+    std::vector<int> id(N);
+    std::iota(id.begin(), id.end(), 0);
+    for (const auto& pr : section.periodic.pairs)
+        if (pr[0] >= 0 && pr[1] >= 0 && size_t(pr[0]) < N && size_t(pr[1]) < N) id[size_t(pr[1])] = pr[0];
     // per node: its triangles coloured so far (no limit on the colours: a fan around one node needs one per triangle)
-    std::vector<std::vector<uint32_t>> around(section.nodes.size());
+    std::vector<std::vector<uint32_t>> around(N);
     std::vector<uint32_t> colour(T);
     std::vector<char> taken(1, 0); // colours + 1 entries, the last never set
     size_t colours = 0;
     for (size_t t = 0; t < T; ++t) {
-        const auto& v = section.triangles[t];
+        const std::array<int, 3> v{id[size_t(section.triangles[t][0])], id[size_t(section.triangles[t][1])], id[size_t(section.triangles[t][2])]};
         for (int n : v)
             for (uint32_t u : around[size_t(n)]) taken[colour[u]] = 1;
         size_t c = 0;
@@ -200,7 +207,8 @@ void colourSection(const TriMesh2D& section, std::vector<uint32_t>& triangles, s
         for (int n : v)
             for (uint32_t u : around[size_t(n)]) taken[colour[u]] = 0;
         colour[t] = uint32_t(c);
-        for (int n : v) around[size_t(n)].push_back(uint32_t(t));
+        for (size_t k = 0; k < 3; ++k)
+            if (std::find(v.begin(), v.begin() + std::ptrdiff_t(k), v[k]) == v.begin() + std::ptrdiff_t(k)) around[size_t(v[k])].push_back(uint32_t(t));
         if (c == colours) {
             ++colours;
             taken.push_back(0);
@@ -213,6 +221,81 @@ void colourSection(const TriMesh2D& section, std::vector<uint32_t>& triangles, s
     std::vector<size_t> next(start.begin(), start.end() - 1);
     for (size_t t = 0; t < T; ++t) triangles[next[colour[t]]++] = uint32_t(t);
 }
+
+namespace {
+// The copies of a periodic sector (TriMesh2D::periodic) and its sides: the boundary edges between copy nodes and their
+// masters' edges are no boundary; the boundary nodes are those of the remaining boundary edges (and an anti-periodic
+// node on the axis). Checks that the pairs are a turn by 2 pi / count and that the sides are meshed alike.
+void periodicSides(const TriMesh2D& mesh, TriEdges& out) {
+    const SectorPeriodicity& per = mesh.periodic;
+    if (per.count == 0) {
+        require(per.pairs.empty(), "Periodic node pairs without a sector count");
+        return;
+    }
+    require(per.count >= 2, "A periodic sector needs a count of 2 or more sectors in the full turn");
+    require(!per.anti || per.count % 2 == 0, "An anti-periodic sector needs an even count (the sign must return after the full turn)");
+    require(!per.pairs.empty(), "A periodic sector needs the node pairs of its sides");
+    const size_t N = mesh.nodes.size(), E = out.edges.size();
+    const double angle = 2 * 3.14159265358979323846 / per.count, c = std::cos(angle), s = std::sin(angle);
+    double radius = 0;
+    for (const auto& x : mesh.nodes) radius = std::max(radius, std::hypot(x[0], x[1]));
+    const int8_t sign = per.anti ? -1 : 1;
+    out.nodeMaster.resize(N);
+    std::iota(out.nodeMaster.begin(), out.nodeMaster.end(), 0);
+    out.nodeSign.assign(N, 1);
+    std::vector<uint8_t> copy(N, 0), master(N, 0);
+    for (const auto& pr : per.pairs) {
+        const int mi = pr[0], ci = pr[1];
+        require(mi >= 0 && ci >= 0 && size_t(mi) < N && size_t(ci) < N, "Periodic node pair out of range");
+        require(!copy[size_t(ci)], "A node is the copy in two periodic pairs");
+        const auto &x = mesh.nodes[size_t(mi)], &y = mesh.nodes[size_t(ci)];
+        require(std::hypot(c * x[0] - s * x[1] - y[0], s * x[0] + c * x[1] - y[1]) <= 1e-9 * radius,
+                "Periodic node pair: the copy is not the master turned by 2 pi / count");
+        copy[size_t(ci)] = master[size_t(mi)] = 1;
+        out.nodeMaster[size_t(ci)] = mi;
+        out.nodeSign[size_t(ci)] = sign;
+    }
+    for (const auto& pr : per.pairs) require(pr[0] == pr[1] || !copy[size_t(pr[0])], "Periodic pairs must not chain (a master is a copy)");
+    // the copy edges on the boundary take their masters' edges; both become sides
+    auto key = [N](int a, int b) { return uint64_t(std::min(a, b)) * N + uint64_t(std::max(a, b)); };
+    std::unordered_map<uint64_t, int> boundary;
+    for (size_t e = 0; e < E; ++e)
+        if (out.boundaryEdge[e]) boundary[key(out.edges[e][0], out.edges[e][1])] = int(e);
+    out.edgeMaster.resize(E);
+    std::iota(out.edgeMaster.begin(), out.edgeMaster.end(), 0);
+    out.edgeSign.assign(E, 1);
+    std::vector<uint8_t> side(E, 0);
+    for (size_t e = 0; e < E; ++e) {
+        const int a = out.edges[e][0], b = out.edges[e][1];
+        if (!out.boundaryEdge[e] || !copy[size_t(a)] || !copy[size_t(b)]) continue;
+        const int ma = out.nodeMaster[size_t(a)], mb = out.nodeMaster[size_t(b)];
+        const auto it = boundary.find(key(ma, mb));
+        require(it != boundary.end() && size_t(it->second) != e, "The periodic sides are not meshed alike (a copy edge has no master edge)");
+        out.edgeMaster[e] = it->second;
+        out.edgeSign[e] = int8_t(sign * (ma < mb ? 1 : -1));
+        side[e] = side[size_t(it->second)] = 1;
+    }
+    for (size_t e = 0; e < E; ++e) {
+        const int a = out.edges[e][0], b = out.edges[e][1];
+        require(!out.boundaryEdge[e] || side[e] || !master[size_t(a)] || !master[size_t(b)],
+                "The periodic sides are not meshed alike (a master edge has no copy edge)");
+    }
+    out.boundaryNode.assign(N, 0);
+    for (size_t e = 0; e < E; ++e) {
+        out.boundaryEdge[e] = out.boundaryEdge[e] && !side[e];
+        if (out.boundaryEdge[e]) out.boundaryNode[size_t(out.edges[e][0])] = out.boundaryNode[size_t(out.edges[e][1])] = 1;
+    }
+    for (const auto& pr : per.pairs) {
+        if (pr[0] == pr[1]) {
+            require(std::hypot(mesh.nodes[size_t(pr[0])][0], mesh.nodes[size_t(pr[0])][1]) <= 1e-9 * radius,
+                    "A periodic node is its own copy away from the axis");
+            if (per.anti) out.boundaryNode[size_t(pr[0])] = 1; // A(0) = -A(0)
+        }
+        require(out.boundaryNode[size_t(pr[0])] == out.boundaryNode[size_t(pr[1])],
+                "The periodic sides are not meshed alike (a master and its copy differ on the boundary)");
+    }
+}
+} // namespace
 
 TriEdges triangleEdges(const TriMesh2D& mesh) {
     const size_t T = mesh.triangles.size(), N = mesh.nodes.size();
@@ -239,6 +322,7 @@ TriEdges triangleEdges(const TriMesh2D& mesh) {
         if (j - i == 1) out.boundaryNode[size_t(out.edges.back()[0])] = out.boundaryNode[size_t(out.edges.back()[1])] = 1;
         i = j;
     }
+    periodicSides(mesh, out);
     return out;
 }
 
@@ -346,35 +430,90 @@ void forEachQuadraturePoint(const PrismMesh& m, const std::vector<double>& a, co
 }
 
 namespace {
-// Unknown (interior) edges and nodes, numbered in global order; the others carry Dirichlet values.
+// Unknown (interior) edges and nodes, numbered in global order; the others carry Dirichlet values. In a periodic
+// sector a copy carries its master's unknown times its factor (TriEdges::nodeSign, edgeSign); the masters are numbered
+// first, in global order, so that the free nodes of every level are the same section nodes in the same order.
 struct Numbering {
-    std::vector<int> edge, node;
+    std::vector<int> edge, node;             // unknown per edge / node of the mesh, -1: Dirichlet value
+    std::vector<int8_t> edgeSign, nodeSign;  // periodic sector: the factor on that unknown (empty: 1)
+    std::vector<uint8_t> edgeCopy, nodeCopy; // periodic sector: the unknown is a master's (empty: none)
     int ne = 0, nn = 0;
+    double es(size_t e) const { return edgeSign.empty() ? 1.0 : double(edgeSign[e]); }
+    double ns(size_t i) const { return nodeSign.empty() ? 1.0 : double(nodeSign[i]); }
+    bool ownEdge(size_t e) const { return edge[e] >= 0 && (edgeCopy.empty() || !edgeCopy[e]); }
+    bool ownNode(size_t i) const { return node[i] >= 0 && (nodeCopy.empty() || !nodeCopy[i]); }
 };
 Numbering numbering(const PrismMesh& m, bool dirichletEnds) {
     const size_t N = m.sectionNodes(), E = m.topology.edges.size(), L = m.layers(), H = m.horizontalEdges();
     const size_t NE = m.edges(), NN = m.nodes();
-    const auto& bE = m.topology.boundaryEdge;
-    const auto& bN = m.topology.boundaryNode;
+    const auto& top = m.topology;
+    const auto& bE = top.boundaryEdge;
+    const auto& bN = top.boundaryNode;
+    const bool periodic = !top.nodeMaster.empty();
+    // the edge / node whose unknown an edge / node carries, with the factor
+    auto edgeOwner = [&](size_t e) -> std::pair<size_t, int8_t> {
+        if (!periodic) return {e, int8_t(1)};
+        if (e < H) return {e - e % E + size_t(top.edgeMaster[e % E]), top.edgeSign[e % E]};
+        const size_t k = (e - H) % N;
+        return {e - k + size_t(top.nodeMaster[k]), top.nodeSign[k]};
+    };
+    auto nodeOwner = [&](size_t i) -> std::pair<size_t, int8_t> {
+        if (!periodic) return {i, int8_t(1)};
+        const size_t k = i % N;
+        return {i - k + size_t(top.nodeMaster[k]), top.nodeSign[k]};
+    };
+    auto fixedEdge = [&](size_t e) {
+        if (e < H) {
+            const size_t l = e / E;
+            return bE[e % E] || (dirichletEnds && (l == 0 || l == L));
+        }
+        return bN[(e - H) % N] != 0;
+    };
+    auto fixedNode = [&](size_t i) {
+        const size_t l = i / N;
+        return bN[i % N] || (dirichletEnds && (l == 0 || l == L));
+    };
     Numbering n;
     n.edge.assign(NE, -1);
     n.node.assign(NN, -1);
-    for (size_t e = 0; e < NE; ++e) {
-        bool fixed;
-        if (e < H) {
-            const size_t l = e / E;
-            fixed = bE[e % E] || (dirichletEnds && (l == 0 || l == L));
-        } else {
-            fixed = bN[(e - H) % N] != 0;
+    for (size_t e = 0; e < NE; ++e)
+        if (!fixedEdge(e) && edgeOwner(e).first == e) n.edge[e] = n.ne++;
+    for (size_t i = 0; i < NN; ++i)
+        if (!fixedNode(i) && nodeOwner(i).first == i) n.node[i] = n.nn++;
+    if (periodic) {
+        n.edgeSign.assign(NE, 1);
+        n.edgeCopy.assign(NE, 0);
+        n.nodeSign.assign(NN, 1);
+        n.nodeCopy.assign(NN, 0);
+        for (size_t e = 0; e < NE; ++e) {
+            const auto [o, sign] = edgeOwner(e);
+            if (o == e || fixedEdge(e)) continue;
+            require(n.edge[o] >= 0, "Periodic copy of a Dirichlet edge");
+            n.edge[e] = n.edge[o];
+            n.edgeSign[e] = sign;
+            n.edgeCopy[e] = 1;
         }
-        if (!fixed) n.edge[e] = n.ne++;
-    }
-    for (size_t i = 0; i < NN; ++i) {
-        const size_t l = i / N;
-        if (!(bN[i % N] || (dirichletEnds && (l == 0 || l == L)))) n.node[i] = n.nn++;
+        for (size_t i = 0; i < NN; ++i) {
+            const auto [o, sign] = nodeOwner(i);
+            if (o == i || fixedNode(i)) continue;
+            require(n.node[o] >= 0, "Periodic copy of a Dirichlet node");
+            n.node[i] = n.node[o];
+            n.nodeSign[i] = sign;
+            n.nodeCopy[i] = 1;
+        }
     }
     require(n.ne > 0, "No interior edges");
     return n;
+}
+// The free edge values of a (all edges) from the unknowns x, copies with their factor.
+void toEdges(const Numbering& num, const Vector& x, std::vector<double>& a) {
+    for (size_t e = 0; e < a.size(); ++e)
+        if (num.edge[e] >= 0) a[e] = num.es(e) * x[num.edge[e]];
+}
+// The unknowns from the edge values of a (all edges).
+void fromEdges(const Numbering& num, const std::vector<double>& a, Vector& x) {
+    for (size_t e = 0; e < a.size(); ++e)
+        if (num.ownEdge(e)) x[num.edge[e]] = a[e];
 }
 
 // All edges: the line integral of the prescribed A on the Dirichlet edges (Simpson), zero elsewhere.
@@ -423,27 +562,37 @@ Sparse edgePattern(const PrismMesh& m, const Numbering& num) {
     });
 }
 
-// Discrete gradient G and nodal vector interpolation Pi on the interior edges and nodes.
+// Discrete gradient G and nodal vector interpolation Pi on the interior edges and nodes. In a periodic sector a copy
+// node's value is its master's times the factor, and its vector the master's turned by 2 pi / count (the field's
+// symmetry), so Pi takes the edge's tangent turned back onto the master.
 void auxiliaryMatrices(const PrismMesh& m, const Numbering& num, Sparse& G, Sparse& Pi) {
     const int ne = num.ne, nn = num.nn;
-    G = Sparse(ne, nn);
-    Pi = Sparse(ne, 3 * nn);
-    G.reserve(Eigen::VectorXi::Constant(ne, 2));
-    Pi.reserve(Eigen::VectorXi::Constant(ne, 6));
+    const int count = m.section.periodic.count;
+    const double angle = count ? 2 * 3.14159265358979323846 / count : 0, c = std::cos(angle), s = std::sin(angle);
+    std::vector<Eigen::Triplet<double>> g, pi;
+    g.reserve(2 * size_t(ne));
+    pi.reserve(6 * size_t(ne));
     for (size_t e = 0; e < m.edges(); ++e) {
+        if (!num.ownEdge(e)) continue;
         const int r = num.edge[e];
-        if (r < 0) continue;
         const auto en = m.edgeNodes(e);
-        const int i0 = num.node[en[0]], i1 = num.node[en[1]];
         const Vec x0 = m.node(en[0]), x1 = m.node(en[1]);
-        if (i0 >= 0) G.insert(r, i0) = -1.0;
-        if (i1 >= 0) G.insert(r, i1) = 1.0;
-        for (int a = 0; a < 3; ++a) {
-            const double half = .5 * (x1[size_t(a)] - x0[size_t(a)]);
-            if (i0 >= 0) Pi.insert(r, a * nn + i0) = half;
-            if (i1 >= 0) Pi.insert(r, a * nn + i1) = half;
+        const Vec half{.5 * (x1[0] - x0[0]), .5 * (x1[1] - x0[1]), .5 * (x1[2] - x0[2])};
+        for (size_t k = 0; k < 2; ++k) {
+            const int i = num.node[en[k]];
+            if (i < 0) continue;
+            const double f = num.ns(en[k]);
+            g.emplace_back(r, i, (k ? 1.0 : -1.0) * f);
+            const bool turned = !num.nodeCopy.empty() && num.nodeCopy[en[k]];
+            const Vec t = turned ? Vec{c * half[0] + s * half[1], -s * half[0] + c * half[1], half[2]} : half;
+            for (int a = 0; a < 3; ++a) pi.emplace_back(r, a * nn + i, f * t[size_t(a)]);
         }
     }
+    G = Sparse(ne, nn);
+    Pi = Sparse(ne, 3 * nn);
+    G.setFromTriplets(g.begin(), g.end());
+    Pi.setFromTriplets(pi.begin(), pi.end());
+    if (count) G.prune(0.0); // an edge from a master to its own periodic copy has no gradient
     G.makeCompressed();
     Pi.makeCompressed();
 }
@@ -451,11 +600,12 @@ void auxiliaryMatrices(const PrismMesh& m, const Numbering& num, Sparse& G, Spar
 // Weighted P1 prism Laplacian (nodes 0-2 bottom, 3-5 top), one weight per prism.
 Sparse nodalLaplacian(const PrismMesh& m, const Numbering& num, const std::vector<double>& weight, const Sparse* like = nullptr) {
     const size_t T = m.sectionTriangles(), N = m.sectionNodes();
-    auto nodeDofs = [&](size_t p, std::array<int, 6>& d) {
+    auto nodeDofs = [&](size_t p, std::array<int, 6>& d, double* f = nullptr) {
         const size_t t = p % T, l = p / T;
-        for (size_t i = 0; i < 3; ++i) {
-            d[i] = num.node[l * N + size_t(m.section.triangles[t][i])];
-            d[i + 3] = num.node[(l + 1) * N + size_t(m.section.triangles[t][i])];
+        for (size_t i = 0; i < 6; ++i) {
+            const size_t node = (l + i / 3) * N + size_t(m.section.triangles[t][i % 3]);
+            d[i] = num.node[node];
+            if (f) f[i] = num.ns(node);
         }
     };
     // `like`: a Laplacian of the same mesh, for its pattern
@@ -468,7 +618,8 @@ Sparse nodalLaplacian(const PrismMesh& m, const Numbering& num, const std::vecto
             const size_t t = *tp;
             const size_t p = l * T + t;
             const Triangle g = triangle(m.section, t);
-            nodeDofs(p, d);
+            double f[6];
+            nodeDofs(p, d, f);
             const double nu = weight[p];
             for (size_t a = 0; a < 6; ++a) {
                 if (d[a] < 0) continue;
@@ -479,7 +630,7 @@ Sparse nodalLaplacian(const PrismMesh& m, const Numbering& num, const std::vecto
                     const double gg = g.grad[i][0] * g.grad[j][0] + g.grad[i][1] * g.grad[j][1];
                     const double ll = (i == j ? g.area / 6 : g.area / 12); // int l_i l_j dA
                     const double v = gg * g.area * h * (sameLevel ? 1. / 3 : 1. / 6) + (sameLevel ? 1 : -1) * ll / h;
-                    addTo(laplacian, d[a], d[b], nu * v);
+                    addTo(laplacian, d[a], d[b], f[a] * f[b] * nu * v);
                 }
             }
         }
@@ -516,9 +667,9 @@ std::unique_ptr<krylov::EdgeSystem> edgeSystem(const PrismMesh& m, const Numberi
         for (size_t l = 0; l <= m.layers(); ++l) {
             std::vector<int> b, nodes;
             for (size_t e = 0; e < E; ++e)
-                if (num.edge[l * E + e] >= 0) b.push_back(num.edge[l * E + e]);
+                if (num.ownEdge(l * E + e)) b.push_back(num.edge[l * E + e]);
             for (size_t i = 0; i < N; ++i)
-                if (num.node[l * N + i] >= 0) nodes.push_back(num.node[l * N + i]);
+                if (num.ownNode(l * N + i)) nodes.push_back(num.node[l * N + i]);
             if (b.empty()) continue;
             groups[l % 2].push_back(std::move(b));
             gauge[l % 2].push_back(std::move(nodes));
@@ -526,7 +677,7 @@ std::unique_ptr<krylov::EdgeSystem> edgeSystem(const PrismMesh& m, const Numberi
         for (size_t l = 0; l < m.layers(); ++l) {
             std::vector<int> b;
             for (size_t i = 0; i < N; ++i)
-                if (num.edge[H + l * N + i] >= 0) b.push_back(num.edge[H + l * N + i]);
+                if (num.ownEdge(H + l * N + i)) b.push_back(num.edge[H + l * N + i]);
             if (b.empty()) continue;
             groups[2].push_back(std::move(b));
             gauge[2].emplace_back();
@@ -538,12 +689,12 @@ std::unique_ptr<krylov::EdgeSystem> edgeSystem(const PrismMesh& m, const Numberi
         // energy and is not smooth along z, so neither the smoother nor Pi reaches it.
         const size_t H = m.horizontalEdges(), NE = m.edges();
         int nv = 0;
-        for (size_t ed = H; ed < NE; ++ed) nv += num.edge[ed] >= 0;
+        for (size_t ed = H; ed < NE; ++ed) nv += num.ownEdge(ed);
         Sparse Pv(num.ne, nv);
         Pv.reserve(Eigen::VectorXi::Constant(num.ne, 1));
         int c = 0;
         for (size_t ed = H; ed < NE; ++ed)
-            if (num.edge[ed] >= 0) Pv.insert(num.edge[ed], c++) = 1.0;
+            if (num.ownEdge(ed)) Pv.insert(num.edge[ed], c++) = 1.0;
         Pv.makeCompressed();
         system.addSubspace(std::move(Pv));
     }
@@ -687,14 +838,16 @@ double lawPass(const PrismModel& model, const Numbering& num, const std::vector<
             if (out.nu) (*out.nu)[p] = nuSum / 6;
             if (out.weight) (*out.weight)[p] = weightSum / 6;
             if (!out.F && !out.K) continue;
+            double sg[9];
+            for (size_t i = 0; i < 9; ++i) sg[i] = d.sign[i] * num.es(d.edge[i]);
             for (size_t i = 0; i < 9; ++i) {
                 const int ri = num.edge[d.edge[i]];
                 if (ri < 0) continue;
-                if (out.F) (*out.F)[ri] += d.sign[i] * Fl[i];
+                if (out.F) (*out.F)[ri] += sg[i] * Fl[i];
                 if (out.K)
                     for (size_t j = 0; j < 9; ++j) {
                         const int rj = num.edge[d.edge[j]];
-                        if (rj >= 0) addTo(*out.K, ri, rj, d.sign[i] * d.sign[j] * (i <= j ? Kl[i][j] : Kl[j][i]));
+                        if (rj >= 0) addTo(*out.K, ri, rj, sg[i] * sg[j] * (i <= j ? Kl[i][j] : Kl[j][i]));
                     }
             }
         }
@@ -746,17 +899,18 @@ Vector massApply(const PrismMesh& m, const Numbering& num, const Vector& v, cons
                     for (size_t i = 0; i < 9; ++i)
                         for (size_t j = i; j < 9; ++j) Ml[i][j] += w * dot(b.value[i], b.value[j]);
                 }
-            double vl[9];
+            double vl[9], sg[9];
             for (size_t j = 0; j < 9; ++j) {
                 const int rj = num.edge[d.edge[j]];
-                vl[j] = rj >= 0 ? d.sign[j] * v[rj] : 0.0;
+                sg[j] = d.sign[j] * num.es(d.edge[j]);
+                vl[j] = rj >= 0 ? sg[j] * v[rj] : 0.0;
             }
             for (size_t i = 0; i < 9; ++i) {
                 const int ri = num.edge[d.edge[i]];
                 if (ri < 0) continue;
                 double s = 0;
                 for (size_t j = 0; j < 9; ++j) s += (i <= j ? Ml[i][j] : Ml[j][i]) * vl[j];
-                y[ri] += d.sign[i] * s;
+                y[ri] += sg[i] * s;
             }
         }
         return 0.0;
@@ -774,19 +928,32 @@ public:
     // false when the free nodes are not such a product
     bool setup(const PrismMesh& m, const Numbering& num) {
         const size_t N = m.sectionNodes(), levels = m.z.size();
-        const auto& bN = m.topology.boundaryNode;
+        const auto& top = m.topology;
+        const auto& bN = top.boundaryNode;
+        const bool periodic = !top.nodeMaster.empty();
+        // free section nodes: the masters in order, a periodic copy with its master's index and factor
         std::vector<int> sec(N, -1), lev(levels, -1);
+        std::vector<double> factor(N, 1.0);
         int ns = 0, nl = 0;
         for (size_t s = 0; s < N; ++s)
-            if (!bN[s]) sec[s] = ns++;
+            if (!bN[s] && (!periodic || top.nodeMaster[s] == int(s))) sec[s] = ns++;
         if (ns == 0) return false;
+        if (periodic)
+            for (size_t s = 0; s < N; ++s)
+                if (!bN[s] && top.nodeMaster[s] != int(s)) {
+                    sec[s] = sec[size_t(top.nodeMaster[s])];
+                    factor[s] = top.nodeSign[s];
+                }
         const size_t s0 = size_t(std::find_if(sec.begin(), sec.end(), [](int i) { return i >= 0; }) - sec.begin());
         for (size_t l = 0; l < levels; ++l)
             if (num.node[l * N + s0] >= 0) lev[l] = nl++;
         if (nl == 0) return false;
         for (size_t l = 0; l < levels; ++l)
-            for (size_t s = 0; s < N; ++s)
-                if (num.node[l * N + s] != (lev[l] >= 0 && sec[s] >= 0 ? lev[l] * ns + sec[s] : -1)) return false;
+            for (size_t s = 0; s < N; ++s) {
+                const bool free = lev[l] >= 0 && sec[s] >= 0;
+                if (num.node[l * N + s] != (free ? lev[l] * ns + sec[s] : -1)) return false;
+                if (free && num.ns(l * N + s) != factor[s]) return false;
+            }
         n2 = ns;
         nz = nl;
         Eigen::MatrixXd Kz = Eigen::MatrixXd::Zero(nz, nz), Mz = Eigen::MatrixXd::Zero(nz, nz);
@@ -808,10 +975,12 @@ public:
             const Triangle g = triangle(m.section, t);
             for (size_t i = 0; i < 3; ++i)
                 for (size_t j = 0; j < 3; ++j) {
-                    const int a = sec[size_t(m.section.triangles[t][i])], b = sec[size_t(m.section.triangles[t][j])];
+                    const size_t u = size_t(m.section.triangles[t][i]), v = size_t(m.section.triangles[t][j]);
+                    const int a = sec[u], b = sec[v];
                     if (a < 0 || b < 0) continue;
-                    k2.emplace_back(a, b, g.area * (g.grad[i][0] * g.grad[j][0] + g.grad[i][1] * g.grad[j][1]));
-                    m2.emplace_back(a, b, g.area / 12 * (i == j ? 2 : 1));
+                    const double f = factor[u] * factor[v];
+                    k2.emplace_back(a, b, f * g.area * (g.grad[i][0] * g.grad[j][0] + g.grad[i][1] * g.grad[j][1]));
+                    m2.emplace_back(a, b, f * g.area / 12 * (i == j ? 2 : 1));
                 }
         }
         K2 = Section(n2, n2);
@@ -919,8 +1088,10 @@ struct GradientPart {
             int first = -1;
             bool fixed = false;
             for (size_t k = 0; k < 6; ++k) {
-                const int i = num.node[(l + k / 3) * N + size_t(m.section.triangles[t][k % 3])];
+                const size_t node = (l + k / 3) * N + size_t(m.section.triangles[t][k % 3]);
+                const int i = num.node[node];
                 if (i < 0) { fixed = true; continue; }
+                if (num.ns(node) < 0) fixed = true; // an anti-periodic copy: no constant null vector, no pin
                 if (!in[size_t(i)]) { in[size_t(i)] = 1; parent[size_t(i)] = i; }
                 if (first < 0) first = i;
                 else {
@@ -1018,8 +1189,7 @@ void windingLinkages(const PrismModel& model, const Numbering& num, GradientPart
         Vector y = x;
         gp.gauge(y);
         gauged = a;
-        for (size_t e = 0; e < m.edges(); ++e)
-            if (num.edge[e] >= 0) gauged[e] = y[num.edge[e]];
+        toEdges(num, y, gauged);
         field = &gauged;
     }
     for (const Winding& w : model.windings) result.linkage.push_back(windingLinkage(m, *field, w));
@@ -1028,7 +1198,7 @@ void windingLinkages(const PrismModel& model, const Numbering& num, GradientPart
 PrismResult solveLinear(const PrismModel& model, const MagnetoOptions& options) {
     const auto setupStart = Clock::now();
     const PrismMesh& m = *model.mesh;
-    const size_t T = m.sectionTriangles(), NE = m.edges();
+    const size_t T = m.sectionTriangles();
     const Numbering num = numbering(m, model.dirichletEnds);
     std::vector<double> aFull = boundaryValues(model, num);
 
@@ -1055,12 +1225,14 @@ PrismResult solveLinear(const PrismModel& model, const MagnetoOptions& options) 
                             Kl[i][j] += w * (nu * (b.curl[i][0] * b.curl[j][0] + b.curl[i][1] * b.curl[j][1]) + nuz * b.curl[i][2] * b.curl[j][2]);
                 }
             elementSource(model, p, g, m.z[l], h, b, fl);
+            double sg[9];
+            for (size_t i = 0; i < 9; ++i) sg[i] = d.sign[i] * num.es(d.edge[i]); // the Dirichlet edges' factor is 1
             for (size_t i = 0; i < 9; ++i) {
                 const int ri = num.edge[d.edge[i]];
                 if (ri < 0) continue;
-                rhs[ri] += d.sign[i] * fl[i];
+                rhs[ri] += sg[i] * fl[i];
                 for (size_t j = 0; j < 9; ++j) {
-                    const double v = d.sign[i] * d.sign[j] * (i <= j ? Kl[i][j] : Kl[j][i]);
+                    const double v = sg[i] * sg[j] * (i <= j ? Kl[i][j] : Kl[j][i]);
                     const int rj = num.edge[d.edge[j]];
                     if (rj >= 0) addTo(K, ri, rj, v);
                     else if (aFull[d.edge[j]] != 0) rhs[ri] -= v * aFull[d.edge[j]];
@@ -1086,8 +1258,7 @@ PrismResult solveLinear(const PrismModel& model, const MagnetoOptions& options) 
     Vector x;
     if (model.initial) {
         x.resize(num.ne);
-        for (size_t e = 0; e < NE; ++e)
-            if (num.edge[e] >= 0) x[num.edge[e]] = (*model.initial)[e];
+        fromEdges(num, *model.initial, x);
     }
     double pcSetup = 0;
     const auto solveStart = Clock::now();
@@ -1107,8 +1278,7 @@ PrismResult solveLinear(const PrismModel& model, const MagnetoOptions& options) 
     result.solveSeconds = seconds(solveStart) - pcSetup;
     mark = Clock::now();
 
-    for (size_t e = 0; e < NE; ++e)
-        if (num.edge[e] >= 0) aFull[e] = x[num.edge[e]];
+    toEdges(num, x, aFull);
     windingLinkages(model, num, gp, options.projectSource && !options.gaugeSolution, x, aFull, result);
     result.a = std::move(aFull);
     result.energy = centroidField(m, result.a, &model, result.B);
@@ -1124,7 +1294,7 @@ PrismResult solveNewton(const PrismModel& model, const MagnetoOptions& options, 
             "Invalid Newton options");
     const auto setupStart = Clock::now();
     const PrismMesh& m = *model.mesh;
-    const size_t T = m.sectionTriangles(), NE = m.edges(), P = m.prisms();
+    const size_t T = m.sectionTriangles(), P = m.prisms();
     const Numbering num = numbering(m, model.dirichletEnds);
     std::vector<double> a = boundaryValues(model, num);
 
@@ -1142,7 +1312,7 @@ PrismResult solveNewton(const PrismModel& model, const MagnetoOptions& options, 
             elementSource(model, p, g, m.z[l], h, b, fl);
             for (size_t i = 0; i < 9; ++i) {
                 const int ri = num.edge[d.edge[i]];
-                if (ri >= 0) f[ri] += d.sign[i] * fl[i];
+                if (ri >= 0) f[ri] += d.sign[i] * num.es(d.edge[i]) * fl[i];
             }
         }
         return 0.0;
@@ -1164,13 +1334,8 @@ PrismResult solveNewton(const PrismModel& model, const MagnetoOptions& options, 
     double pcSetup = 0;
 
     Vector x = Vector::Zero(num.ne);
-    if (model.initial)
-        for (size_t e = 0; e < NE; ++e)
-            if (num.edge[e] >= 0) x[num.edge[e]] = (*model.initial)[e];
-    auto setFree = [&](const Vector& v) {
-        for (size_t e = 0; e < NE; ++e)
-            if (num.edge[e] >= 0) a[e] = v[num.edge[e]];
-    };
+    if (model.initial) fromEdges(num, *model.initial, x);
+    auto setFree = [&](const Vector& v) { toEdges(num, v, a); };
     // Convergence scale: the source; a problem driven only by Dirichlet values uses their load instead.
     Vector F(num.ne);
     double scale = f.norm();

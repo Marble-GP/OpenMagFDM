@@ -18,18 +18,37 @@
 // A z-invariant problem (current and magnetisation in the plane normal, Dirichlet ends) keeps only the
 // vertical unknowns and reproduces the 2D P1 solution of the same triangulation exactly.
 namespace omfdm::d3 {
+// A section that is one of `count` equal sectors of the full turn about the z axis. Each pair (master, copy) puts
+// node `copy` where node `master` lands when turned by 2 pi / count counter-clockwise: the two sides of the sector,
+// meshed alike. The field repeats from sector to sector, A(R x) = R A(x) (R: the turn), or changes sign with every
+// sector (anti: A(R x) = -R A(x), the sources likewise; count even), so a copy node, and an edge between copy nodes,
+// carries the unknown of its master times the sign: the sides are no boundary. A node on the axis is its own pair
+// (zero when anti-periodic). count 0: a whole section.
+struct SectorPeriodicity {
+    int count = 0;
+    bool anti = false;
+    std::vector<std::array<int, 2>> pairs; // (master, copy)
+};
+
 struct TriMesh2D {
     std::vector<std::array<double, 2>> nodes;  // [m]
     std::vector<std::array<int, 3>> triangles; // counter-clockwise
     std::vector<int> region;                   // per triangle (free use by the caller)
+    SectorPeriodicity periodic;
 };
 
 // Unique edges (node pairs a < b) of a triangulation; per triangle its edges 0: v0-v1, 1: v1-v2,
-// 2: v2-v0. A boundary edge belongs to one triangle, a boundary node to a boundary edge.
+// 2: v2-v0. A boundary edge belongs to one triangle and is not on a periodic side; a boundary node lies on a
+// boundary edge (or on the axis of an anti-periodic sector): the boundary carries Dirichlet values.
 struct TriEdges {
     std::vector<std::array<int, 2>> edges;
     std::vector<std::array<int, 3>> triangleEdges;
     std::vector<uint8_t> boundaryEdge, boundaryNode;
+    // With TriMesh2D::periodic: per node and per edge the one whose unknown it carries (itself unless it is a copy)
+    // and the factor on it (-1 when anti-periodic, and for an edge whose master points the other way, else 1).
+    // Empty without periodicity.
+    std::vector<int> nodeMaster, edgeMaster;
+    std::vector<int8_t> nodeSign, edgeSign;
 };
 TriEdges triangleEdges(const TriMesh2D& mesh);
 
@@ -52,7 +71,8 @@ struct PrismMesh {
     Vec node(size_t i) const;
     std::array<size_t, 2> edgeNodes(size_t edge) const;
     Vec centroid(size_t prism) const;
-    // Section triangles by colour (no two triangles of a colour share a node; greedy in triangle order): colour c
+    // Section triangles by colour (no two triangles of a colour share a node or a node's periodic copy; greedy in
+    // triangle order): colour c
     // holds colourTriangles[colourStart[c] .. colourStart[c + 1]). Set by the constructor, for parallel assembly: a
     // section edited afterwards needs a new PrismMesh (or colourSection again), else the assembly races.
     std::vector<uint32_t> colourTriangles;

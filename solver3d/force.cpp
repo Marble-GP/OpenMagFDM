@@ -152,6 +152,8 @@ using StressFn = std::function<void(size_t prism, const Vec& B, double T[3][3])>
 std::vector<BodyForce> prismVirtualWork(const PrismMesh& m, const std::vector<double>& a, const NodeOwners& own, int seeds,
                                         const std::function<bool(size_t)>& integrated, const StressFn& stress, const Vec& o, double power) {
     require(power > 0, "The weight power must be positive");
+    // the weights would have to continue across the sides (master and copy nodes one seed)
+    require(m.section.periodic.count == 0, "Virtual-work forces on a periodic sector are not available yet");
     const size_t N = m.sectionNodes(), T = m.sectionTriangles(), L = m.layers(), NN = m.nodes(), P = m.prisms();
     std::vector<BodyForce> out(static_cast<size_t>(seeds));
 
