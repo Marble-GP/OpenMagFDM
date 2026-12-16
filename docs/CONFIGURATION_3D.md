@@ -42,7 +42,8 @@ the 3D-only blocks.
   `boundary_conditions`, `polar_boundary_conditions`, `nonlinear_solver`,
   `domain_decomposition`, `solver`) and 2D-only material keys
   (`fem_max_spacing`, `coarsen`, `coarsen_ratio`) give a warning and are
-  ignored. Any other unknown key is an error.
+  ignored (the periodic seams of a 2D sector model are `section.sector` in
+  3D). Any other unknown key is an error.
 - Lengths are metres. Angles carry `_deg` in their name, except the 2D names
   that are radians (`theta_range`, `theta_offset`).
 - Numbers may be expressions (tinyexpr, as in 2D). `$name` stands for a user
@@ -196,6 +197,52 @@ The CAD route needs MagFEM3D built together with MagVoxelizer (the root
 CMake with `OMFDM_BUILD_3D=ON` and Open CASCADE). Elsewhere, write the section
 with `MagVoxelizer model.step --section-z Z --part-data part_data.json` and
 give the result as `section.polygons`.
+
+### Sector models
+
+```yaml
+section:
+  polygons: motor.json         # the whole machine's section
+  sector: { count: 4, anti_periodic: true, start_deg: 7.5 }
+```
+
+A machine that repeats `count` times round the axis can be solved on one
+sector: the section between the rays at `start_deg` and
+`start_deg + 360 / count`. The section (polygons, image or CAD) stays the whole
+machine's. The sector is cut from it, and the materials of the other sectors
+are read from it. With `anti_periodic: true` the field is reversed from one
+sector to the next: a pole pitch, `count` the number of poles. Without it the
+field repeats: `count` the number of pole pairs or another divisor of the
+machine's symmetry.
+
+- `count` (2 or more) must divide `gap_band.sectors`, and an anti-periodic
+  sector needs an even count. `start_deg` (default 0) must be a whole number
+  of band steps.
+- Put the sides between coils: a coil side touching them is an error. They
+  may cut iron, magnets and air.
+- The rotor turns as in the whole model. What leaves the sector at one side
+  comes back at the other (reversed when anti-periodic).
+- The results are the whole machine's: torque, co-energy, energy, flux
+  linkage, winding linkage and the material areas (`fem_report.json`
+  `section.material_area_m2`; the sector's own are under `section.sector`).
+  `$A` in `jz` is the whole machine's area. A force body is a material with
+  its copies in all sectors, named by their materials (for example
+  `coil_A_neg+coil_A_pos`, in name order, with `@rotor` or `@stator` only for
+  a material on both sides of the band): its torque is the whole machine's, its
+  in-plane force zero. `gap_rms_Br_T` is the same as the whole machine's.
+- `Mesh/` and `Fields/` hold the sector only.
+- The run checks the statement. The copy of each face in every other sector
+  must have the same material law, its magnetisation turned with it (and
+  reversed when anti-periodic), and at every step the same current density
+  (the opposite when anti-periodic). A mismatch is a warning in
+  `fem_report.json`, and the results are then not the whole machine's.
+- Not with `coil_ends: ring` or windings on the rotor.
+
+On the IEEJ-D model (4 poles, 24 slots, nonlinear iron), a quarter
+anti-periodic sector and a half periodic sector give the torque of the whole
+section to 0.05 % and the flux linkage to 2e-4 (the meshes differ). Over a
+sweep of 100 degrees the quarter sector stays within 0.13 % of the peak torque
+and takes 40 % of the whole model's time.
 
 ## Air-gap band and section mesh
 
@@ -437,7 +484,6 @@ Steps count from 0, as in 2D.
 
 ## Not in 3D
 
-Sector models with periodic or anti-periodic boundaries, demagnetisation
-curves, `dmu_r_extrapolation`, point and path flux linkage, domain decomposition,
-2D boundary conditions, Amperian and Maxwell-stress force estimators (3D forces
-are virtual work), eddy currents.
+Demagnetisation curves, `dmu_r_extrapolation`, point and path flux linkage,
+domain decomposition, 2D boundary conditions, Amperian and Maxwell-stress
+force estimators (3D forces are virtual work), eddy currents.

@@ -7,7 +7,10 @@
 #include <cstdint>
 #include <cstdio>
 #include <fstream>
+#include <functional>
 #include <iomanip>
+#include <map>
+#include <numeric>
 #include <ostream>
 #include <regex>
 #include <sstream>
@@ -418,7 +421,7 @@ MachineCase readMachineCase(const fs::path& yamlPath) {
     // the section
     const YAML::Node s = y["section"];
     require(s && s.IsMap(), "section is required: polygons, image or cad");
-    checkKeys(s, "section", {"polygons", "image", "cad", "parts"}, {}, w);
+    checkKeys(s, "section", {"polygons", "image", "cad", "parts", "sector"}, {}, w);
     require((s["polygons"] ? 1 : 0) + (s["image"] ? 1 : 0) + (s["cad"] ? 1 : 0) == 1, "section needs exactly one of polygons, image and cad");
     if (s["polygons"]) {
         c.sectionKind = "polygons";
@@ -496,6 +499,15 @@ MachineCase readMachineCase(const fs::path& yamlPath) {
         }
     }
 
+    if (const YAML::Node sc = s["sector"]) {
+        checkKeys(sc, "section.sector", {"count", "anti_periodic", "start_deg"}, {}, w);
+        c.sector.count = integer(sc["count"], 0, "section.sector.count");
+        c.sector.anti = flag(sc["anti_periodic"], false, "section.sector.anti_periodic");
+        c.sector.start = numOr(sc["start_deg"], 0, "section.sector.start_deg") * kPi / 180;
+        require(c.sector.count >= 2, "section.sector.count must be 2 or more");
+        require(!c.sector.anti || c.sector.count % 2 == 0, "section.sector: an anti-periodic sector needs an even count");
+    }
+
     // the air-gap band and the section mesh
     const YAML::Node g = y["gap_band"];
     require(g && g.IsMap(), "gap_band is required: r_inner, r_outer [m] of the air-gap band about the rotation axis");
@@ -506,6 +518,11 @@ MachineCase readMachineCase(const fs::path& yamlPath) {
     c.band.layers = integer(g["layers"], c.band.layers, "gap_band.layers");
     c.band.sectors = integer(g["sectors"], c.band.sectors, "gap_band.sectors");
     require(c.band.layers >= 2 && c.band.sectors >= 8, "gap_band: layers >= 2 and sectors >= 8");
+    if (c.sector.count > 0) {
+        require(c.band.sectors % c.sector.count == 0, "gap_band.sectors must be a multiple of section.sector.count");
+        const double js = c.sector.start / (2 * kPi / c.band.sectors);
+        require(std::abs(js - std::round(js)) < 1e-6, "section.sector.start_deg must be a whole number of band steps (360 / gap_band.sectors)");
+    }
     if (const YAML::Node m = y["section_mesh"]) {
         checkKeys(m, "section_mesh", {"gap_size", "max_size", "growth", "min_angle_deg", "deflection", "max_nodes", "parts"}, {}, w);
         if (const YAML::Node parts = m["parts"]) {
@@ -1009,6 +1026,13 @@ int runMachineCase(const fs::path& yaml, const fs::path& output, const CaseHooks
             outline = polygonSection(j);
             for (size_t k = 0; k < outline.parts.size(); ++k) partMaterial.push_back(materialOfPart(c, outline.parts[k].data, k));
         }
+        // a sector: the section cut to it (the full section stays for the materials of the other sectors)
+        const bool sector = c.sector.count > 0;
+        SectionOutline fullOutline;
+        if (sector) {
+            fullOutline = outline;
+            outline = sectorOutline(fullOutline, c.sector);
+        }
         const Arrangement arr = buildArrangement(outline, &c.band);
         log << "section (" << c.sectionKind << "): " << outline.parts.size() << " parts, " << arr.faces.size() << " faces (" << since() << " s)\n";
         std::vector<int> faceMaterial(arr.faces.size(), -1);
@@ -1025,14 +1049,18 @@ int runMachineCase(const fs::path& yaml, const fs::path& output, const CaseHooks
             if (materialArea[m] > 0) areas[c.materials[m].name] = materialArea[m];
         sectionReport["material_area_m2"] = areas;
         report["section"] = sectionReport;
-        for (size_t m = 0; m < c.materials.size(); ++m)
-            if (c.materials[m].winding && materialArea[m] <= 0) {
-                const std::string text = "materials." + c.materials[m].name + ": a winding or flux_linkage material with no area in the section (its linkage is 0)";
-                report["warnings"].push_back(text);
-                log << "warning: " << text << '\n';
-            }
+        auto warnEmptyWindings = [&] {
+            for (size_t m = 0; m < c.materials.size(); ++m)
+                if (c.materials[m].winding && materialArea[m] <= 0) {
+                    const std::string text = "materials." + c.materials[m].name + ": a winding or flux_linkage material with no area in the section (its linkage is 0)";
+                    report["warnings"].push_back(text);
+                    log << "warning: " << text << '\n';
+                }
+        };
+        if (!sector) warnEmptyWindings(); // a sector's: once the other sectors' materials are known
 
         SectionMeshOptions meshOptions = c.mesh;
+        meshOptions.sector = c.sector;
         for (const auto& [name, h] : c.meshParts) {
             const int m = c.material(name);
             meshOptions.faceMaxSize.resize(arr.faces.size(), 0.0);
@@ -1083,6 +1111,94 @@ int runMachineCase(const fs::path& yaml, const fs::path& output, const CaseHooks
                    {"faces", faces}});
         writeSectionVtu(output / "Mesh" / "section.vtu", sm.mesh);
         writeSectionSvg(output / "Mesh" / "section_check.svg", arr, sm, faceMaterial, c, faceError);
+        // A sector: the material of every face's copy in each sector (the full section's, by area over the face's
+        // triangles turned there), the full machine's material areas, and the checks that the section is periodic (or
+        // anti-periodic) as stated. copyMaterial[m][f]: copy m of face f (copy 0 the face itself); a full section has one.
+        const int copies = sector ? c.sector.count : 1;
+        std::vector<std::vector<int>> copyMaterial{faceMaterial};
+        auto copySign = [&](int m) { return c.sector.anti && m % 2 ? -1.0 : 1.0; };
+        std::set<std::string> periodicIssues;
+        if (sector) {
+            const auto materialAt = [&](const P2& x) {
+                const int p = fullOutline.labelAt ? fullOutline.labelAt(x) : partAt(fullOutline, x);
+                return p >= 0 ? partMaterial.at(size_t(p)) : -1;
+            };
+            std::vector<double> largest(arr.faces.size(), 0);
+            std::vector<P2> inside(arr.faces.size(), P2{0, 0}); // centroid of the face's largest triangle
+            for (int m = 1; m < copies; ++m) {
+                const double a = 2 * kPi * m / copies, ca = std::cos(a), sa = std::sin(a);
+                std::vector<std::map<int, double>> vote(arr.faces.size());
+                for (size_t t = 0; t < sm.cdtTriangles; ++t) {
+                    const int f = sm.mesh.region[t];
+                    const auto &p0 = sm.mesh.nodes[size_t(sm.mesh.triangles[t][0])], &p1 = sm.mesh.nodes[size_t(sm.mesh.triangles[t][1])],
+                               &p2 = sm.mesh.nodes[size_t(sm.mesh.triangles[t][2])];
+                    const P2 x{(p0[0] + p1[0] + p2[0]) / 3, (p0[1] + p1[1] + p2[1]) / 3};
+                    const double w = .5 * std::abs((p1[0] - p0[0]) * (p2[1] - p0[1]) - (p2[0] - p0[0]) * (p1[1] - p0[1]));
+                    vote[size_t(f)][materialAt({ca * x[0] - sa * x[1], sa * x[0] + ca * x[1]})] += w;
+                    if (m == 1 && w > largest[size_t(f)]) {
+                        largest[size_t(f)] = w;
+                        inside[size_t(f)] = x;
+                    }
+                }
+                std::vector<int> mats(arr.faces.size(), -1);
+                for (size_t f = 0; f < arr.faces.size(); ++f) {
+                    double best = -1;
+                    for (const auto& [mat, w] : vote[f])
+                        if (w > best) best = w, mats[f] = mat;
+                }
+                copyMaterial.push_back(mats);
+            }
+            // the full machine's material areas
+            std::fill(materialArea.begin(), materialArea.end(), 0.0);
+            for (int m = 0; m < copies; ++m)
+                for (size_t f = 0; f < arr.faces.size(); ++f)
+                    if (copyMaterial[size_t(m)][f] >= 0) materialArea[size_t(copyMaterial[size_t(m)][f])] += arr.faces[f].area;
+            Json full = Json::object();
+            for (size_t m = 0; m < c.materials.size(); ++m)
+                if (materialArea[m] > 0) full[c.materials[m].name] = materialArea[m];
+            report["section"]["material_area_m2"] = full;
+            report["section"]["sector"] = {{"count", c.sector.count},
+                                           {"anti_periodic", c.sector.anti},
+                                           {"start_deg", c.sector.start * 180 / kPi},
+                                           {"sector_material_area_m2", areas}};
+            warnEmptyWindings();
+            // the copies' materials against the face's: the same law, magnetisation turned (and of the other sign), windings
+            // (their currents are checked at every step); rotor windings would need their current turned with the rotor
+            for (size_t f = 0; f < arr.faces.size(); ++f) {
+                const int a = faceMaterial[f];
+                if (int(f) == sm.bandFace) continue;
+                for (int m = 1; m < copies; ++m) {
+                    const int b = copyMaterial[size_t(m)][f];
+                    const std::string na = a >= 0 ? c.materials[size_t(a)].name : "air", nb = b >= 0 ? c.materials[size_t(b)].name : "air";
+                    const std::string pair = "a face of " + na + " is " + nb + " in sector " + std::to_string(m);
+                    if ((a < 0) != (b < 0)) {
+                        periodicIssues.insert(pair);
+                        continue;
+                    }
+                    if (a < 0) continue;
+                    const CaseMaterial &ma = c.materials[size_t(a)], &mb = c.materials[size_t(b)];
+                    if (ma.mur != mb.mur || bool(ma.bh) != bool(mb.bh) || ma.stackingFactor != mb.stackingFactor || ma.winding != mb.winding ||
+                        bool(ma.magnetization) != bool(mb.magnetization))
+                        periodicIssues.insert(pair + " (a different material law or source)");
+                    if (ma.magnetization && mb.magnetization) {
+                        const double ang = 2 * kPi * m / copies, ca = std::cos(ang), sa = std::sin(ang), sg = copySign(m);
+                        const P2 x = inside[f], xr{ca * x[0] - sa * x[1], sa * x[0] + ca * x[1]};
+                        const P2 Ma = ma.magnetization(x), Mb = mb.magnetization(xr);
+                        const P2 want{sg * (ca * Ma[0] - sa * Ma[1]), sg * (sa * Ma[0] + ca * Ma[1])};
+                        const double scale = std::max({std::hypot(Ma[0], Ma[1]), std::hypot(Mb[0], Mb[1]), 1e-300});
+                        if (std::hypot(Mb[0] - want[0], Mb[1] - want[1]) > 1e-6 * scale)
+                            periodicIssues.insert(pair + " (its magnetisation is not the face's turned" + (c.sector.anti ? " and reversed)" : ")"));
+                    }
+                }
+            }
+            for (size_t t = 0; t < sm.cdtTriangles; ++t) {
+                const int f = sm.mesh.region[t];
+                if (faceMaterial[size_t(f)] < 0 || !c.materials[size_t(faceMaterial[size_t(f)])].winding) continue;
+                const auto& v = sm.mesh.triangles[t];
+                require(!(sm.rotorSide[size_t(v[0])] && sm.rotorSide[size_t(v[1])] && sm.rotorSide[size_t(v[2])]),
+                        "section.sector: rotor windings are not supported in a sector model");
+            }
+        }
         const std::vector<double> levels = zLevels(c);
         report["mesh"] = {{"section_nodes", sm.mesh.nodes.size()},
                           {"section_triangles", sm.mesh.triangles.size()},
@@ -1157,7 +1273,7 @@ int runMachineCase(const fs::path& yaml, const fs::path& output, const CaseHooks
             std::vector<std::array<int, 2>> bodyOf(c.materials.size(), {-1, -1});
             for (size_t m = 0; m < c.materials.size(); ++m) {
                 const CaseMaterial& cm = c.materials[m];
-                if (cm.calcForce && !cm.air() && !has[m][0] && !has[m][1]) {
+                if (!sector && cm.calcForce && !cm.air() && !has[m][0] && !has[m][1]) { // a sector's: once the copies are known
                     const std::string text = "materials." + cm.name + ".calc_force: the material has no face in the section (no force reported)";
                     report["warnings"].push_back(text);
                     log << "warning: " << text << '\n';
@@ -1169,6 +1285,73 @@ int runMachineCase(const fs::path& yaml, const fs::path& output, const CaseHooks
                         bodyReported.push_back(cm.calcForce);
                     }
             }
+            // a sector's body is the material with its copies in every sector, named by all their materials. Bodies whose
+            // copies hold each other's materials (a coil side A+ whose copy is A-, and A-'s A+) are one body of the whole
+            // machine: merged (else two rows of the same name, each a part of it), reported when any of them is calc_force.
+            if (sector) {
+                const size_t B = bodyName.size();
+                std::vector<size_t> root(B);
+                std::iota(root.begin(), root.end(), size_t(0));
+                const std::function<size_t(size_t)> findRoot = [&](size_t b) { return root[b] == b ? b : root[b] = findRoot(root[b]); };
+                std::vector<std::set<int>> members(B); // the materials of every body's faces and their copies
+                std::vector<int> sideOf(B, 0);
+                for (size_t m = 0; m < c.materials.size(); ++m)
+                    for (int side : {1, 0})
+                        if (const int b = bodyOf[m][size_t(side)]; b >= 0) {
+                            members[size_t(b)].insert(int(m));
+                            sideOf[size_t(b)] = side;
+                        }
+                for (size_t f = 0; f < arr.faces.size(); ++f) {
+                    if (faceMaterial[f] < 0 || faceSide[f] < 0) continue;
+                    const int b = bodyOf[size_t(faceMaterial[f])][size_t(faceSide[f])];
+                    if (b < 0) continue;
+                    for (int k = 1; k < copies; ++k) {
+                        const int mk = copyMaterial[size_t(k)][f];
+                        if (mk < 0 || c.materials[size_t(mk)].air()) continue;
+                        members[size_t(b)].insert(mk);
+                        if (const int bk = bodyOf[size_t(mk)][size_t(faceSide[f])]; bk >= 0) root[findRoot(size_t(b))] = findRoot(size_t(bk));
+                    }
+                }
+                std::vector<int> index(B, -1);
+                std::vector<std::set<int>> merged;
+                std::vector<int> mergedSide;
+                for (size_t b = 0; b < B; ++b) {
+                    const size_t r = findRoot(b);
+                    if (index[r] < 0) {
+                        index[r] = int(merged.size());
+                        merged.emplace_back();
+                        mergedSide.push_back(sideOf[r]);
+                    }
+                    index[b] = index[r];
+                    merged[size_t(index[b])].insert(members[b].begin(), members[b].end());
+                }
+                std::vector<uint8_t> inBody(c.materials.size(), 0);
+                bodyName.assign(merged.size(), "");
+                bodyReported.assign(merged.size(), 0);
+                for (size_t b = 0; b < merged.size(); ++b) {
+                    std::set<std::string> names;
+                    bool bothSides = false;
+                    for (int m : merged[b]) {
+                        names.insert(c.materials[size_t(m)].name);
+                        bothSides = bothSides || (has[size_t(m)][0] && has[size_t(m)][1]);
+                        bodyReported[b] = bodyReported[b] || c.materials[size_t(m)].calcForce;
+                        inBody[size_t(m)] = 1;
+                    }
+                    for (const auto& n : names) bodyName[b] += (bodyName[b].empty() ? "" : "+") + n;
+                    if (bothSides) bodyName[b] += mergedSide[b] ? "@rotor" : "@stator";
+                }
+                for (auto& sides : bodyOf)
+                    for (int& b : sides)
+                        if (b >= 0) b = index[size_t(b)];
+                for (size_t m = 0; m < c.materials.size(); ++m) {
+                    const CaseMaterial& cm = c.materials[m];
+                    if (cm.calcForce && !cm.air() && !inBody[m]) {
+                        const std::string text = "materials." + cm.name + ".calc_force: the material has no face in the section (no force reported)";
+                        report["warnings"].push_back(text);
+                        log << "warning: " << text << '\n';
+                    }
+                }
+            }
             // no calc_force material has a face (warned above): no bodies, no Forces output
             forces = std::any_of(bodyReported.begin(), bodyReported.end(), [](uint8_t r) { return r != 0; });
             if (forces) {
@@ -1177,6 +1360,11 @@ int runMachineCase(const fs::path& yaml, const fs::path& output, const CaseHooks
                     if (faceMaterial[f] >= 0 && faceSide[f] >= 0) model.faceBody[f] = bodyOf[size_t(faceMaterial[f])][size_t(faceSide[f])];
                 model.bodies = int(bodyName.size());
             }
+        }
+        for (const auto& issue : periodicIssues) {
+            const std::string text = std::string("section.sector: the section is not ") + (c.sector.anti ? "anti-periodic" : "periodic") + " as stated: " + issue;
+            report["warnings"].push_back(text);
+            log << "warning: " << text << '\n';
         }
         QuasiStaticMachine machine(model, c.linear, c.newton);
         const bool nonlinear = std::any_of(c.materials.begin(), c.materials.end(), [](const CaseMaterial& m) { return m.bh != nullptr; });
@@ -1223,6 +1411,27 @@ int runMachineCase(const fs::path& yaml, const fs::path& output, const CaseHooks
                 state.phaseCurrentDensity.push_back(c.expressions.value(c.materials[size_t(m)].jz.empty() ? "0" : c.materials[size_t(m)].jz,
                                                                          {{"step", step}, {"A", materialArea[size_t(m)]}},
                                                                          "materials." + c.materials[size_t(m)].name + ".jz"));
+            if (sector) { // the copies' currents: the faces' times the sign of their sector
+                const double jmax = std::accumulate(state.phaseCurrentDensity.begin(), state.phaseCurrentDensity.end(), 0.0,
+                                                    [](double s, double j) { return std::max(s, std::abs(j)); });
+                for (size_t f = 0; f < arr.faces.size(); ++f) {
+                    const int a = faceMaterial[f];
+                    if (a < 0 || groupOf[size_t(a)] < 0) continue;
+                    for (int m = 1; m < copies; ++m) {
+                        const int b = copyMaterial[size_t(m)][f];
+                        if (b < 0 || groupOf[size_t(b)] < 0) continue;
+                        const double ja = state.phaseCurrentDensity[size_t(groupOf[size_t(a)])], jb = state.phaseCurrentDensity[size_t(groupOf[size_t(b)])];
+                        if (std::abs(jb - copySign(m) * ja) > 1e-9 * jmax && periodicIssues.insert("current" + c.materials[size_t(a)].name).second) {
+                            std::ostringstream text;
+                            text << "section.sector: the currents are not " << (c.sector.anti ? "anti-periodic" : "periodic") << " at step " << step << ": "
+                                 << c.materials[size_t(a)].name << " carries " << ja << " A/m^2, its copy " << c.materials[size_t(b)].name << " in sector " << m
+                                 << ' ' << jb;
+                            report["warnings"].push_back(text.str());
+                            log << "warning: " << text.str() << '\n';
+                        }
+                    }
+                }
+            }
             const MachineSolution r = machine.solve(state, c.warmStart);
             ++solved;
             convergedSteps += r.converged ? 1 : 0;
@@ -1266,12 +1475,15 @@ int runMachineCase(const fs::path& yaml, const fs::path& output, const CaseHooks
             }
             if (flux.is_open() || windings.is_open()) {
                 std::vector<double> psiSum(c.materials.size(), 0), areaSum(c.materials.size(), 0), groupPsi(groups.size(), 0);
-                for (size_t k = 0; k < coilFaces.size(); ++k) {
-                    const int m = faceMaterial[size_t(coilFaces[k])];
-                    psiSum[size_t(m)] += r.sideLinkage[k];
-                    areaSum[size_t(m)] += machine.faceArea()[size_t(coilFaces[k])];
-                    groupPsi[size_t(groupOf[size_t(m)])] += r.sideLinkage[k];
-                }
+                // every coil side and (a sector) its copies: A_z there is the side's times the sign of their sector
+                for (size_t k = 0; k < coilFaces.size(); ++k)
+                    for (int cp = 0; cp < copies; ++cp) {
+                        const int m = copyMaterial[size_t(cp)][size_t(coilFaces[k])];
+                        if (m < 0) continue;
+                        psiSum[size_t(m)] += copySign(cp) * r.sideLinkage[k];
+                        areaSum[size_t(m)] += machine.faceArea()[size_t(coilFaces[k])];
+                        if (groupOf[size_t(m)] >= 0) groupPsi[size_t(groupOf[size_t(m)])] += copySign(cp) * r.sideLinkage[k];
+                    }
                 auto mean = [&](const std::string& name) {
                     if (name.empty()) return 0.0;
                     const int m = c.material(name);

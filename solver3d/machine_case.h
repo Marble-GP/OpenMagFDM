@@ -71,6 +71,8 @@ struct MachineCase {
     std::vector<PartRule> partRules;
 
     BandSpec band;
+    // section.sector: one of `count` sectors (start in radians); count 0: the full section
+    SectorSpec sector;
     SectionMeshOptions mesh;
     // section_mesh.parts: material name (or air: the faces of no material) -> max_size, edge_size [m] (0: none)
     std::vector<std::pair<std::string, std::array<double, 2>>> meshParts;

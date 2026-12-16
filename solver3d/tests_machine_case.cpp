@@ -583,6 +583,122 @@ int main(int argc, char** argv) {
                   "two extra levels that would move the same mesh level: exit 1");
         }
 
+        std::cout << "a sector: the anti-periodic half of the test machine against the full section\n";
+        {
+            // 30 steps of 7 degrees: past the half turn (the rotor's sources change sign there)
+            std::string full = machineYaml(kPolygons, 30);
+            for (const char* key : {"iron: {rgb: [128, 128, 128], mu_r: 1000", "magnet: {rgb: [200, 0, 200], mu_r: 1.05", "coil_A_pos: {rgb: [255, 0, 0]",
+                                    "coil_A_neg: {rgb: [128, 0, 0]"}) {
+                const size_t at = full.find(key);
+                full.insert(at + std::string(key).size(), ", calc_force: true");
+            }
+            const std::string poly = "  polygons: machine.json\n";
+            auto sector = [&](const std::string& spec) {
+                std::string y = full;
+                y.replace(y.find(poly), poly.size(), poly + "  sector: " + spec + "\n");
+                return y;
+            };
+            write(dir / "sector-full.yaml", full);
+            write(dir / "sector-half.yaml", sector("{count: 2, anti_periodic: true, start_deg: 0}"));
+            write(dir / "sector-wrong.yaml", sector("{count: 2}"));
+            check(quietRun(dir / "sector-full.yaml", dir / "out-sector-full") == 0 && quietRun(dir / "sector-half.yaml", dir / "out-sector-half") == 0 &&
+                      quietRun(dir / "sector-wrong.yaml", dir / "out-sector-wrong") == 0,
+                  "full, sector and wrongly periodic cases run");
+            const auto tf = csv(dir / "out-sector-full" / "Torque" / "torque.csv"), th = csv(dir / "out-sector-half" / "Torque" / "torque.csv");
+            const auto ff = csv(dir / "out-sector-full" / "FluxLinkage" / "flux_linkage.csv"), fh = csv(dir / "out-sector-half" / "FluxLinkage" / "flux_linkage.csv");
+            const auto wf = csv(dir / "out-sector-full" / "FluxLinkage" / "winding_linkage.csv"),
+                       wh = csv(dir / "out-sector-half" / "FluxLinkage" / "winding_linkage.csv");
+            double peak = 0, dT = 0, dW = 0, phiPeak = 0, dPhi = 0, psiPeak = 0, dPsi = 0;
+            for (size_t i = 0; i < tf.size() && i < th.size(); ++i) {
+                peak = std::max(peak, std::abs(tf[i][2]));
+                dT = std::max(dT, std::abs(th[i][2] - tf[i][2]));
+                dW = std::max(dW, std::abs(th[i][th[i].size() - 8] / tf[i][tf[i].size() - 8] - 1));
+                for (size_t k = 1; k < 4; ++k) {
+                    phiPeak = std::max(phiPeak, std::abs(ff[i][k]));
+                    dPhi = std::max(dPhi, std::abs(fh[i][k] - ff[i][k]));
+                }
+                for (size_t k = 7; k < 13; ++k) {
+                    psiPeak = std::max(psiPeak, std::abs(wf[i][k]));
+                    dPsi = std::max(dPsi, std::abs(wh[i][k] - wf[i][k]));
+                }
+                if (i % 5 == 0 || i == 25 || i == 26)
+                    std::cout << "    step " << i << " (" << tf[i][1] << " deg): torque " << th[i][2] << " (full " << tf[i][2] << "), Phi_A " << fh[i][1] << " ("
+                              << ff[i][1] << ")\n";
+            }
+            check(tf.size() == 30 && th.size() == 30, "30 steps each");
+            check(dT < 1e-2 * peak, "torque: the half against the full section (/ peak, the meshes differ)", dT / peak, 1e-2);
+            check(dW < 1e-3, "co-energy", dW, 1e-3);
+            check(dPhi < 1e-3 * phiPeak, "flux linkage of every phase, A- on the other half (/ peak)", dPhi / phiPeak, 1e-3);
+            check(dPsi < 1e-3 * psiPeak, "winding linkage of every material (/ peak)", dPsi / psiPeak, 1e-3);
+            const Json rf = readJson(dir / "out-sector-full" / "fem_report.json"), rh = readJson(dir / "out-sector-half" / "fem_report.json");
+            double area = 0;
+            for (const auto& [name, v] : rf["section"]["material_area_m2"].items())
+                area = std::max(area, std::abs(rh["section"]["material_area_m2"][name].get<double>() / v.get<double>() - 1));
+            check(area < 1e-12 && rh["section"]["sector"]["count"] == 2 && rh["section"]["sector"]["anti_periodic"] == true,
+                  "fem_report: the full machine's material areas, the sector", area, 1e-12);
+            check(rh["warnings"].empty(), "no warnings for the anti-periodic half");
+            // forces: the magnets (both) and the rotor iron about the axis, the in-plane parts zero
+            std::ifstream fcsv(dir / "out-sector-half" / "Forces" / "forces.csv"), gcsv(dir / "out-sector-full" / "Forces" / "forces.csv");
+            std::map<std::pair<int, std::string>, std::vector<double>> fr, gr;
+            auto readRows = [](std::ifstream& in, std::map<std::pair<int, std::string>, std::vector<double>>& out) {
+                std::string line;
+                std::getline(in, line);
+                while (std::getline(in, line)) {
+                    std::stringstream ss(line);
+                    std::string cell, name;
+                    int step = 0;
+                    std::vector<double> v;
+                    for (int k = 0; std::getline(ss, cell, ','); ++k) {
+                        if (k == 0) step = std::stoi(cell);
+                        else if (k == 2) name = cell;
+                        else if (k > 2) v.push_back(std::stod(cell));
+                    }
+                    out[{step, name}] = v;
+                }
+            };
+            readRows(fcsv, fr);
+            readRows(gcsv, gr);
+            double dF = 0, fPeak = 0, plane = 0;
+            for (const auto& [key, v] : gr) {
+                if (key.second == "_other" || !fr.count(key)) continue;
+                fPeak = std::max(fPeak, std::abs(v[5]));
+                dF = std::max(dF, std::abs(fr.at(key)[5] - v[5]));
+                plane = std::max({plane, std::abs(fr.at(key)[0]), std::abs(fr.at(key)[1])});
+            }
+            check(fr.count({0, "magnet"}) && fr.count({0, "iron@rotor"}) && fr.count({0, "iron@stator"}), "force rows: magnet, iron@rotor, iron@stator");
+            check(dF < 2e-2 * fPeak, "body torques against the full section (/ peak)", dF / fPeak, 2e-2);
+            check(plane == 0, "in-plane force of a body with its copy: zero");
+            // A+ in the half, its copy A-: one body of both materials, the sum of the full section's two rows
+            double dA = 0, aPeak = 0;
+            bool oneRow = true;
+            for (int i = 0; i < 30; ++i) {
+                const auto it = fr.find({i, "coil_A_neg+coil_A_pos"});
+                oneRow = oneRow && it != fr.end() && !fr.count({i, "coil_A_pos"}) && !fr.count({i, "coil_A_neg"});
+                if (it == fr.end()) continue;
+                const double full = gr.at({i, "coil_A_pos"})[5] + gr.at({i, "coil_A_neg"})[5];
+                aPeak = std::max(aPeak, std::abs(full));
+                dA = std::max(dA, std::abs(it->second[5] - full));
+            }
+            check(oneRow, "a coil and its copy: one row, coil_A_neg+coil_A_pos");
+            // a small Lorentz torque: the full section's own A+ and A- rows, equal for the exact field, differ by 10 % of it
+            check(dA < 0.1 * aPeak, "its torque: the full section's A+ and A- rows (/ peak, the meshes differ)", dA / aPeak, 0.1);
+            const Json rw = readJson(dir / "out-sector-wrong" / "fem_report.json");
+            size_t issues = 0;
+            for (const auto& w : rw["warnings"]) issues += w.get<std::string>().find("not periodic") != std::string::npos ? 1 : 0;
+            check(issues >= 2, "a periodic half of an anti-periodic machine: warnings (coils, magnets)", double(issues));
+            rejects([&] { write(dir / "sector-bad1.yaml", sector("{count: 7}")); readMachineCase(dir / "sector-bad1.yaml"); }, "sector count and band sectors",
+                    "multiple of section.sector.count");
+            rejects([&] { write(dir / "sector-bad2.yaml", sector("{count: 3, anti_periodic: true}")); readMachineCase(dir / "sector-bad2.yaml"); },
+                    "odd anti-periodic count", "even count");
+            rejects([&] { write(dir / "sector-bad3.yaml", sector("{count: 2, start_deg: 0.5}")); readMachineCase(dir / "sector-bad3.yaml"); },
+                    "start between band steps", "whole number of band steps");
+            std::ostringstream log;
+            write(dir / "sector-bad4.yaml", sector("{count: 2, anti_periodic: true, start_deg: 30}"));
+            check(runMachineCase(dir / "sector-bad4.yaml", dir / "out-sector-bad4", {}, false, log) == 1 &&
+                      readJson(dir / "out-sector-bad4" / "fem_report.json")["error"].get<std::string>().find("start the sector between coils") != std::string::npos,
+                  "a sector side through a coil: exit 1");
+        }
+
         // fixtures of the MagFEM3D command-line tests; the CAD route (an STL of the machine) runs where MagFEM3D reads
         // CAD files and is compared with the polygon case (`out`)
         write(dir / "cli.yaml", machineYaml(kPolygons, 2));

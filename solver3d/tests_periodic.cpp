@@ -604,6 +604,7 @@ int main() {
         compare({"anti-periodic half around the axis, z-invariant, B-H curve", 2, true, 0, 1, true, true, false});
         sectorMesh(4, true, 7.5, {0, 5, 71, 77});
         sectorMesh(2, false, 0, {0, 13, 157});
+        sectorMesh(2, false, 90, {0, 13}); // the copy side at -90 degrees: atan2 near -pi relative to the start
         sectorMachine(4, true, 7.5, false, {0, 5, 71, -3, 149}, {68, 69, 70, 71, 72, 73, 74, 75});
         sectorMachine(4, true, 7.5, true, {77}, {70, 71, 72, 73});
         sectorMachine(2, false, 0, false, {0, 13, 157, -20}, {142, 143, 144, 145});

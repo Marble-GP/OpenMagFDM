@@ -392,7 +392,10 @@ SectionMesh buildSectionMesh(const Arrangement& arr, const BandSpec& band, const
                 j = int(std::lround(t));
                 j = ((j % S) + S) % S;
             } else {
-                j = int(std::lround(std::remainder(t, double(S))));
+                // into [0, S): a half-turn sector's copy side may come out of atan2 at -pi (t = -S/2), which remainder
+                // would keep negative
+                j = int(std::lround(t));
+                j = ((j % S) + S) % S;
                 require(j >= 0 && j <= steps, "An arrangement vertex on a band circle lies outside the sector");
             }
             auto& taken = c ? outerTaken : innerTaken;
