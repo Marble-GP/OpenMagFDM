@@ -133,6 +133,12 @@ struct MachineSolution {
 // The solution of every step is gauged (MagnetoOptions::gaugeSolution) so that warm starts stay clean.
 // With a B-H curve on any material every step is a Newton iteration (NewtonOptions) started from the
 // previous step.
+// A sector section (SectionMesh::sector, its materials those of the sector's faces): the rotor turns by the steps past
+// its last whole sector, its magnets and coils of the other sign after an odd number of whole sectors when
+// anti-periodic. The solution reports the full machine: torque, energies and phase linkages are the sector's times the
+// sectors (sideLinkage stays the sector's coil sides'); a force row is a body with its copies in every sector (torque
+// and axial force times the sectors, the in-plane force zero). Coil sides must not touch the sector's sides; no end
+// rings.
 class QuasiStaticMachine {
 public:
     QuasiStaticMachine(MachineModel model, MagnetoOptions options = {}, NewtonOptions newton = {});
@@ -171,6 +177,8 @@ private:
     // the state of the last solve, and the solution before it carried to the last mesh (the last warm start) with
     // its known entries, for the extrapolated warm start
     MachineState last_;
+    std::vector<int> lastBase_; // per node of the last mesh: its node of the section mesh
+    int lastWholeSectors_ = 0;
     std::vector<double> before_;
     std::vector<uint8_t> beforeKnown_;
     MachineState beforeState_;

@@ -3,10 +3,13 @@
 // model's solution has the symmetry, so on the first copy it equals the sector's: edge values of the gauged solution,
 // flux densities, energy and co-energy (n times the sector's), winding linkages. Annular sectors and sectors around
 // the axis, z-invariant and 3D (natural ends, a source with a divergence, a magnet magnetised along z), linear and
-// with a B-H curve. Also the checks of the side pairs, and sector meshes of a machine section (sectorOutline,
-// buildSectionMesh with a sector, rotatedSection) against their full models and against the full section meshed whole.
+// with a B-H curve. Also the checks of the side pairs, sector meshes of a machine section (sectorOutline,
+// buildSectionMesh with a sector, rotatedSection) against their full models and against the full section meshed whole,
+// and the quasi-static machine on a sector against the machine on its full model (torque, energies, linkages, forces,
+// rotor steps past whole sectors, warm-started sweeps).
 #include "prism.h"
 #include "bh.h"
+#include "machine.h"
 #include "section_geometry.h"
 #include <algorithm>
 #include <cmath>
@@ -439,6 +442,156 @@ void sectorMesh(int count, bool anti, double startDeg, const std::vector<int>& p
         check(eWhole < 2e-3 && cWhole < 2e-3, "energy and co-energy: the section meshed whole", std::max(eWhole, cWhole), 2e-3);
     }
 }
+
+// ---- the quasi-static machine on a sector
+// The full section of a sector section: its copies joined (the sliding circles of all of them in turn), copy m's faces
+// m F + f but the band's.
+SectionMesh replicateSection(const SectionMesh& s, int faces) {
+    const Full f = replicate(s.mesh);
+    SectionMesh o;
+    o.mesh = f.mesh;
+    o.band = s.band;
+    o.bandFace = s.bandFace;
+    o.slideLevel = s.slideLevel;
+    o.firstStep = s.firstStep;
+    o.steps = s.band.sectors;
+    const int n = s.sector.count, Sc = s.steps;
+    const size_t T0 = s.mesh.triangles.size();
+    for (size_t t = 0; t < o.mesh.triangles.size(); ++t)
+        if (o.mesh.region[t] != s.bandFace) o.mesh.region[t] += int(t / T0) * faces;
+    o.slideRotor.resize(size_t(n * Sc));
+    o.slideStator.resize(size_t(n * Sc));
+    o.rotorSide.assign(o.mesh.nodes.size(), 0);
+    for (int m = 0; m < n; ++m) {
+        for (int j = 0; j < Sc; ++j) {
+            o.slideRotor[size_t(m * Sc + j)] = f.node[size_t(m)][size_t(s.slideRotor[size_t(j)])];
+            o.slideStator[size_t(m * Sc + j)] = f.node[size_t(m)][size_t(s.slideStator[size_t(j)])];
+        }
+        for (size_t q = 0; q < s.mesh.nodes.size(); ++q) o.rotorSide[size_t(f.node[size_t(m)][q])] = s.rotorSide[q];
+    }
+    return o;
+}
+
+// The materials of the machine section's faces: iron (linear or pure iron), radial magnets alternating by pole, slots
+// of the winding A, -C, B, -A, C, -B by their angle; the forces of three bodies (magnets, rotor iron, stator iron).
+struct MachineFaces {
+    std::vector<MachineMaterial> materials;
+    std::vector<int> body;
+};
+MachineFaces machineFaces(const Arrangement& arr, const BHCurve* iron) {
+    MachineFaces out;
+    const int phase[6] = {0, 2, 1, 0, 2, 1};
+    const double sign[6] = {1, -1, 1, -1, 1, -1};
+    for (const auto& f : arr.faces) {
+        MachineMaterial m;
+        int b = -1;
+        if (f.role == "stator" || f.role == "rotor") {
+            m.mur = 1000;
+            if (iron) m.bh = std::make_shared<const BHCurve>(*iron);
+            b = f.role == "rotor" ? 1 : 2;
+        } else if (f.role == "magnet") {
+            m.mur = 1.05;
+            m.magnetization = [](const std::array<double, 2>& x) -> std::array<double, 2> {
+                const double theta = std::atan2(x[1], x[0]);
+                const double m0 = (std::lround(theta / (pi / 2)) % 2 ? -1 : 1) * 1.2 / (1.05 * mu0);
+                return {m0 * std::cos(theta), m0 * std::sin(theta)};
+            };
+            b = 0;
+        } else if (f.role == "slot") {
+            double theta = std::atan2(f.sample[1], f.sample[0]);
+            if (theta < 0) theta += 2 * pi;
+            const int k = int(std::floor(theta / (pi / 6))) % 12;
+            m.phase = phase[k % 6];
+            m.phaseSign = sign[k % 6];
+            m.turns = 10;
+        }
+        out.materials.push_back(m);
+        out.body.push_back(b);
+    }
+    return out;
+}
+
+void sectorMachine(int count, bool anti, double startDeg, bool nonlinear, const std::vector<int>& cold, const std::vector<int>& sweep) {
+    std::cout << "machine on a sector: " << (anti ? "anti-periodic" : "periodic") << " 1/" << count << " from " << startDeg << " deg, "
+              << (nonlinear ? "pure iron" : "linear") << '\n';
+    SectorSpec spec;
+    spec.count = count;
+    spec.anti = anti;
+    spec.start = startDeg * pi / 180;
+    const BandSpec band = machineBand();
+    const Arrangement sa = buildArrangement(sectorOutline(machine(), spec), &band);
+    SectionMeshOptions opt;
+    opt.sector = spec;
+    const SectionMesh sm = buildSectionMesh(sa, band, opt);
+    const int F = int(sa.faces.size());
+    const SectionMesh fm = replicateSection(sm, F);
+    const BHCurve curve = BHCurve::fromFunction(pureIronB);
+    const MachineFaces faces = machineFaces(sa, nonlinear ? &curve : nullptr);
+    MachineModel ms, mf;
+    ms.section = &sm;
+    ms.levels = {0, .01};
+    ms.materials = faces.materials;
+    ms.faceBody = faces.body;
+    ms.bodies = 3;
+    ms.virtualWork = true;
+    mf = ms;
+    mf.section = &fm;
+    mf.materials.clear();
+    mf.faceBody.clear();
+    for (int m = 0; m < count; ++m)
+        for (int f = 0; f < F; ++f) {
+            MachineMaterial mat = faces.materials[size_t(f)];
+            if (anti && m % 2) mat.phaseSign = -mat.phaseSign;
+            mf.materials.push_back(mat);
+            mf.faceBody.push_back(faces.body[size_t(f)]);
+        }
+    MagnetoOptions mo;
+    mo.tolerance = 1e-11;
+    mo.maxIterations = 5000;
+    NewtonOptions nw;
+    nw.tolerance = 1e-10;
+    QuasiStaticMachine qs(ms, mo, nw), qf(mf, mo, nw);
+    const double alpha = .4;
+    MachineState st;
+    st.phaseCurrentDensity = {5e6 * std::cos(alpha), 5e6 * std::cos(alpha - 2 * pi / 3), 5e6 * std::cos(alpha + 2 * pi / 3)};
+    double terr = 0, eerr = 0, lerr = 0, verr = 0, ferr = 0, plane = 0, tmax = 0;
+    int newtonS = 0, newtonF = 0, cgS = 0, cgF = 0;
+    auto compare = [&](int steps, bool warm) {
+        st.steps = steps;
+        const MachineSolution a = qs.solve(st, warm), b = qf.solve(st, warm);
+        check(a.converged && b.converged, "converged at step " + std::to_string(steps));
+        newtonS += a.newtonIterations;
+        newtonF += b.newtonIterations;
+        cgS += a.iterations;
+        cgF += b.iterations;
+        tmax = std::max(tmax, std::abs(b.torque.total));
+        terr = std::max(terr, std::abs(a.torque.total - b.torque.total));
+        eerr = std::max({eerr, std::abs(a.coenergy / b.coenergy - 1), std::abs(a.energy / b.energy - 1)});
+        for (size_t k = 0; k < 3; ++k) {
+            lerr = std::max(lerr, std::abs(a.phaseLinkage[k] - b.phaseLinkage[k]) / std::abs(b.phaseLinkage[k]));
+            lerr = std::max(lerr, std::abs(a.fluxLinkage[k] - b.fluxLinkage[k]) / std::abs(b.fluxLinkage[k]));
+        }
+        verr = std::max(verr, std::abs(a.virtualWork[0].torque[2] - b.virtualWork[0].torque[2]));
+        for (size_t k = 0; k < a.bodyForces.size(); ++k) {
+            ferr = std::max(ferr, std::abs(a.bodyForces[k].torque[2] - b.bodyForces[k].torque[2]) / b.bodyForces[k].scale);
+            plane = std::max(plane, std::hypot(b.bodyForces[k].force[0], b.bodyForces[k].force[1]) / b.bodyForces[k].scale);
+        }
+        std::cout << "    step " << steps << (warm ? " warm" : " cold") << ": torque " << a.torque.total << " (full " << b.torque.total << "), VW "
+                  << a.virtualWork[0].torque[2] << ", magnets " << a.bodyForces[0].torque[2] << " N m, psi_A " << a.fluxLinkage[0] << " Wb"
+                  << (nonlinear ? ", Newton " + std::to_string(a.newtonIterations) + " / " + std::to_string(b.newtonIterations) : "") << '\n';
+    };
+    for (int steps : cold) compare(steps, false);
+    for (int steps : sweep) compare(steps, true);
+    std::cout << "    iterations: sector CG " << cgS << ", Newton " << newtonS << "; full CG " << cgF << ", Newton " << newtonF << '\n';
+    const double lim = nonlinear ? 1e-7 : 1e-8;
+    check(terr < lim * tmax, "Arkkio torque: the sector's times count (/ max |T|)", terr / tmax, lim);
+    check(eerr < lim, "energy and co-energy", eerr, lim);
+    check(lerr < lim, "phase linkages and flux linkages", lerr, lim);
+    check(verr < lim * tmax, "rigid-rotor virtual work torque (/ max |T|)", verr / tmax, lim);
+    check(ferr < lim, "body torques (/ their scale)", ferr, lim);
+    check(plane < 1e-9, "full model: the in-plane force on a body with its copies vanishes (/ scale)", plane, 1e-9);
+    check(newtonS <= newtonF + int(sweep.size()), "warm starts across whole sectors: Newton iterations as the full model's", double(newtonS), double(newtonF));
+}
 } // namespace
 
 int main() {
@@ -451,6 +604,9 @@ int main() {
         compare({"anti-periodic half around the axis, z-invariant, B-H curve", 2, true, 0, 1, true, true, false});
         sectorMesh(4, true, 7.5, {0, 5, 71, 77});
         sectorMesh(2, false, 0, {0, 13, 157});
+        sectorMachine(4, true, 7.5, false, {0, 5, 71, -3, 149}, {68, 69, 70, 71, 72, 73, 74, 75});
+        sectorMachine(4, true, 7.5, true, {77}, {70, 71, 72, 73});
+        sectorMachine(2, false, 0, false, {0, 13, 157, -20}, {142, 143, 144, 145});
     } catch (const std::exception& e) {
         std::cout << "  FAIL exception: " << e.what() << '\n';
         ++failures;

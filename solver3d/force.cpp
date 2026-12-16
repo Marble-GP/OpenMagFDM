@@ -145,25 +145,37 @@ struct NodeOwners {
 };
 using StressFn = std::function<void(size_t prism, const Vec& B, double T[3][3])>;
 
+// The prism node that stands for node i: in a periodic sector a copy's master (one node of the full model), else i.
+size_t representative(const PrismMesh& m, size_t i) {
+    const auto& master = m.topology.nodeMaster;
+    if (master.empty()) return i;
+    const size_t N = m.sectionNodes();
+    return i - i % N + size_t(master[i % N]);
+}
+
 // The partition-of-unity virtual work of every seed: fixed nodes carry their shares, a free node
 //   g_s = d_s^-power / sum_k d_k^-power,
 // d_k the distance along mesh edges from the nodes where seed k has a share. The prisms that `integrated` admits add
 // -int T grad(g_s) dV with the stress T of `stress` (six-point rule); the torque is taken about `o`.
+// In a periodic sector the weights continue across the sides: a copy node is its master (`own` is read at the
+// master), the distances run through both sides, and a seed stands for its copies in every sector (the result is the
+// sector's share of the force on all of them).
 std::vector<BodyForce> prismVirtualWork(const PrismMesh& m, const std::vector<double>& a, const NodeOwners& own, int seeds,
                                         const std::function<bool(size_t)>& integrated, const StressFn& stress, const Vec& o, double power) {
     require(power > 0, "The weight power must be positive");
-    // the weights would have to continue across the sides (master and copy nodes one seed)
-    require(m.section.periodic.count == 0, "Virtual-work forces on a periodic sector are not available yet");
     const size_t N = m.sectionNodes(), T = m.sectionTriangles(), L = m.layers(), NN = m.nodes(), P = m.prisms();
     std::vector<BodyForce> out(static_cast<size_t>(seeds));
+    const auto& master = m.topology.nodeMaster;
+    const bool periodic = !master.empty();
 
     // Distance from every seed along the mesh edges (Dijkstra).
     std::vector<std::vector<std::pair<size_t, double>>> adjacent(N);
     for (const auto& e : m.topology.edges) {
         const auto &p0 = m.section.nodes[size_t(e[0])], &p1 = m.section.nodes[size_t(e[1])];
         const double len = std::hypot(p1[0] - p0[0], p1[1] - p0[1]);
-        adjacent[size_t(e[0])].push_back({size_t(e[1]), len});
-        adjacent[size_t(e[1])].push_back({size_t(e[0]), len});
+        const size_t a0 = periodic ? size_t(master[size_t(e[0])]) : size_t(e[0]), a1 = periodic ? size_t(master[size_t(e[1])]) : size_t(e[1]);
+        adjacent[a0].push_back({a1, len});
+        adjacent[a1].push_back({a0, len});
     }
     const double inf = std::numeric_limits<double>::infinity();
     std::vector<std::vector<double>> dist(size_t(seeds), std::vector<double>(NN, inf));
@@ -172,9 +184,11 @@ std::vector<BodyForce> prismVirtualWork(const PrismMesh& m, const std::vector<do
         auto& d = dist[size_t(s)];
         using Item = std::pair<double, size_t>;
         std::priority_queue<Item, std::vector<Item>, std::greater<>> pq;
-        for (size_t i = 0; i < NN; ++i)
+        for (size_t i = 0; i < NN; ++i) {
+            if (representative(m, i) != i) continue;
             for (size_t k = own.start[i]; k < own.start[i + 1]; ++k)
                 if (own.entries[k].first == s && own.entries[k].second > 0) { d[i] = 0; pq.push({0.0, i}); }
+        }
         auto relax = [&](double du, size_t v, double len) {
             if (du + len < d[v]) { d[v] = du + len; pq.push({du + len, v}); }
         };
@@ -200,6 +214,7 @@ std::vector<BodyForce> prismVirtualWork(const PrismMesh& m, const std::vector<do
         if (own.start[size_t(i)] == own.start[size_t(i) + 1])
             for (int k = 0; k < seeds; ++k) sum[size_t(i)] += inverse(dist[size_t(k)][size_t(i)]);
     auto weight = [&](int s, size_t node) -> double {
+        node = representative(m, node);
         if (own.start[node] != own.start[node + 1]) {
             for (size_t k = own.start[node]; k < own.start[node + 1]; ++k)
                 if (own.entries[k].first == s) return own.entries[k].second;
@@ -309,7 +324,7 @@ std::vector<BodyForce> partitionVirtualWork(const PrismMesh& m, const std::vecto
         const int s = c == 1 ? rest : c - 2;
         const size_t t = p % T, l = p / T;
         for (size_t k = 0; k < 6; ++k) {
-            int& slot = seedOf[(l + k / 3) * N + size_t(m.section.triangles[t][k % 3])];
+            int& slot = seedOf[representative(m, (l + k / 3) * N + size_t(m.section.triangles[t][k % 3]))];
             if (slot == -1) slot = s;
             else if (slot != s) {
                 ++contact;
@@ -357,7 +372,7 @@ std::vector<BodyForce> contactVirtualWork(const PrismMesh& m, const std::vector<
         require(b < bodies, "Prism body out of range");
         const size_t t = p % T, l = p / T;
         for (size_t k = 0; k < 6; ++k) {
-            const size_t i = (l + k / 3) * N + size_t(m.section.triangles[t][k % 3]);
+            const size_t i = representative(m, (l + k / 3) * N + size_t(m.section.triangles[t][k % 3]));
             if (first[i] == -1 || first[i] == b) {
                 first[i] = b;
                 firstMagnetic[i] = firstMagnetic[i] || magnetic[p];

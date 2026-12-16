@@ -82,8 +82,9 @@ SectionMesh buildSectionMesh(const Arrangement& arrangement, const BandSpec& ban
 // rotate, the rotor copy of the sliding circle merges with the stator copy `steps` further on. In a sector the
 // rotor turns by steps mod the sector's steps (a whole sector is the same section, with the rotor's sources of the
 // other sign when anti-periodic): the rotor nodes that pass the stator's copy side become copies of the stator's
-// sliding nodes that far from its master side.
-TriMesh2D rotatedSection(const SectionMesh& section, int steps);
+// sliding nodes that far from its master side. With baseNode: per node of the result, its node in section.mesh (the
+// stator's sliding node for a rotor sliding node merged with it).
+TriMesh2D rotatedSection(const SectionMesh& section, int steps, std::vector<int>* baseNode = nullptr);
 
 // VTK XML unstructured grid (.vtu, raw appended binary) of the section (triangles, region) or of a
 // prism mesh (wedges, region of the section triangle and optional per-prism vectors and scalars).

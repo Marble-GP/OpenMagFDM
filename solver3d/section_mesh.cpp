@@ -775,7 +775,7 @@ SectionMesh buildSectionMesh(const Arrangement& arr, const BandSpec& band, const
     return out;
 }
 
-TriMesh2D rotatedSection(const SectionMesh& sm, int steps) {
+TriMesh2D rotatedSection(const SectionMesh& sm, int steps, std::vector<int>* baseNode) {
     const int S = sm.band.sectors;
     const bool sector = sm.sector.count > 0;
     const int period = sector ? sm.steps : S, k = ((steps % period) + period) % period;
@@ -787,9 +787,11 @@ TriMesh2D rotatedSection(const SectionMesh& sm, int steps) {
     const int merged = sector ? sm.steps - k + 1 : S;
     for (int j = 0; j < merged; ++j) dropped[size_t(sm.slideRotor[size_t(j)])] = 1;
     TriMesh2D out;
+    if (baseNode) baseNode->clear();
     for (size_t i = 0; i < N; ++i) {
         if (dropped[i]) continue;
         map[i] = int(out.nodes.size());
+        if (baseNode) baseNode->push_back(int(i));
         const auto& p = sm.mesh.nodes[i];
         out.nodes.push_back(sm.rotorSide[i] ? std::array<double, 2>{c * p[0] - s * p[1], s * p[0] + c * p[1]} : p);
     }

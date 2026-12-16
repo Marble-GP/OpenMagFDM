@@ -73,7 +73,10 @@ QuasiStaticMachine::QuasiStaticMachine(MachineModel model, MagnetoOptions option
     options_.gaugeSolution = true;
     require(model_.section != nullptr, "Machine model without a section");
     const SectionMesh& sm = *model_.section;
-    require(sm.sector.count == 0, "Sector models are not available for machines yet (torque, linkages and the sweep assume the full turn)");
+    if (sm.sector.count > 0) {
+        require(model_.coilEnds != MachineModel::CoilEnds::Ring, "End rings are not available for sector models");
+        require(!model_.extrapolate && !model_.spreadBandTurn, "Sector models: the warm start neither extrapolates nor spreads the turn");
+    }
     require(model_.levels.size() >= 2, "Machine model needs at least one z layer");
     for (size_t i = 1; i < model_.levels.size(); ++i) require(model_.levels[i] > model_.levels[i - 1], "z levels must increase");
     int faces = 0;
@@ -143,6 +146,17 @@ QuasiStaticMachine::QuasiStaticMachine(MachineModel model, MagnetoOptions option
         if (f == sm.bandFace || model_.materials[size_t(f)].phase < 0) continue;
         coilFaces_.push_back(f);
         phases_ = std::max(phases_, model_.materials[size_t(f)].phase + 1);
+    }
+    // a coil side cut by a sector's sides would be two sides (each with its own mean A_z for the flux linkage)
+    if (sm.sector.count > 0 && !coilFaces_.empty()) {
+        std::vector<uint8_t> onSide(sm.mesh.nodes.size(), 0);
+        for (const auto& pr : sm.mesh.periodic.pairs) onSide[size_t(pr[0])] = onSide[size_t(pr[1])] = 1;
+        for (size_t t = 0; t < sm.mesh.triangles.size(); ++t) {
+            const int f = sm.mesh.region[t];
+            if (f == sm.bandFace || model_.materials[size_t(f)].phase < 0) continue;
+            for (int v : sm.mesh.triangles[t])
+                require(!onSide[size_t(v)], "A coil side touches the sector's sides: start the sector between coils");
+        }
     }
     require(model_.coilOverhang >= 0 && std::isfinite(model_.coilOverhang), "Coil overhang must be >= 0");
     if (model_.coilEnds == MachineModel::CoilEnds::Ring && !coilFaces_.empty()) setupRings();
@@ -253,8 +267,17 @@ void QuasiStaticMachine::setupRings() {
 MachineSolution QuasiStaticMachine::solve(const MachineState& state, bool warmStart) {
     const auto start = std::chrono::steady_clock::now();
     const SectionMesh& sm = *model_.section;
-    const double phi = 2 * kPi / sm.band.sectors * state.steps, c = std::cos(phi), s = std::sin(phi);
-    PrismMesh mesh(rotatedSection(sm, state.steps), model_.levels);
+    // A sector turns its rotor by the steps past its last whole sector; a whole sector further is the same mesh, the
+    // rotor's sources of the other sign when anti-periodic (the window sees the rotor's next pole).
+    const bool sector = sm.sector.count > 0;
+    const int period = sector ? sm.steps : sm.band.sectors;
+    const int wholeSectors = sector ? int(std::floor(double(state.steps) / period)) : 0;
+    const double phi = 2 * kPi / sm.band.sectors * state.steps;
+    const double turn = sector ? 2 * kPi / sm.band.sectors * (state.steps - wholeSectors * period) : phi, c = std::cos(turn), s = std::sin(turn);
+    const double rotorSign = sector && sm.sector.anti && wholeSectors % 2 != 0 ? -1 : 1;
+    const double copies = sector ? sm.sector.count : 1;
+    std::vector<int> base;
+    PrismMesh mesh(rotatedSection(sm, state.steps, &base), model_.levels);
     MachineSolution::Times times;
     times.mesh = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
     auto mark = std::chrono::steady_clock::now();
@@ -282,8 +305,27 @@ MachineSolution QuasiStaticMachine::solve(const MachineState& state, bool warmSt
             for (size_t e = 0; e < from.size(); ++e)
                 if (beforeKnown_[e]) from[e] += rho * (from[e] - before_[e]);
         const auto& prev = mesh_.topology.edges;
-        const size_t Ep = prev.size(), E = mesh.topology.edges.size(), N = mesh.sectionNodes(), levels = mesh.z.size();
-        require(mesh_.sectionNodes() == N && mesh_.z.size() == levels, "Machine mesh changed between steps");
+        const size_t Ep = prev.size(), E = mesh.topology.edges.size(), N = mesh.sectionNodes(), Np = mesh_.sectionNodes(), levels = mesh.z.size();
+        require(mesh_.z.size() == levels && lastBase_.size() == Np, "Machine mesh changed between steps");
+        // the last mesh's node for every node: the same node of the section mesh (a full model numbers its nodes alike at
+        // every position; a sector keeps the rotor's sliding nodes that passed its copy side, as many as it has turned)
+        std::vector<int> prevNode(N, -1);
+        {
+            std::vector<int> at(sm.mesh.nodes.size(), -1);
+            for (size_t n = 0; n < Np; ++n) at[size_t(lastBase_[n])] = int(n);
+            for (size_t n = 0; n < N; ++n) prevNode[n] = at[size_t(base[n])];
+        }
+        // an odd number of whole sectors turned (anti-periodic): the rotor side's values change sign
+        if (sector && sm.sector.anti && (wholeSectors - lastWholeSectors_) % 2 != 0) {
+            const auto rotorNode = [&](int n) { return sm.rotorSide[size_t(lastBase_[size_t(n)])] != 0; };
+            for (size_t e = 0; e < Ep; ++e)
+                if (rotorNode(prev[e][0]) && rotorNode(prev[e][1]))
+                    for (size_t l = 0; l < levels; ++l) from[l * Ep + e] = -from[l * Ep + e];
+            const size_t Hp = mesh_.horizontalEdges();
+            for (size_t l = 0; l < mesh_.layers(); ++l)
+                for (size_t n = 0; n < Np; ++n)
+                    if (rotorNode(int(n))) from[Hp + l * Np + n] = -from[Hp + l * Np + n];
+        }
         std::unordered_map<uint64_t, size_t> index;
         index.reserve(Ep * 2);
         for (size_t e = 0; e < Ep; ++e) index[(uint64_t(prev[e][0]) << 32) | uint32_t(prev[e][1])] = e;
@@ -293,30 +335,38 @@ MachineSolution QuasiStaticMachine::solve(const MachineState& state, bool warmSt
         std::vector<double> carried(mesh.edges(), 0.0);
         for (size_t e = 0; e < E; ++e) {
             const auto& ab = mesh.topology.edges[e];
-            const auto it = index.find((uint64_t(ab[0]) << 32) | uint32_t(ab[1]));
+            const int pa = prevNode[size_t(ab[0])], pb = prevNode[size_t(ab[1])];
+            if (pa < 0 || pb < 0) continue;
+            double sign = 1; // the old edge may run the other way (a sector's renumbered nodes)
+            auto it = index.find((uint64_t(pa) << 32) | uint32_t(pb));
+            if (it == index.end()) {
+                it = index.find((uint64_t(pb) << 32) | uint32_t(pa));
+                sign = -1;
+            }
             if (it == index.end()) continue;
             for (size_t l = 0; l < levels; ++l) {
-                initial[l * E + e] = from[l * Ep + it->second];
-                carried[l * E + e] = field_.a[l * Ep + it->second];
+                initial[l * E + e] = sign * from[l * Ep + it->second];
+                carried[l * E + e] = sign * field_.a[l * Ep + it->second];
                 known[l * E + e] = 1;
             }
         }
         // new band edges: path through old edges, intermediate nodes on the sliding circle
         const auto& slide = sm.mesh.nodes[size_t(sm.slideStator[0])];
         const double rSlide = std::hypot(slide[0], slide[1]);
-        std::vector<uint8_t> onCircle(N, 0);
-        for (size_t n = 0; n < N; ++n)
-            onCircle[n] = !sm.rotorSide.empty() && std::abs(std::hypot(mesh.section.nodes[n][0], mesh.section.nodes[n][1]) - rSlide) < 1e-9 * rSlide;
-        std::vector<std::vector<std::pair<int, size_t>>> adjacent(model_.bandPathStart ? N : 0);
+        std::vector<uint8_t> onCircle(Np, 0);
+        for (size_t n = 0; n < Np; ++n)
+            onCircle[n] = !sm.rotorSide.empty() && std::abs(std::hypot(mesh_.section.nodes[n][0], mesh_.section.nodes[n][1]) - rSlide) < 1e-9 * rSlide;
+        std::vector<std::vector<std::pair<int, size_t>>> adjacent(model_.bandPathStart ? Np : 0);
         for (size_t e = 0; e < (model_.bandPathStart ? Ep : 0); ++e) {
             adjacent[size_t(prev[e][0])].push_back({prev[e][1], e});
             adjacent[size_t(prev[e][1])].push_back({prev[e][0], e});
         }
-        std::vector<int> parent(N, -1);
-        std::vector<size_t> parentEdge(N, 0), visited;
+        std::vector<int> parent(Np, -1);
+        std::vector<size_t> parentEdge(Np, 0), visited;
         for (size_t e = 0; e < E; ++e) {
             if (known[e] || !model_.bandPathStart) continue;
-            const int a = mesh.topology.edges[e][0], b = mesh.topology.edges[e][1];
+            const int a = prevNode[size_t(mesh.topology.edges[e][0])], b = prevNode[size_t(mesh.topology.edges[e][1])];
+            if (a < 0 || b < 0) continue; // a node new to the mesh (a sector's rotor sliding node)
             std::deque<int> queue{a};
             parent[size_t(a)] = a;
             visited.assign(1, size_t(a));
@@ -347,11 +397,14 @@ MachineSolution QuasiStaticMachine::solve(const MachineState& state, bool warmSt
                 for (size_t l = 0; l < levels; ++l) known[l * E + e] = 1;
         }
         const size_t H = mesh.horizontalEdges(), Hp = mesh_.horizontalEdges();
-        for (size_t k = 0; k < N * mesh.layers(); ++k) {
-            initial[H + k] = from[Hp + k];
-            carried[H + k] = field_.a[Hp + k];
-            known[H + k] = 1;
-        }
+        for (size_t l = 0; l < mesh.layers(); ++l)
+            for (size_t n = 0; n < N; ++n) {
+                if (prevNode[n] < 0) continue;
+                const size_t k = l * N + n, kp = l * Np + size_t(prevNode[n]);
+                initial[H + k] = from[Hp + kp];
+                carried[H + k] = field_.a[Hp + kp];
+                known[H + k] = 1;
+            }
         // Band nodes: carried per node, the rotor side has turned by dphi against the stator side and the whole turn
         // sits in the one cell layer next to the sliding circle, a tangential shift of r dphi across it (most of the
         // first residual). Spread it linearly over the band: A_z of a band node at radius r is the last solution on
@@ -445,10 +498,11 @@ MachineSolution QuasiStaticMachine::solve(const MachineState& state, bool warmSt
                                               (zc > m.z0 - model_.coilOverhang && zc < m.z1 + model_.coilOverhang));
         if (carries) {
             require(size_t(m.phase) < state.phaseCurrentDensity.size(), "Phase current missing for a coil");
-            pm.current[p] = {0, 0, m.phaseSign * state.phaseCurrentDensity[size_t(m.phase)]};
+            const double side = rotorTriangle_[t] ? rotorSign : 1; // a sector's rotor coil a whole sector on
+            pm.current[p] = {0, 0, side * m.phaseSign * state.phaseCurrentDensity[size_t(m.phase)]};
             Winding& w = pm.windings[size_t(windingOf[size_t(f)])];
             w.prisms.push_back(p);
-            w.current.push_back({0, 0, 1});
+            w.current.push_back({0, 0, side});
         }
         const std::array<double, 2>& m0 = magnet0_[t];
         const bool magnet = m0[0] != 0 || m0[1] != 0;
@@ -470,7 +524,7 @@ MachineSolution QuasiStaticMachine::solve(const MachineState& state, bool warmSt
             pm.nuZ[p] = nuAxial_[size_t(f)];
         }
         if (magnet)
-            pm.magnetization[p] = rotorTriangle_[t] ? Vec{c * m0[0] - s * m0[1], s * m0[0] + c * m0[1], 0} : Vec{m0[0], m0[1], 0};
+            pm.magnetization[p] = rotorTriangle_[t] ? Vec{rotorSign * (c * m0[0] - s * m0[1]), rotorSign * (s * m0[0] + c * m0[1]), 0} : Vec{m0[0], m0[1], 0};
     }
     // end rings: circumferential current in the ring layers (air, stator side), from every coil side
     std::vector<size_t> ringPrisms; // per ring layer and ring triangle, layer-major
@@ -523,9 +577,15 @@ MachineSolution QuasiStaticMachine::solve(const MachineState& state, bool warmSt
     MachineSolution out;
     out.steps = state.steps;
     out.angle = phi;
+    // a sector's share times the sectors: the full machine
     out.torque = arkkioTorque(mesh, r.a, sm);
-    out.coenergy = r.coenergy;
-    out.energy = r.energy;
+    if (sector) {
+        out.torque.total *= copies;
+        for (double& v : out.torque.perBandLayer) v *= copies;
+        for (double& v : out.torque.perZLayer) v *= copies;
+    }
+    out.coenergy = copies * r.coenergy;
+    out.energy = copies * r.energy;
     out.converged = r.converged;
     out.iterations = r.iterations;
     out.newtonIterations = r.newtonIterations;
@@ -554,6 +614,10 @@ MachineSolution QuasiStaticMachine::solve(const MachineState& state, bool warmSt
         out.phaseLinkage[size_t(m.phase)] += m.phaseSign * psi;
         if (m.phaseSign != 0 && area > 0) out.fluxLinkage[size_t(m.phase)] += (m.phaseSign > 0 ? 1 : -1) * m.turns * psi / area;
     }
+    if (sector) {
+        for (double& v : out.phaseLinkage) v *= copies;
+        for (double& v : out.fluxLinkage) v *= copies;
+    }
     if (model_.virtualWork) out.virtualWork = partitionVirtualWork(mesh, r.a, forceClass, 1);
     if (bodies) {
         // the end planes are boundary when no iron or magnet reaches them (air layers; coil sides may run through them,
@@ -566,9 +630,18 @@ MachineSolution QuasiStaticMachine::solve(const MachineState& state, bool warmSt
         vo.stress = [&pm](size_t p, const Vec& B, double S[3][3]) { prismStress(pm, p, B, S); };
         out.bodyForces = contactVirtualWork(mesh, r.a, prismBody, prismMagnetic, model_.bodies + 1, vo);
     }
+    if (sector) // a body and its copies in every sector: the axial parts add up, the in-plane parts cancel
+        for (auto* rows : {&out.virtualWork, &out.bodyForces})
+            for (BodyForce& b : *rows) {
+                b.force = {0, 0, copies * b.force[2]};
+                b.torque = {0, 0, copies * b.torque[2]};
+                b.scale *= copies;
+            }
     mesh_ = std::move(mesh);
     field_ = std::move(r);
     last_ = state;
+    lastBase_ = std::move(base);
+    lastWholeSectors_ = wholeSectors;
     solved_ = true;
     lap(times.post);
     out.times = times;
