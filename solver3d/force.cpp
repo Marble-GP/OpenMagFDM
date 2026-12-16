@@ -146,11 +146,12 @@ struct NodeOwners {
 using StressFn = std::function<void(size_t prism, const Vec& B, double T[3][3])>;
 
 // The partition-of-unity virtual work of every seed: fixed nodes carry their shares, a free node
-//   g_s = (1 / d_s) / sum_k (1 / d_k),
+//   g_s = d_s^-power / sum_k d_k^-power,
 // d_k the distance along mesh edges from the nodes where seed k has a share. The prisms that `integrated` admits add
 // -int T grad(g_s) dV with the stress T of `stress` (six-point rule); the torque is taken about `o`.
 std::vector<BodyForce> prismVirtualWork(const PrismMesh& m, const std::vector<double>& a, const NodeOwners& own, int seeds,
-                                        const std::function<bool(size_t)>& integrated, const StressFn& stress, const Vec& o) {
+                                        const std::function<bool(size_t)>& integrated, const StressFn& stress, const Vec& o, double power) {
+    require(power > 0, "The weight power must be positive");
     const size_t N = m.sectionNodes(), T = m.sectionTriangles(), L = m.layers(), NN = m.nodes(), P = m.prisms();
     std::vector<BodyForce> out(static_cast<size_t>(seeds));
 
@@ -185,18 +186,24 @@ std::vector<BodyForce> prismVirtualWork(const PrismMesh& m, const std::vector<do
             if (l < L) relax(du, u + N, m.z[l + 1] - m.z[l]);
         }
     }
+    // the free nodes' d^-power (a seed's own nodes are fixed; d is floored for coincident nodes)
+    auto inverse = [power](double d) {
+        d = std::max(d, 1e-12); // [m]
+        if (power == 4) { const double q = 1 / (d * d); return q * q; } // the default: no pow in the prism loop
+        return power == 1 ? 1 / d : std::pow(d, -power);
+    };
     std::vector<double> sum(NN, 0.0);
     #pragma omp parallel for schedule(static)
     for (std::ptrdiff_t i = 0; i < std::ptrdiff_t(NN); ++i)
         if (own.start[size_t(i)] == own.start[size_t(i) + 1])
-            for (int k = 0; k < seeds; ++k) sum[size_t(i)] += 1.0 / dist[size_t(k)][size_t(i)];
+            for (int k = 0; k < seeds; ++k) sum[size_t(i)] += inverse(dist[size_t(k)][size_t(i)]);
     auto weight = [&](int s, size_t node) -> double {
         if (own.start[node] != own.start[node + 1]) {
             for (size_t k = own.start[node]; k < own.start[node + 1]; ++k)
                 if (own.entries[k].first == s) return own.entries[k].second;
             return 0.0;
         }
-        return sum[node] > 0 ? (1.0 / dist[size_t(s)][node]) / sum[node] : 0.0;
+        return sum[node] > 0 ? inverse(dist[size_t(s)][node]) / sum[node] : 0.0;
     };
 
     // Stress against the weight gradients, in fixed chunks summed in order (the result does not depend on the thread
@@ -326,7 +333,7 @@ std::vector<BodyForce> partitionVirtualWork(const PrismMesh& m, const std::vecto
             for (int i = 0; i < 3; ++i)
                 for (int j = 0; j < 3; ++j) S[i][j] = nu * (B[size_t(i)] * B[size_t(j)] - (i == j ? b2 : 0));
         },
-        options.torqueCentre);
+        options.torqueCentre, options.weightPower);
 }
 
 std::vector<BodyForce> contactVirtualWork(const PrismMesh& m, const std::vector<double>& a, const std::vector<int>& prismBody,
@@ -380,6 +387,6 @@ std::vector<BodyForce> contactVirtualWork(const PrismMesh& m, const std::vector<
         own.start[i + 1] = own.entries.size();
     }
     // every prism where a weight varies, with its material's stress
-    return prismVirtualWork(m, a, own, seeds, [](size_t) { return true; }, options.stress, options.torqueCentre);
+    return prismVirtualWork(m, a, own, seeds, [](size_t) { return true; }, options.stress, options.torqueCentre, options.weightPower);
 }
 } // namespace omfdm::d3

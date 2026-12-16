@@ -145,6 +145,13 @@ constexpr int kMaxGapLayers = 16;
 // between rounds stays near 2-3 %, so a tolerance below that never stops).
 constexpr int kDefaultForceRefinementRounds = 6;
 constexpr double kDefaultForceTolerance = 0.05;
+// Contact virtual work (FemEngine::contactForces): free nodes share the
+// motion by w(d) = d^-p of the graph distance d to each body. p = 4 keeps the
+// motion in the air between bodies; p = 1 (the former weight, kept for
+// comparison) left the sector torque of a quarter model 1.5 % off the full
+// model. Distances are floored at kContactMinDistance [m].
+constexpr double kContactWeightPower = 4.0;
+constexpr double kContactMinDistance = 1e-12;
 
 // mesh.json issue: a material's area-weighted mean edge above this factor
 // times its fem_max_spacing (the grid spacing never exceeds the target; a

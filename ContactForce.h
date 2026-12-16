@@ -59,7 +59,7 @@ struct ContactGrid {
     bool periodic1 = false, periodic2 = false;
     bool anti1 = false, anti2 = false;
     // Air weights (see the top). Kept options of the study, off by default:
-    // power 1 and no skin (the 2D FEM form) put g's change on the body
+    // power 1 and no skin (the former 2D FEM form) put g's change on the body
     // surfaces; geodesic distances (paths through the air only) and the blend
     // of the two nearest sets only (plateau: d1/(d1+d2) below which the nearest
     // takes all) changed nothing once the skins were in.

@@ -2058,9 +2058,15 @@ FemEngine::ContactForces FemEngine::contactForces(const ForceClusters& fc) const
     // ones in equal shares (to all of them when none is), so a coil on iron
     // gives its contact nodes to the iron. A wall node that no solid touches
     // belongs to the walls; a wall node under a solid moves with it. On a free
-    // node the clusters and the walls share the weight by inverse graph
-    // distance, g_C = (1/d_C) / (sum_D 1/d_D + 1/d_wall), and a cluster
-    // shares g_C among its pieces by inverse distance again. All weights add
+    // node the clusters and the walls share the weight by the inverse fourth
+    // power of the graph distance, g_C = w(d_C) / (sum_D w(d_D) + w(d_wall)),
+    // w(d) = d^-4 (kContactWeightPower), and a cluster shares g_C among its
+    // pieces by w again. The
+    // fourth power keeps the motion in the air between bodies (the gap): with
+    // 1/d the sector torque of a quarter model was 1.5 % off the full model
+    // and a body on a wall 0.45 % off its mirror image (0.3 % and 0.2 % with
+    // d^-4), and the 3D prisms' IEEJ-D torque kept a bias that refining did
+    // not remove. All weights add
     // up to one: the rows and the walls balance exactly, a lone body feels no
     // force from itself, a body's row does not depend on which materials are
     // reported, and the sum of the pieces of a cluster is the cluster's
@@ -2172,6 +2178,11 @@ FemEngine::ContactForces FemEngine::contactForces(const ForceClusters& fc) const
         for (int p : touch[r]) if (pred(p)) return true;
         return false;
     };
+    auto distWeight = [](double d) {
+        d = std::max(d, kContactMinDistance);
+        if (kContactWeightPower == 4.0) { const double q = 1.0 / (d * d); return q * q; }
+        return std::pow(d, -kContactWeightPower);
+    };
     std::vector<std::vector<double>> dist(K + 1);
     #pragma omp parallel for schedule(dynamic, 1)
     for (int k = 0; k <= K; ++k) {
@@ -2182,7 +2193,7 @@ FemEngine::ContactForces FemEngine::contactForces(const ForceClusters& fc) const
         const int p = forcePiece[k];
         distance([&](int r) { return std::binary_search(touch[r].begin(), touch[r].end(), p); }, dist[k]);
     }
-    // The other clusters: the sum of 1/d over them, accumulated in cluster
+    // The other clusters: the sum of w(d) over them, accumulated in cluster
     // order (a batch of distance fields at a time; the same sum for any
     // thread count).
     std::vector<double> otherInverse(nVert, 0.0);
@@ -2199,10 +2210,10 @@ FemEngine::ContactForces FemEngine::contactForces(const ForceClusters& fc) const
                 distance([&](int r) { return touches(r, [&](int p) { return pieceCluster[p] == c; }); }, field[i]);
             }
             for (int i = 0; i < n; ++i)
-                for (int r = 0; r < nVert; ++r) otherInverse[r] += 1.0 / field[i][r];
+                for (int r = 0; r < nVert; ++r) otherInverse[r] += distWeight(field[i][r]);
         }
     }
-    // Free nodes: the cluster weight g_C and the sum over C's pieces of 1/d_p
+    // Free nodes: the cluster weight g_C and the sum over C's pieces of w(d_p) (distWeight)
     // (kept apart so that a lone piece gets exactly g_C), for the clusters
     // with a calc_force member.
     std::vector<std::vector<double>> clusterWeight(nForce, std::vector<double>(nVert, 0.0)), pieceSum(nForce, std::vector<double>(nVert, 0.0));
@@ -2212,10 +2223,10 @@ FemEngine::ContactForces FemEngine::contactForces(const ForceClusters& fc) const
         for (int k = 0; k < K; ++k) {
             const int f = forceIndex[pieceCluster[forcePiece[k]]];
             dC[f] = std::min(dC[f], dist[k][r]);
-            sC[f] += 1.0 / dist[k][r];
+            sC[f] += distWeight(dist[k][r]);
         }
-        double total = (anyWall ? 1.0 / dist[K][r] : 0.0) + otherInverse[r];
-        for (int f = 0; f < nForce; ++f) { dC[f] = 1.0 / dC[f]; total += dC[f]; }
+        double total = (anyWall ? distWeight(dist[K][r]) : 0.0) + otherInverse[r];
+        for (int f = 0; f < nForce; ++f) { dC[f] = distWeight(dC[f]); total += dC[f]; }
         if (!(total > 0.0)) continue;
         // a sole contributor gets exactly 1 (x / x need not be 1 under /fp:fast)
         for (int f = 0; f < nForce; ++f) {
@@ -2231,7 +2242,7 @@ FemEngine::ContactForces FemEngine::contactForces(const ForceClusters& fc) const
             return std::binary_search(own.begin(), own.end(), forcePiece[k]) ? 1.0 / own.size() : 0.0;
         if (wallSeed[r]) return 0.0;
         const int f = forceIndex[pieceCluster[forcePiece[k]]];
-        const double x = 1.0 / dist[k][r], sum = pieceSum[f][r];
+        const double x = distWeight(dist[k][r]), sum = pieceSum[f][r];
         return sum > 0.0 ? clusterWeight[f][r] * (x == sum ? 1.0 : x / sum) : 0.0;
     };
     // Element field: B, H = nu B - M and the stress T (row-major xx, xy, yx, yy).
