@@ -514,10 +514,10 @@ static int fillDisc(cv::Mat& img, int cx, int cy, int r, cv::Vec3b bgr) {
 }
 
 static int runForceCase(const fs::path& dir, const cv::Mat& img, double dx, const std::string& materials,
-                        std::map<std::string, ForceRow>& rows) {
+                        std::map<std::string, ForceRow>& rows, const std::string& extraSolver = "") {
     fs::create_directories(dir);
     cv::imwrite((dir / "model.png").string(), img);
-    writeConfig(dir / "config.yaml", dx, materials);
+    writeConfig(dir / "config.yaml", dx, materials, extraSolver);
     FemEngine eng((dir / "config.yaml").string(), (dir / "model.png").string());
     FemEngineResult info;
     if (eng.run((dir / "out").string(), &info) != 0) return fail("forces: run failed in " + dir.string() + ": " + info.error);
@@ -616,41 +616,57 @@ static int testForces(const fs::path& root) {
             const double norm = std::hypot(whole[0], whole[1]);
             const double diff = std::hypot(g.fx - whole[0], g.fy - whole[1]) / norm;
             if (diff > 1e-2) return fail("forces: split body group differs from whole body by " + std::to_string(diff));
-            // The halves' rows are the Amperian decomposition of the pair: their
-            // sum is another estimate of the same force.
+            // The halves' rows are the forces across a vanishing gap between
+            // them; they add up to the group exactly.
             const double sum = std::hypot(f["ia"].fx + f["ib"].fx - g.fx, f["ia"].fy + f["ib"].fy - g.fy) / norm;
-            if (sum > 0.05) return fail("forces: split halves sum differs from the group by " + std::to_string(sum));
+            if (sum > 1e-12) return fail("forces: split halves sum differs from the group by " + std::to_string(sum));
             if (!(f["ia"].fx < 0.0 && f["ib"].fx < 0.0)) return fail("forces: split halves not attracted to the conductor");
             std::cout << "forces split body: OK whole " << whole[0] << " group " << g.fx << " (diff " << diff
                       << ") halves " << f["ia"].fx << " + " << f["ib"].fx << " (vs group " << sum << ")" << std::endl;
         }
     }
-    // FDM contract: rows only for calc_force materials; a magnetized
-    // calc_force body touching a nonperiodic side is rejected, while a
-    // free-current body there, or the same iron without calc_force, is not.
+    // Bodies on a wall get their virtual work like any other body (the wall
+    // nodes under a body move with it), and rows are written only for
+    // calc_force materials. Mirror check: iron on the A = 0 side next to a
+    // wire feels half the tangential force of the doubled iron, with the
+    // mirrored (opposite) wire, in the doubled domain.
     {
-        cv::Mat img(n, n, CV_8UC3, cv::Scalar(255,255,255));
-        fillRect(img, 0, 10, 54, 74, green);           // iron on the left side
-        fillRect(img, n - 10, n, 54, 74, red);         // conductor on the right side
+        const double J = 3.0e7;
+        cv::Mat half(n, n, CV_8UC3, cv::Scalar(255,255,255));
+        fillRect(half, 0, 10, 54, 74, green);
+        fillDisc(half, 30, 90, 4, red);
+        cv::Mat twice(n, 2*n - 1, CV_8UC3, cv::Scalar(255,255,255));
+        fillRect(twice, n - 10, n + 9, 54, 74, green);
+        fillDisc(twice, n - 1 + 30, 90, 4, red);
+        fillDisc(twice, n - 1 - 30, 90, 4, blue);
         auto materials = [&](bool ironForce) {
-            return std::string("  air: { rgb: [255,255,255], mu_r: 1.0, jz: 0.0 }\n") +
-                   "  iron: { rgb: [0,128,0], mu_r: 1000.0, jz: 0.0, calc_force: " + (ironForce ? "true" : "false") + " }\n"
-                   "  wa: { rgb: [255,0,0], mu_r: 1.0, jz: 3.0e7, calc_force: true }\n";
+            std::ostringstream m;
+            m << "  air: { rgb: [255,255,255], mu_r: 1.0, jz: 0.0 }\n"
+              << "  iron: { rgb: [0,128,0], mu_r: 1000.0, jz: 0.0, calc_force: " << (ironForce ? "true" : "false") << " }\n"
+              << "  wa: { rgb: [255,0,0], mu_r: 1.0, jz: " << J << ", calc_force: true }\n"
+              << "  wb: { rgb: [0,0,255], mu_r: 1.0, jz: " << -J << ", calc_force: true }\n";
+            return m.str();
         };
-        const fs::path rej = root / "force_boundary_reject";
-        fs::create_directories(rej);
-        cv::imwrite((rej / "model.png").string(), img);
-        writeConfig(rej / "config.yaml", dx, materials(true));
-        FemEngine eng((rej / "config.yaml").string(), (rej / "model.png").string());
-        FemEngineResult info;
-        if (eng.run((rej / "out").string(), &info) == 0) return fail("forces: magnetized body on the boundary accepted");
-        if (info.error.find("FEM_UNSUPPORTED") == std::string::npos || info.error.find("iron") == std::string::npos)
-            return fail("forces: unexpected boundary rejection message: " + info.error);
-        if (int rc = runForceCase(root / "force_boundary_ok", img, dx, materials(false), f)) return rc;
+        std::map<std::string, ForceRow> h, t;
+        if (int rc = runForceCase(root / "force_wall_half", half, dx, materials(true), h)) return rc;
+        if (int rc = runForceCase(root / "force_wall_twice", twice, dx, materials(true), t)) return rc;
+        if (!h.count("iron") || !t.count("iron")) return fail("forces: no row for iron on the wall");
+        const double mirror = std::fabs(h["iron"].fy - 0.5 * t["iron"].fy) / std::fabs(0.5 * t["iron"].fy);
+        if (!(std::fabs(t["iron"].fy) > 0.0) || mirror > 0.02)
+            return fail("forces: iron on the wall " + std::to_string(h["iron"].fy) + " vs half the doubled iron " +
+                        std::to_string(0.5 * t["iron"].fy));
+        // On one mesh (no refinement, whose goal follows the reported bodies)
+        // the wire's row does not depend on whether the iron is reported.
+        const std::string fixedMesh = "    refinement: { enabled: false }\n";
+        std::map<std::string, ForceRow> marked;
+        if (int rc = runForceCase(root / "force_wall_marked", half, dx, materials(true), marked, fixedMesh)) return rc;
+        if (int rc = runForceCase(root / "force_wall_unmarked", half, dx, materials(false), f, fixedMesh)) return rc;
         if (f.count("air") || f.count("iron")) return fail("forces: row written for a material without calc_force");
-        if (!f.count("wa") || !(f["wa"].fx != 0.0)) return fail("forces: conductor on the boundary has no force row");
-        std::cout << "forces boundary: OK rejected '" << info.error.substr(0, 40) << "...', conductor fx "
-                  << f["wa"].fx << std::endl;
+        if (std::fabs(f["wa"].fx - marked["wa"].fx) > 1e-12 * std::fabs(marked["wa"].fx) ||
+            std::fabs(f["wa"].fy - marked["wa"].fy) > 1e-12 * std::fabs(marked["wa"].fx))
+            return fail("forces: the wire's row depends on whether the iron is reported");
+        std::cout << "forces on a wall: OK iron fy " << h["iron"].fy << " vs half the doubled " << 0.5 * t["iron"].fy
+                  << " (" << mirror << "), wire row independent of the iron's calc_force" << std::endl;
     }
     return 0;
 }

@@ -275,29 +275,49 @@ materials:
 
 Other mesh keys are `boundary_tolerance`, `min_angle_deg` and `max_nodes`;
 refinement also takes `theta` and `target_relative_error`. With a
-`calc_force` material the mesh is refined for the forces automatically. A
-`calc_force` body that touches no other body or wall gets the virtual work of
-the field around it; touching bodies are also reported together as a
-`_GROUP:a+b` row. Rows starting with `_` are not bodies of their own.
+`calc_force` material the mesh is refined for the forces automatically.
+
+FEM forces: every `calc_force` material gets the virtual work of a rigid
+motion of its elements, whether it touches other bodies, the domain boundary
+or a periodic seam or not.
+
+- Between touching bodies the row is the force across a vanishing air gap
+  (a magnet on iron is pulled onto it, as in the FDM).
+- On a side the boundary under the body moves with it. On a periodic or
+  anti-periodic seam the body continues on the other side, so a rotor of a
+  sector model that reaches the inner radius and the seams gets its torque
+  (times the number of sectors for the whole machine).
+- All rows, the other bodies and the sides balance exactly. On a given mesh a
+  row does not depend on which other materials have `calc_force` (the
+  automatic force refinement follows the `calc_force` bodies only, so its
+  mesh can differ).
+- Touching bodies are also reported together as a `_GROUP:a+b` row, the sum
+  of their rows. Rows starting with `_` are not bodies of their own.
+- The row of a single material in contact converges with the mesh more
+  slowly than the group row; check a machine's torque on the group row (rotor
+  core + magnets). Under anti-periodic seams a material's sign twins count as
+  that material.
+- The automatic force refinement stops when the forces of the groups change
+  less than `force_tolerance` between two rounds. On a very coarse image
+  (a few pixels across the air gap) it can stop early; set
+  `solver.fem.mesh.max_spacing` or the refinement rounds for such models.
 
 Known limits:
 
-- A magnetised `calc_force` body that touches the domain boundary is rejected,
-  as in the FDM; enlarge the domain or choose an interior body.
 - `domain_decomposition` is an FDM mode; the FEM warns and solves the whole
   domain.
 - A net current without a return path (no Dirichlet, Robin or anti-periodic
   side) is rejected.
-- A `_GROUP` row on a wall sums its Amperian rows; when its materials also form
-  other bodies a warning says their forces are included.
 - Anti-periodic theta over the full turn is not supported.
 - FEM and FDM results differ by their discretisation error, mostly the field
   mesh; refine both for a comparison.
 
 ## Force, flux and output
 
-`calc_force: true` selects materials for the default Distributed Amperian
-force calculation in both static and transient analyses. Legacy Maxwell-stress
+`calc_force: true` selects materials for the force calculation in both static
+and transient analyses: the Distributed Amperian force in the FDM (a
+magnetised `calc_force` body there must not touch a non-periodic side), the
+virtual work above in the FEM. Legacy Maxwell-stress
 implementations remain research APIs but are not the default export path.
 
 `flux_linkage` supports a point/path form and an area-averaged material form in
