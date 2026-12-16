@@ -212,10 +212,27 @@ section_mesh:
   min_angle_deg: 25    # triangle quality target (at most 33)
   deflection: 1.0e-6   # largest distance of a curved boundary from its chords [m]
   max_nodes: 2000000
+  parts:               # optional sizes per material [m]
+    magnet: { edge_size: 0.0002 }   # on the material's boundaries, growing like the band's
+    core: { max_size: 0.001, edge_size: 0.0002 }
+    air: { max_size: 0.002 }        # also the faces of no material
 ```
 
 The band may cover only air. Curved edges need a small deflection: a chord
 error of a few micrometres in the gap shifts the torque by a percent.
+
+Element sizes grow by `growth - 1` per unit distance from the band. `parts`
+refines single materials: `max_size` is the longest triangle edge inside the
+material's faces (met strictly there, together with the band's size), and
+`edge_size` is the size on their boundaries, growing by `growth - 1` per unit
+distance on both sides. The smallest size wins. Next to the band circles no
+rule goes below the band step: the band's nodes stay as they are.
+
+Torque in a thin air gap depends mostly on the band. On the IEEJ-D model
+(0.5 mm gap), 1440 sectors give a torque 0.4 to 0.6 % low and 2880 sectors
+agree with a much finer mesh to 0.1 %; refining the part boundaries did not
+make the torque converge faster than the default grading. Use `parts` for
+local fields (flux density in bridges, magnet corners, iron loss regions).
 
 ## Stack
 

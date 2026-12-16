@@ -42,6 +42,11 @@ struct SectionMeshOptions {
     double minAngleDeg = 25; // Ruppert target outside the band
     double deflection = 1e-6; // largest distance of a curved boundary from its chords [m]
     int maxNodes = 2000000;
+    // Per arrangement face (by index; missing or 0: no rule) [m]: the longest triangle edge inside the face, and the
+    // element size on the face's boundary, growing by (growth - 1) per unit distance from it on both sides. The element
+    // size is the smallest of these and the band's; next to the band circles it stays at least the band step (the
+    // refinement must not split them), the bound shrinking by max(growth - 1, 0.25) per unit distance.
+    std::vector<double> faceMaxSize, faceEdgeSize;
 };
 
 struct SectionMesh {

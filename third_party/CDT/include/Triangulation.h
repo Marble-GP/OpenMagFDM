@@ -144,6 +144,8 @@ struct CDT_EXPORT Unrefined
     /// break the triangulation's topology
     /// @note in practice one of the edge's triangles is thinner than an ulp
     std::size_t splitVertexInvalid;
+    /// fixed edges left whole because Triangulation::keepFixedEdge says so
+    std::size_t keptEdges;
 
     /// Constructor: all the counts start at zero
     Unrefined();
@@ -570,6 +572,18 @@ public:
      * conforming Delaunay triangulation vertex insertion
      */
     unordered_map<Edge, EdgeVec> pieceToOriginals;
+
+    /** Optional size field for #refineTriangles: when set, a triangle whose
+     * longest edge is longer than refinementSize(centroid) is refined as well
+     * (with either criterion), and such triangles go first, largest ratio first
+     * @note a non-positive size means no limit at that point
+     */
+    std::function<T(const V2d<T>&)> refinementSize;
+    /** Optional: fixed edges that #refineTriangles must not split, by their
+     * end points; a triangle whose circumcenter encroaches on one is left as
+     * it is
+     */
+    std::function<bool(const V2d<T>&, const V2d<T>&)> keepFixedEdge;
 
     /*____ API _____*/
     /// Default constructor
@@ -1100,6 +1114,8 @@ private:
     T triangleBadness(
         const Triangle& tri,
         RefinementCriterion::Enum refinementCriterion) const;
+    /// Longest edge over #refinementSize at the centroid (0 without a size)
+    T sizeRatio(const Triangle& tri) const;
     /// Check if the triangle's smallest angle is enclosed by two fixed edges:
     /// such an angle comes from the input and can not be made any larger
     bool isSmallestAngleFixed(const Triangle& tri) const;

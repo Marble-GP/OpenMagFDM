@@ -469,7 +469,18 @@ MachineCase readMachineCase(const fs::path& yamlPath) {
     c.band.sectors = integer(g["sectors"], c.band.sectors, "gap_band.sectors");
     require(c.band.layers >= 2 && c.band.sectors >= 8, "gap_band: layers >= 2 and sectors >= 8");
     if (const YAML::Node m = y["section_mesh"]) {
-        checkKeys(m, "section_mesh", {"gap_size", "max_size", "growth", "min_angle_deg", "deflection", "max_nodes"}, {}, w);
+        checkKeys(m, "section_mesh", {"gap_size", "max_size", "growth", "min_angle_deg", "deflection", "max_nodes", "parts"}, {}, w);
+        if (const YAML::Node parts = m["parts"]) {
+            require(parts.IsMap(), "section_mesh.parts: a map of material names (or air) to {max_size, edge_size} [m]");
+            for (const auto& kv : parts) {
+                const std::string name = kv.first.as<std::string>(), where = "section_mesh.parts." + name;
+                require(kv.second.IsMap(), where + ": {max_size, edge_size} [m]");
+                checkKeys(kv.second, where, {"max_size", "edge_size"}, {}, w);
+                const std::array<double, 2> h{numOr(kv.second["max_size"], 0, where + ".max_size"), numOr(kv.second["edge_size"], 0, where + ".edge_size")};
+                require(h[0] >= 0 && h[1] >= 0 && h[0] + h[1] > 0, where + ": max_size or edge_size > 0 [m]");
+                c.meshParts.emplace_back(name, h);
+            }
+        }
         c.mesh.gapSize = numOr(m["gap_size"], c.mesh.gapSize, "section_mesh.gap_size");
         c.mesh.maxSize = numOr(m["max_size"], c.mesh.maxSize, "section_mesh.max_size");
         c.mesh.growth = numOr(m["growth"], c.mesh.growth, "section_mesh.growth");
@@ -641,6 +652,8 @@ MachineCase readMachineCase(const fs::path& yamlPath) {
         c.fieldEvery = integer(e["field_every"], 1, "export.field_every");
         require(c.fieldEvery >= 1, "export.field_every must be at least 1");
     }
+    for (const auto& [name, h] : c.meshParts)
+        require(c.material(name) >= 0 || name == "air", "section_mesh.parts: unknown material " + name + " (a material name, or air)");
     return c;
 }
 
@@ -979,7 +992,25 @@ int runMachineCase(const fs::path& yaml, const fs::path& output, const CaseHooks
                 log << "warning: " << text << '\n';
             }
 
-        const SectionMesh sm = buildSectionMesh(arr, c.band, c.mesh);
+        SectionMeshOptions meshOptions = c.mesh;
+        for (const auto& [name, h] : c.meshParts) {
+            const int m = c.material(name);
+            meshOptions.faceMaxSize.resize(arr.faces.size(), 0.0);
+            meshOptions.faceEdgeSize.resize(arr.faces.size(), 0.0);
+            size_t matched = 0;
+            for (size_t f = 0; f < arr.faces.size(); ++f)
+                if (arr.faces[f].role != "band" && (faceMaterial[f] == m || (name == "air" && faceMaterial[f] < 0))) {
+                    ++matched;
+                    if (h[0] > 0) meshOptions.faceMaxSize[f] = meshOptions.faceMaxSize[f] > 0 ? std::min(meshOptions.faceMaxSize[f], h[0]) : h[0];
+                    if (h[1] > 0) meshOptions.faceEdgeSize[f] = meshOptions.faceEdgeSize[f] > 0 ? std::min(meshOptions.faceEdgeSize[f], h[1]) : h[1];
+                }
+            if (matched == 0) {
+                const std::string text = "section_mesh.parts." + name + ": the material has no face in the section (the sizes do nothing)";
+                report["warnings"].push_back(text);
+                log << "warning: " << text << '\n';
+            }
+        }
+        const SectionMesh sm = buildSectionMesh(arr, c.band, meshOptions);
         // mesh check: each face's meshed area against its exact area
         std::vector<double> meshArea(arr.faces.size(), 0), faceError(arr.faces.size(), 0);
         for (size_t t = 0; t < sm.mesh.triangles.size(); ++t) {

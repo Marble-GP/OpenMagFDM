@@ -13,6 +13,8 @@
 //     arrangement_out=path                 write the arrangement (mm)
 //     band=27.5,28 layers=4 sectors=1440   band radii [mm], radial cells, angular steps
 //     gap=0 hmax=2 growth=1.25 minangle=25 section mesh sizes [mm] (gap 0: the band step)
+//     hpart=role:size,... hedge=role:size,...   per role [mm]: the largest element inside its faces, and the size on
+//                                          their boundaries, growing like the band's (e.g. hedge=magnet:0.1)
 //     stack=0,60 nz=2                      laminated stack [mm] and its layers
 //     zgrade=h0,ratio                      graded stack: h0 [mm] at both ends growing by ratio (instead of nz)
 //     zpad=0,1.5 padlen=20                 air layers above and below (count, growth ratio), their length [mm]
@@ -191,6 +193,31 @@ int main(int argc, char** argv) {
         so.maxSize = args.num("hmax", 2) * mm;
         so.growth = args.num("growth", 1.25);
         so.minAngleDeg = args.num("minangle", 25);
+        // per-role size rules: role:size[,role:size...] [mm] on every face of that role
+        const auto roleSizes = [&](const std::string& key, std::vector<double>& perFace) {
+            std::stringstream list(args.str(key));
+            std::string item;
+            while (std::getline(list, item, ',')) {
+                const size_t colon = item.find(':');
+                require(colon != std::string::npos, key + "=role:size,... expected");
+                const std::string role = item.substr(0, colon);
+                require(role != "band", key + ": the band is structured (its size is the band step)");
+                double h = 0;
+                try {
+                    h = std::stod(item.substr(colon + 1)) * mm;
+                } catch (const std::exception&) {
+                    throw std::runtime_error(key + ": not a size: " + item);
+                }
+                require(h > 0, key + ": sizes must be positive");
+                bool found = false;
+                perFace.resize(arr.faces.size(), 0.0);
+                for (size_t f = 0; f < arr.faces.size(); ++f)
+                    if (arr.faces[f].role == role) { perFace[f] = h; found = true; }
+                require(found, key + ": no face has the role " + role);
+            }
+        };
+        roleSizes("hpart", so.faceMaxSize);
+        roleSizes("hedge", so.faceEdgeSize);
         const SectionMesh sm = buildSectionMesh(arr, band, so);
         std::cout << "section: " << sm.mesh.nodes.size() << " nodes, " << sm.cdtTriangles << " CDT + " << sm.bandTriangles
                   << " band triangles, min angle " << sm.minAngleDeg << " deg (" << since(t0) << " s)\n";

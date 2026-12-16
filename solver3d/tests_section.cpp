@@ -202,6 +202,60 @@ int main() {
             check(rIn > 20e-3 * (1 - 1e-6), "the only boundary is the outer circle");
         }
 
+        // Per-face size rules: the disc (face 0) at most 0.4 mm inside, the ring's (face 2) boundary at 0.3 mm growing by
+        // (growth - 1) per unit distance; a rule finer than the band step on the band circle must leave the circle whole.
+        {
+            std::cout << "per-face size rules\n";
+            const Arrangement arr = rig("stator");
+            const SectionMesh plain = buildSectionMesh(arr, band, so);
+            SectionMeshOptions zero = so;
+            zero.faceMaxSize.assign(arr.faces.size(), 0.0);
+            zero.faceEdgeSize.assign(arr.faces.size(), 0.0);
+            const SectionMesh same = buildSectionMesh(arr, band, zero);
+            check(same.mesh.nodes == plain.mesh.nodes && same.mesh.triangles == plain.mesh.triangles, "zero rules leave the mesh unchanged");
+            SectionMeshOptions ro = so;
+            ro.faceMaxSize = {0.4e-3};
+            ro.faceEdgeSize = {0, 0, 0.3e-3, 0};
+            const SectionMesh rm = buildSectionMesh(arr, band, ro);
+            double inside = 0, nearEdge = 0, onCircle = 0;
+            std::vector<double> rarea(arr.faces.size(), 0.0);
+            for (size_t t = 0; t < rm.cdtTriangles; ++t) {
+                const auto& v = rm.mesh.triangles[t];
+                double longest = 0, cx = 0, cy = 0;
+                for (int k = 0; k < 3; ++k) {
+                    const auto &p = rm.mesh.nodes[size_t(v[size_t(k)])], &q = rm.mesh.nodes[size_t(v[size_t((k + 1) % 3)])];
+                    const double len = std::hypot(q[0] - p[0], q[1] - p[1]);
+                    longest = std::max(longest, len);
+                    cx += p[0] / 3;
+                    cy += p[1] / 3;
+                    if (std::abs(std::hypot(p[0], p[1]) - 20e-3) < 1e-9 && std::abs(std::hypot(q[0], q[1]) - 20e-3) < 1e-9) onCircle = std::max(onCircle, len / 0.3e-3);
+                }
+                const double d = std::abs(std::hypot(cx, cy) - 20e-3); // to the ring's outer circle
+                if (rm.mesh.region[t] == 0) inside = std::max(inside, longest / 0.4e-3);
+                if (d < 3e-3) nearEdge = std::max(nearEdge, longest / (0.3e-3 + (ro.growth - 1) * d));
+                const auto &a = rm.mesh.nodes[size_t(v[0])], &b = rm.mesh.nodes[size_t(v[1])], &c = rm.mesh.nodes[size_t(v[2])];
+                rarea[size_t(rm.mesh.region[t])] += .5 * ((b[0] - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (b[1] - a[1]));
+            }
+            double rworst = 0;
+            for (size_t f = 0; f < arr.faces.size(); ++f)
+                if (int(f) != rm.bandFace) rworst = std::max(rworst, std::abs(rarea[f] / arr.faces[f].area - 1));
+            std::cout << "    " << plain.mesh.nodes.size() << " nodes without rules, " << rm.mesh.nodes.size() << " with\n";
+            check(inside <= 1 + 1e-9, "face max size: longest edge inside the disc / 0.4 mm", inside, 1);
+            check(onCircle <= 1 + 1e-6, "face edge size: boundary segments on the ring's outer circle / 0.3 mm", onCircle, 1);
+            check(nearEdge <= 1.02, "face edge size: longest edge near the circle / (0.3 mm + (growth - 1) distance)", nearEdge, 1.02);
+            check(rworst < 2e-4 && rm.minAngleDeg > 20, "face areas exact and angles above 20 deg with rules", rworst, 2e-4);
+            SectionMeshOptions fine = so;
+            fine.faceEdgeSize = {0.02e-3}; // the disc's boundary is the band's inner circle (step 0.17 mm)
+            bool whole = true;
+            try {
+                buildSectionMesh(arr, band, fine);
+            } catch (const std::exception& e) {
+                whole = false;
+                std::cout << "    " << e.what() << '\n';
+            }
+            check(whole, "a rule finer than the band step next to the band leaves the band circles whole");
+        }
+
         // Analytic torque: magnet (mu_r = 1) in a uniform field, everything air: T = M V B0 cos(phi).
         std::cout << "torque on a magnetised disc in a uniform field (all air)\n";
         const SectionMesh air = buildSectionMesh(rig("air"), band, so);

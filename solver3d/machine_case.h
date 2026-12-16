@@ -71,6 +71,8 @@ struct MachineCase {
 
     BandSpec band;
     SectionMeshOptions mesh;
+    // section_mesh.parts: material name (or air: the faces of no material) -> max_size, edge_size [m] (0: none)
+    std::vector<std::pair<std::string, std::array<double, 2>>> meshParts;
     // stack and the air above and below
     double z0 = 0, z1 = 0;
     int layers = 2;

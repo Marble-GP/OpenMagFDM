@@ -4,6 +4,8 @@
 #include <cmath>
 #include <cstring>
 #include <fstream>
+#include <memory>
+#include <unordered_map>
 #include <unordered_set>
 
 namespace omfdm::d3 {
@@ -60,6 +62,234 @@ struct SegmentGrid {
                 }
         return false;
     }
+    // min over the segments of size[k] + slope * distance, below `best` (searched ring by ring of cells outwards)
+    double smallest(const P2& q, const std::vector<double>& size, double slope, double floor, double best) const {
+        const int i0 = ix(q[0]), j0 = iy(q[1]);
+        for (int k = 0;; ++k) {
+            if (k > 0 && floor + slope * (k - 1) * cell >= best) break;
+            if (i0 - k < 0 && j0 - k < 0 && i0 + k >= nx && j0 + k >= ny) break;
+            for (int j = j0 - k; j <= j0 + k; ++j) {
+                if (j < 0 || j >= ny) continue;
+                const bool edgeRow = j == j0 - k || j == j0 + k;
+                for (int i = i0 - k; i <= i0 + k; i += edgeRow ? 1 : 2 * k) {
+                    if (i >= 0 && i < nx)
+                        for (int n : bins[size_t(j) * size_t(nx) + size_t(i)]) {
+                            const auto& sg = (*segs)[size_t(n)];
+                            best = std::min(best, size[size_t(n)] + slope * segmentDistance(q, (*pts)[size_t(sg.first)], (*pts)[size_t(sg.second)]));
+                        }
+                    if (!edgeRow && k == 0) break;
+                }
+            }
+        }
+        return best;
+    }
+};
+
+// Flood fill of the arrangement faces over a triangulation, from each face's sample point, across the edges that are
+// not constraints; `skipFace` (the band, meshed apart) is left out.
+std::vector<int> faceRegions(const TriMesh2D& m, const std::unordered_set<uint64_t>& fixedEdges, const Arrangement& arr, int skipFace) {
+    const size_t T = m.triangles.size();
+    std::vector<std::pair<uint64_t, uint32_t>> half;
+    half.reserve(3 * T);
+    for (size_t t = 0; t < T; ++t)
+        for (int k = 0; k < 3; ++k) half.emplace_back(key(m.triangles[t][size_t(k)], m.triangles[t][size_t((k + 1) % 3)]), uint32_t(t));
+    std::sort(half.begin(), half.end());
+    std::vector<std::vector<uint32_t>> nbr(T);
+    for (size_t i = 0; i + 1 < half.size(); ++i)
+        if (half[i].first == half[i + 1].first && !fixedEdges.count(half[i].first)) {
+            nbr[half[i].second].push_back(half[i + 1].second);
+            nbr[half[i + 1].second].push_back(half[i].second);
+        }
+    std::vector<int> region(T, -1);
+    for (size_t f = 0; f < arr.faces.size(); ++f) {
+        if (int(f) == skipFace) continue;
+        const P2& s = arr.faces[f].sample;
+        size_t seed = T;
+        for (size_t t = 0; t < T && seed == T; ++t) {
+            const P2 &a = m.nodes[size_t(m.triangles[t][0])], &b = m.nodes[size_t(m.triangles[t][1])], &c = m.nodes[size_t(m.triangles[t][2])];
+            const double eps = -1e-12 * cross(a, b, c);
+            if (cross(a, b, s) >= eps && cross(b, c, s) >= eps && cross(c, a, s) >= eps) seed = t;
+        }
+        require(seed < T, "No triangle contains the sample point of arrangement face " + std::to_string(f));
+        if (region[seed] == int(f)) continue;
+        require(region[seed] < 0, "Arrangement faces " + std::to_string(f) + " and " + std::to_string(region[seed]) + " share a triangle");
+        std::vector<uint32_t> stack{uint32_t(seed)};
+        region[seed] = int(f);
+        while (!stack.empty()) {
+            const uint32_t t = stack.back();
+            stack.pop_back();
+            for (uint32_t u : nbr[t]) {
+                if (region[u] == int(f)) continue;
+                require(region[u] < 0, "Flood fill crossed into another face: the arrangement is not closed");
+                region[u] = int(f);
+                stack.push_back(u);
+            }
+        }
+    }
+    for (size_t t = 0; t < T; ++t) require(region[t] >= 0, "Section triangle outside every arrangement face");
+    return region;
+}
+
+// The per-face size rules (SectionMeshOptions::faceMaxSize, faceEdgeSize) as a size field. A background
+// triangulation of the arrangement's own polylines locates the faces and gives each edge its faces.
+class FaceSizes {
+public:
+    FaceSizes(const Arrangement& arr, const SectionMeshOptions& opt, double tolerance) : slope(opt.growth - 1) {
+        const auto rule = [](const std::vector<double>& v, size_t f) { return f < v.size() && v[f] > 0 ? v[f] : 0.0; };
+        bool anyMax = false, anyEdge = false;
+        faceMax.assign(arr.faces.size(), kNone);
+        std::vector<double> faceEdge(arr.faces.size(), 0.0);
+        for (size_t f = 0; f < arr.faces.size(); ++f) {
+            if (rule(opt.faceMaxSize, f) > 0) { anyMax = true; faceMax[f] = rule(opt.faceMaxSize, f); }
+            if (rule(opt.faceEdgeSize, f) > 0) { anyEdge = true; faceEdge[f] = rule(opt.faceEdgeSize, f); }
+        }
+        if (!anyMax && !anyEdge) return;
+        active = true;
+        for (double h : faceMax) smallestRule = std::min(smallestRule, h);
+        for (double h : faceEdge) if (h > 0) smallestRule = std::min(smallestRule, h);
+        // background: the arrangement's vertices and polyline points, the polylines as constraints
+        pts.assign(arr.vertices.begin(), arr.vertices.end());
+        std::vector<std::vector<int>> chain(arr.edges.size());
+        std::vector<std::pair<int, int>> cons;
+        for (size_t e = 0; e < arr.edges.size(); ++e) {
+            const auto& P = arr.edges[e].points;
+            auto& c = chain[e];
+            c.push_back(arr.edges[e].a);
+            for (size_t k = 1; k + 1 < P.size(); ++k) {
+                c.push_back(int(pts.size()));
+                pts.push_back(P[k]);
+            }
+            c.push_back(arr.edges[e].b);
+            for (size_t k = 0; k + 1 < c.size(); ++k) cons.emplace_back(c[k], c[k + 1]);
+        }
+        CDT::Triangulation<double> tri(CDT::VertexInsertionOrder::Auto, CDT::IntersectingConstraintEdges::NotAllowed, tolerance);
+        {
+            std::vector<CDT::V2d<double>> verts;
+            for (const P2& q : pts) verts.push_back(CDT::V2d<double>(q[0], q[1]));
+            tri.insertVertices(verts);
+            std::vector<CDT::Edge> edges;
+            std::unordered_set<uint64_t> seen;
+            for (const auto& c : cons)
+                if (c.first != c.second && seen.insert(key(c.first, c.second)).second) edges.emplace_back(CDT::VertInd(c.first), CDT::VertInd(c.second));
+            tri.insertEdges(edges);
+        }
+        tri.finalizeTriangulation(tri.collectOuterTriangles());
+        require(tri.vertices.size() == pts.size(), "Background triangulation of the section changed its points");
+        std::unordered_set<uint64_t> fixed;
+        for (const auto& e : tri.fixedEdges) fixed.insert(key(int(e.v1()), int(e.v2())));
+        bg.nodes = pts;
+        for (const auto& t : tri.triangles) {
+            std::array<int, 3> v{int(t.vertices[0]), int(t.vertices[1]), int(t.vertices[2])};
+            if (cross(pts[size_t(v[0])], pts[size_t(v[1])], pts[size_t(v[2])]) < 0) std::swap(v[1], v[2]);
+            bg.triangles.push_back(v);
+        }
+        bg.region = faceRegions(bg, fixed, arr, -1);
+        // each edge's faces, from the triangles at its first segment
+        std::unordered_map<uint64_t, std::vector<int>> at;
+        for (size_t t = 0; t < bg.triangles.size(); ++t)
+            for (int k = 0; k < 3; ++k) at[key(bg.triangles[t][size_t(k)], bg.triangles[t][size_t((k + 1) % 3)])].push_back(bg.region[t]);
+        edgeFaces.resize(arr.edges.size());
+        std::vector<double> edgeSize(arr.edges.size(), 0.0);
+        for (size_t e = 0; e < arr.edges.size(); ++e) {
+            if (chain[e][0] == chain[e][1]) continue;
+            const auto it = at.find(key(chain[e][0], chain[e][1]));
+            require(it != at.end(), "Background triangulation of the section split arrangement edge " + std::to_string(e) + ": its size rule has no faces");
+            edgeFaces[e] = it->second;
+            for (int f : edgeFaces[e])
+                if (faceEdge[size_t(f)] > 0) edgeSize[e] = edgeSize[e] > 0 ? std::min(edgeSize[e], faceEdge[size_t(f)]) : faceEdge[size_t(f)];
+        }
+        double x0 = 1e300, y0 = 1e300, x1 = -1e300, y1 = -1e300;
+        for (const P2& q : pts) { x0 = std::min(x0, q[0]); y0 = std::min(y0, q[1]); x1 = std::max(x1, q[0]); y1 = std::max(y1, q[1]); }
+        const double diag = std::hypot(x1 - x0, y1 - y0);
+        if (anyEdge) {
+            double smallestEdge = 1e300;
+            for (size_t e = 0; e < arr.edges.size(); ++e) {
+                if (edgeSize[e] <= 0) continue;
+                smallestEdge = std::min(smallestEdge, edgeSize[e]);
+                for (size_t k = 0; k + 1 < chain[e].size(); ++k) {
+                    ruleSegs.emplace_back(chain[e][k], chain[e][k + 1]);
+                    ruleSize.push_back(edgeSize[e]);
+                }
+            }
+            edgeFloor = smallestEdge;
+            if (!ruleSegs.empty()) edgeGrid = std::make_unique<SegmentGrid>(pts, ruleSegs, std::max(4 * smallestEdge, diag / 512));
+        }
+        if (anyMax) { // triangles by bounding box
+            cell = diag / 256;
+            gx0 = x0;
+            gy0 = y0;
+            nx = int((x1 - x0) / cell) + 1;
+            ny = int((y1 - y0) / cell) + 1;
+            bins.resize(size_t(nx) * size_t(ny));
+            for (size_t t = 0; t < bg.triangles.size(); ++t) {
+                double a0 = 1e300, b0 = 1e300, a1 = -1e300, b1 = -1e300;
+                for (int v : bg.triangles[t]) {
+                    const P2& q = pts[size_t(v)];
+                    a0 = std::min(a0, q[0]); b0 = std::min(b0, q[1]); a1 = std::max(a1, q[0]); b1 = std::max(b1, q[1]);
+                }
+                for (int j = iy(b0); j <= iy(b1); ++j)
+                    for (int i = ix(a0); i <= ix(a1); ++i) bins[size_t(j) * size_t(nx) + size_t(i)].push_back(uint32_t(t));
+            }
+        }
+    }
+    static constexpr double kNone = 1e300;
+    bool active = false;
+    double smallestRule = kNone;
+    // The rule size at a point inside a face, at most `cap` (the band's size there): in a face with a largest size
+    // always (the size is then met strictly, the band's included), elsewhere when an edge rule is below `cap` (else kNone).
+    double at(const P2& p, double cap) const {
+        if (!active) return kNone;
+        double h = cap;
+        bool inRuleFace = false;
+        if (!bins.empty()) {
+            const int f = locate(p);
+            if (f >= 0 && faceMax[size_t(f)] < kNone) {
+                h = std::min(h, faceMax[size_t(f)]);
+                inRuleFace = true;
+            }
+        }
+        h = edgeAt(p, h);
+        return inRuleFace || h < cap ? h : kNone;
+    }
+    // ... at a point on arrangement edge e (between its faces)
+    double onEdge(size_t e, const P2& p, double cap) const {
+        if (!active) return kNone;
+        double h = cap;
+        bool inRuleFace = false;
+        for (int f : edgeFaces[e])
+            if (faceMax[size_t(f)] < kNone) {
+                h = std::min(h, faceMax[size_t(f)]);
+                inRuleFace = true;
+            }
+        h = edgeAt(p, h);
+        return inRuleFace || h < cap ? h : kNone;
+    }
+
+private:
+    double slope;
+    std::vector<P2> pts;
+    TriMesh2D bg;
+    std::vector<double> faceMax;
+    std::vector<std::vector<int>> edgeFaces;
+    std::vector<std::pair<int, int>> ruleSegs;
+    std::vector<double> ruleSize;
+    double edgeFloor = kNone;
+    std::unique_ptr<SegmentGrid> edgeGrid;
+    double cell = 1, gx0 = 0, gy0 = 0;
+    int nx = 0, ny = 0;
+    std::vector<std::vector<uint32_t>> bins;
+    int ix(double x) const { return std::clamp(int((x - gx0) / cell), 0, nx - 1); }
+    int iy(double y) const { return std::clamp(int((y - gy0) / cell), 0, ny - 1); }
+    double edgeAt(const P2& p, double h) const { return edgeGrid ? edgeGrid->smallest(p, ruleSize, slope, edgeFloor, h) : h; }
+    int locate(const P2& p) const {
+        for (uint32_t t : bins[size_t(iy(p[1])) * size_t(nx) + size_t(ix(p[0]))]) {
+            const auto& v = bg.triangles[t];
+            const P2 &a = pts[size_t(v[0])], &b = pts[size_t(v[1])], &c = pts[size_t(v[2])];
+            const double eps = -1e-12 * cross(a, b, c);
+            if (cross(a, b, p) >= eps && cross(b, c, p) >= eps && cross(c, a, p) >= eps) return bg.region[t];
+        }
+        return -1;
+    }
 };
 } // namespace
 
@@ -101,11 +331,16 @@ SectionMesh buildSectionMesh(const Arrangement& arr, const BandSpec& band, const
     const double hmax = opt.maxSize > 0 ? opt.maxSize : 16 * gap;
     require(opt.growth >= 1 && hmax >= gap, "Invalid section mesh sizes");
     const double tolR = 1e-6 * band.rOuter;
-    auto size = [&](const P2& p) {
+    auto bandDistance = [&](const P2& p) {
         const double r = norm(p);
-        const double d = r < band.rInner ? band.rInner - r : (r > band.rOuter ? r - band.rOuter : 0);
-        return std::min(hmax, gap + (opt.growth - 1) * d);
+        return r < band.rInner ? band.rInner - r : (r > band.rOuter ? r - band.rOuter : 0);
     };
+    auto size = [&](const P2& p) { return std::min(hmax, gap + (opt.growth - 1) * bandDistance(p)); };
+    // per-face rules, kept at least the band step next to the band circles (FaceSizes::kNone: none); the bound fades
+    // by at least 0.25 per unit distance, so that growth 1 does not hold every rule at the band step everywhere
+    const FaceSizes rules(arr, opt, 1e-9 * gap);
+    const double boundFade = std::max(opt.growth - 1, 0.25);
+    auto ruleBound = [&](double h, const P2& p) { return h >= FaceSizes::kNone ? h : std::max(h, gap - boundFade * bandDistance(p)); };
     for (size_t f = 0; f < arr.faces.size(); ++f)
         if (arr.faces[f].role == "band") {
             require(out.bandFace < 0, "Arrangement has two band faces");
@@ -154,7 +389,8 @@ SectionMesh buildSectionMesh(const Arrangement& arr, const BandSpec& band, const
         cons.emplace_back(innerId[size_t(j)], innerId[size_t((j + 1) % S)]);
         cons.emplace_back(outerId[size_t(j)], outerId[size_t((j + 1) % S)]);
     }
-    for (const auto& e : arr.edges) {
+    for (size_t ei = 0; ei < arr.edges.size(); ++ei) {
+        const auto& e = arr.edges[ei];
         bool onCircle[2] = {true, true};
         for (const P2& p : e.points) {
             onCircle[0] = onCircle[0] && std::abs(norm(p) - band.rInner) <= tolR;
@@ -173,7 +409,7 @@ SectionMesh buildSectionMesh(const Arrangement& arr, const BandSpec& band, const
         };
         for (size_t i = 1; i < P.size(); ++i) {
             const P2 m{.5 * (P[i][0] + P[i - 1][0]), .5 * (P[i][1] + P[i - 1][1])};
-            double h = size(m);
+            double h = std::min(size(m), ruleBound(rules.onEdge(ei, m, size(m)), m));
             const double kappa = std::max(turning(i - 1), turning(i));
             if (kappa > 0 && opt.deflection > 0) h = std::min(h, std::sqrt(8 * opt.deflection / kappa));
             c[i] = c[i - 1] + len[i] / h;
@@ -256,8 +492,23 @@ SectionMesh buildSectionMesh(const Arrangement& arr, const BandSpec& band, const
         for (uint8_t u : inside) domainVertices += u;
     }
     const size_t budget = size_t(std::max(0, opt.maxNodes - domainVertices));
-    tri.refineTriangles(CDT::VertInd(budget), CDT::RefinementCriterion::SmallestAngle, CDT::degToRad(opt.minAngleDeg), &erase, .05 * gap,
-                        CDT::RefinementOrder::WorstFirst);
+    // With rules, the band circles stay whole (their nodes are the band's): a triangle whose circumcenter encroaches on
+    // them is kept. Without, the refinement is as before: a split circle is an error (often a misfit near the band).
+    if (rules.active)
+        tri.keepFixedEdge = [&](const CDT::V2d<double>& p, const CDT::V2d<double>& q) {
+            const double rp = std::hypot(p.x, p.y), rq = std::hypot(q.x, q.y);
+            // a band segment spans one step (snapping moves its ends by at most half a step): longer chords are not the band's
+            if (std::hypot(p.x - q.x, p.y - q.y) > 2 * step * std::max(rp, rq)) return false;
+            return (std::abs(rp - band.rInner) <= tolR && std::abs(rq - band.rInner) <= tolR) || (std::abs(rp - band.rOuter) <= tolR && std::abs(rq - band.rOuter) <= tolR);
+        };
+    if (rules.active)
+        tri.refinementSize = [&](const CDT::V2d<double>& c) {
+            const P2 p{c.x, c.y};
+            const double h = ruleBound(rules.at(p, size(p)), p);
+            return h < FaceSizes::kNone ? h : 0.0;
+        };
+    tri.refineTriangles(CDT::VertInd(budget), CDT::RefinementCriterion::SmallestAngle, CDT::degToRad(opt.minAngleDeg), &erase,
+                        .05 * std::min(gap, rules.smallestRule), CDT::RefinementOrder::WorstFirst);
     tri.finalizeTriangulation(erase);
 
     // Interior seeds beyond a curved outer boundary belong to no triangle now: drop them (keep maps the CDT
@@ -300,46 +551,9 @@ SectionMesh buildSectionMesh(const Arrangement& arr, const BandSpec& band, const
     // Regions: flood fill from each face's sample point, across non-constrained edges.
     {
         const size_t T = m.triangles.size();
-        std::vector<std::pair<uint64_t, uint32_t>> half;
-        half.reserve(3 * T);
-        for (size_t t = 0; t < T; ++t)
-            for (int k = 0; k < 3; ++k) half.emplace_back(key(m.triangles[t][size_t(k)], m.triangles[t][size_t((k + 1) % 3)]), uint32_t(t));
-        std::sort(half.begin(), half.end());
-        std::vector<std::vector<uint32_t>> nbr(T);
-        for (size_t i = 0; i + 1 < half.size(); ++i)
-            if (half[i].first == half[i + 1].first && !fixedEdges.count(half[i].first)) {
-                nbr[half[i].second].push_back(half[i + 1].second);
-                nbr[half[i + 1].second].push_back(half[i].second);
-            }
-        m.region.assign(T, -1);
-        for (size_t f = 0; f < arr.faces.size(); ++f) {
-            if (int(f) == out.bandFace) continue;
-            const P2& s = arr.faces[f].sample;
-            size_t seed = T;
-            for (size_t t = 0; t < T && seed == T; ++t) {
-                const P2 &a = m.nodes[size_t(m.triangles[t][0])], &b = m.nodes[size_t(m.triangles[t][1])], &c = m.nodes[size_t(m.triangles[t][2])];
-                const double eps = -1e-12 * cross(a, b, c);
-                if (cross(a, b, s) >= eps && cross(b, c, s) >= eps && cross(c, a, s) >= eps) seed = t;
-            }
-            require(seed < T, "No triangle contains the sample point of arrangement face " + std::to_string(f));
-            if (m.region[seed] == int(f)) continue;
-            require(m.region[seed] < 0, "Arrangement faces " + std::to_string(f) + " and " + std::to_string(m.region[seed]) + " share a triangle");
-            std::vector<uint32_t> stack{uint32_t(seed)};
-            m.region[seed] = int(f);
-            while (!stack.empty()) {
-                const uint32_t t = stack.back();
-                stack.pop_back();
-                for (uint32_t u : nbr[t]) {
-                    if (m.region[u] == int(f)) continue;
-                    require(m.region[u] < 0, "Flood fill crossed into another face: the arrangement is not closed");
-                    m.region[u] = int(f);
-                    stack.push_back(u);
-                }
-            }
-        }
+        m.region = faceRegions(m, fixedEdges, arr, out.bandFace);
         double worst = 180;
         for (size_t t = 0; t < T; ++t) {
-            require(m.region[t] >= 0, "Section triangle outside every arrangement face");
             worst = std::min(worst, minAngle(m.nodes[size_t(m.triangles[t][0])], m.nodes[size_t(m.triangles[t][1])], m.nodes[size_t(m.triangles[t][2])]));
         }
         out.minAngleDeg = worst;

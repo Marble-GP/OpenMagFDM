@@ -451,6 +451,17 @@ int main(int argc, char** argv) {
                     with("ring.yaml", "layers: 2}", "layers: 2, coil_ends: {type: ring, overhang: 0.002, ring_length: 0.004}}"));
                 check(rc.coilEnds == MachineModel::CoilEnds::Ring && rc.coilOverhang == .002 && rc.ringLength == .004, "stack.coil_ends: ring");
             }
+            {
+                const MachineCase mc = readMachineCase(
+                    with("sizes.yaml", "section_mesh: {max_size: 0.002}", "section_mesh: {max_size: 0.002, parts: {magnet: {edge_size: 0.0003}, air: {max_size: 0.001}}}"));
+                check(mc.meshParts.size() == 2 && mc.meshParts[0].first == "magnet" && mc.meshParts[0].second[1] == .0003 && mc.meshParts[1].first == "air" &&
+                          mc.meshParts[1].second[0] == .001,
+                      "section_mesh.parts: per-material sizes");
+            }
+            rejects([&] { readMachineCase(with("bad9.yaml", "section_mesh: {max_size: 0.002}", "section_mesh: {parts: {magnets: {max_size: 0.001}}}")); },
+                    "mesh size for no material", "unknown material magnets");
+            rejects([&] { readMachineCase(with("bad10.yaml", "section_mesh: {max_size: 0.002}", "section_mesh: {parts: {magnet: {}}}")); }, "mesh rule without a size",
+                    "max_size or edge_size");
             rejects([&] { readMachineCase(with("bad5.yaml", "mu_r: 1000}", "mu_r: 1000, lamination: {stacking_factor: 1.2}}")); }, "stacking factor above 1",
                     "(0, 1]");
             rejects([&] { readMachineCase(with("bad6.yaml", "layers: 2}", "layers: 2, coil_ends: {type: rings}}")); }, "coil ends type",
