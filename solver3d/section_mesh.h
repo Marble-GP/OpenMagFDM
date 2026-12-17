@@ -33,6 +33,7 @@ struct BandSpec {
     double rInner = 0, rOuter = 0; // radii of the band circles [m]
     int layers = 4;                // radial cells (>= 2; the sliding circle is level layers / 2)
     int sectors = 1440;            // angular steps over the full turn
+    bool outerRotor = false;       // the rotor is outside the band (r >= rOuter), the stator inside
 };
 
 // One of `count` equal sectors of the full turn: from `start` [rad], a whole number of band steps, counter-clockwise

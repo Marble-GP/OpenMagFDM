@@ -187,6 +187,36 @@ int main() {
         check(ring.torque < ext.torque && ring.torque > .9 * ext.torque, "end rings: torque a little below the extended coil's (end effect)",
               ring.torque / ext.torque);
         check(ring5.Laa > ring.Laa, "a coil overhang adds inductance", ring5.Laa / ring.Laa);
+
+        // Outer rotor: the same section with everything outside the band turning (the stator with its coils; the outer
+        // boundary is a circle about the axis). The outside turned by k steps is the inner-rotor model at -k turned by k
+        // as a whole: the same co-energy and linkages, and the outside's torque is minus the inner rotor's. Warm-started
+        // steps (the new band edges on the outer side) and the virtual work of the outer side check the rotor side.
+        std::cout << "outer rotor: the outside turns\n";
+        {
+            BandSpec ob = band;
+            ob.outerRotor = true;
+            const SectionMesh osm = buildSectionMesh(machineSection(), ob, so);
+            MachineModel om{&osm, materials(1), {0, .005, .01}}, im = model;
+            om.virtualWork = im.virtualWork = true;
+            QuasiStaticMachine outerRotor(om, opt), innerRotor(im, opt);
+            double worst = 0, torqueScale = 0, energy = 0, linkage = 0, outerVw = 0;
+            for (int k = 0; k < 4; ++k) {
+                const MachineState atOuter{3 * k, {je, -je / 2, -je / 2}}, atInner{-3 * k, {je, -je / 2, -je / 2}};
+                const MachineSolution o = outerRotor.solve(atOuter), i = innerRotor.solve(atInner);
+                worst = std::max(worst, std::abs(o.torque.total + i.torque.total));
+                torqueScale = std::max(torqueScale, std::abs(i.torque.total));
+                energy = std::max(energy, std::abs(o.coenergy / i.coenergy - 1));
+                for (size_t p = 0; p < 3; ++p) linkage = std::max(linkage, std::abs(o.phaseLinkage[p] - i.phaseLinkage[p]) / std::abs(i.phaseLinkage[0]));
+                outerVw = std::max(outerVw, std::abs(o.virtualWork[0].torque[2] - o.torque.total));
+                std::cout << "    outside at " << 3 * k << " steps: " << o.torque.total << " N*m (inner rotor at " << -3 * k << ": " << i.torque.total
+                          << "), virtual work of the outside " << o.virtualWork[0].torque[2] << ", " << o.iterations << " iterations\n";
+            }
+            check(worst < 1e-7 * torqueScale, "outer rotor: minus the inner rotor's torque (/ largest)", worst / torqueScale, 1e-7);
+            check(energy < 1e-9, "outer rotor: the inner rotor's co-energy", energy, 1e-9);
+            check(linkage < 1e-8, "outer rotor: the inner rotor's phase linkages (/ psi_A)", linkage, 1e-8);
+            check(outerVw < 2e-2 * torqueScale, "outer rotor: Arkkio against the virtual work of the outside (/ largest)", outerVw / torqueScale, 2e-2);
+        }
     } catch (const std::exception& e) {
         std::cout << "  FAIL exception: " << e.what() << '\n';
         ++failures;

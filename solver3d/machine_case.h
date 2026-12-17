@@ -90,9 +90,11 @@ struct MachineCase {
     std::vector<CaseMaterial> materials;
     MagnetoOptions linear;
     NewtonOptions newton;
+    int stepSplits = 3; // MachineModel::stepSplits
     bool warmStart = true;
     int totalSteps = 1;
     int bandStepsPerStep = 0; // rotor turn per step in band steps
+    int initialBandSteps = 0; // rotor angle at step 0 in band steps
     bool virtualWork = false;
     std::vector<FluxEntry> flux;
     bool fields = true;

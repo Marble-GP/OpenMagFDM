@@ -236,6 +236,16 @@ int main(int argc, char** argv) {
         const auto rows = csv(dir / "out" / "Torque" / "torque.csv");
         const auto flux = csv(dir / "out" / "FluxLinkage" / "flux_linkage.csv");
         check(rows.size() == 3 && flux.size() == 3, "three steps in torque.csv and flux_linkage.csv");
+        {   // the rotor at 14 deg at step 0 (initial_angle_deg), the currents from $rotor_angle: step 2 of the case
+            std::string t = machineYaml(kPolygons, 1);
+            for (size_t at; (at = t.find("2*pi/360*7*$step")) != std::string::npos;) t.replace(at, 16, "$rotor_angle");
+            t.replace(t.find("angle_deg: 7}"), 13, "angle_deg: 7, initial_angle_deg: 14}");
+            write(dir / "initial.yaml", t);
+            check(quietRun(dir / "initial.yaml", dir / "out-initial") == 0, "case with initial_angle_deg runs");
+            const auto ri = csv(dir / "out-initial" / "Torque" / "torque.csv");
+            check(ri.size() == 1 && std::abs(ri[0][1] - 14) < 1e-9 && std::abs(ri[0][2] / rows[2][2] - 1) < 1e-6,
+                  "initial_angle_deg 14 and $rotor_angle: the torque of step 2 (rotor at 14 deg)", ri.empty() ? NAN : std::abs(ri[0][2] / rows[2][2] - 1), 1e-6);
+        }
         {
             BandSpec band;
             band.rInner = 10e-3;
@@ -512,6 +522,12 @@ int main(int argc, char** argv) {
             rejects([&] { readMachineCase(with("bad2.yaml", "  polygons: machine.json\n", "  polygons: machine.json\n  image: {file: x.png, pixel_size: 1}\n")); },
                     "two section sources", "exactly one");
             rejects([&] { readMachineCase(with("bad3.yaml", "angle_deg: 7", "angle_deg: 7.5")); }, "rotor turn between band steps", "whole number of band steps");
+            rejects([&] { readMachineCase(with("bad3b.yaml", "angle_deg: 7}", "angle_deg: 7, initial_angle_deg: 0.5}")); }, "initial angle between band steps",
+                    "the rotor angle at step 0 must be a whole number");
+            rejects([&] { Expressions(YAML::Load("{rotor_angle: 1}")); }, "$rotor_angle is reserved", "reserved");
+            check(readMachineCase(with("outer.yaml", "sectors: 360}", "sectors: 360, rotor: outer}")).band.outerRotor && !c.band.outerRotor,
+                  "gap_band.rotor: outer (default inner)");
+            rejects([&] { readMachineCase(with("bad3c.yaml", "sectors: 360}", "sectors: 360, rotor: middle}")); }, "gap_band.rotor", "inner or outer");
             rejects([&] { readMachineCase(with("bad4.yaml", "mu_r: 1000}", "B-H: [[-900000, 0], [0, 1.2]]}")); }, "demagnetisation curve", "2D only");
             {
                 // mu_r(H) is the secant permeability B / (mu0 H), as in 2D: a formula and a table become B-H curves
@@ -569,6 +585,12 @@ int main(int argc, char** argv) {
             rejects([&] { readMachineCase(with("bad7.yaml", "material: magnet}", "material: magnets}")); }, "rule naming no material", "unknown material magnets");
             const MachineCase w2 = readMachineCase(with("warn.yaml", "dimension: 3\n", "dimension: 3\ncoordinate_system: polar\n"));
             check(w2.warnings.size() == 1 && w2.warnings[0].find("coordinate_system") != std::string::npos, "2D-only keys give a warning");
+            const MachineCase w3 = readMachineCase(with("warn2.yaml", "solver_3d: {linear: {tolerance: 1.0e-11}}",
+                                                        "solver_3d: {linear: {tolerance: 1.0e-12}, newton: {step_splits: 2}}"));
+            check(w3.warnings.size() == 1 && w3.warnings[0].find("below 1e-11") != std::string::npos && w3.stepSplits == 2 && c.stepSplits == 3,
+                  "linear tolerance below 1e-11: a warning; newton.step_splits (default 3)");
+            rejects([&] { readMachineCase(with("bad11.yaml", "solver_3d: {linear: {tolerance: 1.0e-11}}", "solver_3d: {newton: {step_splits: 11}}")); },
+                    "step_splits above 10", "0 to 10");
             // a part no rule matches: the folder gets an error report
             const fs::path unmatched = with("bad8.yaml", "    - {match: {role: rotor}, material: iron}\n", "");
             std::ostringstream log;

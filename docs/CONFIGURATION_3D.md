@@ -48,9 +48,10 @@ the 3D-only blocks.
   that are radians (`theta_range`, `theta_offset`).
 - Numbers may be expressions (tinyexpr, as in 2D). `$name` stands for a user
   variable from `variables` (variables may use each other), `$pi`, `$e`,
-  `$mu0`, or a runtime value: `$step` (the step, from 0) and `$A` (in `jz`:
-  the section area of the material [m^2]). `$N` and the pixel sizes of 2D are
-  not defined in 3D.
+  `$mu0`, or a runtime value: `$step` (the step, from 0), `$rotor_angle` (in
+  `jz`: the rotor angle of the step [rad]) and `$A` (in `jz`: the section area
+  of the material [m^2]). `$N` and the pixel sizes of 2D are not defined in
+  3D.
 
 ## Top-level structure
 
@@ -252,6 +253,7 @@ gap_band:
   r_outer: 0.0280
   layers: 4            # radial cells (>= 2); the rotor slides on the middle circle
   sectors: 1440        # angular steps over the full turn: the rotor turns in these
+  rotor: inner         # inner: the parts inside the band turn; outer: those outside (outer rotor)
 section_mesh:
   gap_size: 0          # element size next to the band [m]; 0: the band's angular step
   max_size: 0          # largest element [m]; 0: 16 gap_size
@@ -267,6 +269,12 @@ section_mesh:
 
 The band may cover only air. Curved edges need a small deflection: a chord
 error of a few micrometres in the gap shifts the torque by a percent.
+
+With `rotor: outer` everything outside the band turns, the outer air and
+boundary included, and the torque is the outer side's: minus the torque on
+everything inside the band (Arkkio). The outer boundary should then be a
+circle about the axis (a box turned with the rotor would cut its corners).
+Parts named `@rotor` / `@stator` in `Forces/forces.csv` follow the side.
 
 Element sizes grow by `growth - 1` per unit distance from the band. `parts`
 refines single materials: `max_size` is the longest triangle edge inside the
@@ -362,7 +370,7 @@ materials:
   rotation axis: a 2D Cartesian image measures `cx`, `cy` and the custom `x`,
   `y` from the image corner, so shift them when reusing a 2D file.
 - `jz`: the current density [A/m^2] along z, a constant or an expression of
-  `$step` and `$A`. Each material with a `jz` expression, or used in
+  `$step`, `$rotor_angle` and `$A`. Each material with a `jz` expression, or used in
   `flux_linkage`, is a winding group (a constant `jz: 0` is not).
 - `lamination`: iron of sheets stacked along z with `stacking_factor` kf in
   (0, 1]. Along z the sheets and the gaps between them are in series,
@@ -442,14 +450,18 @@ transient:
   enabled: true
   total_steps: 25
   slides:
-    - { kind: band, angle_deg: 1.0 }   # the rotor turn per step
+    - { kind: band, angle_deg: 1.0, initial_angle_deg: 0 }   # the rotor turn per step, the angle at step 0
 ```
 
-The turn per step (`angle_deg`, or `angle_rad`) must be a whole number of
-band steps (360 / `sectors` degrees). Without `transient`, one step is solved with the rotor at 0. Use
-`$step` in `jz` to advance the currents with the rotor, for example with
-2 pole pairs and 1 degree steps: `te: "$te0 + 2*$step*pi/180"`. Pixel-based
-slide keys of 2D give a warning and are ignored.
+The turn per step (`angle_deg`, or `angle_rad`) and the rotor angle at
+step 0 (`initial_angle_deg`, or `initial_angle_rad`, default 0) must be
+whole numbers of band steps (360 / `sectors` degrees). Without `transient`,
+one step is solved with the rotor at 0; one step at another angle is
+`total_steps: 1` with `initial_angle_deg`. Use `$step` or `$rotor_angle`
+(the rotor angle of the step in radians, the initial angle included) in
+`jz` to advance the currents with the rotor, for example with 2 pole pairs:
+`te: "$te0 + 2*$rotor_angle"`. Pixel-based slide keys of 2D give a warning
+and are ignored.
 
 ## Solver
 
@@ -457,7 +469,7 @@ slide keys of 2D give a warning and are ignored.
 solver_3d:
   linear:
     preconditioner: hx         # hx (Hiptmair-Xu) | jacobi
-    tolerance: 1.0e-8          # relative residual; tighter than 1e-10 may stall
+    tolerance: 1.0e-8          # relative residual; below 1e-11 warns (CG stalls near 1e-12)
     max_iterations: 3000
   newton:                      # used when a material has a B-H curve
     tolerance: 1.0e-6          # |R| <= tolerance |f|
@@ -465,7 +477,8 @@ solver_3d:
     eta_max: 0.1               # largest inner (CG) tolerance
     line_search_sigma: 0.1
     max_step: 4
-  warm_start: true             # start each step from the previous solution
+    step_splits: 3             # a step that does not converge: again in 2, 4, ... substeps
+  warm_start: true             # start each step from the last converged solution
 torque:
   partition_virtual_work: false   # also the rotor torque by partition-of-unity virtual work
 ```
@@ -475,7 +488,7 @@ torque:
 | Path | Content |
 |------|---------|
 | `fem_report.json` | `dimension: 3`, `status` (`ok`, `not_converged`, `mesh_only`, `error`), `exit_code`, `warnings`, the section (source, faces, material areas, image fit), the mesh check, the steps, the solver summary and the force bodies (`forces`) |
-| `Torque/torque.csv` | per step: `rotor_angle_deg`, `torque_Nm` (Arkkio, whole stack), `torque_Nm_per_m`, the spread over band layers, `puvw_torque_Nm` (when enabled), `coenergy_J`, `energy_J`, `gap_rms_Br_T`, `converged`, `newton_iterations`, `cg_iterations`, `residual`, `seconds` |
+| `Torque/torque.csv` | per step: `rotor_angle_deg`, `torque_Nm` (Arkkio, whole stack), `torque_Nm_per_m`, the spread over band layers, `puvw_torque_Nm` (when enabled), `coenergy_J`, `energy_J`, `gap_rms_Br_T`, `converged`, `newton_iterations`, `cg_iterations`, `residual`, `seconds` (every solve of the step), `step_splits` |
 | `Forces/forces.csv` | per step and `calc_force` body: `step`, `rotor_angle_deg`, `body`, `force_x_N`, `force_y_N`, `force_z_N`, `torque_x_Nm`, `torque_y_Nm`, `torque_z_Nm` (whole stack, about the origin), then `_other` |
 | `FluxLinkage/flux_linkage.csv` | `step` and one column per `flux_linkage` entry [Wb] (the 2D columns) |
 | `FluxLinkage/winding_linkage.csv` | per winding group: its current density and psi = integral of A . j over the group per unit current density [Wb m^2] |
@@ -487,6 +500,15 @@ torque:
 | `run-inputs.json`, `.inputs/` | copies of the YAML and the section files with their SHA-256; the run reads `.inputs/config.yaml` |
 
 Steps count from 0, as in 2D.
+
+A step that does not converge is written with `converged` 0 and the run
+ends with exit code 2. With B-H curves the next step starts from the last
+converged solution, not from that one, and with `warm_start` the step is
+first solved again from the last converged solution in 2, then 4, ...
+substeps (`step_splits` halvings; the rotor angle rounded to whole band
+steps, the currents in between linear); `step_splits` in `torque.csv` is
+the halvings it took. A turn by one band step at fixed currents cannot be
+split: raise `newton.max_iterations` instead.
 
 ## Not in 3D
 

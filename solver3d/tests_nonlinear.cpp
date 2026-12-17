@@ -467,6 +467,47 @@ void machine(const std::shared_ptr<const BHCurve>& iron) {
     std::cout << "    Newton iterations over the 5 warm steps: from paths " << newton[0] << ", from zero " << newton[1] << "\n";
     check(newton[0] <= .85 * newton[1], "band edges from paths save Newton iterations", double(newton[0]) / newton[1], .85);
     check(worst < 1e-6 * scale, "the same torques (/ largest)", worst / scale, 1e-6);
+
+    // A step that does not converge, with Newton limited to the iterations of the cold no-load start (9): the current
+    // switched on at once at a fixed position takes 11 from the no-load solution, 7 + 7 in halves. The next step
+    // starts from the last converged solution, not from the failed one; with stepSplits the step is solved again in
+    // halves from it.
+    std::cout << "  a step that does not converge: the next starts from the last converged solution; halves\n";
+    {
+        const MachineState s0 = state(30, S, 0, pi / 2, 1), s1 = state(30, S, je, pi / 2, 1), s2 = state(31, S, 0, pi / 2, 1);
+        QuasiStaticMachine reference(saturated, opt, nw);
+        const int coldIterations = reference.solve(s0, false).newtonIterations;
+        const MachineSolution full = reference.solve(s1);
+        NewtonOptions few = nw;
+        few.maxIterations = coldIterations;
+        MachineModel once = saturated;
+        once.stepSplits = 0;
+        QuasiStaticMachine a(once, opt, few), b(once, opt, few), halves(saturated, opt, few);
+        const MachineSolution a0 = a.solve(s0, false), a1 = a.solve(s1), a2 = a.solve(s2);
+        b.solve(s0, false);
+        const MachineSolution b2 = b.solve(s2);
+        halves.solve(s0, false);
+        const MachineSolution h1 = halves.solve(s1);
+        double dB = 0, largest = 0;
+        const PrismResult &fh = halves.field(), &fr = reference.field();
+        for (size_t p = 0; p < fr.B.size(); ++p)
+            for (size_t x = 0; x < 3; ++x) {
+                dB = std::max(dB, std::abs(fh.B[p][x] - fr.B[p][x]));
+                largest = std::max(largest, std::abs(fr.B[p][x]));
+            }
+        std::cout << "    Newton iterations: cold no-load " << coldIterations << ", current on at once " << full.newtonIterations << "; limited to "
+                  << few.maxIterations << ": the next step " << a2.newtonIterations << " (from the no-load solution alone " << b2.newtonIterations
+                  << "); in halves " << h1.newtonIterations << " in all, torque " << h1.torque.total << " N*m (" << full.torque.total
+                  << "), max |dB| / max |B| " << dB / largest << "\n";
+        check(a0.converged && full.converged && !a1.converged && a1.splits == 0, "the step does not converge within the limit", full.newtonIterations,
+              coldIterations);
+        check(a2.converged && a2.torque.total == b2.torque.total && a2.newtonIterations == b2.newtonIterations,
+              "the next step starts from the last converged solution", a2.torque.total - b2.torque.total, 0);
+        check(h1.converged && h1.splits == 1 && h1.steps == s1.steps, "in halves it converges", h1.splits, 1);
+        check(std::abs(h1.torque.total / full.torque.total - 1) < 1e-6, "in halves: the torque without the limit", std::abs(h1.torque.total / full.torque.total - 1),
+              1e-6);
+        check(dB < 1e-6 * largest, "in halves: the field of the requested state (/ largest)", dB / largest, 1e-6);
+    }
 }
 } // namespace
 

@@ -724,33 +724,37 @@ SectionMesh buildSectionMesh(const Arrangement& arr, const BandSpec& band, const
         out.minAngleDeg = worst;
     }
 
-    // Structured band: level 0 = inner circle (rotor side), level Lb = outer circle (stator side),
-    // the sliding level s has a rotor copy and a stator copy.
+    // Structured band: level 0 = inner circle, level Lb = outer circle; the sliding level s has an inner copy (of the
+    // layers below it) and an outer copy. The rotor is inside (the inner copy turns) or, outerRotor, outside.
     const int s = Lb / 2;
     out.slideLevel = s;
-    std::vector<std::vector<int>> level(size_t(Lb) + 1), slideStator;
+    const bool outer = band.outerRotor;
+    std::vector<std::vector<int>> level(size_t(Lb) + 1);
+    std::vector<int> outerCopy;
     level[0] = innerId;
     level[size_t(Lb)] = outerId;
     out.rotorSide.assign(m.nodes.size(), 0);
-    for (size_t i = 0; i < m.nodes.size(); ++i) out.rotorSide[i] = norm(m.nodes[i]) <= band.rInner + tolR;
+    for (size_t i = 0; i < m.nodes.size(); ++i) out.rotorSide[i] = outer ? norm(m.nodes[i]) >= band.rOuter - tolR : norm(m.nodes[i]) <= band.rInner + tolR;
     for (int i = 1; i < Lb; ++i) {
         const double r = band.rInner + (band.rOuter - band.rInner) * i / Lb;
         for (int copy = 0; copy < (i == s ? 2 : 1); ++copy) {
             std::vector<int> ids(static_cast<size_t>(nb));
+            const bool inside = i < s || (i == s && copy == 0);
             for (int j = 0; j < nb; ++j) {
                 ids[size_t(j)] = int(m.nodes.size());
                 m.nodes.push_back({r * std::cos(angle(j)), r * std::sin(angle(j))});
-                out.rotorSide.push_back(i < s || (i == s && copy == 0));
+                out.rotorSide.push_back(inside != outer);
             }
             if (sector) sidePairs.emplace_back(ids.front(), ids.back());
-            if (i == s && copy == 1) out.slideStator = ids;
-            else level[size_t(i)] = ids; // the rotor copy for the sliding level
+            if (i == s && copy == 1) outerCopy = ids;
+            else level[size_t(i)] = ids; // the inner copy for the sliding level
         }
     }
-    out.slideRotor = level[size_t(s)];
+    out.slideRotor = outer ? outerCopy : level[size_t(s)];
+    out.slideStator = outer ? level[size_t(s)] : outerCopy;
     for (int i = 0; i < Lb; ++i) {
-        // layer i spans levels i and i + 1; level[s] holds the rotor copy, the stator side starts at layer s
-        const auto& lo = i == s ? out.slideStator : level[size_t(i)];
+        // layer i spans levels i and i + 1; level[s] holds the inner copy, the outer side starts at layer s
+        const auto& lo = i == s ? outerCopy : level[size_t(i)];
         const auto& hi = level[size_t(i + 1)];
         for (int j = 0; j < (sector ? nb - 1 : nb); ++j) {
             const int jn = (j + 1) % nb;

@@ -8,7 +8,7 @@
 
 // Quasi-static stepping of a rotating machine on the prism mesh (section_mesh.h + prism.h): every step
 // is a magnetostatic solve with the rotor turned by whole band steps and the phase currents given for
-// that step (current-driven, no eddy currents). The previous solution warm-starts the next one.
+// that step (current-driven, no eddy currents). The last converged solution warm-starts the next one.
 namespace omfdm::d3 {
 // Material of one face of the section (arrangement face index), independent of how the section was made.
 struct MachineMaterial {
@@ -65,6 +65,12 @@ struct MachineModel {
     // 2.7 -> 2.1, Newton iterations unchanged).
     bool extrapolate = false;
     bool spreadBandTurn = false;
+    // A nonlinear step that does not converge never warm-starts the next one: that starts from the last converged
+    // solution (a linear step's CG iterate does). Warm-started, such a step is solved again from the last converged
+    // solution in 2, 4, ... substeps (rotor steps rounded to whole band steps, phase currents linear), at most
+    // stepSplits halvings; each substep that converges becomes the next start. A turn by one band step at fixed
+    // currents cannot be split.
+    int stepSplits = 3;
     // Also evaluate the rotor force and torque by partition-of-unity virtual work (force.h): everything on the
     // rotor side of the band is the body; the stator-side parts, the coils and the outer boundary are the rest; the
     // weight varies in the band and the stator-side air.
@@ -82,7 +88,8 @@ struct MachineState {
     std::vector<double> phaseCurrentDensity; // per phase [A/m^2]
 };
 
-// Arkkio torque on the rotor from the band: T = 1/(mu0 (r2 - r1)) int r Br Btheta dV, over all z layers.
+// Arkkio torque on the rotor from the band: T = 1/(mu0 (r2 - r1)) int r Br Btheta dV over all z layers, the torque on
+// everything inside the band; an outer rotor (BandSpec::outerRotor) takes -T (an outer boundary without torque).
 struct BandTorque {
     double total = 0;                     // [N m]
     std::vector<double> perBandLayer;     // the same estimate from each radial band layer alone [N m]
@@ -98,15 +105,18 @@ struct MachineSolution {
     double coenergy = 0;  // [J], see PrismResult::coenergy
     double energy = 0;    // [J]
     bool converged = false;
+    // Iterations, builds and seconds count every solve the step took: the first and, when it did not converge, the
+    // substeps and the step again (MachineModel::stepSplits); `splits` the halvings tried (0: solved at once).
     int iterations = 0;           // CG iterations (all Newton steps)
     int newtonIterations = 0;     // 0 for linear materials
     int preconditionerBuilds = 0; // Newton: PrismResult::preconditionerBuilds
+    int splits = 0;
     double relativeResidual = 0;  // CG residual (linear) or Newton residual |R| / |f| (nonlinear)
     double sourceDivergence = 0;  // PrismResult::sourceDivergence (removed by the source projection)
     double seconds = 0;
-    // Where `seconds` went: the rotated section and prism mesh, the warm start (mapping the previous solution),
-    // the prism model (materials, currents, rings), the solve (PrismResult::times), and the evaluation after it
-    // (Arkkio, linkages, virtual work).
+    // Where the last solve's time went: the rotated section and prism mesh, the warm start (mapping the previous
+    // solution), the prism model (materials, currents, rings), the solve (PrismResult::times), and the evaluation
+    // after it (Arkkio, linkages, virtual work).
     struct Times {
         double mesh = 0, warmStart = 0, model = 0, solve = 0, post = 0;
         PrismTimes prism;
@@ -132,7 +142,7 @@ struct MachineSolution {
 
 // The solution of every step is gauged (MagnetoOptions::gaugeSolution) so that warm starts stay clean.
 // With a B-H curve on any material every step is a Newton iteration (NewtonOptions) started from the
-// previous step.
+// last converged step (MachineModel::stepSplits).
 // A sector section (SectionMesh::sector, its materials those of the sector's faces): the rotor turns by the steps past
 // its last whole sector, its magnets and coils of the other sign after an odd number of whole sectors when
 // anti-periodic. The solution reports the full machine: torque, energies and phase linkages are the sector's times the
@@ -142,10 +152,11 @@ struct MachineSolution {
 class QuasiStaticMachine {
 public:
     QuasiStaticMachine(MachineModel model, MagnetoOptions options = {}, NewtonOptions newton = {});
-    // Solves one rotor position; warm-started from the previous call when `warmStart` is set.
+    // Solves one rotor position; warm-started from the last converged solve when `warmStart` is set.
     MachineSolution solve(const MachineState& state, bool warmStart = true);
-    const PrismMesh& mesh() const { return mesh_; }
-    const PrismResult& field() const { return field_; }
+    // the last solve's mesh and field (the requested state's, also when it did not converge)
+    const PrismMesh& mesh() const { return *last_->mesh; }
+    const PrismResult& field() const { return *last_->field; }
     const MachineModel& model() const { return model_; }
     // faces with a phase (coil sides), in face order; faceArea: section area per face [m^2]
     const std::vector<int>& coilFaces() const { return coilFaces_; }
@@ -153,6 +164,7 @@ public:
 
 private:
     void setupRings();
+    MachineSolution solveStep(const MachineState& state, bool warmStart);
 
     MachineModel model_;
     MagnetoOptions options_;
@@ -171,14 +183,20 @@ private:
     std::vector<double> ringScale_;
     std::vector<std::vector<double>> ringCurrent_;
     int phases_ = 0;
-    PrismMesh mesh_;
-    PrismResult field_;
-    bool solved_ = false;
-    // the state of the last solve, and the solution before it carried to the last mesh (the last warm start) with
-    // its known entries, for the extrapolated warm start
-    MachineState last_;
-    std::vector<int> lastBase_; // per node of the last mesh: its node of the section mesh
-    int lastWholeSectors_ = 0;
+    // A solve: its mesh, field and state, per mesh node its node of the section mesh, the whole sectors turned, and
+    // whether it was nonlinear and converged. last_: the last solve (never null); start_: the last converged solve,
+    // the next warm start (null before one).
+    struct Solved {
+        std::shared_ptr<const PrismMesh> mesh;
+        std::shared_ptr<const PrismResult> field;
+        MachineState state;
+        std::vector<int> base;
+        int wholeSectors = 0;
+        bool nonlinear = false;
+    };
+    std::shared_ptr<const Solved> last_, start_;
+    // the solution before the start carried to the start's mesh (the start's warm start) with its known entries, for
+    // the extrapolated warm start
     std::vector<double> before_;
     std::vector<uint8_t> beforeKnown_;
     MachineState beforeState_;

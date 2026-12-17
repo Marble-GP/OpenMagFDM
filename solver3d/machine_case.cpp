@@ -339,7 +339,7 @@ std::string Expressions::substitute(const std::string& text, const std::map<std:
 Expressions::Expressions(const YAML::Node& variables) {
     if (!variables) return;
     require(variables.IsMap(), "variables must be a map");
-    static const std::set<std::string> reserved{"step", "H", "A", "N", "dx", "dy", "dr", "dtheta", "pi", "e", "mu0"};
+    static const std::set<std::string> reserved{"step", "rotor_angle", "H", "A", "N", "dx", "dy", "dr", "dtheta", "pi", "e", "mu0"};
     for (const auto& p : variables) {
         const std::string name = p.first.as<std::string>();
         require(std::regex_match(name, std::regex("[A-Za-z_][A-Za-z_0-9]*")), "Invalid variable name " + name);
@@ -511,13 +511,18 @@ MachineCase readMachineCase(const fs::path& yamlPath) {
     // the air-gap band and the section mesh
     const YAML::Node g = y["gap_band"];
     require(g && g.IsMap(), "gap_band is required: r_inner, r_outer [m] of the air-gap band about the rotation axis");
-    checkKeys(g, "gap_band", {"r_inner", "r_outer", "layers", "sectors"}, {}, w);
+    checkKeys(g, "gap_band", {"r_inner", "r_outer", "layers", "sectors", "rotor"}, {}, w);
     c.band.rInner = num(g["r_inner"], "gap_band.r_inner");
     c.band.rOuter = num(g["r_outer"], "gap_band.r_outer");
     require(c.band.rInner > 0 && c.band.rOuter > c.band.rInner, "gap_band: 0 < r_inner < r_outer");
     c.band.layers = integer(g["layers"], c.band.layers, "gap_band.layers");
     c.band.sectors = integer(g["sectors"], c.band.sectors, "gap_band.sectors");
     require(c.band.layers >= 2 && c.band.sectors >= 8, "gap_band: layers >= 2 and sectors >= 8");
+    if (g["rotor"]) {
+        const std::string side = str(g["rotor"], "gap_band.rotor");
+        require(side == "inner" || side == "outer", "gap_band.rotor: inner or outer");
+        c.band.outerRotor = side == "outer";
+    }
     if (c.sector.count > 0) {
         require(c.band.sectors % c.sector.count == 0, "gap_band.sectors must be a multiple of section.sector.count");
         const double js = c.sector.start / (2 * kPi / c.band.sectors);
@@ -634,7 +639,7 @@ MachineCase readMachineCase(const fs::path& yamlPath) {
     for (auto& m : c.materials) {
         if (m.jz.empty()) continue;
         // a constant zero current density makes no winding (2D files give jz: 0 to air)
-        const double j0 = ex.value(m.jz, {{"step", 0}, {"A", 1}}, "materials." + m.name + ".jz");
+        const double j0 = ex.value(m.jz, {{"step", 0}, {"rotor_angle", 0}, {"A", 1}}, "materials." + m.name + ".jz");
         if (j0 != 0 || m.jz.find('$') != std::string::npos) m.winding = true;
     }
     for (const auto& m : c.materials) {
@@ -653,7 +658,7 @@ MachineCase readMachineCase(const fs::path& yamlPath) {
                 const YAML::Node sl = t["slides"];
                 require(sl && sl.IsSequence() && sl.size() >= 1, "transient.slides: the rotor slide {kind: band, angle_deg}");
                 const YAML::Node r = sl[0];
-                checkKeys(r, "transient.slides[0]", {"name", "kind", "angle_deg", "angle_rad"},
+                checkKeys(r, "transient.slides[0]", {"name", "kind", "angle_deg", "angle_rad", "initial_angle_deg", "initial_angle_rad"},
                           {"direction", "region_start", "region_end", "pixels_per_step", "wrap_mode"}, w);
                 require(!r["kind"] || str(r["kind"], "transient.slides[0].kind") == "band", "transient.slides[0].kind: the 3D rotor slide is a band");
                 double angle = 0;
@@ -663,12 +668,22 @@ MachineCase readMachineCase(const fs::path& yamlPath) {
                     require(bool(r["angle_deg"]), "transient.slides[0]: angle_deg (the rotor turn per step) is required");
                     angle = num(r["angle_deg"], "transient.slides[0].angle_deg") * kPi / 180;
                 }
-                const double steps = angle / (2 * kPi / c.band.sectors);
-                std::ostringstream m;
-                m << "transient.slides[0]: the rotor turn per step must be a whole number of band steps (360 / " << c.band.sectors << " = "
-                  << 360.0 / c.band.sectors << " deg)";
-                require(std::abs(steps - std::round(steps)) < 1e-6, m.str());
-                c.bandStepsPerStep = int(std::lround(steps));
+                // the turn per step and the angle at step 0, whole band steps
+                const auto bandSteps = [&](double a, const std::string& what) {
+                    const double steps = a / (2 * kPi / c.band.sectors);
+                    std::ostringstream m;
+                    m << "transient.slides[0]: " << what << " must be a whole number of band steps (360 / " << c.band.sectors << " = "
+                      << 360.0 / c.band.sectors << " deg)";
+                    require(std::abs(steps - std::round(steps)) < 1e-6, m.str());
+                    return int(std::lround(steps));
+                };
+                c.bandStepsPerStep = bandSteps(angle, "the rotor turn per step");
+                double initial = 0;
+                if (r["initial_angle_rad"])
+                    initial = num(r["initial_angle_rad"], "transient.slides[0].initial_angle_rad");
+                else if (r["initial_angle_deg"])
+                    initial = num(r["initial_angle_deg"], "transient.slides[0].initial_angle_deg") * kPi / 180;
+                c.initialBandSteps = bandSteps(initial, "the rotor angle at step 0");
                 if (sl.size() > 1) w.push_back("transient.slides: only the first slide (the rotor) is used");
             }
         }
@@ -686,14 +701,18 @@ MachineCase readMachineCase(const fs::path& yamlPath) {
             c.linear.tolerance = numOr(l["tolerance"], c.linear.tolerance, "solver_3d.linear.tolerance");
             c.linear.maxIterations = integer(l["max_iterations"], c.linear.maxIterations, "solver_3d.linear.max_iterations");
             require(c.linear.tolerance > 0 && c.linear.maxIterations > 0, "solver_3d.linear: tolerance > 0, max_iterations > 0");
+            if (c.linear.tolerance < 1e-11)
+                w.push_back("solver_3d.linear.tolerance below 1e-11: CG on the singular edge system stalls near 1e-12, steps may not converge");
         }
         if (const YAML::Node nw = sv["newton"]) {
-            checkKeys(nw, "solver_3d.newton", {"tolerance", "max_iterations", "eta_max", "line_search_sigma", "max_step"}, {}, w);
+            checkKeys(nw, "solver_3d.newton", {"tolerance", "max_iterations", "eta_max", "line_search_sigma", "max_step", "step_splits"}, {}, w);
             c.newton.tolerance = numOr(nw["tolerance"], c.newton.tolerance, "solver_3d.newton.tolerance");
             c.newton.maxIterations = integer(nw["max_iterations"], c.newton.maxIterations, "solver_3d.newton.max_iterations");
             c.newton.etaMax = numOr(nw["eta_max"], c.newton.etaMax, "solver_3d.newton.eta_max");
             c.newton.lineSearchSigma = numOr(nw["line_search_sigma"], c.newton.lineSearchSigma, "solver_3d.newton.line_search_sigma");
             c.newton.maxStep = numOr(nw["max_step"], c.newton.maxStep, "solver_3d.newton.max_step");
+            c.stepSplits = integer(nw["step_splits"], c.stepSplits, "solver_3d.newton.step_splits");
+            require(c.stepSplits >= 0 && c.stepSplits <= 10, "solver_3d.newton.step_splits: 0 to 10");
             require(c.newton.tolerance > 0 && c.newton.maxIterations > 0 && c.newton.etaMax > 0 && c.newton.lineSearchSigma > 0 && c.newton.maxStep >= 1,
                     "solver_3d.newton: positive tolerance, max_iterations, eta_max, line_search_sigma; max_step >= 1");
         }
@@ -1107,7 +1126,7 @@ int runMachineCase(const fs::path& yaml, const fs::path& output, const CaseHooks
                    {"band_triangles", sm.bandTriangles},
                    {"min_angle_deg", sm.minAngleDeg},
                    {"max_relative_area_error", worstError},
-                   {"band", {{"r_inner", c.band.rInner}, {"r_outer", c.band.rOuter}, {"layers", c.band.layers}, {"sectors", c.band.sectors}}},
+                   {"band", {{"r_inner", c.band.rInner}, {"r_outer", c.band.rOuter}, {"layers", c.band.layers}, {"sectors", c.band.sectors}, {"rotor", c.band.outerRotor ? "outer" : "inner"}}},
                    {"faces", faces}});
         writeSectionVtu(output / "Mesh" / "section.vtu", sm.mesh);
         writeSectionSvg(output / "Mesh" / "section_check.svg", arr, sm, faceMaterial, c, faceError);
@@ -1224,6 +1243,7 @@ int runMachineCase(const fs::path& yaml, const fs::path& output, const CaseHooks
         model.section = &sm;
         model.levels = levels;
         model.virtualWork = c.virtualWork;
+        model.stepSplits = c.stepSplits;
         model.coilEnds = c.coilEnds;
         model.coilOverhang = c.coilOverhang;
         model.ringLength = c.ringLength;
@@ -1374,7 +1394,7 @@ int runMachineCase(const fs::path& yaml, const fs::path& output, const CaseHooks
         fs::create_directories(output / "Torque");
         std::ofstream torque = openCsv(output / "Torque" / "torque.csv");
         torque << "step,rotor_angle_deg,torque_Nm,torque_Nm_per_m,band_layer_min_Nm,band_layer_max_Nm" << (c.virtualWork ? ",puvw_torque_Nm" : "")
-               << ",coenergy_J,energy_J,gap_rms_Br_T,converged,newton_iterations,cg_iterations,residual,seconds\n";
+               << ",coenergy_J,energy_J,gap_rms_Br_T,converged,newton_iterations,cg_iterations,residual,seconds,step_splits\n";
         std::ofstream forcesCsv;
         if (forces) {
             fs::create_directories(output / "Forces");
@@ -1402,14 +1422,14 @@ int runMachineCase(const fs::path& yaml, const fs::path& output, const CaseHooks
         // side linkage -> mean of int A_z dz over a material's coil sides
         const std::vector<int>& coilFaces = machine.coilFaces();
         bool allConverged = true;
-        int solved = 0, convergedSteps = 0, maxNewton = 0, maxCg = 0;
+        int solved = 0, convergedSteps = 0, splitSteps = 0, maxNewton = 0, maxCg = 0;
         double maxResidual = 0;
         for (int step = 0; step < c.totalSteps; ++step) {
             MachineState state;
-            state.steps = step * c.bandStepsPerStep;
+            state.steps = c.initialBandSteps + step * c.bandStepsPerStep;
             for (int m : groups)
                 state.phaseCurrentDensity.push_back(c.expressions.value(c.materials[size_t(m)].jz.empty() ? "0" : c.materials[size_t(m)].jz,
-                                                                         {{"step", step}, {"A", materialArea[size_t(m)]}},
+                                                                         {{"step", step}, {"rotor_angle", state.steps * dphi}, {"A", materialArea[size_t(m)]}},
                                                                          "materials." + c.materials[size_t(m)].name + ".jz"));
             if (sector) { // the copies' currents: the faces' times the sign of their sector
                 const double jmax = std::accumulate(state.phaseCurrentDensity.begin(), state.phaseCurrentDensity.end(), 0.0,
@@ -1435,6 +1455,7 @@ int runMachineCase(const fs::path& yaml, const fs::path& output, const CaseHooks
             const MachineSolution r = machine.solve(state, c.warmStart);
             ++solved;
             convergedSteps += r.converged ? 1 : 0;
+            splitSteps += r.splits > 0 ? 1 : 0;
             allConverged = allConverged && r.converged;
             maxNewton = std::max(maxNewton, r.newtonIterations);
             maxCg = std::max(maxCg, r.iterations);
@@ -1449,7 +1470,7 @@ int runMachineCase(const fs::path& yaml, const fs::path& output, const CaseHooks
             torque << step << ',' << r.angle * 180 / kPi << ',' << r.torque.total << ',' << r.torque.total / length << ',' << *lo << ',' << *hi;
             if (c.virtualWork) torque << ',' << r.virtualWork[0].torque[2];
             torque << ',' << r.coenergy << ',' << r.energy << ',' << std::sqrt(br2 / hz) << ',' << (r.converged ? 1 : 0) << ',' << r.newtonIterations << ','
-                   << r.iterations << ',' << r.relativeResidual << ',' << r.seconds << '\n'
+                   << r.iterations << ',' << r.relativeResidual << ',' << r.seconds << ',' << r.splits << '\n'
                    << std::flush;
             if (forcesCsv.is_open()) {
                 auto row = [&](const std::string& name, const Vec& f, const Vec& t) {
@@ -1521,7 +1542,9 @@ int runMachineCase(const fs::path& yaml, const fs::path& output, const CaseHooks
                 writePrismVtu(output / "Fields" / name, mesh, {{"B", &fld.B}, {"J", &j}}, {{"B_magnitude", &bmag}, {"mu_r", &mur}});
             }
             log << "step " << step + 1 << "/" << c.totalSteps << ": rotor " << r.angle * 180 / kPi << " deg, torque " << r.torque.total << " N*m ("
-                << r.torque.total / length << " N*m/m)" << (r.converged ? "" : " NOT converged") << ", " << (nonlinear ? "Newton " + std::to_string(r.newtonIterations) + ", " : "")
+                << r.torque.total / length << " N*m/m)" << (r.converged ? "" : " NOT converged")
+                << (r.splits > 0 ? ", step halved " + std::to_string(r.splits) + "x" : "") << ", "
+                << (nonlinear ? "Newton " + std::to_string(r.newtonIterations) + ", " : "")
                 << "CG " << r.iterations << ", " << r.seconds << " s\n";
         }
         report["mesh"]["layers"] = machine.mesh().layers();
@@ -1541,7 +1564,9 @@ int runMachineCase(const fs::path& yaml, const fs::path& output, const CaseHooks
         report["steps"] = {{"total", c.totalSteps},
                            {"solved", solved},
                            {"converged", convergedSteps},
+                           {"split", splitSteps},
                            {"band_steps_per_step", c.bandStepsPerStep},
+                           {"initial_angle_deg", c.initialBandSteps * dphi * 180 / kPi},
                            {"step_angle_deg", c.bandStepsPerStep * dphi * 180 / kPi},
                            {"details", "Torque/torque.csv"}};
         log << "done in " << since() << " s" << (allConverged ? "" : " (some steps did not converge)") << '\n';
