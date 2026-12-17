@@ -213,6 +213,8 @@ PrismResult solvePrism(const PrismModel& model, const MagnetoOptions& options = 
 
 // Flux density inside a prism at barycentric (l0, l1, 1 - l0 - l1) and zeta in [0, 1].
 Vec prismB(const PrismMesh& mesh, const std::vector<double>& a, size_t prism, double l0, double l1, double zeta);
+// The vector potential there [Wb/m] (the edge interpolation of a; its gauge is the solution's).
+Vec prismA(const PrismMesh& mesh, const std::vector<double>& a, size_t prism, double l0, double l1, double zeta);
 
 // Stress of prism p at flux density B for the virtual work of a deformation (force.h, contactVirtualWork): the
 // derivative of its energy int e(B) dV with B carried like a flux (B -> F B / det F under x -> x + u, F = I + grad u),
@@ -225,6 +227,9 @@ void prismStress(const PrismModel& model, size_t prism, const Vec& B, double T[3
 // The field strength of prism p at flux density B: H = H_law(B) - M0 (the law as above); with nu, also the law's
 // secant reluctivity in the plane and along z (the same unless laminated).
 Vec prismH(const PrismModel& model, size_t prism, const Vec& B, double* nu = nullptr);
+// The energy density of prism p's law at B, e_law(B) = int H_law . dB [J/m^3] (1/2 nu |B|^2 when linear, magnets
+// included; the density of PrismResult::energy).
+double prismEnergyDensity(const PrismModel& model, size_t prism, const Vec& B);
 
 // Six-point rule (triangle edge midpoints x two-point Gauss in z), exact for the products of two
 // fields of the element: f(prism, point, weight, B at the point).

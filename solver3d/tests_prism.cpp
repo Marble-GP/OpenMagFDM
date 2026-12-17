@@ -79,6 +79,31 @@ void patch() {
             for (int a = 0; a < 3; ++a) worst = std::max(worst, std::abs(B[size_t(a)] - B0[size_t(a)]));
         check(r.converged && worst < 1e-9, std::string("uniform field ") + (natural ? "(natural ends)" : name(opt.preconditioner)), worst, 1e-9);
     }
+    // the edge interpolation reproduces A = A0 + B0 x x / 2 (prismA) and its curl B0 (prismB) from the edge integrals
+    {
+        const PrismMesh mesh(square(6, 0, 1, 0, 1, .2), levels(5, 0, 1, .4));
+        const Vec B0{.3, -.5, 1.1}, A0{.2, .7, -.4};
+        const auto field = [&](const Vec& x) {
+            const Vec c = cross(B0, x);
+            return Vec{A0[0] + .5 * c[0], A0[1] + .5 * c[1], A0[2] + .5 * c[2]};
+        };
+        std::vector<double> a(mesh.edges());
+        for (size_t e = 0; e < a.size(); ++e) {
+            const auto ends = mesh.edgeNodes(e);
+            const Vec p = mesh.node(ends[0]), q = mesh.node(ends[1]), mid{.5 * (p[0] + q[0]), .5 * (p[1] + q[1]), .5 * (p[2] + q[2])};
+            const Vec v = field(mid); // exact for a linear A
+            a[e] = v[0] * (q[0] - p[0]) + v[1] * (q[1] - p[1]) + v[2] * (q[2] - p[2]);
+        }
+        double worstA = 0, worstB = 0;
+        for (size_t p = 0; p < mesh.prisms(); ++p) {
+            const Vec A = prismA(mesh, a, p, 1. / 3, 1. / 3, .5), B = prismB(mesh, a, p, 1. / 3, 1. / 3, .5), want = field(mesh.centroid(p));
+            for (size_t k = 0; k < 3; ++k) {
+                worstA = std::max(worstA, std::abs(A[k] - want[k]));
+                worstB = std::max(worstB, std::abs(B[k] - B0[k]));
+            }
+        }
+        check(worstA < 1e-13 && worstB < 1e-12, "edge interpolation of A = A0 + B0 x x / 2 at the centroids", std::max(worstA, worstB), 1e-12);
+    }
 }
 
 // ---- Laminated material: tangential H continuous at an interface --------------------------------------------------

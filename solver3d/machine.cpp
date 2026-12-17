@@ -327,6 +327,28 @@ MachineSolution QuasiStaticMachine::solve(const MachineState& state, bool warmSt
     return out;
 }
 
+QuasiStaticMachine::Fields QuasiStaticMachine::fields() const {
+    Fields f;
+    if (!last_->laws) return f;
+    const PrismModel& pm = *last_->laws;
+    const PrismMesh& m = *last_->mesh;
+    const PrismResult& r = *last_->field;
+    const size_t P = m.prisms();
+    f.A.resize(P);
+    f.H.resize(P);
+    f.energyDensity.resize(P);
+    f.J = pm.current;
+    f.M = pm.magnetization;
+#pragma omp parallel for schedule(static)
+    for (std::ptrdiff_t i = 0; i < std::ptrdiff_t(P); ++i) {
+        const size_t p = size_t(i);
+        f.A[p] = prismA(m, r.a, p, 1. / 3, 1. / 3, .5);
+        f.H[p] = prismH(pm, p, r.B[p]);
+        f.energyDensity[p] = prismEnergyDensity(pm, p, r.B[p]);
+    }
+    return f;
+}
+
 MachineSolution QuasiStaticMachine::solveStep(const MachineState& state, bool warmStart) {
     const auto start = std::chrono::steady_clock::now();
     const SectionMesh& sm = *model_.section;
@@ -708,6 +730,14 @@ MachineSolution QuasiStaticMachine::solveStep(const MachineState& state, bool wa
     auto done = std::make_shared<Solved>();
     done->mesh = std::make_shared<const PrismMesh>(std::move(mesh));
     done->field = std::make_shared<const PrismResult>(std::move(r));
+    {
+        // the laws for fields(), on the kept mesh (the windings, the projection's conductors and the start are not needed)
+        pm.mesh = done->mesh.get();
+        pm.initial = nullptr;
+        pm.windings = {};
+        pm.conductor = {};
+        done->laws = std::make_shared<const PrismModel>(std::move(pm));
+    }
     done->state = state;
     done->base = std::move(base);
     done->wholeSectors = wholeSectors;

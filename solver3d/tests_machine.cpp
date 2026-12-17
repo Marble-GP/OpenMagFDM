@@ -105,6 +105,44 @@ int main() {
             check(again.iterations <= 1, "warm start from the solution of the same position", again.iterations, 1);
         }
         check(loadVw < 2e-2 * loadScale, "loaded: Arkkio against the virtual work (/ peak)", loadVw / loadScale, 2e-2);
+        {
+            // the output fields (QuasiStaticMachine::fields) of a loaded step: the model is z-invariant, so B is uniform in
+            // every prism and the energy densities add up to the solver's energy; H = nu B - M0 with |M0| = Br / (mu0 mu_r)
+            // in the magnets; J the coil currents; A = (0, 0, A_z)
+            const MachineState s = state(30, S, je, pi / 2, 1);
+            load.solve(s, false);
+            const QuasiStaticMachine::Fields f = load.fields();
+            const PrismMesh& m = load.mesh();
+            const PrismResult& fr = load.field();
+            const size_t T = m.sectionTriangles();
+            double W = 0, worstH = 0, scaleH = 0, worstM = 0, worstJ = 0, worstA = 0, scaleA = 0;
+            for (size_t p = 0; p < m.prisms(); ++p) {
+                const auto& tri = m.section.triangles[p % T];
+                const auto& a = m.section.nodes[size_t(tri[0])];
+                const auto& b = m.section.nodes[size_t(tri[1])];
+                const auto& c = m.section.nodes[size_t(tri[2])];
+                const double area = .5 * std::abs((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]));
+                W += f.energyDensity[p] * area * (m.z[p / T + 1] - m.z[p / T]);
+                const int face = m.section.region[p % T];
+                const MachineMaterial* mm = face == sm.bandFace ? nullptr : &model.materials[size_t(face)];
+                const double nu = 1 / (4e-7 * pi * (mm ? mm->mur : 1.0)), m0 = mm ? mm->br / (4e-7 * pi * mm->mur) : 0.0;
+                const Vec& B = fr.B[p];
+                const Vec& M = f.M[p];
+                worstM = std::max(worstM, std::abs(std::sqrt(M[0] * M[0] + M[1] * M[1] + M[2] * M[2]) - m0) / 1e6);
+                for (size_t k = 0; k < 3; ++k) {
+                    worstH = std::max(worstH, std::abs(f.H[p][k] - (nu * B[k] - M[k])));
+                    scaleH = std::max(scaleH, std::abs(f.H[p][k]));
+                }
+                const double jz = mm && mm->phase >= 0 ? mm->phaseSign * s.phaseCurrentDensity[size_t(mm->phase)] : 0.0;
+                worstJ = std::max({worstJ, std::abs(f.J[p][0]), std::abs(f.J[p][1]), std::abs(f.J[p][2] - jz)});
+                worstA = std::max({worstA, std::abs(f.A[p][0]), std::abs(f.A[p][1])});
+                scaleA = std::max(scaleA, std::abs(f.A[p][2]));
+            }
+            check(std::abs(W / fr.energy - 1) < 1e-10, "fields: the energy densities add up to the solver's energy", std::abs(W / fr.energy - 1), 1e-10);
+            check(worstH < 1e-9 * scaleH && worstM < 1e-12, "fields: H = nu B - M0, |M0| = Br / (mu0 mu_r) in the magnets", worstH / scaleH, 1e-9);
+            check(worstJ == 0, "fields: J is the coil current density", worstJ);
+            check(scaleA > 0 && worstA < 1e-9 * scaleA, "fields: A along z (z-invariant)", worstA / scaleA, 1e-9);
+        }
 
         // Air ends: the stack (z 0..10 mm) between 10 mm air layers, coils extended to the end planes.
         std::cout << "extruded stack with air ends\n";

@@ -12,6 +12,7 @@
 #include <iomanip>
 #include <map>
 #include <numeric>
+#include <optional>
 #include <ostream>
 #include <regex>
 #include <sstream>
@@ -77,16 +78,19 @@ std::string str(const YAML::Node& n, const std::string& what) {
 
 // The magnetisation of a magnet material in the 2D patterns (MagneticFieldAnalyzer), evaluated at a point of the
 // section with the rotor at angle 0; cx, cy are section coordinates (the rotation axis is the origin).
+// remanence: the magnet's demagnetisation curve's [T] (CaseMaterial::curveBr), NaN for none; used without Br and Hc
 std::function<P2(const P2&)> magnetizationPattern(const YAML::Node& n, double mur, const Expressions& ex, const std::string& where,
-                                                  std::vector<std::string>& warnings) {
+                                                  std::vector<std::string>& warnings, double remanence) {
     checkKeys(n, where, {"Br", "Hc", "pattern", "angle", "p", "cx", "cy", "direction", "orientation_offset", "R_pc", "Mx", "My"}, {}, warnings);
     auto num = [&](const char* key, double fallback) { return n[key] ? ex.value(n[key], {}, where + "." + key) : fallback; };
     double m0 = 0;
     if (n["Br"]) {
         m0 = num("Br", 0) / (kMu0 * mur); // linear recoil: B = mu0 mur (H + M0), Br at H = 0
-    } else {
-        require(bool(n["Hc"]), where + ": Br or Hc is required");
+    } else if (n["Hc"]) {
         m0 = num("Hc", 0);
+    } else {
+        require(!std::isnan(remanence), where + ": Br or Hc is required (or a demagnetisation B-H curve)");
+        m0 = remanence / (kMu0 * mur);
     }
     const std::string pattern = n["pattern"] ? str(n["pattern"], where + ".pattern") : "parallel";
     const double cx = num("cx", 0), cy = num("cy", 0), off = num("orientation_offset", 0) * kPi / 180;
@@ -184,8 +188,8 @@ CaseMaterial readMaterial(const std::string& name, const YAML::Node& n, const Ex
     CaseMaterial m;
     m.name = name;
     const std::string where = "materials." + name;
-    checkKeys(n, where, {"rgb", "preset", "mu_r", "B-H", "jz", "magnetization", "lamination", "calc_force"}, {"fem_max_spacing", "coarsen", "coarsen_ratio", "dmu_r_extrapolation"},
-              warnings);
+    checkKeys(n, where, {"rgb", "preset", "mu_r", "B-H", "bh_type", "jz", "magnetization", "lamination", "calc_force"},
+              {"fem_max_spacing", "coarsen", "coarsen_ratio", "dmu_r_extrapolation"}, warnings);
     if (n["rgb"]) {
         require(n["rgb"].IsSequence() && n["rgb"].size() == 3, where + ".rgb: three integers 0..255");
         for (size_t k = 0; k < 3; ++k) {
@@ -199,13 +203,54 @@ CaseMaterial readMaterial(const std::string& name, const YAML::Node& n, const Ex
     auto usesH = [&](const std::string& text, const std::string& w) {
         return ex.substitute(text, {{"H", 1.0}}, w) != ex.substitute(text, {{"H", 2.0}}, w);
     };
+    // bh_type as in 2D: auto (a B-H formula with B(0) != 0 is a magnet), magnet (demagnetization, demag) or soft
+    // (magnetization, symmetric: a B(0) != 0 of a formula is a bias of soft iron)
+    std::string bhType = "auto";
+    if (n["bh_type"]) {
+        bhType = str(n["bh_type"], where + ".bh_type");
+        if (bhType == "demagnetization" || bhType == "demag") bhType = "magnet";
+        if (bhType == "magnetization" || bhType == "symmetric") bhType = "soft";
+        if (bhType != "magnet" && bhType != "soft") {
+            if (bhType != "auto") warnings.push_back(where + ".bh_type: " + bhType + " is not magnet, soft or auto (auto used, as in 2D)");
+            bhType = "auto";
+        }
+    }
     if (n["B-H"]) {
         if (n["mu_r"]) warnings.push_back(where + ": both B-H and mu_r given, B-H used");
         const YAML::Node bh = n["B-H"];
         if (bh.IsScalar()) {
             const std::string text = bh.as<std::string>();
             require(usesH(text, where + ".B-H"), where + ".B-H: a formula of $H (B in T, H in A/m) or [[H...], [B...]]");
-            m.bh = std::make_shared<const BHCurve>(BHCurve::fromFunction([&](double h) { return ex.value(text, {{"H", h}}, where + ".B-H"); }));
+            const auto curve = [&](double h) { return ex.value(text, {{"H", h}}, where + ".B-H"); };
+            // the probes at H <= 0 (a soft formula need not be defined there; fromFunction samples H > 0 only): NaN
+            // where the formula is not finite
+            const auto probe = [&](double h) {
+                try {
+                    return curve(h);
+                } catch (const std::exception&) {
+                    return std::numeric_limits<double>::quiet_NaN();
+                }
+            };
+            const double br = probe(0.0);
+            if (bhType == "magnet" || (bhType == "auto" && std::isfinite(br) && std::abs(br) > 1e-9)) {
+                require(std::isfinite(br), where + ".B-H: the demagnetisation formula is not finite at H = 0");
+                // the recoil slope from H = -1 A/m to 0 (2D); Hcb by bisection where B changes sign in [-1e8, 0] A/m
+                const double below = probe(-1.0);
+                m.mur = std::isfinite(below) ? std::max(1.0, (br - below) / kMu0) : 1.05;
+                m.demagnetisation = true;
+                m.curveBr = br;
+                double lo = -1e8, hi = 0;
+                const double blo = probe(lo);
+                if (std::isfinite(blo) && (blo < 0) != (br < 0)) {
+                    for (int k = 0; k < 200 && hi - lo > 1e-6; ++k) {
+                        const double mid = .5 * (lo + hi);
+                        ((probe(mid) < 0) == (blo < 0) ? lo : hi) = mid;
+                    }
+                    m.curveHcb = -.5 * (lo + hi);
+                }
+            } else {
+                m.bh = std::make_shared<const BHCurve>(BHCurve::fromFunction(curve));
+            }
         } else {
             require(bh.IsSequence() && bh.size() == 2 && bh[0].IsSequence() && bh[1].IsSequence() && bh[0].size() == bh[1].size() && bh[0].size() >= 2,
                     where + ".B-H: a formula of $H or [[H...], [B...]] of equal length (at least 2)");
@@ -213,9 +258,63 @@ CaseMaterial readMaterial(const std::string& name, const YAML::Node& n, const Ex
             for (size_t k = 0; k < bh[0].size(); ++k) {
                 H.push_back(ex.value(bh[0][k], {}, where + ".B-H"));
                 B.push_back(ex.value(bh[1][k], {}, where + ".B-H"));
-                require(H.back() >= 0, where + ".B-H: demagnetisation curves (H < 0) are 2D only; give the magnet's Br and mu_r");
             }
-            m.bh = std::make_shared<const BHCurve>(H, B);
+            std::vector<std::pair<double, double>> pts;
+            for (size_t k = 0; k < H.size(); ++k) pts.push_back({H[k], B[k]});
+            std::sort(pts.begin(), pts.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+            bool demag = bhType != "soft" && std::any_of(H.begin(), H.end(), [](double h) { return h < -1e-12; });
+            if (demag && bhType == "auto" && pts.back().first > 1e-12) {
+                // a table through both quadrants: a symmetric soft curve when it passes through B = 0 at H = 0
+                size_t k = 0;
+                while (k + 2 < pts.size() && pts[k + 1].first < 0) ++k;
+                const double dH0 = pts[k + 1].first - pts[k].first;
+                const double b0 = dH0 > 1e-12 ? pts[k].second - (pts[k + 1].second - pts[k].second) / dH0 * pts[k].first : pts[k].second;
+                if (std::abs(b0) <= 1e-9) {
+                    warnings.push_back(where + ".B-H: a symmetric curve through B = 0 at H = 0, read as soft iron (its H >= 0 half); "
+                                               "give bh_type: magnet for a magnet");
+                    demag = false;
+                }
+            }
+            if (!demag && std::any_of(H.begin(), H.end(), [](double h) { return h < -1e-12; })) {
+                // soft iron given through both quadrants (bh_type: soft or a symmetric curve): its H >= 0 half
+                H.clear();
+                B.clear();
+                for (const auto& [h, b] : pts)
+                    if (h >= -1e-12) {
+                        H.push_back(std::max(0.0, h));
+                        B.push_back(b);
+                    }
+                require(H.size() >= 2, where + ".B-H: soft iron needs at least 2 points with H >= 0");
+            }
+            if (demag) {
+                // a demagnetisation curve, as in 2D: sorted by H, the remanence and recoil slope from the segment next to
+                // H = 0 (the one across it, else the last one, extended to it), Hcb where B first reaches 0
+                const size_t q = pts.size();
+                for (size_t k = 0; k + 1 < q; ++k)
+                    if (pts[k + 1].second < pts[k].second - 1e-9) {
+                        warnings.push_back(where + ".B-H: the demagnetisation curve does not rise with H (B from 0 at -Hcb to Br at 0); Br and "
+                                                   "the recoil mu_r may be off");
+                        break;
+                    }
+                size_t s = 0; // the segment (s, s + 1) next to H = 0
+                while (s + 2 < q && pts[s + 1].first < -1e-12) ++s;
+                const double dH = pts[s + 1].first - pts[s].first, dB = pts[s + 1].second - pts[s].second;
+                require(dH > 1e-12, where + ".B-H: the two points nearest to H = 0 have the same H");
+                m.curveBr = std::abs(pts[s + 1].first) < 1e-12 ? pts[s + 1].second : pts[s + 1].second - dB / dH * pts[s + 1].first;
+                m.mur = std::max(1.0, dB / (kMu0 * dH));
+                m.demagnetisation = true;
+                for (size_t k = 0; k + 1 < q; ++k)
+                    if (pts[k].second <= 1e-9 && pts[k + 1].second >= 0) {
+                        const double rise = pts[k + 1].second - pts[k].second, f = rise > 1e-12 ? -pts[k].second / rise : 0.0;
+                        m.curveHcb = std::abs(pts[k].first + f * (pts[k + 1].first - pts[k].first));
+                        break;
+                    }
+            } else {
+                require(!(std::abs(H[0]) <= 1e-12 && std::abs(B[0]) > 1e-9),
+                        where + ".B-H: B != 0 at H = 0 (a remanent curve): give a magnet a demagnetisation curve (H < 0) or Br and mu_r, "
+                                "as the 2D FEM does");
+                m.bh = std::make_shared<const BHCurve>(H, B);
+            }
         }
     } else if (n["mu_r"]) {
         // mu_r is the secant permeability B / (mu0 H), as in 2D: a constant, a formula of $H or a table
@@ -260,8 +359,17 @@ CaseMaterial readMaterial(const std::string& name, const YAML::Node& n, const Ex
         m.calcForce = v;
     }
     if (n["magnetization"]) {
-        require(!m.bh, where + ": a magnet needs a linear mu_r (its recoil permeability), not a B-H curve");
-        m.magnetization = magnetizationPattern(n["magnetization"], m.mur, ex, where + ".magnetization", warnings);
+        require(!m.bh, where + ": a magnet needs a linear mu_r (its recoil permeability) or a demagnetisation curve, not a soft B-H curve");
+        m.magnetization = magnetizationPattern(n["magnetization"], m.mur, ex, where + ".magnetization", warnings,
+                                               m.demagnetisation ? m.curveBr : std::numeric_limits<double>::quiet_NaN());
+    } else if (m.demagnetisation) {
+        // as in 2D: parallel along x
+        std::ostringstream text;
+        text << where << ": a demagnetisation curve (Br " << m.curveBr << " T) without magnetization: parallel along x (angle 0), as in 2D; "
+             << "give magnetization for the direction";
+        warnings.push_back(text.str());
+        const double m0 = m.curveBr / (kMu0 * m.mur);
+        m.magnetization = [m0](const P2&) { return P2{m0, 0}; };
     }
     if (const YAML::Node lam = n["lamination"]) {
         checkKeys(lam, where + ".lamination", {"stacking_factor", "in_plane"}, {}, warnings);
@@ -456,6 +564,34 @@ MachineCase readMachineCase(const fs::path& yamlPath) {
     auto file = [&](const YAML::Node& n, const std::string& what) {
         return (c.source.parent_path() / fs::u8path(str(n, what))).lexically_normal();
     };
+    // field names of the VTU arrays (MachineCase::fieldArrays); the 2D names map to theirs, B is always written, and the
+    // 2D-only Forces, InputImg and BoundaryImg write nothing (forces.csv follows calc_force)
+    // strict: an unknown name is an error (export.fields), else a warning (transient.export_fields: 2D ignores them)
+    auto fieldList = [&](const YAML::Node& n, const std::string& what, bool strict) {
+        require(n.IsSequence(), what + " must be a list of field names");
+        static const std::map<std::string, std::string> names = {
+            {"B", ""},           {"H", "H"},           {"A", "A"},
+            {"Az", "A"},         {"J", "J"},           {"Jz", "J"},
+            {"M", "M"},          {"mu_r", "mu_r"},     {"Mu", "mu_r"},
+            {"energy_density", "energy_density"},      {"EnergyDensity", "energy_density"},
+            {"Forces", ""},      {"InputImg", ""},     {"BoundaryImg", ""}};
+        std::set<std::string> out;
+        for (const auto& v : n) {
+            const std::string s = str(v, what);
+            const auto it = names.find(s);
+            if (it == names.end()) {
+                const std::string msg = what + ": unknown field " + s +
+                                        " (B, H, A, J, M, mu_r, energy_density; the 2D names Az, Mu, Jz, EnergyDensity, and Forces, "
+                                        "InputImg, BoundaryImg, which write no field)";
+                require(!strict, msg);
+                w.push_back(msg + ", ignored as in 2D");
+                continue;
+            }
+            if (!it->second.empty()) out.insert(it->second);
+        }
+        return out;
+    };
+    std::optional<std::set<std::string>> twoDFields;
     auto list = [&](const YAML::Node& n, size_t size, const std::string& what) {
         require(n && n.IsSequence() && (size == 0 || n.size() == size), what + " must be a list" + (size ? " of " + std::to_string(size) + " numbers" : ""));
         std::vector<double> v;
@@ -701,8 +837,11 @@ MachineCase readMachineCase(const fs::path& yamlPath) {
 
     // rotor steps
     if (const YAML::Node t = y["transient"]) {
-        checkKeys(t, "transient", {"enabled", "total_steps", "enable_sliding", "slides"},
-                  {"parallel_chunks", "slide_direction", "slide_region_start", "slide_region_end", "slide_pixels_per_step", "export_fields"}, w);
+        checkKeys(t, "transient", {"enabled", "total_steps", "enable_sliding", "slides", "export_fields"},
+                  {"parallel_chunks", "slide_direction", "slide_region_start", "slide_region_end", "slide_pixels_per_step"}, w);
+        // as in 2D, an empty list exports every field
+        if (t["export_fields"] && !(t["export_fields"].IsSequence() && t["export_fields"].size() == 0))
+            twoDFields = fieldList(t["export_fields"], "transient.export_fields", false);
         if (flag(t["enabled"], false, "transient.enabled")) {
             c.totalSteps = integer(t["total_steps"], 0, "transient.total_steps");
             require(c.totalSteps >= 1, "transient.total_steps must be at least 1");
@@ -766,9 +905,11 @@ MachineCase readMachineCase(const fs::path& yamlPath) {
         checkKeys(tq, "torque", {"partition_virtual_work"}, {}, w);
         c.virtualWork = flag(tq["partition_virtual_work"], false, "torque.partition_virtual_work");
     }
+    if (twoDFields) c.fieldArrays = *twoDFields;
     if (const YAML::Node e = y["export"]) {
         checkKeys(e, "export", {"fields", "field_every"}, {"format", "precision", "async", "async_queue_depth", "tiff"}, w);
-        c.fields = flag(e["fields"], true, "export.fields");
+        if (e["fields"] && e["fields"].IsSequence()) c.fieldArrays = fieldList(e["fields"], "export.fields", true);
+        else c.fields = flag(e["fields"], true, "export.fields");
         c.fieldEvery = integer(e["field_every"], 1, "export.field_every");
         require(c.fieldEvery >= 1, "export.field_every must be at least 1");
     }
@@ -1029,6 +1170,13 @@ int runMachineCase(const fs::path& yaml, const fs::path& output, const CaseHooks
         MachineCase c = readMachineCase(snapshotInputs(given, output));
         report["warnings"] = c.warnings;
         for (const auto& w : c.warnings) log << "warning: " << w << '\n';
+        for (const CaseMaterial& m : c.materials)
+            if (m.demagnetisation) {
+                log << "materials." << m.name << ": demagnetisation curve, Br " << m.curveBr << " T, recoil mu_r " << m.mur;
+                if (m.curveHcb > 0) log << ", Hcb " << m.curveHcb * 1e-3 << " kA/m";
+                log << '\n';
+                report["demagnetisation_curves"][m.name] = {{"Br_T", m.curveBr}, {"recoil_mu_r", m.mur}, {"Hcb_A_per_m", m.curveHcb > 0 ? Json(m.curveHcb) : Json(nullptr)}};
+            }
 #ifdef _OPENMP
         if (c.threads > 0) omp_set_num_threads(c.threads);
 #endif
@@ -1672,21 +1820,41 @@ int runMachineCase(const fs::path& yaml, const fs::path& output, const CaseHooks
             if (c.fields && step % c.fieldEvery == 0) {
                 const PrismResult& fld = machine.field();
                 const size_t P = mesh.prisms(), T = mesh.sectionTriangles();
-                std::vector<double> bmag(P), mur(P);
-                std::vector<Vec> j(P, Vec{0, 0, 0});
-                for (size_t p = 0; p < P; ++p) {
-                    const Vec& b = fld.B[p];
-                    bmag[p] = std::sqrt(b[0] * b[0] + b[1] * b[1] + b[2] * b[2]);
-                    const int face = mesh.section.region[p % T];
-                    const MachineMaterial* mm = face == sm.bandFace ? nullptr : &model.materials[size_t(face)];
-                    const double zc = .5 * (mesh.z[p / T] + mesh.z[p / T + 1]);
-                    const bool inside = mm && zc > mm->z0 && zc < mm->z1;
-                    mur[p] = !fld.nu.empty() ? 1 / (kMu0 * fld.nu[p]) : inside ? mm->mur : 1.0;
-                    if (mm && mm->phase >= 0) j[p] = {0, 0, state.phaseCurrentDensity[size_t(mm->phase)]};
+                const auto wants = [&](const char* a) { return c.fieldArrays.count(a) != 0; };
+                const auto norms = [](const std::vector<Vec>& v) {
+                    std::vector<double> n(v.size());
+                    for (size_t p = 0; p < v.size(); ++p) n[p] = std::sqrt(v[p][0] * v[p][0] + v[p][1] * v[p][1] + v[p][2] * v[p][2]);
+                    return n;
+                };
+                const std::vector<double> bmag = norms(fld.B);
+                std::vector<double> mur, hmag;
+                if (wants("mu_r")) {
+                    mur.resize(P);
+                    for (size_t p = 0; p < P; ++p) {
+                        const int face = mesh.section.region[p % T];
+                        const MachineMaterial* mm = face == sm.bandFace ? nullptr : &model.materials[size_t(face)];
+                        const double zc = .5 * (mesh.z[p / T] + mesh.z[p / T + 1]);
+                        const bool inside = mm && zc > mm->z0 && zc < mm->z1;
+                        mur[p] = !fld.nu.empty() ? 1 / (kMu0 * fld.nu[p]) : inside ? mm->mur : 1.0;
+                    }
                 }
+                const bool more = wants("H") || wants("A") || wants("J") || wants("M") || wants("energy_density");
+                const QuasiStaticMachine::Fields more3 = more ? machine.fields() : QuasiStaticMachine::Fields{};
+                if (wants("H")) hmag = norms(more3.H);
+                std::vector<std::pair<std::string, const std::vector<Vec>*>> vectors{{"B", &fld.B}};
+                std::vector<std::pair<std::string, const std::vector<double>*>> scalars{{"B_magnitude", &bmag}};
+                if (wants("H")) {
+                    vectors.push_back({"H", &more3.H});
+                    scalars.push_back({"H_magnitude", &hmag});
+                }
+                if (wants("A")) vectors.push_back({"A", &more3.A});
+                if (wants("J")) vectors.push_back({"J", &more3.J});
+                if (wants("M")) vectors.push_back({"M", &more3.M});
+                if (wants("mu_r")) scalars.push_back({"mu_r", &mur});
+                if (wants("energy_density")) scalars.push_back({"energy_density", &more3.energyDensity});
                 char name[32];
                 std::snprintf(name, sizeof name, "step_%04d.vtu", step);
-                writePrismVtu(output / "Fields" / name, mesh, {{"B", &fld.B}, {"J", &j}}, {{"B_magnitude", &bmag}, {"mu_r", &mur}});
+                writePrismVtu(output / "Fields" / name, mesh, vectors, scalars);
             }
             log << "step " << step + 1 << "/" << c.totalSteps << ": rotor " << r.angle * 180 / kPi << " deg, torque " << r.torque.total << " N*m ("
                 << r.torque.total / length << " N*m/m)" << (r.converged ? "" : " NOT converged")

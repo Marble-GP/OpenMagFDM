@@ -31,6 +31,11 @@ struct CaseMaterial {
     std::array<int, 3> rgb{};
     double mur = 1;
     std::shared_ptr<const BHCurve> bh;
+    // A demagnetisation curve (a B-H table with H < 0, or a B-H formula with B(0) != 0 or bh_type magnet), read as the 2D
+    // solvers do: the magnet's remanence curveBr [T] at H = 0, its recoil mu_r (in mur: the slope next to H = 0, at
+    // least 1) and the coercivity curveHcb [A/m] where B = 0 (0 when the curve does not reach it). The magnet is linear.
+    bool demagnetisation = false;
+    double curveBr = 0, curveHcb = 0;
     // M0 [A/m] at a point of the section with the rotor at angle 0 (null: no magnet)
     std::function<std::array<double, 2>(const std::array<double, 2>&)> magnetization;
     std::string jz;       // current density along +z [A/m^2]: an expression of $step and $A (the material's section area)
@@ -104,6 +109,9 @@ struct MachineCase {
     bool virtualWork = false;
     std::vector<FluxEntry> flux;
     bool fields = true;
+    // the arrays of Fields/step_NNNN.vtu besides B and B_magnitude (export.fields as a list, else the 2D
+    // transient.export_fields); H also writes H_magnitude
+    std::set<std::string> fieldArrays = {"H", "A", "J", "M", "mu_r", "energy_density"};
     int fieldEvery = 1;
     int threads = 0;
     // solver_3d.memory_limit_gb: the run stops before the solve when the memory estimate is above it; 0: no limit; < 0

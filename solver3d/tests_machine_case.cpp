@@ -370,6 +370,14 @@ int main(int argc, char** argv) {
             check(std::abs(rows[1][1] - 7) < 1e-9, "rotor angle of step 1", rows[1][1], 7);
             const auto wl = csv(dir / "out" / "FluxLinkage" / "winding_linkage.csv");
             check(std::abs(wl[0][1] / (5e6 * std::cos(.4)) - 1) < 1e-12, "winding current density of step 0");
+            {
+                const std::string vtu = read(dir / "out" / "Fields" / "step_0002.vtu");
+                const std::string head = vtu.substr(0, vtu.find("<AppendedData"));
+                bool all = true;
+                for (const char* a : {"B", "B_magnitude", "H", "H_magnitude", "A", "J", "M", "mu_r", "energy_density"})
+                    all = all && head.find(std::string("Name=\"") + a + "\"") != std::string::npos;
+                check(all, "the step VTU holds B, H, A, J, M, mu_r and the energy density by default");
+            }
             const std::string svg = read(dir / "out" / "Mesh" / "section_check.svg");
             check(svg.find("coil_A_pos") != std::string::npos && svg.find("</svg>") != std::string::npos, "section check figure with the material table");
         }
@@ -592,7 +600,81 @@ int main(int argc, char** argv) {
             check(readMachineCase(with("outer.yaml", "sectors: 360}", "sectors: 360, rotor: outer}")).band.outerRotor && !c.band.outerRotor,
                   "gap_band.rotor: outer (default inner)");
             rejects([&] { readMachineCase(with("bad3c.yaml", "sectors: 360}", "sectors: 360, rotor: middle}")); }, "gap_band.rotor", "inner or outer");
-            rejects([&] { readMachineCase(with("bad4.yaml", "mu_r: 1000}", "B-H: [[-900000, 0], [0, 1.2]]}")); }, "demagnetisation curve", "2D only");
+            {
+                // demagnetisation curves, read as in 2D: Br and the recoil mu_r from the segment next to H = 0, Hcb where B = 0;
+                // the magnet is the linear one with that Br and mu_r (here Br 1, mu_r 1.05)
+                const std::string given = "  magnet: {rgb: [200, 0, 200], mu_r: 1.05, magnetization: {Br: 1.0, pattern: parallel, angle: 0}}";
+                const double mu = 4e-7 * kPi * 1.05, hcb = 1 / mu;
+                const auto ref = c.materials[size_t(c.material("magnet"))].magnetization({.009, .002});
+                const auto same = [&](const CaseMaterial& m) {
+                    const auto v = m.magnetization ? m.magnetization({.009, .002}) : std::array<double, 2>{0, 0};
+                    return std::abs(m.mur / 1.05 - 1) < 1e-9 && std::abs(m.curveBr - 1) < 1e-12 && std::abs(m.curveHcb / hcb - 1) < 1e-9 &&
+                           std::abs(v[0] / ref[0] - 1) < 1e-9 && std::abs(v[1]) < 1e-9 * ref[0] && m.demagnetisation && !m.bh;
+                };
+                const MachineCase t = readMachineCase(with("demag1.yaml", given,
+                    "  magnet: {rgb: [200, 0, 200], B-H: [[-8.0e5, 0], [\"1 - 4e-7*pi*1.05*8.0e5\", 1.0]], magnetization: {pattern: parallel, angle: 0}}"));
+                check(same(t.materials[size_t(t.material("magnet"))]), "demagnetisation table: Br, recoil mu_r and Hcb, the magnetisation of Br and mu_r");
+                const MachineCase f = readMachineCase(with("demag2.yaml", given, "  magnet: {rgb: [200, 0, 200], B-H: \"1 + 4e-7*pi*1.05*$H\"}"));
+                check(same(f.materials[size_t(f.material("magnet"))]) &&
+                          std::any_of(f.warnings.begin(), f.warnings.end(), [](const std::string& w) { return w.find("parallel along x") != std::string::npos; }),
+                      "demagnetisation formula (B(0) != 0) without magnetization: parallel along x with a warning");
+                const MachineCase s = readMachineCase(with("soft1.yaml", "iron: {rgb: [128, 128, 128], mu_r: 1000}",
+                                                           "iron: {rgb: [128, 128, 128], B-H: \"0.01 + 4e-7*pi*1000*$H\", bh_type: soft}"));
+                const CaseMaterial& si = s.materials[size_t(s.material("iron"))];
+                check(si.bh && !si.demagnetisation && !si.magnetization, "bh_type: soft keeps a biased formula a soft B-H curve");
+                {
+                    // a soft formula not defined at H = 0 (a Langevin curve) stays soft iron
+                    const MachineCase lv = readMachineCase(with("soft3.yaml", "iron: {rgb: [128, 128, 128], mu_r: 1000}",
+                        "iron: {rgb: [128, 128, 128], B-H: \"1.5*(1/tanh($H/100) - 100/$H) + 4e-7*pi*$H\"}"));
+                    const CaseMaterial& li = lv.materials[size_t(lv.material("iron"))];
+                    check(li.bh && !li.demagnetisation, "a soft B-H formula not finite at H = 0");
+                }
+                for (const char* table : {"B-H: [[-1000, -100, 0, 100, 1000], [-1.5, -0.6, 0, 0.6, 1.5]]}",
+                                          "B-H: [[-1000, -100, 100, 1000], [-1.5, -0.6, 0.6, 1.5]], bh_type: soft}"}) {
+                    const MachineCase st = readMachineCase(with("soft2.yaml", "iron: {rgb: [128, 128, 128], mu_r: 1000}",
+                                                                std::string("iron: {rgb: [128, 128, 128], ") + table));
+                    const CaseMaterial& sm = st.materials[size_t(st.material("iron"))];
+                    check(sm.bh && !sm.demagnetisation && !sm.magnetization, "a symmetric soft B-H table (or bh_type: soft) stays soft iron");
+                }
+                {
+                    // a demagnetisation table into the first quadrant: Br and the recoil from the segment across H = 0
+                    const MachineCase dq = readMachineCase(with("demag3.yaml", given,
+                        "  magnet: {rgb: [200, 0, 200], B-H: [[-8.0e5, 0, 1.0e5], [\"1 - 4e-7*pi*1.05*8.0e5\", 1.0, 1.05]], "
+                        "magnetization: {pattern: parallel, angle: 0}}"));
+                    check(same(dq.materials[size_t(dq.material("magnet"))]), "a demagnetisation table into the first quadrant");
+                }
+                rejects([&] { readMachineCase(with("bad4.yaml", "mu_r: 1000}", "B-H: [[0, 100], [0.5, 1.0]]}")); }, "a remanent soft B-H table",
+                        "a remanent curve");
+                check(quietRun(dir / "demag1.yaml", dir / "out-demag", {}, true) == 0 &&
+                          std::abs(readJson(dir / "out-demag" / "fem_report.json")["demagnetisation_curves"]["magnet"]["recoil_mu_r"].get<double>() / 1.05 - 1) < 1e-9,
+                      "fem_report: the demagnetisation curve's Br, recoil mu_r and Hcb");
+            }
+            {
+                // the field arrays: export.fields as a list, else the 2D transient.export_fields (2D names), B always
+                const MachineCase a = readMachineCase(with("fields1.yaml", "solver_3d: {linear: {tolerance: 1.0e-11}}",
+                                                           "solver_3d: {linear: {tolerance: 1.0e-11}}\nexport: {fields: [B, H, Az]}"));
+                const MachineCase b = readMachineCase(with("fields2.yaml", "angle_deg: 7}]}", "angle_deg: 7}], export_fields: [Mu, Forces, EnergyDensity, Jz]}"));
+                check(a.fields && a.fieldArrays == std::set<std::string>{"H", "A"} && b.fieldArrays == std::set<std::string>{"mu_r", "energy_density", "J"} &&
+                          c.fieldArrays.size() == 6,
+                      "export.fields list and transient.export_fields (2D names); all by default");
+                const MachineCase u = readMachineCase(with("fields3.yaml", "angle_deg: 7}]}", "angle_deg: 7}], export_fields: [Bx, H]}"));
+                check(u.fieldArrays == std::set<std::string>{"H"} &&
+                          std::any_of(u.warnings.begin(), u.warnings.end(), [](const std::string& s) { return s.find("unknown field Bx") != std::string::npos; }),
+                      "transient.export_fields: an unknown name is ignored with a warning (as in 2D)");
+                const MachineCase ef = readMachineCase(with("fields4.yaml", "angle_deg: 7}]}", "angle_deg: 7}], export_fields: []}"));
+                check(ef.fieldArrays.size() == 6, "transient.export_fields: an empty list exports every field (as in 2D)");
+                rejects([&] { readMachineCase(with("bad16.yaml", "solver_3d: {linear: {tolerance: 1.0e-11}}",
+                                                   "solver_3d: {linear: {tolerance: 1.0e-11}}\nexport: {fields: [Bx]}")); },
+                        "an unknown export.fields name", "unknown field Bx");
+                check(quietRun(dir / "fields1.yaml", dir / "out-fields") == 0, "a run writing B and H only");
+                const std::string vtu = read(dir / "out-fields" / "Fields" / "step_0000.vtu");
+                const std::string head = vtu.substr(0, vtu.find("<AppendedData"));
+                check(head.find("Name=\"B\"") != std::string::npos && head.find("Name=\"H\"") != std::string::npos &&
+                          head.find("Name=\"H_magnitude\"") != std::string::npos && head.find("Name=\"B_magnitude\"") != std::string::npos &&
+                          head.find("Name=\"A\"") != std::string::npos && head.find("Name=\"mu_r\"") == std::string::npos &&
+                          head.find("Name=\"J\"") == std::string::npos,
+                      "the step VTU holds the chosen arrays");
+            }
             {
                 // mu_r(H) is the secant permeability B / (mu0 H), as in 2D: a formula and a table become B-H curves
                 auto worstRatio = [](const BHCurve& a, const BHCurve& b) {

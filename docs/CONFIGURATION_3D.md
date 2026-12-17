@@ -43,8 +43,8 @@ analysis can be turned into a 3D one by adding `dimension: 3`, the section and
 the 3D-only blocks.
 
 - Shared keys: `variables`, `omp`, `material_presets`, `materials`,
-  `flux_linkage` (the material form) and `transient` (`total_steps` and the
-  first slide).
+  `flux_linkage` (the material form) and `transient` (`total_steps`, the
+  first slide and `export_fields`).
 - 3D-only keys: `section`, `gap_band`, `section_mesh`, `stack`, `solver_3d`,
   `torque`, `export`.
 - 2D-only keys (`coordinate_system`, `mesh`, `polar_domain`,
@@ -400,8 +400,20 @@ materials:
   `dmu_r_extrapolation` is 2D only (ignored with a warning). A magnet needs a
   constant `mu_r`.
 - `B-H`: a formula of `$H` (B in T, H in A/m) or a table `[[H...], [B...]]`
-  with H >= 0. Demagnetisation curves (H < 0) are 2D only: give a magnet its
-  `Br` and recoil `mu_r`.
+  with H >= 0 for soft iron. A magnet may give its demagnetisation curve
+  instead of `Br` and `mu_r`, read as in 2D: a table with H < 0, or a formula
+  with B != 0 at H = 0 (`bh_type: auto`, the default) or with
+  `bh_type: magnet`. A table through both quadrants with B = 0 at H = 0
+  (a symmetric curve), or any table with `bh_type: soft`, is soft iron (its
+  H >= 0 half). The remanence Br is B at H = 0 (the table's segment
+  across or nearest to H = 0, extended to it), the recoil `mu_r` the slope there (at
+  least 1), and the magnet is the linear one with these values: the curve's
+  knee is not followed. `magnetization` then needs no `Br`; without it the
+  magnet is parallel along x (a warning). `bh_type: soft` reads a formula
+  with B != 0 at H = 0 as soft iron. A table with B != 0 at H = 0 and no
+  H < 0 is an error, as in the 2D FEM. The run logs Br, the recoil `mu_r`
+  and Hcb (where B = 0) and writes them to `fem_report.json`
+  (`demagnetisation_curves`).
 - `preset`: merges a `material_presets` entry under the material's own keys.
 - `magnetization`: `Br` (M0 = Br / (mu0 mu_r)) or `Hc`, and the 2D patterns
   `parallel` (`angle` [deg]), `radial`, `tangential` (`direction`:
@@ -533,12 +545,12 @@ torque:
 
 | Path | Content |
 |------|---------|
-| `fem_report.json` | `dimension: 3`, `status` (`ok`, `not_converged`, `mesh_only`, `error`), `exit_code`, `warnings`, the section (source, faces, material areas, image fit), the band (`band`: sectors, air gap, error bound), the size estimate (`estimate`: `unknowns`, `nodes`, `prisms`, `memory_gb`, `memory_low_gb`, `memory_limit_gb`, `physical_memory_gb`) and the measured `peak_memory_gb`, the mesh check, the steps, the solver summary and the force bodies (`forces`) |
+| `fem_report.json` | `dimension: 3`, `status` (`ok`, `not_converged`, `mesh_only`, `error`), `exit_code`, `warnings`, the section (source, faces, material areas, image fit), the band (`band`: sectors, air gap, error bound), the size estimate (`estimate`: `unknowns`, `nodes`, `prisms`, `memory_gb`, `memory_low_gb`, `memory_limit_gb`, `physical_memory_gb`) and the measured `peak_memory_gb`, the magnets read from demagnetisation curves (`demagnetisation_curves`: `Br_T`, `recoil_mu_r`, `Hcb_A_per_m`), the mesh check, the steps, the solver summary and the force bodies (`forces`) |
 | `Torque/torque.csv` | per step: `rotor_angle_deg`, `torque_Nm` (Arkkio, whole stack), `torque_Nm_per_m`, the spread over band layers, `puvw_torque_Nm` (when enabled), `coenergy_J`, `energy_J`, `gap_rms_Br_T`, `converged`, `newton_iterations`, `cg_iterations`, `residual`, `seconds` (every solve of the step), `step_splits` |
 | `Forces/forces.csv` | per step and `calc_force` body: `step`, `rotor_angle_deg`, `body`, `force_x_N`, `force_y_N`, `force_z_N`, `torque_x_Nm`, `torque_y_Nm`, `torque_z_Nm` (whole stack, about the origin), then `_other` |
 | `FluxLinkage/flux_linkage.csv` | `step` and one column per `flux_linkage` entry [Wb] (the 2D columns) |
 | `FluxLinkage/winding_linkage.csv` | per winding group: its current density and psi = integral of A . j over the group per unit current density [Wb m^2] |
-| `Fields/step_NNNN.vtu` | prisms with B, J (vectors), `B_magnitude` and `mu_r`; `export.fields: false` turns them off, `export.field_every: n` keeps every n-th step |
+| `Fields/step_NNNN.vtu` | prisms with B, H, A, J, M (vectors), `B_magnitude`, `H_magnitude`, `mu_r` and `energy_density` (see Field output) |
 | `Mesh/section.vtu` | the section triangles with their region |
 | `Mesh/mesh_check.json` | per face: the exact area, the mesh area and their difference; smallest angle; the band |
 | `Mesh/section_check.svg` | the section painted by material, face numbers, and a table of areas and mesh errors |
@@ -546,6 +558,38 @@ torque:
 | `run-inputs.json`, `.inputs/` | copies of the YAML and the section files with their SHA-256; the run reads `.inputs/config.yaml` |
 
 Steps count from 0, as in 2D.
+
+### Field output
+
+```yaml
+export:
+  fields: [B, H, A]   # true (all, the default), false (none) or the arrays to write
+  field_every: 1      # every n-th step
+```
+
+Every array holds one value per prism, at its centroid:
+
+- `B` [T] and `B_magnitude`: always written with the fields.
+- `H` [A/m] and `H_magnitude`: H = H(B) - M0 with the prism's law (a B-H
+  curve, laminated: in-plane and axial laws apart). In a magnet this
+  includes its magnetisation; the 2D `H` map is |B| / mu there.
+- `A` [Wb/m]: the vector potential of the solution (gauged, so not unique
+  in general; a z-invariant model gives A along z, the A_z of 2D).
+- `J` [A/m^2]: the current density of the coil sides and the end rings.
+- `M` [A/m]: the magnetisation M0 of the magnets (turned with the rotor).
+- `mu_r`: B / (mu0 H) of the law without magnetisation (nonlinear: the
+  secant value, the mean over the prism).
+- `energy_density` [J/m^3]: e(B), the integral of H dB of the law (1/2
+  B^2 / (mu0 mu_r) when linear, magnets included, as the 2D `EnergyDensity`);
+  times the prism volumes it adds up to `energy_J` in `torque.csv` (times
+  the sectors in a sector model) where B is uniform in each prism.
+
+The 2D `transient.export_fields` is read when `export.fields` is no list:
+`Az`, `Mu`, `H`, `Jz` and `EnergyDensity` select `A`, `mu_r`, `H`, `J` and
+`energy_density`; `Forces`, `InputImg` and `BoundaryImg` write no field
+(`Forces/forces.csv` follows `calc_force`). As in 2D, an empty list writes
+every field and another name is ignored (a warning); in `export.fields`
+another name is an error.
 
 A step that does not converge is written with `converged` 0 and the run
 ends with exit code 2. With B-H curves the next step starts from the last
@@ -558,6 +602,7 @@ split: raise `newton.max_iterations` instead.
 
 ## Not in 3D
 
-Demagnetisation curves, `dmu_r_extrapolation`, point and path flux linkage,
+The knee of a demagnetisation curve (irreversible demagnetisation; 2D does
+not follow it either), `dmu_r_extrapolation`, point and path flux linkage,
 domain decomposition, 2D boundary conditions, Amperian and Maxwell-stress
 force estimators (3D forces are virtual work), eddy currents.

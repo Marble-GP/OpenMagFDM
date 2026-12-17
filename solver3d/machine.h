@@ -157,6 +157,16 @@ public:
     // the last solve's mesh and field (the requested state's, also when it did not converge)
     const PrismMesh& mesh() const { return *last_->mesh; }
     const PrismResult& field() const { return *last_->field; }
+    // Per prism of the last solve, at its centroid (where PrismResult::B is): the vector potential A [Wb/m] (gauged,
+    // see above), H = H_law(B) - M0 [A/m] with the prism's law (laminated: in-plane and axial laws apart), the current
+    // density J [A/m^2] (coil sides and end rings), the magnetisation M0 [A/m] and the energy density e_law(B)
+    // [J/m^3] (prismEnergyDensity: its sum over the prisms is PrismResult::energy where B is uniform in each prism).
+    // A sector model's fields are the sector's. Empty before the first solve.
+    struct Fields {
+        std::vector<Vec> A, H, J, M;
+        std::vector<double> energyDensity;
+    };
+    Fields fields() const;
     const MachineModel& model() const { return model_; }
     // faces with a phase (coil sides), in face order; faceArea: section area per face [m^2]
     const std::vector<int>& coilFaces() const { return coilFaces_; }
@@ -189,6 +199,7 @@ private:
     struct Solved {
         std::shared_ptr<const PrismMesh> mesh;
         std::shared_ptr<const PrismResult> field;
+        std::shared_ptr<const PrismModel> laws; // the solve's per-prism laws, sources and magnetisation (fields())
         MachineState state;
         std::vector<int> base;
         int wholeSectors = 0;

@@ -378,6 +378,21 @@ Vec prismB(const PrismMesh& m, const std::vector<double>& a, size_t prism, doubl
     return B;
 }
 
+Vec prismA(const PrismMesh& m, const std::vector<double>& a, size_t prism, double l0, double l1, double zeta) {
+    const size_t T = m.sectionTriangles(), l = prism / T;
+    const Triangle g = triangle(m.section, prism % T);
+    const PrismDofs d = prismDofs(m, prism);
+    const double lam[3] = {l0, l1, 1 - l0 - l1};
+    Basis b;
+    basis(g, m.z[l + 1] - m.z[l], lam, zeta, b);
+    Vec A{};
+    for (size_t k = 0; k < 9; ++k) {
+        const double c = d.sign[k] * a[d.edge[k]];
+        for (int x = 0; x < 3; ++x) A[size_t(x)] += c * b.value[k][size_t(x)];
+    }
+    return A;
+}
+
 double windingLinkage(const PrismMesh& m, const std::vector<double>& a, const Winding& w) {
     require(a.size() == m.edges(), "Edge vector size mismatch");
     require(w.prisms.size() == w.current.size(), "Winding: one current density per prism");
@@ -1588,5 +1603,11 @@ Vec prismH(const PrismModel& model, size_t p, const Vec& B, double* nu) {
     if (!model.magnetization.empty())
         for (size_t i = 0; i < 3; ++i) H[i] -= model.magnetization[p][i];
     return H;
+}
+
+double prismEnergyDensity(const PrismModel& model, size_t p, const Vec& B) {
+    double e = 0;
+    lawH(model, p, B, e);
+    return e;
 }
 } // namespace omfdm::d3
