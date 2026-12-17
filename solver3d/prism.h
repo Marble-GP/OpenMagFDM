@@ -222,6 +222,9 @@ Vec prismB(const PrismMesh& mesh, const std::vector<double>& a, size_t prism, do
 //   T_ij = H_law,i B_j - M0_i B_j - B_i M0_j - (w'_law - M0 . B) delta_ij.
 // For air T is the Maxwell stress nu0 (B B - |B|^2 I / 2). A current density carried like B adds nothing.
 void prismStress(const PrismModel& model, size_t prism, const Vec& B, double T[3][3]);
+// The field strength of prism p at flux density B: H = H_law(B) - M0 (the law as above); with nu, also the law's
+// secant reluctivity in the plane and along z (the same unless laminated).
+Vec prismH(const PrismModel& model, size_t prism, const Vec& B, double* nu = nullptr);
 
 // Six-point rule (triangle edge midpoints x two-point Gauss in z), exact for the products of two
 // fields of the element: f(prism, point, weight, B at the point).

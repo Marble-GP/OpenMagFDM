@@ -317,8 +317,9 @@ std::vector<Curve> annular(double r0, double r1, double a, double b) {
             Curve::line(polar(r1, b), polar(r0, b)), Curve::arcAbout({0, 0}, r0 * mm, b * pi / 180, (a - b) * pi / 180)};
 }
 // A 4-pole 12-slot section in a box of +-40 mm: stator iron 21..32 mm with open slots (9..21 deg + 30 k, to 28 mm),
-// rotor iron within 18 mm, surface magnets 18..19.5 mm over +-35 deg about 90 k; the band 20..20.5 mm in 1.25 deg steps.
-SectionOutline machine() {
+// rotor iron within 18 mm, surface magnets 18..19.5 mm over +-half deg about centre + 90 k (+-35 about 90 k unless
+// given); the band 20..20.5 mm in 1.25 deg steps.
+SectionOutline machine(double half = 35, double centre = 0) {
     SectionOutline o;
     const P2 c[4] = {{-.04, -.04}, {.04, -.04}, {.04, .04}, {-.04, .04}};
     for (int i = 0; i < 4; ++i) o.domain.push_back(Curve::line(c[i], c[(i + 1) % 4]));
@@ -331,7 +332,7 @@ SectionOutline machine() {
     part("stator", {{Curve::circle({0, 0}, 32 * mm)}, {Curve::circle({0, 0}, 21 * mm)}});
     for (int k = 0; k < 12; ++k) part("slot", {annular(21, 28, 9 + 30 * k, 21 + 30 * k)});
     part("rotor", {{Curve::circle({0, 0}, 18 * mm)}});
-    for (int k = 0; k < 4; ++k) part("magnet", {annular(18, 19.5, 90 * k - 35, 90 * k + 35)});
+    for (int k = 0; k < 4; ++k) part("magnet", {annular(18, 19.5, centre + 90 * k - half, centre + 90 * k + half)});
     return o;
 }
 BandSpec machineBand() {
@@ -482,13 +483,14 @@ SectionMesh replicateSection(const SectionMesh& s, int faces) {
     return o;
 }
 
-// The materials of the machine section's faces: iron (linear or pure iron), radial magnets alternating by pole, slots
-// of the winding A, -C, B, -A, C, -B by their angle; the forces of three bodies (magnets, rotor iron, stator iron).
+// The materials of the machine section's faces: iron (linear or pure iron), radial magnets alternating by pole (poles
+// about centre + 90 k), slots of the winding A, -C, B, -A, C, -B by their angle; the forces of three bodies (magnets,
+// rotor iron, stator iron), with poleBodies a fourth: the odd poles' magnets.
 struct MachineFaces {
     std::vector<MachineMaterial> materials;
     std::vector<int> body;
 };
-MachineFaces machineFaces(const Arrangement& arr, const BHCurve* iron) {
+MachineFaces machineFaces(const Arrangement& arr, const BHCurve* iron, double centre = 0, bool poleBodies = false) {
     MachineFaces out;
     const int phase[6] = {0, 2, 1, 0, 2, 1};
     const double sign[6] = {1, -1, 1, -1, 1, -1};
@@ -501,12 +503,13 @@ MachineFaces machineFaces(const Arrangement& arr, const BHCurve* iron) {
             b = f.role == "rotor" ? 1 : 2;
         } else if (f.role == "magnet") {
             m.mur = 1.05;
-            m.magnetization = [](const std::array<double, 2>& x) -> std::array<double, 2> {
+            const double c = centre * pi / 180;
+            m.magnetization = [c](const std::array<double, 2>& x) -> std::array<double, 2> {
                 const double theta = std::atan2(x[1], x[0]);
-                const double m0 = (std::lround(theta / (pi / 2)) % 2 ? -1 : 1) * 1.2 / (1.05 * mu0);
+                const double m0 = (std::lround((theta - c) / (pi / 2)) % 2 ? -1 : 1) * 1.2 / (1.05 * mu0);
                 return {m0 * std::cos(theta), m0 * std::sin(theta)};
             };
-            b = 0;
+            b = poleBodies && std::lround((std::atan2(f.sample[1], f.sample[0]) - c) / (pi / 2)) % 2 ? 3 : 0;
         } else if (f.role == "slot") {
             double theta = std::atan2(f.sample[1], f.sample[0]);
             if (theta < 0) theta += 2 * pi;
@@ -521,28 +524,32 @@ MachineFaces machineFaces(const Arrangement& arr, const BHCurve* iron) {
     return out;
 }
 
-void sectorMachine(int count, bool anti, double startDeg, bool nonlinear, const std::vector<int>& cold, const std::vector<int>& sweep) {
+// poleBodies: magnets of +-45 deg about 45 + 90 k, touching each other, the odd poles a body of their own: the sector's
+// sides run between two magnet bodies (a contact across the sides).
+void sectorMachine(int count, bool anti, double startDeg, bool nonlinear, const std::vector<int>& cold, const std::vector<int>& sweep,
+                   bool poleBodies = false) {
     std::cout << "machine on a sector: " << (anti ? "anti-periodic" : "periodic") << " 1/" << count << " from " << startDeg << " deg, "
-              << (nonlinear ? "pure iron" : "linear") << '\n';
+              << (nonlinear ? "pure iron" : "linear") << (poleBodies ? ", touching magnets of two bodies" : "") << '\n';
+    const double half = poleBodies ? 45 : 35, centre = poleBodies ? 45 : 0;
     SectorSpec spec;
     spec.count = count;
     spec.anti = anti;
     spec.start = startDeg * pi / 180;
     const BandSpec band = machineBand();
-    const Arrangement sa = buildArrangement(sectorOutline(machine(), spec), &band);
+    const Arrangement sa = buildArrangement(sectorOutline(machine(half, centre), spec), &band);
     SectionMeshOptions opt;
     opt.sector = spec;
     const SectionMesh sm = buildSectionMesh(sa, band, opt);
     const int F = int(sa.faces.size());
     const SectionMesh fm = replicateSection(sm, F);
     const BHCurve curve = BHCurve::fromFunction(pureIronB);
-    const MachineFaces faces = machineFaces(sa, nonlinear ? &curve : nullptr);
+    const MachineFaces faces = machineFaces(sa, nonlinear ? &curve : nullptr, centre, poleBodies);
     MachineModel ms, mf;
     ms.section = &sm;
     ms.levels = {0, .01};
     ms.materials = faces.materials;
     ms.faceBody = faces.body;
-    ms.bodies = 3;
+    ms.bodies = poleBodies ? 4 : 3;
     ms.virtualWork = true;
     mf = ms;
     mf.section = &fm;
@@ -618,6 +625,7 @@ int main() {
         sectorMachine(4, true, 7.5, false, {0, 5, 71, -3, 149}, {68, 69, 70, 71, 72, 73, 74, 75});
         sectorMachine(4, true, 7.5, true, {77}, {70, 71, 72, 73});
         sectorMachine(2, false, 0, false, {0, 13, 157, -20}, {142, 143, 144, 145});
+        sectorMachine(2, false, 0, false, {0, 13, 157}, {}, true);
     } catch (const std::exception& e) {
         std::cout << "  FAIL exception: " << e.what() << '\n';
         ++failures;

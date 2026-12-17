@@ -666,7 +666,7 @@ int main(int argc, char** argv) {
                 plane = std::max({plane, std::abs(fr.at(key)[0]), std::abs(fr.at(key)[1])});
             }
             check(fr.count({0, "magnet"}) && fr.count({0, "iron@rotor"}) && fr.count({0, "iron@stator"}), "force rows: magnet, iron@rotor, iron@stator");
-            check(dF < 2e-2 * fPeak, "body torques against the full section (/ peak)", dF / fPeak, 2e-2);
+            check(dF < 5e-3 * fPeak, "body torques against the full section (/ peak)", dF / fPeak, 5e-3);
             check(plane == 0, "in-plane force of a body with its copy: zero");
             // A+ in the half, its copy A-: one body of both materials, the sum of the full section's two rows
             double dA = 0, aPeak = 0;
@@ -680,8 +680,8 @@ int main(int argc, char** argv) {
                 dA = std::max(dA, std::abs(it->second[5] - full));
             }
             check(oneRow, "a coil and its copy: one row, coil_A_neg+coil_A_pos");
-            // a small Lorentz torque: the full section's own A+ and A- rows, equal for the exact field, differ by 10 % of it
-            check(dA < 0.1 * aPeak, "its torque: the full section's A+ and A- rows (/ peak, the meshes differ)", dA / aPeak, 0.1);
+            // the coils' rows are their Lorentz torques (2e-4; 5 % when the coil rows were taken from the contacts)
+            check(dA < 2e-3 * aPeak, "its torque: the full section's A+ and A- rows (/ peak, the meshes differ)", dA / aPeak, 2e-3);
             const Json rw = readJson(dir / "out-sector-wrong" / "fem_report.json");
             size_t issues = 0;
             for (const auto& w : rw["warnings"]) issues += w.get<std::string>().find("not periodic") != std::string::npos ? 1 : 0;

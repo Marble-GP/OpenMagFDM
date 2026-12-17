@@ -57,26 +57,65 @@ std::vector<BodyForce> partitionVirtualWork(const PrismMesh& mesh, const std::ve
                                             int bodies, const PrismVirtualWorkOptions& options = {}, size_t* contacts = nullptr);
 
 // Bodies that may touch each other and the boundary, every solid in some body (no "rest" of solids). The weight of a
-// body is 1 on its nodes and 0 on the other bodies' nodes; where bodies meet, the magnetised ones (iron, magnets)
-// among them share the node equally, or all of them when none is magnetised (a coil against iron leaves the node to
-// the iron); a node of the boundary that no body touches is the boundary's (an extra seed, so the boundary under a
-// body moves with it: it is the body's outer surface, with no field beyond). The weight then varies inside solids
-// too, so every prism is integrated with its material's stress T = H (x) B - w' I (`stress`, prismStress in prism.h),
-// the derivative of its energy under the deformation:
+// body is 1 on its nodes and 0 on the other bodies' nodes; a node where bodies meet belongs to some of them (the
+// owners below, equal shares); a node of the boundary that no body touches is the boundary's (an extra seed, so the
+// boundary under a body moves with it: it is the body's outer surface, with no field beyond). The weight then varies
+// inside solids too, so every prism is integrated with its material's stress T = H (x) B - w' I (`stress`,
+// prismStress in prism.h), the derivative of its energy under the deformation:
 //   F_C = - sum over prisms of int T grad(g_C) dV.
 // In the continuum this is, for every body, the jump of T across each interface of the body times the body's weight
-// there (1 against air, a coil or the boundary; the share at a contact) plus its Lorentz force int J x B; the jump
-// between two parts of one material vanishes, so a cut through iron carries no force. Bodies surrounded by air get
+// there (1 against air or the boundary; the share at a contact) plus its Lorentz force int J x B; the jump between two
+// parts of one material vanishes, so a cut through iron carries no force. Bodies surrounded by air get
 // partitionVirtualWork's value for the same seeds (up to rounding).
+// Contacts. With shares w_X, w_Y the weights give X the stress (1 - w_X) T_X + w_X T_Y there, a mix of the two
+// materials (equal shares pushed a magnet off iron). The force on a body in contact is the one across a vanishing air
+// gap, T_gap n with B_gap = B_n n + mu0 H_t (B_n and the tangential H are continuous), so every face between two
+// bodies X and Y adds
+//   C = int [T_gap - (w_Y T_X + w_X T_Y) / (w_X + w_Y)] n_X dA
+// to X and -C to Y (`vanishingGap`): the rows still add up to zero. The weights integrate T over the prisms next to
+// the contact, C takes its traces on the face: the two agree only up to the variation of T over a prism, so the side
+// that deforms (the one not owning the node) should be the one whose stress is small. Owners (`owners`): the
+// magnets among the touching bodies, else the non-magnetic ones (coils), else all of them (iron); iron, whose stress
+// is ~1/mu_r of the gap stress, is then the side that deforms. A magnet's stress (~M0 B, hundreds of kPa) never
+// enters a row next to iron, and a coil's row is its Lorentz force. B_n is the same on both sides (B = curl A); H_t
+// is the permeability-weighted mean of the two traces, (H_1 / nu_1 + H_2 / nu_2) / (1 / nu_1 + 1 / nu_2) per axis
+// (the soft side's H_t has the small error: nu delta B). The faces are the prisms' sides and the triangles between
+// layers, also across a sector's sides, at 2 x 2 Gauss points (sides) or the edge midpoints (triangles).
+// Only magnets against magnets of another body keep a large stress in C (equal shares).
+// Non-magnetic bodies (coils, with `current`): without magnetisation the force on such a body is its Lorentz force
+// int J x B dV, the most accurate estimate too (the interior B, not traces): next to iron the iron's own stress
+// (~B^2 / (2 mu0 mu_r), ~1 kPa in a tooth) is as large as the slot field's, so the face terms do not resolve a coil's
+// small force (test machine: coil torque rows off by up to 5x their Lorentz torque). Their row is the Lorentz force,
+// the difference from the virtual work goes to the other bodies they touch by contact area (to the boundary when they
+// touch none): the rows still add up to zero, and the iron's row is the group's force minus the coils'.
+enum class ContactOwners {
+    LowPermeability, // magnets, else non-magnetic bodies, else iron (above)
+    // Failed, kept for comparison: the magnetised bodies (iron and magnets) share equally, a coil leaves the node to
+    // the iron. With the vanishing gap the magnet's stress enters as a volume integral and as a face trace: on the
+    // test machine the rotor iron took 5 % of the torque (0.1 % without the gap term), and the coil rows moved away
+    // from their Lorentz torque (the coil side's H_t is the inaccurate one).
+    Magnetised,
+};
+// The material kind of a prism for the owners: non-magnetic (coil, air-like solid), soft (iron) or magnet.
+enum ContactKind : uint8_t { kNonMagnetic = 0, kSoft = 1, kMagnet = 2 };
 struct ContactVirtualWorkOptions {
     Vec torqueCentre{0, 0, 0}; // torque reference point [m]
     double weightPower = 4;    // the weight's power of the distance (PrismVirtualWorkOptions)
     bool wallEnds = false;     // the bottom and top planes are boundary too (no body may reach them; see above)
     // T_ij of prism `prism` at B: the force direction i against the weight gradient j (required)
     std::function<void(size_t prism, const Vec& B, double T[3][3])> stress;
+    // H of prism `prism` at B and its secant reluctivity in the plane and along z (prismH in prism.h; required with
+    // vanishingGap)
+    std::function<Vec(size_t prism, const Vec& B, double nu[2])> intensity;
+    // The contacts' vanishing-gap term above; false leaves the shares alone (the force between bodies in contact is
+    // then wrong, their sum is not)
+    bool vanishingGap = true;
+    ContactOwners owners = ContactOwners::LowPermeability;
+    // Optional J of prism `prism` at x [A/m^2]: bodies of non-magnetic prisms only then take their Lorentz force
+    std::function<Vec(size_t prism, const Vec& x)> current;
 };
-// prismBody: per prism, -1 for air, else its body in [0, bodies); magnetic: per prism, iron or magnet. Returns
-// bodies + 1 entries, the bodies and then the boundary; all of them add up to zero up to rounding.
+// prismBody: per prism, -1 for air, else its body in [0, bodies); kind: per prism, its ContactKind. Returns bodies + 1
+// entries, the bodies and then the boundary; all of them add up to zero up to rounding.
 std::vector<BodyForce> contactVirtualWork(const PrismMesh& mesh, const std::vector<double>& a, const std::vector<int>& prismBody,
-                                          const std::vector<uint8_t>& magnetic, int bodies, const ContactVirtualWorkOptions& options);
+                                          const std::vector<uint8_t>& kind, int bodies, const ContactVirtualWorkOptions& options);
 } // namespace omfdm::d3

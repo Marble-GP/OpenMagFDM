@@ -304,6 +304,167 @@ bool wallNode(const PrismMesh& m, size_t i, bool wallEnds) {
     const size_t N = m.sectionNodes(), l = i / N;
     return m.topology.boundaryNode[i % N] || (wallEnds && (l == 0 || l == m.layers()));
 }
+
+// The faces between two bodies (force.h, contactVirtualWork): their areas per pair of bodies (both orders) and, with
+// gapTerm, the vanishing-gap term of each, added to one body and taken from the other, face by face in a fixed order.
+void contactFaces(const PrismMesh& m, const std::vector<double>& a, const std::vector<int>& prismBody, const NodeOwners& own,
+                  const ContactVirtualWorkOptions& options, bool gapTerm, std::vector<BodyForce>& out,
+                  std::map<std::pair<int, int>, double>& area) {
+    const size_t N = m.sectionNodes(), T = m.sectionTriangles(), L = m.layers();
+    const auto& tri = m.section.triangles;
+    const auto& nodes = m.section.nodes;
+    const TriEdges& top = m.topology;
+    const bool periodic = !top.nodeMaster.empty();
+    constexpr double mu0 = 4e-7 * 3.14159265358979323846, nu0 = 1 / mu0;
+    const Vec& o = options.torqueCentre;
+    auto rep = [&](int v) { return periodic ? top.nodeMaster[size_t(v)] : v; };
+    auto share = [&](int s, size_t node) {
+        node = representative(m, node);
+        for (size_t k = own.start[node]; k < own.start[node + 1]; ++k)
+            if (own.entries[k].first == s) return own.entries[k].second;
+        return 0.0;
+    };
+    // One point of a face between body X (prism p1, the trace B1) and body Y (prism p2, the trace B2 in p2's own
+    // place, turned into p1's frame by (c, sn) and the sign sg across a sector side), with X's shares wX, wY there,
+    // X's outward normal n, the point x and its part dA of the face.
+    auto point = [&](int X, int Y, size_t p1, const Vec& B1, size_t p2, const Vec& B2own, double c, double sn, double sg, double wX,
+                     double wY, const Vec& n, const Vec& x, double dA) {
+        if (!(wX + wY > 0)) return;
+        double T1[3][3], T2own[3][3], T2[3][3];
+        options.stress(p1, B1, T1);
+        options.stress(p2, B2own, T2own);
+        double nu1[2], nu2[2];
+        const Vec H1 = options.intensity(p1, B1, nu1), H2own = options.intensity(p2, B2own, nu2);
+        auto turn = [&](const Vec& v) { return Vec{sg * (c * v[0] - sn * v[1]), sg * (sn * v[0] + c * v[1]), sg * v[2]}; };
+        const Vec B2 = turn(B2own), H2 = turn(H2own); // a turn about z keeps the in-plane and axial reluctivities
+        const double R[3][3] = {{c, -sn, 0}, {sn, c, 0}, {0, 0, 1}}; // T2 = R T2own R^T (quadratic: no sign)
+        for (int i = 0; i < 3; ++i)
+            for (int j = 0; j < 3; ++j) {
+                double v = 0;
+                for (int k = 0; k < 3; ++k)
+                    for (int q = 0; q < 3; ++q) v += R[i][k] * T2own[k][q] * R[j][q];
+                T2[i][j] = v;
+            }
+        // B_n: the mean of two equal traces; H: weighted by the permeabilities per axis (the soft side's is accurate)
+        double bn = 0, hn = 0;
+        Vec hm{};
+        for (size_t i = 0; i < 3; ++i) {
+            const double m1 = 1 / nu1[i < 2 ? 0 : 1], m2 = 1 / nu2[i < 2 ? 0 : 1];
+            bn += .5 * (B1[i] + B2[i]) * n[i];
+            hm[i] = (m1 * H1[i] + m2 * H2[i]) / (m1 + m2);
+            hn += hm[i] * n[i];
+        }
+        Vec g{};
+        for (size_t i = 0; i < 3; ++i) g[i] = bn * n[i] + mu0 * (hm[i] - hn * n[i]);
+        const double g2 = .5 * (g[0] * g[0] + g[1] * g[1] + g[2] * g[2]);
+        const double sX = wX / (wX + wY), sY = wY / (wX + wY);
+        Vec f{};
+        for (int i = 0; i < 3; ++i)
+            for (int j = 0; j < 3; ++j) {
+                const double tg = nu0 * (g[size_t(i)] * g[size_t(j)] - (i == j ? g2 : 0));
+                f[size_t(i)] += dA * (tg - sY * T1[i][j] - sX * T2[i][j]) * n[size_t(j)];
+            }
+        const Vec r{x[0] - o[0], x[1] - o[1], x[2] - o[2]};
+        const Vec t{r[1] * f[2] - r[2] * f[1], r[2] * f[0] - r[0] * f[2], r[0] * f[1] - r[1] * f[0]};
+        const double size = std::sqrt(f[0] * f[0] + f[1] * f[1] + f[2] * f[2]);
+        for (size_t i = 0; i < 3; ++i) {
+            out[size_t(X)].force[i] += f[i];
+            out[size_t(X)].torque[i] += t[i];
+            out[size_t(Y)].force[i] -= f[i];
+            out[size_t(Y)].torque[i] -= t[i];
+        }
+        out[size_t(X)].scale += size;
+        out[size_t(Y)].scale += size;
+    };
+    const double gauss[2] = {.5 - 0.28867513459481288225, .5 + 0.28867513459481288225};
+
+    // Sides: per section edge (a copy edge with its master) the triangles on it, 3 t + k for edge k (v_k -> v_k+1).
+    std::vector<std::array<int, 2>> on(top.edges.size(), {-1, -1});
+    for (size_t t = 0; t < T; ++t)
+        for (size_t k = 0; k < 3; ++k) {
+            const int e = top.triangleEdges[t][k];
+            auto& s = on[size_t(periodic ? top.edgeMaster[size_t(e)] : e)];
+            require(s[1] < 0, "A section edge with more than two triangles");
+            (s[0] < 0 ? s[0] : s[1]) = int(3 * t + k);
+        }
+    for (const auto& s : on) {
+        if (s[1] < 0) continue;
+        const size_t t1 = size_t(s[0]) / 3, t2 = size_t(s[1]) / 3;
+        bool any = false;
+        for (size_t l = 0; l < L && !any; ++l) {
+            const int X = prismBody[l * T + t1], Y = prismBody[l * T + t2];
+            any = X >= 0 && Y >= 0 && X != Y;
+        }
+        if (!any) continue;
+        // t1's edge runs a1 -> b1 counter-clockwise: t1 on its left, X's outward normal on its right
+        const size_t i1a = size_t(s[0]) % 3, i1b = (i1a + 1) % 3;
+        size_t i2a = size_t(s[1]) % 3, i2b = (i2a + 1) % 3;
+        const int a1 = tri[t1][i1a], b1 = tri[t1][i1b];
+        if (rep(tri[t2][i2a]) != rep(a1)) std::swap(i2a, i2b);
+        const int a2 = tri[t2][i2a], b2 = tri[t2][i2b];
+        require(rep(a2) == rep(a1) && rep(b2) == rep(b1), "Contact face: the triangles do not share the edge");
+        const double ex = nodes[size_t(b1)][0] - nodes[size_t(a1)][0], ey = nodes[size_t(b1)][1] - nodes[size_t(a1)][1];
+        const double len = std::hypot(ex, ey);
+        const Vec n{ey / len, -ex / len, 0};
+        double c = 1, sn = 0, sg = 1;
+        if (a2 != a1 || b2 != b1) { // across a sector side: t2 lies a turn away (and the field changes sign when
+                                    // anti-periodic); one end may be the axis node, shared by both sides
+            const double phi = std::atan2(ey, ex) - std::atan2(nodes[size_t(b2)][1] - nodes[size_t(a2)][1], nodes[size_t(b2)][0] - nodes[size_t(a2)][0]);
+            c = std::cos(phi);
+            sn = std::sin(phi);
+            const bool viaA = a2 != a1; // the sign from the copy pair that is not the axis node
+            sg = double(top.nodeSign[size_t(viaA ? a1 : b1)]) * double(top.nodeSign[size_t(viaA ? a2 : b2)]);
+        }
+        for (size_t l = 0; l < L; ++l) {
+            const size_t p1 = l * T + t1, p2 = l * T + t2;
+            const int X = prismBody[p1], Y = prismBody[p2];
+            if (X < 0 || Y < 0 || X == Y) continue;
+            const double h = m.z[l + 1] - m.z[l], dA = len * h / 4;
+            area[{X, Y}] += len * h;
+            area[{Y, X}] += len * h;
+            if (!gapTerm) continue;
+            const size_t lo = l * N, hi = (l + 1) * N;
+            for (double u : gauss)
+                for (double zeta : gauss) {
+                    double l1[3] = {0, 0, 0}, l2[3] = {0, 0, 0};
+                    l1[i1a] = l2[i2a] = 1 - u;
+                    l1[i1b] = l2[i2b] = u;
+                    const Vec B1 = prismB(m, a, p1, l1[0], l1[1], zeta), B2 = prismB(m, a, p2, l2[0], l2[1], zeta);
+                    auto w = [&](int body) {
+                        return (1 - zeta) * ((1 - u) * share(body, lo + size_t(a1)) + u * share(body, lo + size_t(b1))) +
+                               zeta * ((1 - u) * share(body, hi + size_t(a1)) + u * share(body, hi + size_t(b1)));
+                    };
+                    const Vec x{(1 - u) * nodes[size_t(a1)][0] + u * nodes[size_t(b1)][0], (1 - u) * nodes[size_t(a1)][1] + u * nodes[size_t(b1)][1],
+                                m.z[l] + zeta * h};
+                    point(X, Y, p1, B1, p2, B2, c, sn, sg, w(X), w(Y), n, x, dA);
+                }
+        }
+    }
+    // Triangles between layers: X below, its outward normal +z.
+    const double mid[3][3] = {{.5, .5, 0}, {0, .5, .5}, {.5, 0, .5}};
+    for (size_t l = 1; l < L; ++l)
+        for (size_t t = 0; t < T; ++t) {
+            const size_t p1 = (l - 1) * T + t, p2 = l * T + t;
+            const int X = prismBody[p1], Y = prismBody[p2];
+            if (X < 0 || Y < 0 || X == Y) continue;
+            const auto& v = tri[t];
+            const std::array<double, 2> q[3] = {nodes[size_t(v[0])], nodes[size_t(v[1])], nodes[size_t(v[2])]};
+            const double A = .5 * ((q[1][0] - q[0][0]) * (q[2][1] - q[0][1]) - (q[2][0] - q[0][0]) * (q[1][1] - q[0][1]));
+            area[{X, Y}] += A;
+            area[{Y, X}] += A;
+            if (!gapTerm) continue;
+            for (const auto& lam : mid) {
+                const Vec B1 = prismB(m, a, p1, lam[0], lam[1], 1), B2 = prismB(m, a, p2, lam[0], lam[1], 0);
+                auto w = [&](int body) {
+                    double s = 0;
+                    for (size_t i = 0; i < 3; ++i) s += lam[i] * share(body, l * N + size_t(v[i]));
+                    return s;
+                };
+                const Vec x{lam[0] * q[0][0] + lam[1] * q[1][0] + lam[2] * q[2][0], lam[0] * q[0][1] + lam[1] * q[1][1] + lam[2] * q[2][1], m.z[l]};
+                point(X, Y, p1, B1, p2, B2, 1, 0, 1, w(X), w(Y), Vec{0, 0, 1}, x, A / 3);
+            }
+        }
+}
 } // namespace
 
 std::vector<BodyForce> partitionVirtualWork(const PrismMesh& m, const std::vector<double>& a, const std::vector<int>& prismClass,
@@ -354,17 +515,24 @@ std::vector<BodyForce> partitionVirtualWork(const PrismMesh& m, const std::vecto
 }
 
 std::vector<BodyForce> contactVirtualWork(const PrismMesh& m, const std::vector<double>& a, const std::vector<int>& prismBody,
-                                          const std::vector<uint8_t>& magnetic, int bodies, const ContactVirtualWorkOptions& options) {
+                                          const std::vector<uint8_t>& kind, int bodies, const ContactVirtualWorkOptions& options) {
     require(bodies >= 0, "Negative body count");
-    require(prismBody.size() == m.prisms() && magnetic.size() == m.prisms(), "Prism body size mismatch");
+    require(prismBody.size() == m.prisms() && kind.size() == m.prisms(), "Prism body size mismatch");
     require(a.size() == m.edges(), "Edge vector size mismatch");
     require(bool(options.stress), "contactVirtualWork needs the material stress");
     const size_t N = m.sectionNodes(), T = m.sectionTriangles(), NN = m.nodes(), P = m.prisms();
     const int boundary = bodies, seeds = bodies + 1;
 
-    // The bodies touching every node (with whether they are magnetised there), in prism order; most nodes touch one.
+    // The bodies touching every node (with their priority as owners there, the largest over their prisms), in prism
+    // order; most nodes touch one.
+    const bool low = options.owners == ContactOwners::LowPermeability;
+    auto priority = [&](size_t p) -> uint8_t {
+        require(kind[p] <= kMagnet, "Contact kind out of range");
+        if (low) return kind[p] == kMagnet ? 3 : kind[p] == kNonMagnetic ? 2 : 1;
+        return kind[p] == kNonMagnetic ? 1 : 2; // Magnetised: iron and magnets alike
+    };
     std::vector<int> first(NN, -1);
-    std::vector<uint8_t> firstMagnetic(NN, 0);
+    std::vector<uint8_t> firstPriority(NN, 0);
     std::map<size_t, std::vector<std::pair<int, uint8_t>>> more;
     for (size_t p = 0; p < P; ++p) {
         const int b = prismBody[p];
@@ -373,37 +541,126 @@ std::vector<BodyForce> contactVirtualWork(const PrismMesh& m, const std::vector<
         const size_t t = p % T, l = p / T;
         for (size_t k = 0; k < 6; ++k) {
             const size_t i = representative(m, (l + k / 3) * N + size_t(m.section.triangles[t][k % 3]));
+            const uint8_t q = priority(p);
             if (first[i] == -1 || first[i] == b) {
                 first[i] = b;
-                firstMagnetic[i] = firstMagnetic[i] || magnetic[p];
+                firstPriority[i] = std::max(firstPriority[i], q);
                 continue;
             }
             auto& list = more[i];
             auto it = std::find_if(list.begin(), list.end(), [b](const auto& e) { return e.first == b; });
-            if (it == list.end()) list.push_back({b, magnetic[p]});
-            else it->second = it->second || magnetic[p];
+            if (it == list.end()) list.push_back({b, q});
+            else it->second = std::max(it->second, q);
         }
     }
-    // Owners: a node where bodies meet is shared equally by the magnetised ones among them, else by all of them; a
-    // node of the boundary that no body touches is the boundary's.
+    // Owners: a node where bodies meet is shared equally by those of the highest priority among them; a node of the
+    // boundary that no body touches is the boundary's.
     NodeOwners own;
     own.start.resize(NN + 1, 0);
     for (size_t i = 0; i < NN; ++i) {
         if (first[i] >= 0) {
-            std::vector<std::pair<int, uint8_t>> touching{{first[i], firstMagnetic[i]}};
+            std::vector<std::pair<int, uint8_t>> touching{{first[i], firstPriority[i]}};
             if (const auto it = more.find(i); it != more.end()) touching.insert(touching.end(), it->second.begin(), it->second.end());
             std::sort(touching.begin(), touching.end());
-            const bool anyMagnetic = std::any_of(touching.begin(), touching.end(), [](const auto& e) { return e.second != 0; });
+            uint8_t top = 0;
+            for (const auto& e : touching) top = std::max(top, e.second);
             size_t owners = 0;
-            for (const auto& e : touching) owners += !anyMagnetic || e.second ? 1 : 0;
+            for (const auto& e : touching) owners += e.second == top ? 1 : 0;
             for (const auto& e : touching)
-                if (!anyMagnetic || e.second) own.entries.push_back({e.first, 1.0 / double(owners)});
+                if (e.second == top) own.entries.push_back({e.first, 1.0 / double(owners)});
         } else if (wallNode(m, i, options.wallEnds)) {
             own.entries.push_back({boundary, 1.0});
         }
         own.start[i + 1] = own.entries.size();
     }
     // every prism where a weight varies, with its material's stress
-    return prismVirtualWork(m, a, own, seeds, [](size_t) { return true; }, options.stress, options.torqueCentre, options.weightPower);
+    std::vector<BodyForce> out =
+        prismVirtualWork(m, a, own, seeds, [](size_t) { return true; }, options.stress, options.torqueCentre, options.weightPower);
+    // the contacts: the force across a vanishing air gap
+    require(!options.vanishingGap || bool(options.intensity), "contactVirtualWork needs the material's H for the contacts");
+    std::map<std::pair<int, int>, double> area;
+    contactFaces(m, a, prismBody, own, options, options.vanishingGap, out, area);
+    if (!options.current) return out;
+
+    // Bodies of non-magnetic prisms only (coils): the Lorentz force int J x B dV, in fixed chunks summed in order
+    std::vector<uint8_t> plain(static_cast<size_t>(bodies), 1), present(static_cast<size_t>(bodies), 0);
+    for (size_t p = 0; p < P; ++p)
+        if (prismBody[p] >= 0) {
+            present[size_t(prismBody[p])] = 1;
+            if (kind[p] != kNonMagnetic) plain[size_t(prismBody[p])] = 0;
+        }
+    for (int b = 0; b < bodies; ++b) plain[size_t(b)] = plain[size_t(b)] && present[size_t(b)];
+    if (std::none_of(plain.begin(), plain.end(), [](uint8_t v) { return v != 0; })) return out;
+    const double kBary[3][3] = {{.5, .5, 0}, {0, .5, .5}, {.5, 0, .5}};
+    const double kZeta[2] = {.5 - 0.28867513459481288225, .5 + 0.28867513459481288225};
+    const size_t chunk = 1024;
+    const int chunks = int((P + chunk - 1) / chunk);
+    std::vector<std::vector<BodyForce>> partial(static_cast<size_t>(chunks), std::vector<BodyForce>(static_cast<size_t>(bodies)));
+    const Vec& o = options.torqueCentre;
+#pragma omp parallel for schedule(dynamic, 4)
+    for (int c = 0; c < chunks; ++c)
+        for (size_t p = size_t(c) * chunk; p < std::min(P, size_t(c + 1) * chunk); ++p) {
+            const int b = prismBody[p];
+            if (b < 0 || !plain[size_t(b)]) continue;
+            const size_t t = p % T, l = p / T;
+            const auto& v = m.section.triangles[t];
+            const std::array<double, 2> q[3] = {m.section.nodes[size_t(v[0])], m.section.nodes[size_t(v[1])], m.section.nodes[size_t(v[2])]};
+            const double twice = (q[1][0] - q[0][0]) * (q[2][1] - q[0][1]) - (q[2][0] - q[0][0]) * (q[1][1] - q[0][1]);
+            const double h = m.z[l + 1] - m.z[l], w = twice / 2 / 3 * h / 2;
+            BodyForce& acc = partial[size_t(c)][size_t(b)];
+            for (const auto& lam : kBary)
+                for (double zeta : kZeta) {
+                    const Vec x{lam[0] * q[0][0] + lam[1] * q[1][0] + lam[2] * q[2][0], lam[0] * q[0][1] + lam[1] * q[1][1] + lam[2] * q[2][1],
+                                m.z[l] + zeta * h};
+                    const Vec J = options.current(p, x);
+                    if (J[0] == 0 && J[1] == 0 && J[2] == 0) continue;
+                    const Vec B = prismB(m, a, p, lam[0], lam[1], zeta);
+                    const Vec f{w * (J[1] * B[2] - J[2] * B[1]), w * (J[2] * B[0] - J[0] * B[2]), w * (J[0] * B[1] - J[1] * B[0])};
+                    const Vec r{x[0] - o[0], x[1] - o[1], x[2] - o[2]};
+                    for (size_t i = 0; i < 3; ++i) acc.force[i] += f[i];
+                    acc.torque[0] += r[1] * f[2] - r[2] * f[1];
+                    acc.torque[1] += r[2] * f[0] - r[0] * f[2];
+                    acc.torque[2] += r[0] * f[1] - r[1] * f[0];
+                }
+        }
+    std::vector<BodyForce> lorentz(static_cast<size_t>(bodies));
+    for (const auto& part : partial)
+        for (int b = 0; b < bodies; ++b)
+            for (size_t i = 0; i < 3; ++i) {
+                lorentz[size_t(b)].force[i] += part[size_t(b)].force[i];
+                lorentz[size_t(b)].torque[i] += part[size_t(b)].torque[i];
+            }
+    // The row becomes the Lorentz force; the difference goes to the other bodies it touches by contact area (the
+    // boundary when there are none), so the rows still add up to zero. The boundary under a coil that touches a body
+    // gets none of it: the virtual work gets the group of touching bodies right (coil sides through the end planes,
+    // uncurrented: the coils' virtual work took 4.5 % of the stator's axial reaction, which now balances the rotor's).
+    for (int b = 0; b < bodies; ++b) {
+        if (!plain[size_t(b)]) continue;
+        Vec df{}, dt{};
+        for (size_t i = 0; i < 3; ++i) {
+            df[i] = out[size_t(b)].force[i] - lorentz[size_t(b)].force[i];
+            dt[i] = out[size_t(b)].torque[i] - lorentz[size_t(b)].torque[i];
+        }
+        double total = 0;
+        for (auto it = area.lower_bound({b, -1}); it != area.end() && it->first.first == b; ++it)
+            if (!plain[size_t(it->first.second)]) total += it->second;
+        const double size = std::sqrt(df[0] * df[0] + df[1] * df[1] + df[2] * df[2]);
+        auto give = [&](int to, double share) {
+            for (size_t i = 0; i < 3; ++i) {
+                out[size_t(to)].force[i] += share * df[i];
+                out[size_t(to)].torque[i] += share * dt[i];
+            }
+            out[size_t(to)].scale += share * size;
+        };
+        if (total > 0) {
+            for (auto it = area.lower_bound({b, -1}); it != area.end() && it->first.first == b; ++it)
+                if (!plain[size_t(it->first.second)]) give(it->first.second, it->second / total);
+        } else {
+            give(boundary, 1);
+        }
+        out[size_t(b)].force = lorentz[size_t(b)].force;
+        out[size_t(b)].torque = lorentz[size_t(b)].torque;
+    }
+    return out;
 }
 } // namespace omfdm::d3

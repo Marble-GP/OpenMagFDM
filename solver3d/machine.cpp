@@ -483,10 +483,10 @@ MachineSolution QuasiStaticMachine::solve(const MachineState& state, bool warmSt
     for (size_t k = 0; k < coilFaces_.size(); ++k) windingOf[size_t(coilFaces_[k])] = int(k);
     pm.windings.resize(coilFaces_.size());
     std::vector<int> forceClass(model_.virtualWork ? P : 0, 0);
-    // body forces: every solid prism in a body (the faces' bodies, the others in body `bodies`), iron and magnets flagged
+    // body forces: every solid prism in a body (the faces' bodies, the others in body `bodies`), with its ContactKind
     const bool bodies = model_.bodies > 0;
     std::vector<int> prismBody(bodies ? P : 0, -1);
-    std::vector<uint8_t> prismMagnetic(bodies ? P : 0, 0);
+    std::vector<uint8_t> prismKind(bodies ? P : 0, kNonMagnetic);
     for (size_t p = 0; p < P; ++p) {
         const size_t t = p % T;
         const int f = mesh.section.region[t];
@@ -511,7 +511,7 @@ MachineSolution QuasiStaticMachine::solve(const MachineState& state, bool warmSt
             forceClass[p] = rotorTriangle_[t] ? 2 : 1;
         if (bodies && (carries || magnetised)) {
             prismBody[p] = model_.faceBody[size_t(f)] >= 0 ? model_.faceBody[size_t(f)] : model_.bodies;
-            prismMagnetic[p] = magnetised;
+            prismKind[p] = !magnetised ? kNonMagnetic : magnet ? kMagnet : kSoft;
         }
         if (!inside) continue;
         pm.nu[p] = 1 / (kMu0 * m.mur);
@@ -626,9 +626,11 @@ MachineSolution QuasiStaticMachine::solve(const MachineState& state, bool warmSt
         const size_t L = mesh.layers();
         vo.wallEnds = true;
         for (size_t t = 0; t < T && vo.wallEnds; ++t)
-            vo.wallEnds = !prismMagnetic[t] && !prismMagnetic[(L - 1) * T + t];
+            vo.wallEnds = prismKind[t] == kNonMagnetic && prismKind[(L - 1) * T + t] == kNonMagnetic;
         vo.stress = [&pm](size_t p, const Vec& B, double S[3][3]) { prismStress(pm, p, B, S); };
-        out.bodyForces = contactVirtualWork(mesh, r.a, prismBody, prismMagnetic, model_.bodies + 1, vo);
+        vo.intensity = [&pm](size_t p, const Vec& B, double nu[2]) { return prismH(pm, p, B, nu); };
+        vo.current = [&pm](size_t p, const Vec&) { return pm.current[p]; };
+        out.bodyForces = contactVirtualWork(mesh, r.a, prismBody, prismKind, model_.bodies + 1, vo);
     }
     if (sector) // a body and its copies in every sector: the axial parts add up, the in-plane parts cancel
         for (auto* rows : {&out.virtualWork, &out.bodyForces})

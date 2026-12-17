@@ -1534,7 +1534,8 @@ int runMachineCase(const fs::path& yaml, const fs::path& output, const CaseHooks
             for (size_t k = 0; k < bodyName.size(); ++k) (bodyReported[k] ? reported : other).push_back(bodyName[k]);
             report["forces"] = {{"bodies", reported},
                                 {"other_bodies", other},
-                                {"method", "virtual work (partition of unity; contacts shared by the magnetised parts, the boundary under a body moves with it)"},
+                                {"method", "virtual work (partition of unity; contacts as a vanishing air gap, moved with the lower-permeability part; "
+                                           "coils take their Lorentz force; the boundary under a body moves with it)"},
                                 {"details", "Forces/forces.csv"}};
         }
         report["steps"] = {{"total", c.totalSteps},

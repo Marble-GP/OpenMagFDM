@@ -1530,8 +1530,11 @@ PrismResult solvePrism(const PrismModel& model, const MagnetoOptions& options, c
     return nonlinear ? solveNewton(model, options, newton) : solveLinear(model, options);
 }
 
-void prismStress(const PrismModel& model, size_t p, const Vec& B, double T[3][3]) {
-    // the law as lawPass evaluates it: isotropic over all of B, or laminated (in-plane law over B_xy, axial over B_z)
+namespace {
+// H and the energy density of prism p's law at B, as lawPass evaluates it: isotropic over all of B, or laminated
+// (in-plane law over B_xy, axial over B_z); without the magnetisation. nu: the secant reluctivities in the plane and
+// along z.
+Vec lawH(const PrismModel& model, size_t p, const Vec& B, double& energy, double nuOut[2] = nullptr) {
     const BHCurve* curve = model.curve.empty() ? nullptr : model.curve[p];
     const bool lam = laminated(model, p);
     const Vec Bp = lam ? Vec{B[0], B[1], 0} : B;
@@ -1556,7 +1559,18 @@ void prismStress(const PrismModel& model, size_t p, const Vec& B, double T[3][3]
             e += .5 * nuz * bz * bz;
         }
     }
-    const Vec H = lam ? Vec{nu * B[0], nu * B[1], nuz * B[2]} : Vec{nu * B[0], nu * B[1], nu * B[2]};
+    energy = e;
+    if (nuOut) {
+        nuOut[0] = nu;
+        nuOut[1] = nuz;
+    }
+    return lam ? Vec{nu * B[0], nu * B[1], nuz * B[2]} : Vec{nu * B[0], nu * B[1], nu * B[2]};
+}
+} // namespace
+
+void prismStress(const PrismModel& model, size_t p, const Vec& B, double T[3][3]) {
+    double e = 0;
+    const Vec H = lawH(model, p, B, e);
     const double coenergy = dot(H, B) - e;
     for (int i = 0; i < 3; ++i)
         for (int j = 0; j < 3; ++j) T[i][j] = H[size_t(i)] * B[size_t(j)] - (i == j ? coenergy : 0);
@@ -1566,5 +1580,13 @@ void prismStress(const PrismModel& model, size_t p, const Vec& B, double T[3][3]
     const double mb = dot(M, B);
     for (int i = 0; i < 3; ++i)
         for (int j = 0; j < 3; ++j) T[i][j] += -M[size_t(i)] * B[size_t(j)] - B[size_t(i)] * M[size_t(j)] + (i == j ? mb : 0);
+}
+
+Vec prismH(const PrismModel& model, size_t p, const Vec& B, double* nu) {
+    double e = 0;
+    Vec H = lawH(model, p, B, e, nu);
+    if (!model.magnetization.empty())
+        for (size_t i = 0; i < 3; ++i) H[i] -= model.magnetization[p][i];
+    return H;
 }
 } // namespace omfdm::d3

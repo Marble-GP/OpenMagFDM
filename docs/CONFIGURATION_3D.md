@@ -409,25 +409,31 @@ sides gets two rows, `name@rotor` and `name@stator`. Rows are the whole
 stack [N, N m], torques about the origin (the rotation axis is z).
 
 - A body surrounded by air gets the force of the field around it.
-- Where two magnetised parts (iron, magnets) touch, the force on their common
-  surface is shared equally; where iron or a magnet touches a coil, it goes
-  to the iron or magnet. A cut through one material carries no force, so a
-  tooth made a material of its own gets the force on its surfaces in air.
+- Where parts touch, each gets the force across a vanishing air gap between
+  them: a magnet on iron gets the attraction that holds it there, and the iron
+  the opposite. A tooth made a material of its own gets the force on its
+  surfaces in air and the pull of the rest of the core across the cut.
 - The boundary under a body is the body's outer surface, with no field
   beyond it: it moves with the body. A stator whose outer circle is the
   boundary gets its whole force.
 - The bottom and top planes are boundary when the air layers keep the iron and
   magnets off them (coil sides may run through them, as `extended` coil ends
   do); iron that reaches them (an extruded model) leaves them free.
-- A coil's row is the Lorentz force on its current, ring ends excluded.
+- A coil's row (any material with `mu_r` 1, no B-H curve and no magnet) is the
+  Lorentz force on its current, ring ends excluded; the iron it lies on gets
+  the rest of their joint force.
 - `_other` is the sum of the materials without `calc_force`, the end rings
   and the boundary: all rows of a step add up to zero.
 
-Parts in contact share their surface force by the rule above, so a row is a
-share of an assembly's force, not the force needed to pull the part away.
 The sum of the rows of an assembly (for example the rotor core and its
 magnets) is the assembly's force; the rotor's torque agrees with the Arkkio
-torque of `Torque/torque.csv` to the mesh error.
+torque of `Torque/torque.csv` to the mesh error. A single part's row converges
+more slowly: the force across a contact is evaluated on the contact faces
+(the attraction of a magnet on iron is about 1.5 % low with 50 elements
+across the magnet, and the error halves with the element size). The row of a
+part inside an assembly, such as a magnet buried in a rotor core, is a small
+difference of large forces on its faces: give it a few elements across (the
+section mesh `parts` sizes), and read the assembly's sum for the torque.
 
 ## Rotor steps
 
