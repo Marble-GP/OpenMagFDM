@@ -2054,9 +2054,14 @@ FemEngine::ContactForces FemEngine::contactForces(const ForceClusters& fc) const
     // configured material (sign twins with their material; an anti-aliased
     // shade with the solid it touches, else with the other solids). A piece
     // is a body within one contact cluster. Weights: 1 on a piece's nodes, 0
-    // on other pieces' nodes. A node shared by pieces goes to the magnetised
-    // ones in equal shares (to all of them when none is), so a coil on iron
-    // gives its contact nodes to the iron. A wall node that no solid touches
+    // on other pieces' nodes. A node shared by pieces goes to the ones that
+    // move under the virtual displacement, in equal shares: magnets, then
+    // non-magnetic solids (coils), then soft iron, whose stress (~1/mu_r) is
+    // the smallest (kContactMagnetisedOwners: the magnetised ones, the former
+    // rule). The force across the contact is the vanishing-gap term per
+    // contact edge below, and a piece of non-magnetic solids only takes its
+    // Lorentz force (the rest of its virtual work goes to the pieces it
+    // touches). A wall node that no solid touches
     // belongs to the walls; a wall node under a solid moves with it. On a free
     // node the clusters and the walls share the weight by the inverse fourth
     // power of the graph distance, g_C = w(d_C) / (sum_D w(d_D) + w(d_wall)),
@@ -2115,27 +2120,46 @@ FemEngine::ContactForces FemEngine::contactForces(const ForceClusters& fc) const
         triPiece[ti] = ins.first->second;
     }
     const int P = (int)pieceBody.size();
-    // Owners of each node class: the pieces touching it, the magnetised ones first.
-    std::vector<std::vector<int>> touch(nVert), touchMag(nVert);
+    // Owners of each node class: the pieces touching it with the highest
+    // priority of their elements there (magnet 3, non-magnetic 2, soft iron
+    // 1; the former rule: magnetised 1, others 0). A piece of non-magnetic
+    // elements only is plain (its row is its Lorentz force). An anti-aliased
+    // shade counts as the material of the body it joined (a shade between a
+    // coil and iron, mu_r ~ 500, keeps the coil plain).
+    auto priority = [&](int mid) {
+        const auto& md = matData_[mid];
+        if (kContactMagnetisedOwners) return md.isMagnetic() ? 1 : 0;
+        return md.hasMagnetization ? 3 : !md.isMagnetic() ? 2 : 1;
+    };
+    std::vector<std::vector<int>> touch(nVert);
+    std::vector<int> topPriority(nVert, -1);
+    std::vector<char> plain(P, 1);
     for (int ti = 0; ti < nTri; ++ti) {
         const int p = triPiece[ti];
         if (p < 0) continue;
-        const bool mag = matData_[mesh_.triangles[ti].material].isMagnetic();
+        int mid = mesh_.triangles[ti].material;
+        if (matData_[mid].antiAliased && pieceBody[p] < nBase) mid = pieceBody[p];
+        if (matData_[mid].isMagnetic()) plain[p] = 0;
+        const int q = priority(mid);
         for (int a = 0; a < 3; ++a) {
             const int r = root[mesh_.triangles[ti].v[a]];
-            auto& all = touch[r];
-            if (std::find(all.begin(), all.end(), p) == all.end()) all.push_back(p);
-            if (mag) {
-                auto& m = touchMag[r];
-                if (std::find(m.begin(), m.end(), p) == m.end()) m.push_back(p);
-            }
+            if (q > topPriority[r]) { topPriority[r] = q; touch[r].clear(); }
+            if (q == topPriority[r] && std::find(touch[r].begin(), touch[r].end(), p) == touch[r].end()) touch[r].push_back(p);
         }
     }
-    for (int r = 0; r < nVert; ++r) {
-        std::sort(touch[r].begin(), touch[r].end());
-        std::sort(touchMag[r].begin(), touchMag[r].end());
-        if (!touchMag[r].empty()) touch[r].swap(touchMag[r]); // the owners
+    if (kContactShareOpenEnds && !kContactMagnetisedOwners) {
+        // a contact node that a non-body element touches too: all touching pieces
+        std::vector<char> open(nVert, 0);
+        std::vector<std::vector<int>> all(nVert);
+        for (int ti = 0; ti < nTri; ++ti)
+            for (int a = 0; a < 3; ++a) {
+                const int r = root[mesh_.triangles[ti].v[a]];
+                if (triPiece[ti] < 0) open[r] = 1;
+                else if (std::find(all[r].begin(), all[r].end(), triPiece[ti]) == all[r].end()) all[r].push_back(triPiece[ti]);
+            }
+        for (int r = 0; r < nVert; ++r) if (open[r] && all[r].size() > 1) touch[r] = all[r];
     }
+    for (int r = 0; r < nVert; ++r) std::sort(touch[r].begin(), touch[r].end()); // the owners
     // Seeds: the pieces of the clusters with a calc_force member (their
     // weights are needed), each other cluster as a whole (it only enters the
     // sum below), and the walls where a wall node is free of solids.
@@ -2245,8 +2269,8 @@ FemEngine::ContactForces FemEngine::contactForces(const ForceClusters& fc) const
         const double x = distWeight(dist[k][r]), sum = pieceSum[f][r];
         return sum > 0.0 ? clusterWeight[f][r] * (x == sum ? 1.0 : x / sum) : 0.0;
     };
-    // Element field: B, H = nu B - M and the stress T (row-major xx, xy, yx, yy).
-    auto elementStress = [&](int ti, double B[2], double H[2], double T[4], double g[3][2], double& area) {
+    // Element field: B, H = nu B - M, the secant nu and the stress T (row-major xx, xy, yx, yy).
+    auto elementStress = [&](int ti, double B[2], double H[2], double T[4], double g[3][2], double& area, double& nuOut) {
         const auto& t = mesh_.triangles[ti];
         double signedArea = 0.0;
         triangleGradients(mesh_.vertices[t.v[0]].p, mesh_.vertices[t.v[1]].p, mesh_.vertices[t.v[2]].p, g, area, signedArea);
@@ -2254,6 +2278,7 @@ FemEngine::ContactForces FemEngine::contactForces(const ForceClusters& fc) const
         elementFluxDensity(A_, t.v, g, B[0], B[1]);
         const double b = std::hypot(B[0], B[1]);
         const double nu = evalNu(b, t.material), coenergy = coEnergyDensity(b, t.material);
+        nuOut = nu;
         const double mx = ti < (int)elemMx_.size() ? elemMx_[ti] : 0.0, my = ti < (int)elemMy_.size() ? elemMy_[ti] : 0.0;
         H[0] = nu*B[0] - mx; H[1] = nu*B[1] - my;
         T[0] = nu*B[0]*B[0] - coenergy; T[3] = nu*B[1]*B[1] - coenergy; T[1] = T[2] = nu*B[0]*B[1];
@@ -2273,8 +2298,8 @@ FemEngine::ContactForces FemEngine::contactForces(const ForceClusters& fc) const
             varies = varies || w[3*p] != w[3*p + 1] || w[3*p + 1] != w[3*p + 2];
         }
         if (!varies) continue;
-        double g[3][2], area = 0.0, B[2], H[2], T[4];
-        elementStress(ti, B, H, T, g, area);
+        double g[3][2], area = 0.0, B[2], H[2], T[4], nu = 0.0;
+        elementStress(ti, B, H, T, g, area, nu);
         if (area < kDegenerate) continue;
         const double Txx = T[0], Txy = T[1], Tyx = T[2], Tyy = T[3];
         const auto& p0 = mesh_.vertices[t.v[0]].p;
@@ -2295,10 +2320,13 @@ FemEngine::ContactForces FemEngine::contactForces(const ForceClusters& fc) const
     // contact), a mix of the two materials: a magnet on iron came out
     // repelled. The force on a body in contact is that across a vanishing air
     // gap, T_gap n with B_gap = B_n n + mu0 H_t t (B_n and H_t are
-    // continuous), so each contact edge adds
+    // continuous; H_t of the two sides weighted by their permeability 1/nu,
+    // the low-permeability side's being the accurate one), so each contact
+    // edge adds
     //   C = L [T_gap - (w_Y T_X + w_X T_Y) / (w_X + w_Y)] n_X
-    // to X and -C to Y: the rows still balance exactly, and a coil on iron
-    // (T_coil = T_gap, w_coil = 0) gets nothing.
+    // to X and -C to Y: the rows still balance exactly. The contact length
+    // of each pair of pieces is kept for the Lorentz rows below.
+    std::map<std::pair<int,int>, double> contactLength;
     std::map<std::pair<int,int>, std::vector<std::array<int,3>>> solidEdges;
     for (int ti = 0; ti < nTri; ++ti) {
         if (triPiece[ti] < 0) continue;
@@ -2318,9 +2346,9 @@ FemEngine::ContactForces FemEngine::contactForces(const ForceClusters& fc) const
         const int a1 = kv.second[0][1], b1 = kv.second[0][2];
         int a2 = kv.second[1][1], b2 = kv.second[1][2];
         if (root[a2] != root[a1]) std::swap(a2, b2);
-        double g[3][2], area1 = 0.0, area2 = 0.0, B1[2], H1[2], T1[4], B2[2], H2[2], T2[4];
-        elementStress(t1, B1, H1, T1, g, area1);
-        elementStress(t2, B2, H2, T2, g, area2);
+        double g[3][2], area1 = 0.0, area2 = 0.0, B1[2], H1[2], T1[4], B2[2], H2[2], T2[4], nu1 = 0.0, nu2 = 0.0;
+        elementStress(t1, B1, H1, T1, g, area1, nu1);
+        elementStress(t2, B2, H2, T2, g, area2, nu2);
         if (area1 < kDegenerate || area2 < kDegenerate) continue;
         const auto& pa = mesh_.vertices[a1].p;
         const auto& pb = mesh_.vertices[b1].p;
@@ -2355,7 +2383,8 @@ FemEngine::ContactForces FemEngine::contactForces(const ForceClusters& fc) const
         if (nx*(pc.x - pa.x) + ny*(pc.y - pa.y) > 0.0) { nx = -nx; ny = -ny; }
         const double tx = -ny, ty = nx;
         const double bn = 0.5*((B1[0] + B2[0])*nx + (B1[1] + B2[1])*ny);
-        const double ht = 0.5*((H1[0] + H2[0])*tx + (H1[1] + H2[1])*ty);
+        const double ht1 = H1[0]*tx + H1[1]*ty, ht2 = H2[0]*tx + H2[1]*ty;
+        const double ht = kContactMagnetisedOwners || !(nu1 + nu2 > 0.0) ? 0.5*(ht1 + ht2) : (ht1*nu2 + ht2*nu1) / (nu1 + nu2);
         const double gx = bn*nx + kMu0*ht*tx, gy = bn*ny + kMu0*ht*ty;
         const double g2 = 0.5*(gx*gx + gy*gy);
         const double Tg[4] = {(gx*gx - g2)/kMu0, gx*gy/kMu0, gy*gx/kMu0, (gy*gy - g2)/kMu0};
@@ -2369,6 +2398,72 @@ FemEngine::ContactForces FemEngine::contactForces(const ForceClusters& fc) const
         const double tq = mx*fy - my*fx;
         piece[q1].fx += fx; piece[q1].fy += fy; piece[q1].tq += tq;
         piece[q2].fx -= fx; piece[q2].fy -= fy; piece[q2].tq -= tq;
+        contactLength[{q1, q2}] += L;
+        contactLength[{q2, q1}] += L;
+    }
+    // Plain pieces (non-magnetic elements only, coils): their row is the
+    // Lorentz force int J ez x B dA (B constant per element, the torque at the
+    // centroid exact). The rest of their virtual work goes to the non-plain
+    // pieces they touch, by contact length; else (touching at a corner, or
+    // through another coil) to the non-plain pieces of their cluster, by
+    // contact length with the cluster's plain pieces, else in equal shares:
+    // the sum over a cluster with a non-plain piece stays its virtual work
+    // (touching plain pieces alone sum their Lorentz forces). From the
+    // virtual work a coil on iron was 5 % off its Lorentz force (the iron's
+    // own stress there is as large as the slot field's).
+    if (!kContactMagnetisedOwners) {
+        std::vector<int> forceOfPiece(P, -1);
+        for (int k = 0; k < K; ++k) forceOfPiece[forcePiece[k]] = k;
+        std::vector<BodyForce> lorentz(K);
+        for (int ti = 0; ti < nTri; ++ti) {
+            const int p = triPiece[ti];
+            if (p < 0 || !plain[p] || forceOfPiece[p] < 0) continue;
+            const double jz = appliedJz(mesh_.triangles[ti].material);
+            if (jz == 0.0) continue;
+            const auto& t = mesh_.triangles[ti];
+            double g[3][2], area = 0.0, signedArea = 0.0, B[2] = {0.0, 0.0};
+            triangleGradients(mesh_.vertices[t.v[0]].p, mesh_.vertices[t.v[1]].p, mesh_.vertices[t.v[2]].p, g, area, signedArea);
+            if (area < kDegenerate) continue;
+            elementFluxDensity(A_, t.v, g, B[0], B[1]);
+            const auto& p0 = mesh_.vertices[t.v[0]].p;
+            const auto& p1 = mesh_.vertices[t.v[1]].p;
+            const auto& p2 = mesh_.vertices[t.v[2]].p;
+            const double cx = (p0.x + p1.x + p2.x) / 3.0, cy = (p0.y + p1.y + p2.y) / 3.0;
+            BodyForce& l = lorentz[forceOfPiece[p]];
+            l.fx -= jz * B[1] * area;
+            l.fy += jz * B[0] * area;
+            l.tq += jz * (cx * B[0] + cy * B[1]) * area;
+        }
+        // contact length of each non-plain piece with plain ones (the cluster fallback)
+        std::vector<double> plainContact(K, 0.0);
+        for (const auto& kv : contactLength)
+            if (plain[forcePiece[kv.first.first]] && !plain[forcePiece[kv.first.second]]) plainContact[kv.first.second] += kv.second;
+        std::vector<double> share(K);
+        for (int k = 0; k < K; ++k) {
+            if (!plain[forcePiece[k]]) continue;
+            const double dx = piece[k].fx - lorentz[k].fx, dy = piece[k].fy - lorentz[k].fy, dt = piece[k].tq - lorentz[k].tq;
+            const int c = pieceCluster[forcePiece[k]];
+            auto receiver = [&](int j) { return !plain[forcePiece[j]] && pieceCluster[forcePiece[j]] == c; };
+            double total = 0.0;
+            for (int rule = 0; rule < 3 && !(total > 0.0); ++rule)
+                for (int j = 0; j < K; ++j) {
+                    share[j] = 0.0;
+                    if (!receiver(j)) continue;
+                    if (rule == 0) {
+                        const auto it = contactLength.find({k, j});
+                        share[j] = it != contactLength.end() ? it->second : 0.0;
+                    } else {
+                        share[j] = rule == 1 ? plainContact[j] : 1.0;
+                    }
+                    total += share[j];
+                }
+            for (int j = 0; j < K && total > 0.0; ++j) {
+                if (share[j] == 0.0) continue;
+                const double s = share[j] / total;
+                piece[j].fx += s * dx; piece[j].fy += s * dy; piece[j].tq += s * dt;
+            }
+            piece[k].fx = lorentz[k].fx; piece[k].fy = lorentz[k].fy; piece[k].tq = lorentz[k].tq;
+        }
     }
     for (int k = 0; k < K; ++k) {
         const int p = forcePiece[k];

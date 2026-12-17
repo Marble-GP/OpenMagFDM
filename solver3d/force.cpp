@@ -531,12 +531,18 @@ std::vector<BodyForce> contactVirtualWork(const PrismMesh& m, const std::vector<
         if (low) return kind[p] == kMagnet ? 3 : kind[p] == kNonMagnetic ? 2 : 1;
         return kind[p] == kNonMagnetic ? 1 : 2; // Magnetised: iron and magnets alike
     };
+    const bool shareOpen = low && options.shareOpenContacts;
     std::vector<int> first(NN, -1);
-    std::vector<uint8_t> firstPriority(NN, 0);
+    std::vector<uint8_t> firstPriority(NN, 0), open(shareOpen ? NN : 0, 0);
     std::map<size_t, std::vector<std::pair<int, uint8_t>>> more;
     for (size_t p = 0; p < P; ++p) {
         const int b = prismBody[p];
-        if (b < 0) continue;
+        if (b < 0) { // an air prism: its nodes are open (a contact there opens into air)
+            const size_t t = p % T, l = p / T;
+            if (shareOpen)
+                for (size_t k = 0; k < 6; ++k) open[representative(m, (l + k / 3) * N + size_t(m.section.triangles[t][k % 3]))] = 1;
+            continue;
+        }
         require(b < bodies, "Prism body out of range");
         const size_t t = p % T, l = p / T;
         for (size_t k = 0; k < 6; ++k) {
@@ -553,8 +559,8 @@ std::vector<BodyForce> contactVirtualWork(const PrismMesh& m, const std::vector<
             else it->second = std::max(it->second, q);
         }
     }
-    // Owners: a node where bodies meet is shared equally by those of the highest priority among them; a node of the
-    // boundary that no body touches is the boundary's.
+    // Owners: a node where bodies meet is shared equally by those of the highest priority among them (by all of them
+    // where it opens into air, shareOpenContacts); a node of the boundary that no body touches is the boundary's.
     NodeOwners own;
     own.start.resize(NN + 1, 0);
     for (size_t i = 0; i < NN; ++i) {
@@ -564,6 +570,8 @@ std::vector<BodyForce> contactVirtualWork(const PrismMesh& m, const std::vector<
             std::sort(touching.begin(), touching.end());
             uint8_t top = 0;
             for (const auto& e : touching) top = std::max(top, e.second);
+            if (shareOpen && open[i] && touching.size() > 1)
+                for (auto& e : touching) e.second = top;
             size_t owners = 0;
             for (const auto& e : touching) owners += e.second == top ? 1 : 0;
             for (const auto& e : touching)

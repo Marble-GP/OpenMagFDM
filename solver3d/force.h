@@ -111,6 +111,12 @@ struct ContactVirtualWorkOptions {
     // then wrong, their sum is not)
     bool vanishingGap = true;
     ContactOwners owners = ContactOwners::LowPermeability;
+    // LowPermeability: contact nodes an air prism touches too (where the contact opens into air) shared equally by the
+    // touching bodies, not by priority. Off: it brings the normal force of a magnet on iron with aligned ends closer on
+    // coarse meshes (2D image FEM: 165.6 instead of 155.6 N/m on the coarsest image, about 174 converged), but a contact
+    // face's whole rim is open in 3D and the shear went wrong (magnet magnetised at 45 deg: planar 7 % off, axial the
+    // wrong sign).
+    bool shareOpenContacts = false;
     // Optional J of prism `prism` at x [A/m^2]: bodies of non-magnetic prisms only then take their Lorentz force
     std::function<Vec(size_t prism, const Vec& x)> current;
 };

@@ -282,7 +282,14 @@ motion of its elements, whether it touches other bodies, the domain boundary
 or a periodic seam or not.
 
 - Between touching bodies the row is the force across a vanishing air gap
-  (a magnet on iron is pulled onto it, as in the FDM).
+  (a magnet on iron is pulled onto it, as in the FDM). The contact moves
+  with the magnet, else with the non-magnetic body, else with both bodies
+  (iron on iron), so its shear on a magnet follows the magnetisation.
+- A body of non-magnetic materials only (a coil) gets its Lorentz force
+  (current density times B over its area). The rest of its virtual work goes
+  to the magnetic bodies it touches (else to those of its group), so a
+  `_GROUP` row with iron or a magnet in it is unchanged; touching coils alone
+  sum their Lorentz forces.
 - On a side the boundary under the body moves with it. On a periodic or
   anti-periodic seam the body continues on the other side, so a rotor of a
   sector model that reaches the inner radius and the seams gets its torque

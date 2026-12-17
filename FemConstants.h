@@ -152,6 +152,23 @@ constexpr double kDefaultForceTolerance = 0.05;
 // model. Distances are floored at kContactMinDistance [m].
 constexpr double kContactWeightPower = 4.0;
 constexpr double kContactMinDistance = 1e-12;
+// Contact nodes of touching bodies go to the part that moves under the
+// virtual displacement: magnets, then non-magnetic parts (coils), then soft
+// iron, whose stress (~1/mu_r) is the smallest, so the vanishing-gap term per
+// contact edge (H_t weighted by permeability) carries the force across. A
+// body of non-magnetic elements only takes its Lorentz force. true: the
+// former rule (the magnetised parts in equal shares, a plain mean H_t, coil
+// rows from the virtual work; kept for comparison). A magnet magnetised at
+// 45 deg on an iron face: shear -44.8 / -28.9 / -16.3 N/m at 1x / 2x / 4x the
+// pixels against about 2.2 (now 1.9 / 2.7 / 2.2); a coil on iron 5 % off its
+// Lorentz force (now 0.3 %). Its normal force on a magnet with ends aligned
+// with the iron's converges faster (168 at 1x, 174 at 8x; now 156 / 166).
+constexpr bool kContactMagnetisedOwners = false;
+// Contact nodes where the contact opens into air (a non-body element touches
+// them too) shared equally by the touching pieces. Off: it gives the aligned
+// magnet above 166 at 1x, but the 45 deg shear -4.4 at 1x (the wrong sign),
+// and in 3D, where a contact face's whole rim is open, 7 % to the wrong sign.
+constexpr bool kContactShareOpenEnds = false;
 
 // mesh.json issue: a material's area-weighted mean edge above this factor
 // times its fem_max_spacing (the grid spacing never exceeds the target; a

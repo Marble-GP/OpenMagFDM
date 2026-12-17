@@ -581,6 +581,45 @@ static int testForces(const fs::path& root) {
         std::cout << "forces magnet on iron: OK pm " << f["pm"].fx << " iron " << f["iron"].fx
                   << " imbalance " << imbalance << " transverse " << transverse << std::endl;
     }
+    // Contact rows against the vanishing air gap (the same bodies 1 and 2 px
+    // apart at 2x and 4x the pixels, extrapolated linearly to no gap).
+    // A coil on iron: the coil's row is its Lorentz force (from the virtual
+    // work it was 6 % high), the iron's the rest of the pair's.
+    {
+        cv::Mat img(n, n, CV_8UC3, cv::Scalar(255,255,255));
+        fillRect(img, 60, 70, 54, 74, red);
+        fillRect(img, 70, 80, 54, 74, green);
+        const std::string m = air +
+            "  wa: { rgb: [255,0,0], mu_r: 1.0, jz: 3.0e7, calc_force: true }\n"
+            "  iron: { rgb: [0,128,0], mu_r: 1000.0, jz: 0.0, calc_force: true }\n";
+        if (int rc = runForceCase(root / "force_coil_iron", img, dx, m, f)) return rc;
+        const double coilGap = 1.3601, ironGap = -1.3228; // [N/m], 4x the pixels
+        const double coilErr = f["wa"].fx / coilGap - 1.0, ironErr = f["iron"].fx / ironGap - 1.0;
+        if (std::fabs(coilErr) > 0.01 || std::fabs(ironErr) > 0.01)
+            return fail("forces: coil on iron " + std::to_string(f["wa"].fx) + ", iron " + std::to_string(f["iron"].fx) +
+                        " against the gap model " + std::to_string(coilGap) + ", " + std::to_string(ironGap));
+        if (!f.count("_GROUP:wa+iron")) return fail("forces: no group row for the coil on iron");
+        const auto& g = f["_GROUP:wa+iron"];
+        if (std::hypot(f["wa"].fx + f["iron"].fx - g.fx, f["wa"].fy + f["iron"].fy - g.fy) > 1e-12 * std::fabs(coilGap))
+            return fail("forces: coil and iron rows do not add up to the group");
+        std::cout << "forces coil on iron: OK coil " << f["wa"].fx << " (" << coilErr << ") iron " << f["iron"].fx
+                  << " (" << ironErr << ")" << std::endl;
+    }
+    // A magnet magnetised at 45 deg on the middle of an iron face: the shear
+    // is small and along the magnetisation (about 2.1 N/m; the magnetised
+    // bodies as joint owners of the contact gave -45, the wrong way).
+    {
+        cv::Mat img(n, n, CV_8UC3, cv::Scalar(255,255,255));
+        fillRect(img, 64, 70, 52, 76, cyan);
+        fillRect(img, 70, 80, 40, 88, green);
+        const std::string m = air +
+            "  pm: { rgb: [0,200,200], mu_r: 1.05, jz: 0.0, calc_force: true, magnetization: { Br: 1.0, pattern: parallel, angle: 45 } }\n"
+            "  iron: { rgb: [0,128,0], mu_r: 1000.0, jz: 0.0, calc_force: true }\n";
+        if (int rc = runForceCase(root / "force_pm_tilted", img, dx, m, f)) return rc;
+        if (!(f["pm"].fy > 1.1 && f["pm"].fy < 3.1))
+            return fail("forces: tilted magnet on iron shear " + std::to_string(f["pm"].fy) + " (about 2.1)");
+        std::cout << "forces tilted magnet on iron: OK shear " << f["pm"].fy << " (about 2.1), normal " << f["pm"].fx << std::endl;
+    }
     // The same magnet alone, magnetized obliquely: no force from its own
     // field (the former evaluation gave 0.0024 here, first order in h).
     {
