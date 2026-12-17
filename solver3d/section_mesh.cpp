@@ -913,4 +913,103 @@ void writePrismVtu(const fs::path& path, const PrismMesh& m, const std::vector<s
     }
     writeVtu(path, pts, m.prisms(), conn, off, types, data);
 }
+
+double bandTorqueErrorBound(const BandSpec& band, double gap, int sectors) {
+    require(gap > 0 && sectors > 0, "Band torque error bound: gap > 0 and sectors > 0");
+    const double R = .5 * (band.rInner + band.rOuter), x = 2 * kPi * R / sectors / gap;
+    return 0.85 * x * x * std::sqrt(gap / R);
+}
+
+std::vector<double> bandVertexAngles(const Arrangement& arr, const BandSpec& band) {
+    const double tolR = 1e-6 * band.rOuter; // as buildSectionMesh
+    std::vector<double> angles;
+    for (const P2& q : arr.vertices) {
+        const double r = norm(q);
+        double a = std::atan2(q[1], q[0]);
+        if (a < 0) a += 2 * kPi;
+        if (std::abs(r - band.rInner) <= tolR) angles.push_back(std::min(a, std::nextafter(2 * kPi, 0.0)));
+        else if (std::abs(r - band.rOuter) <= tolR) angles.push_back(std::min(a + 2 * kPi, std::nextafter(4 * kPi, 0.0)));
+    }
+    return angles;
+}
+
+double bandSnap(const std::vector<double>& vertexAngles, int sectors) {
+    double worst = 0;
+    std::vector<std::pair<long long, double>> nodes; // circle x sectors + the nearest node, the move onto it [steps]
+    nodes.reserve(vertexAngles.size());
+    for (double a : vertexAngles) {
+        const double turns = a / (2 * kPi), circle = std::floor(turns), t = (turns - circle) * sectors, k = std::round(t);
+        worst = std::max(worst, std::abs(t - k));
+        nodes.push_back({static_cast<long long>(circle) * sectors + static_cast<long long>(k) % sectors, t - k});
+    }
+    std::sort(nodes.begin(), nodes.end());
+    // two vertices next to one node, or on neighbouring nodes within 0.2 steps of each other (the mesher's order check
+    // after snapping): as half a step
+    for (size_t i = 0; i < nodes.size(); ++i) {
+        const long long circle = nodes[i].first / sectors;
+        size_t j = i + 1;
+        long long next = j < nodes.size() ? nodes[j].first : -1;
+        if (j == nodes.size() || next / sectors != circle) { // wrap to the circle's first node
+            j = i;
+            while (j > 0 && nodes[j - 1].first / sectors == circle) --j;
+            next = nodes[j].first + sectors;
+        }
+        if (j == i) continue; // the only vertex of its circle
+        if (next == nodes[i].first) return .5;
+        if (next == nodes[i].first + 1 && 1 + nodes[j].second - nodes[i].second <= .2) return .5;
+    }
+    return worst;
+}
+
+BandSectorEstimate estimateBandSectors(const BandSpec& band, double gap, double tolerance, double deflection, int multiple,
+                                       const std::vector<double>& vertexAngles) {
+    require(band.rInner > 0 && band.rOuter > band.rInner && gap > 0 && tolerance > 0 && deflection > 0 && multiple >= 1,
+            "Band sector estimate: radii 0 < r_inner < r_outer, gap, tolerance and deflection > 0, multiple >= 1");
+    const double R = .5 * (band.rInner + band.rOuter);
+    // 0.85 x^2 sqrt(g / R) <= tolerance for the step over the gap x = 2 pi R / (N g); r_outer (1 - cos(pi / N)) <= deflection
+    const double x = std::sqrt(tolerance / (0.85 * std::sqrt(gap / R)));
+    const double forError = std::ceil(2 * kPi * R / (x * gap) - 1e-9);
+    const double forDeflection = deflection >= band.rOuter ? 3 : std::ceil(kPi / std::acos(1 - deflection / band.rOuter) - 1e-9);
+    const double need = std::max({forError, forDeflection, 12.0});
+    double sectors = std::ceil(need / multiple - 1e-9) * multiple;
+    if (!(sectors <= 1e7)) {
+        std::ostringstream m;
+        m << "gap_band.sectors: auto would need " << sectors << " sectors (gap " << gap << " m at radius " << R << " m, tolerance " << tolerance
+          << "): give gap_band.sectors or a larger gap_band.torque_tolerance";
+        throw std::runtime_error(m.str());
+    }
+    // the nodes next to the vertices on the band circles: the fewest within a quarter step, else the nearest; none
+    // within 0.4 steps (or two vertices of a circle next to one node) would distort the band's cells or fail the mesh
+    if (!vertexAngles.empty()) {
+        double best = 1, bestSectors = sectors;
+        for (double n = sectors; n <= std::max(sectors, std::ceil(2 * need)) && n <= 1e7; n += multiple) {
+            const double s = bandSnap(vertexAngles, int(n));
+            if (s <= .25) {
+                best = s;
+                bestSectors = n;
+                break;
+            }
+            if (s < best) {
+                best = s;
+                bestSectors = n;
+            }
+        }
+        sectors = bestSectors;
+        if (best > .4) {
+            std::ostringstream m;
+            m << "gap_band.sectors: auto found no count from " << static_cast<long long>(need) << " to " << static_cast<long long>(std::ceil(2 * need))
+              << " sectors (multiples of " << multiple
+              << ") whose nodes lie next to the " << vertexAngles.size() << " vertices on the band circles (at best " << best
+              << " steps away, 0.5: two vertices next to one node): give gap_band.sectors";
+            throw std::runtime_error(m.str());
+        }
+    }
+    BandSectorEstimate e;
+    e.forError = int(forError);
+    e.forDeflection = int(forDeflection);
+    e.sectors = int(sectors);
+    e.bound = bandTorqueErrorBound(band, gap, e.sectors);
+    e.snap = bandSnap(vertexAngles, e.sectors);
+    return e;
+}
 } // namespace omfdm::d3

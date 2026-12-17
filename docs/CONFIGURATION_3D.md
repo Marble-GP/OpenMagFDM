@@ -21,7 +21,16 @@ MagFEM3D CONFIG.yaml --output FOLDER [--mesh-only]
 - `--output` names the result folder. It must be new or empty: MagFEM3D
   never overwrites results.
 - `--mesh-only` builds and checks the section mesh (`Mesh/`,
-  `fem_report.json`) without solving.
+  `fem_report.json`, with the size estimate) without solving.
+
+Before the solve the run estimates the unknowns and the memory
+(`fem_report.json`: `estimate`). The estimate `memory_gb` is an upper one:
+measured peaks were 1 to 1.6 times below it, down to `memory_low_gb`. The run
+stops with `FEM3D_TOO_LARGE` when `memory_gb` is above
+`solver_3d.memory_limit_gb`. Without that key it stops only when even
+`memory_low_gb` is above the physical memory, and warns when `memory_gb` is
+above 80 % of it; `memory_limit_gb: 0` turns the check off. With `--mesh-only`
+it warns instead of stopping. The measured peak is `peak_memory_gb`.
 
 Exit codes: `0` done, `2` a step did not converge (the results are written),
 `1` an error. Once the folder exists, an error is also written to
@@ -218,7 +227,7 @@ machine's symmetry.
 
 - `count` (2 or more) must divide `gap_band.sectors`, and an anti-periodic
   sector needs an even count. `start_deg` (default 0) must be a whole number
-  of band steps.
+  of band steps (`sectors: auto` takes care of both).
 - Put the sides between coils: a coil side touching them is an error. They
   may cut iron, magnets and air.
 - The rotor turns as in the whole model. What leaves the sector at one side
@@ -252,7 +261,8 @@ gap_band:
   r_inner: 0.0275      # [m]; the band lies in the air gap, between rotor and stator
   r_outer: 0.0280
   layers: 4            # radial cells (>= 2); the rotor slides on the middle circle
-  sectors: 1440        # angular steps over the full turn: the rotor turns in these
+  sectors: auto        # angular steps over the full turn (the rotor turns in these): auto or a number
+  torque_tolerance: 0.002   # auto: the largest relative torque error from the band (estimate)
   rotor: inner         # inner: the parts inside the band turn; outer: those outside (outer rotor)
 section_mesh:
   gap_size: 0          # element size next to the band [m]; 0: the band's angular step
@@ -270,6 +280,39 @@ section_mesh:
 The band may cover only air. Curved edges need a small deflection: a chord
 error of a few micrometres in the gap shifts the torque by a percent.
 
+`sectors: auto` (also when `sectors` is left out) sets the count from the
+section. The run finds the air gap g between the magnetic parts (iron,
+magnets, B-H materials) nearest to the band on either side. The Arkkio
+torque error from the band step s (at the band's middle radius R) stayed
+below 0.85 (s/g)^2 sqrt(g/R) on test machines (gaps 0.25 to 2 mm, radii 10
+to 30 mm, open and narrow slots, 4 band layers) and on IEEJ-D (0.55 % at
+1440 sectors, bound 0.66 %; 0.06 % at 2880, bound 0.17 %). The count is the
+smallest that:
+
+- keeps this bound within `torque_tolerance`;
+- keeps the band's polygons within `section_mesh.deflection` of their
+  circles;
+- is a multiple of what the steps need: `section.sector.count`, and whole
+  band steps for `start_deg` and the rotor angles. For example, 7 degree
+  steps need a multiple of 360.
+
+Up to 1.25 times that count, it takes the first one whose nodes lie within
+a quarter step of the part corners on the band circles (such as slot
+openings). The mesher moves the nearest node onto each corner; half a step
+distorts the band and can fail the mesh. On IEEJ-D the bound needs 2634
+sectors, the slot corners give 2640, and the torque is within 0.1 % of a
+much finer mesh.
+
+The report's `band` entry holds:
+
+- the gap found (`magnetic_gap_m`);
+- `step_over_gap` and `torque_error_bound`, also for a given count;
+- `vertex_snap_steps`: the largest corner move, in band steps;
+- under `auto`, the counts each rule needs.
+
+Leave `torque_tolerance` at 0.002 for sweeps that compare torques. Raise it
+(for example to 0.005) for quick runs.
+
 With `rotor: outer` everything outside the band turns, the outer air and
 boundary included, and the torque is the outer side's: minus the torque on
 everything inside the band (Arkkio). The outer boundary should then be a
@@ -285,7 +328,7 @@ rule goes below the band step: the band's nodes stay as they are.
 
 Torque in a thin air gap depends mostly on the band. On the IEEJ-D model
 (0.5 mm gap), 1440 sectors give a torque 0.4 to 0.6 % low and 2880 sectors
-agree with a much finer mesh to 0.1 %; refining the part boundaries did not
+agree with a much finer mesh to 0.1 %. Refining the part boundaries did not
 make the torque converge faster than the default grading. Use `parts` for
 local fields (flux density in bridges, magnet corners, iron loss regions).
 
@@ -455,7 +498,9 @@ transient:
 
 The turn per step (`angle_deg`, or `angle_rad`) and the rotor angle at
 step 0 (`initial_angle_deg`, or `initial_angle_rad`, default 0) must be
-whole numbers of band steps (360 / `sectors` degrees). Without `transient`,
+whole numbers of band steps (360 / `sectors` degrees). With `sectors: auto`
+they must be whole fractions of the turn (360 / n degrees), and the count
+is a multiple of every such n. Without `transient`,
 one step is solved with the rotor at 0; one step at another angle is
 `total_steps: 1` with `initial_angle_deg`. Use `$step` or `$rotor_angle`
 (the rotor angle of the step in radians, the initial angle included) in
@@ -479,6 +524,7 @@ solver_3d:
     max_step: 4
     step_splits: 3             # a step that does not converge: again in 2, 4, ... substeps
   warm_start: true             # start each step from the last converged solution
+  memory_limit_gb: 16          # stop when the memory estimate is above this [GB]; 0: no limit; default: see Running
 torque:
   partition_virtual_work: false   # also the rotor torque by partition-of-unity virtual work
 ```
@@ -487,7 +533,7 @@ torque:
 
 | Path | Content |
 |------|---------|
-| `fem_report.json` | `dimension: 3`, `status` (`ok`, `not_converged`, `mesh_only`, `error`), `exit_code`, `warnings`, the section (source, faces, material areas, image fit), the mesh check, the steps, the solver summary and the force bodies (`forces`) |
+| `fem_report.json` | `dimension: 3`, `status` (`ok`, `not_converged`, `mesh_only`, `error`), `exit_code`, `warnings`, the section (source, faces, material areas, image fit), the band (`band`: sectors, air gap, error bound), the size estimate (`estimate`: `unknowns`, `nodes`, `prisms`, `memory_gb`, `memory_low_gb`, `memory_limit_gb`, `physical_memory_gb`) and the measured `peak_memory_gb`, the mesh check, the steps, the solver summary and the force bodies (`forces`) |
 | `Torque/torque.csv` | per step: `rotor_angle_deg`, `torque_Nm` (Arkkio, whole stack), `torque_Nm_per_m`, the spread over band layers, `puvw_torque_Nm` (when enabled), `coenergy_J`, `energy_J`, `gap_rms_Br_T`, `converged`, `newton_iterations`, `cg_iterations`, `residual`, `seconds` (every solve of the step), `step_splits` |
 | `Forces/forces.csv` | per step and `calc_force` body: `step`, `rotor_angle_deg`, `body`, `force_x_N`, `force_y_N`, `force_z_N`, `torque_x_Nm`, `torque_y_Nm`, `torque_z_Nm` (whole stack, about the origin), then `_other` |
 | `FluxLinkage/flux_linkage.csv` | `step` and one column per `flux_linkage` entry [Wb] (the 2D columns) |

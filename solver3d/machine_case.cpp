@@ -1,5 +1,6 @@
 #include "machine_case.h"
 #include "section_geometry.h"
+#include "sysinfo.h"
 #include "tinyexpr/tinyexpr.h"
 #include <algorithm>
 #include <chrono>
@@ -22,6 +23,9 @@ namespace omfdm::d3 {
 namespace {
 constexpr double kPi = 3.14159265358979323846;
 constexpr double kMu0 = 4e-7 * kPi;
+// the memory estimate [bytes]: a base and a size per edge off the end levels (caseSize); measured peaks were 1 to 1.6
+// times below it (kMemoryOverestimate)
+constexpr double kMemoryBase = 60e6, kMemoryPerEdge = 1450, kMemoryPerEdgeNonlinear = 1700, kMemoryOverestimate = 1.6;
 using P2 = std::array<double, 2>;
 
 std::string readText(const fs::path& path) {
@@ -368,6 +372,53 @@ int MachineCase::material(const std::string& name) const {
     return -1;
 }
 
+void setBandSectors(MachineCase& c, int sectors) {
+    c.band.sectors = sectors;
+    require(c.band.sectors >= 8, "gap_band: layers >= 2 and sectors >= 8");
+    if (c.sector.count > 0) {
+        require(c.band.sectors % c.sector.count == 0, "gap_band.sectors must be a multiple of section.sector.count");
+        const double js = c.sector.start / (2 * kPi / c.band.sectors);
+        require(std::abs(js - std::round(js)) < 1e-6, "section.sector.start_deg must be a whole number of band steps (360 / gap_band.sectors)");
+    }
+    if (!c.slides) return;
+    // the turn per step and the angle at step 0, whole band steps
+    const auto bandSteps = [&](double a, const std::string& what) {
+        const double steps = a / (2 * kPi / c.band.sectors);
+        std::ostringstream m;
+        m << "transient.slides[0]: " << what << " must be a whole number of band steps (360 / " << c.band.sectors << " = " << 360.0 / c.band.sectors << " deg)";
+        require(std::abs(steps - std::round(steps)) < 1e-6, m.str());
+        return int(std::lround(steps));
+    };
+    c.bandStepsPerStep = bandSteps(c.slideAngle, "the rotor turn per step");
+    c.initialBandSteps = bandSteps(c.initialAngle, "the rotor angle at step 0");
+}
+
+int bandSectorMultiple(const MachineCase& c) {
+    // the fewest sectors n of the turn with angle a whole number of steps 2 pi / n, 0 if none up to 10^5 (to 1e-9 of a step:
+    // rounding only; any angle is within 1e-6 of a step for some n up to 10^6)
+    const auto divisor = [](double a) {
+        const double f = a / (2 * kPi);
+        for (int n = 1; n <= 100000; ++n)
+            if (std::abs(n * f - std::round(n * f)) < 1e-9) return n;
+        return 0;
+    };
+    int64_t multiple = 1;
+    const auto need = [&](int n, const std::string& what) {
+        require(n > 0, "gap_band.sectors: auto needs " + what + " to be a whole fraction of the turn (360 / n deg): give gap_band.sectors");
+        multiple = std::lcm(multiple, int64_t(n));
+        require(multiple <= 10000000, "gap_band.sectors: auto: the band steps of " + what + " need more than 10^7 sectors: give gap_band.sectors");
+    };
+    if (c.sector.count > 0) {
+        need(c.sector.count, "section.sector.count");
+        need(divisor(c.sector.start), "section.sector.start_deg");
+    }
+    if (c.slides) {
+        need(divisor(c.slideAngle), "the rotor turn per step (transient.slides[0])");
+        need(divisor(c.initialAngle), "the rotor angle at step 0 (transient.slides[0])");
+    }
+    return int(multiple);
+}
+
 MachineCase readMachineCase(const fs::path& yamlPath) {
     MachineCase c;
     c.source = fs::absolute(yamlPath);
@@ -511,22 +562,23 @@ MachineCase readMachineCase(const fs::path& yamlPath) {
     // the air-gap band and the section mesh
     const YAML::Node g = y["gap_band"];
     require(g && g.IsMap(), "gap_band is required: r_inner, r_outer [m] of the air-gap band about the rotation axis");
-    checkKeys(g, "gap_band", {"r_inner", "r_outer", "layers", "sectors", "rotor"}, {}, w);
+    checkKeys(g, "gap_band", {"r_inner", "r_outer", "layers", "sectors", "torque_tolerance", "rotor"}, {}, w);
     c.band.rInner = num(g["r_inner"], "gap_band.r_inner");
     c.band.rOuter = num(g["r_outer"], "gap_band.r_outer");
     require(c.band.rInner > 0 && c.band.rOuter > c.band.rInner, "gap_band: 0 < r_inner < r_outer");
     c.band.layers = integer(g["layers"], c.band.layers, "gap_band.layers");
-    c.band.sectors = integer(g["sectors"], c.band.sectors, "gap_band.sectors");
-    require(c.band.layers >= 2 && c.band.sectors >= 8, "gap_band: layers >= 2 and sectors >= 8");
+    c.autoSectors = !g["sectors"] || (g["sectors"].IsScalar() && g["sectors"].Scalar() == "auto");
+    c.band.sectors = c.autoSectors ? 0 : integer(g["sectors"], c.band.sectors, "gap_band.sectors");
+    require(c.band.layers >= 2 && (c.autoSectors || c.band.sectors >= 8), "gap_band: layers >= 2 and sectors >= 8");
+    if (g["torque_tolerance"]) {
+        c.sectorTolerance = num(g["torque_tolerance"], "gap_band.torque_tolerance");
+        require(c.sectorTolerance > 0 && c.sectorTolerance < 1, "gap_band.torque_tolerance: a relative torque error in (0, 1)");
+        if (!c.autoSectors) w.push_back("gap_band.torque_tolerance is used with gap_band.sectors: auto only");
+    }
     if (g["rotor"]) {
         const std::string side = str(g["rotor"], "gap_band.rotor");
         require(side == "inner" || side == "outer", "gap_band.rotor: inner or outer");
         c.band.outerRotor = side == "outer";
-    }
-    if (c.sector.count > 0) {
-        require(c.band.sectors % c.sector.count == 0, "gap_band.sectors must be a multiple of section.sector.count");
-        const double js = c.sector.start / (2 * kPi / c.band.sectors);
-        require(std::abs(js - std::round(js)) < 1e-6, "section.sector.start_deg must be a whole number of band steps (360 / gap_band.sectors)");
     }
     if (const YAML::Node m = y["section_mesh"]) {
         checkKeys(m, "section_mesh", {"gap_size", "max_size", "growth", "min_angle_deg", "deflection", "max_nodes", "parts"}, {}, w);
@@ -661,36 +713,28 @@ MachineCase readMachineCase(const fs::path& yamlPath) {
                 checkKeys(r, "transient.slides[0]", {"name", "kind", "angle_deg", "angle_rad", "initial_angle_deg", "initial_angle_rad"},
                           {"direction", "region_start", "region_end", "pixels_per_step", "wrap_mode"}, w);
                 require(!r["kind"] || str(r["kind"], "transient.slides[0].kind") == "band", "transient.slides[0].kind: the 3D rotor slide is a band");
-                double angle = 0;
+                c.slides = true;
                 if (r["angle_rad"]) {
-                    angle = num(r["angle_rad"], "transient.slides[0].angle_rad");
+                    c.slideAngle = num(r["angle_rad"], "transient.slides[0].angle_rad");
                 } else {
                     require(bool(r["angle_deg"]), "transient.slides[0]: angle_deg (the rotor turn per step) is required");
-                    angle = num(r["angle_deg"], "transient.slides[0].angle_deg") * kPi / 180;
+                    c.slideAngle = num(r["angle_deg"], "transient.slides[0].angle_deg") * kPi / 180;
                 }
-                // the turn per step and the angle at step 0, whole band steps
-                const auto bandSteps = [&](double a, const std::string& what) {
-                    const double steps = a / (2 * kPi / c.band.sectors);
-                    std::ostringstream m;
-                    m << "transient.slides[0]: " << what << " must be a whole number of band steps (360 / " << c.band.sectors << " = "
-                      << 360.0 / c.band.sectors << " deg)";
-                    require(std::abs(steps - std::round(steps)) < 1e-6, m.str());
-                    return int(std::lround(steps));
-                };
-                c.bandStepsPerStep = bandSteps(angle, "the rotor turn per step");
-                double initial = 0;
                 if (r["initial_angle_rad"])
-                    initial = num(r["initial_angle_rad"], "transient.slides[0].initial_angle_rad");
+                    c.initialAngle = num(r["initial_angle_rad"], "transient.slides[0].initial_angle_rad");
                 else if (r["initial_angle_deg"])
-                    initial = num(r["initial_angle_deg"], "transient.slides[0].initial_angle_deg") * kPi / 180;
-                c.initialBandSteps = bandSteps(initial, "the rotor angle at step 0");
+                    c.initialAngle = num(r["initial_angle_deg"], "transient.slides[0].initial_angle_deg") * kPi / 180;
                 if (sl.size() > 1) w.push_back("transient.slides: only the first slide (the rotor) is used");
             }
         }
     }
 
     if (const YAML::Node sv = y["solver_3d"]) {
-        checkKeys(sv, "solver_3d", {"linear", "newton", "warm_start"}, {}, w);
+        checkKeys(sv, "solver_3d", {"linear", "newton", "warm_start", "memory_limit_gb"}, {}, w);
+        if (sv["memory_limit_gb"]) {
+            c.memoryLimitGB = num(sv["memory_limit_gb"], "solver_3d.memory_limit_gb");
+            require(c.memoryLimitGB >= 0, "solver_3d.memory_limit_gb must be >= 0 (0: no limit)");
+        }
         if (const YAML::Node l = sv["linear"]) {
             checkKeys(l, "solver_3d.linear", {"preconditioner", "tolerance", "max_iterations"}, {}, w);
             if (l["preconditioner"]) {
@@ -730,10 +774,42 @@ MachineCase readMachineCase(const fs::path& yamlPath) {
     }
     for (const auto& [name, h] : c.meshParts)
         require(c.material(name) >= 0 || name == "air", "section_mesh.parts: unknown material " + name + " (a material name, or air)");
+    if (c.autoSectors)
+        bandSectorMultiple(c); // the angles must allow a band (the count follows from the section in the run)
+    else
+        setBandSectors(c, c.band.sectors);
     return c;
 }
 
 namespace {
+// The prism model's size before the solve. Unknowns: its edges, the section's edges on every z level and the vertical
+// edges at every node and layer (the band's two copies of the sliding circle and periodic sides counted apart: a
+// slight overestimate). Memory: a base and a size per edge off the end levels, linear or nonlinear, above the peaks
+// measured on IEEJ-D (2 to 16 layers, air layers, 0.37 to 6.5 million edges, 0.2 to 7.5 GB) by 5 to 55 % (the most
+// with 2 layers, where most edges lie on the end levels; kMemoryOverestimate).
+struct CaseSize {
+    size_t edges = 0, nodes = 0, prisms = 0;
+    double memoryGB = 0;
+};
+CaseSize caseSize(const TriMesh2D& section, size_t layers, bool nonlinear) {
+    std::vector<uint64_t> keys;
+    keys.reserve(3 * section.triangles.size());
+    for (const auto& t : section.triangles)
+        for (size_t k = 0; k < 3; ++k) {
+            const uint64_t a = uint64_t(t[k]), b = uint64_t(t[(k + 1) % 3]);
+            keys.push_back(std::min(a, b) << 32 | std::max(a, b));
+        }
+    std::sort(keys.begin(), keys.end());
+    const size_t sectionEdges = size_t(std::unique(keys.begin(), keys.end()) - keys.begin()), n = section.nodes.size();
+    CaseSize s;
+    s.edges = sectionEdges * (layers + 1) + n * layers;
+    s.nodes = n * (layers + 1);
+    s.prisms = section.triangles.size() * layers;
+    const double interior = double(sectionEdges) * double(layers - 1) + double(n) * double(layers);
+    s.memoryGB = (kMemoryBase + (nonlinear ? kMemoryPerEdgeNonlinear : kMemoryPerEdge) * interior) / 1073741824.0;
+    return s;
+}
+
 // The folder's input snapshot: the YAML as given, the section's files, and config.yaml naming the copies; the
 // run reads config.yaml.
 fs::path snapshotInputs(const MachineCase& c, const fs::path& out) {
@@ -945,11 +1021,12 @@ int runMachineCase(const fs::path& yaml, const fs::path& output, const CaseHooks
         report["exit_code"] = code;
         report["error"] = error.empty() ? Json(nullptr) : Json(error);
         report["seconds"] = since();
+        if (const size_t peak = peakMemoryBytes()) report["peak_memory_gb"] = double(peak) / 1073741824.0;
         writeJson(output / "fem_report.json", report);
         return code;
     };
     try {
-        const MachineCase c = readMachineCase(snapshotInputs(given, output));
+        MachineCase c = readMachineCase(snapshotInputs(given, output));
         report["warnings"] = c.warnings;
         for (const auto& w : c.warnings) log << "warning: " << w << '\n';
 #ifdef _OPENMP
@@ -1045,6 +1122,14 @@ int runMachineCase(const fs::path& yaml, const fs::path& output, const CaseHooks
             outline = polygonSection(j);
             for (size_t k = 0; k < outline.parts.size(); ++k) partMaterial.push_back(materialOfPart(c, outline.parts[k].data, k));
         }
+        // the gap between the magnetic parts nearest to the band (the band's sectors and error bound below)
+        const std::array<double, 2> magneticRadii = nearestPartRadii(outline, c.band.rInner, c.band.rOuter, [&](int part) {
+            const int m = part < int(partMaterial.size()) ? partMaterial[size_t(part)] : -1;
+            if (m < 0) return false;
+            const CaseMaterial& cm = c.materials[size_t(m)];
+            return cm.mur != 1 || cm.bh != nullptr || bool(cm.magnetization);
+        });
+        const double magneticGap = magneticRadii[1] - magneticRadii[0];
         // a sector: the section cut to it (the full section stays for the materials of the other sectors)
         const bool sector = c.sector.count > 0;
         SectionOutline fullOutline;
@@ -1054,6 +1139,31 @@ int runMachineCase(const fs::path& yaml, const fs::path& output, const CaseHooks
         }
         const Arrangement arr = buildArrangement(outline, &c.band);
         log << "section (" << c.sectionKind << "): " << outline.parts.size() << " parts, " << arr.faces.size() << " faces (" << since() << " s)\n";
+        // the band's sectors (auto: from the gap, the deflection and the vertices on its circles) and the error bound
+        {
+            const std::vector<double> onBand = bandVertexAngles(arr, c.band);
+            Json band = {{"r_inner", c.band.rInner}, {"r_outer", c.band.rOuter}, {"layers", c.band.layers}, {"magnetic_gap_m", magneticGap},
+                         {"magnetic_radii_m", {magneticRadii[0], magneticRadii[1]}}};
+            if (c.autoSectors) {
+                const int multiple = bandSectorMultiple(c);
+                const BandSectorEstimate e = estimateBandSectors(c.band, magneticGap, c.sectorTolerance, c.mesh.deflection, multiple, onBand);
+                setBandSectors(c, e.sectors);
+                band["auto"] = {{"torque_tolerance", c.sectorTolerance},
+                                {"sectors_for_error", e.forError},
+                                {"sectors_for_deflection", e.forDeflection},
+                                {"multiple_of", multiple}};
+            }
+            const double step = 2 * kPi * .5 * (c.band.rInner + c.band.rOuter) / c.band.sectors,
+                         bound = bandTorqueErrorBound(c.band, magneticGap, c.band.sectors), snap = bandSnap(onBand, c.band.sectors);
+            band["sectors"] = c.band.sectors;
+            band["step_over_gap"] = step / magneticGap;
+            band["torque_error_bound"] = bound;
+            band["vertex_snap_steps"] = snap;
+            report["band"] = band;
+            log << "band: " << c.band.sectors << " sectors" << (c.autoSectors ? " (auto)" : "") << ", magnetic gap " << magneticGap * 1e3
+                << " mm, step / gap " << step / magneticGap << ", torque error bound " << 100 * bound << " %, vertices on its circles within " << snap
+                << " steps of its nodes\n";
+        }
         std::vector<int> faceMaterial(arr.faces.size(), -1);
         std::vector<double> materialArea(c.materials.size(), 0);
         for (size_t f = 0; f < arr.faces.size(); ++f) {
@@ -1229,6 +1339,43 @@ int runMachineCase(const fs::path& yaml, const fs::path& output, const CaseHooks
                           {"figure", "Mesh/section_check.svg"}};
         log << "section mesh: " << sm.mesh.nodes.size() << " nodes, " << sm.mesh.triangles.size() << " triangles, min angle " << sm.minAngleDeg
             << " deg, largest face area error " << worstError << "; " << levels.size() - 1 << " z layers (" << since() << " s)\n";
+        {
+            const bool nonlinear = std::any_of(c.materials.begin(), c.materials.end(), [](const CaseMaterial& m) { return m.bh != nullptr; });
+            const CaseSize size = caseSize(sm.mesh, levels.size() - 1, nonlinear);
+            // a limit given: the estimate (an upper one) must stay below it; by default the run stops only when even the
+            // lowest peak seen against the estimate (1 / kMemoryOverestimate of it) is above the physical memory, and warns
+            // when the estimate is above 80 % of it
+            const double gb = 1073741824.0, physical = double(physicalMemoryBytes()) / gb, low = size.memoryGB / kMemoryOverestimate;
+            const bool given = c.memoryLimitGB >= 0;
+            report["estimate"] = {{"unknowns", size.edges},
+                                  {"nodes", size.nodes},
+                                  {"prisms", size.prisms},
+                                  {"memory_gb", size.memoryGB},
+                                  {"memory_low_gb", low},
+                                  {"memory_limit_gb", given && c.memoryLimitGB > 0 ? Json(c.memoryLimitGB) : Json(nullptr)},
+                                  {"physical_memory_gb", physical > 0 ? Json(physical) : Json(nullptr)}};
+            const auto gigabytes = [](double v) { std::ostringstream s; s << std::setprecision(3) << v << " GB"; return s.str(); };
+            log << "estimate: " << size.edges << " unknowns, " << gigabytes(low) << " to " << gigabytes(size.memoryGB) << " (limit "
+                << (given ? (c.memoryLimitGB > 0 ? gigabytes(c.memoryLimitGB) : "none") : "physical memory " + gigabytes(physical)) << ")\n";
+            const std::string what = "the estimated memory " + gigabytes(low) + " to " + gigabytes(size.memoryGB) + " (" + std::to_string(size.edges) + " unknowns)",
+                              coarser = ": coarsen the section mesh (section_mesh), the band (gap_band.sectors) or the z layers (stack)";
+            std::string stop, warn;
+            if (given && c.memoryLimitGB > 0 && size.memoryGB > c.memoryLimitGB)
+                stop = what + " is above solver_3d.memory_limit_gb " + gigabytes(c.memoryLimitGB) + coarser + ", or raise the limit";
+            else if (!given && physical > 0 && low > physical)
+                stop = what + " is above the physical memory " + gigabytes(physical) + coarser + " (solver_3d.memory_limit_gb: 0 runs it anyway)";
+            else if (!given && physical > 0 && size.memoryGB > .8 * physical)
+                warn = what + " reaches above 80 % of the physical memory " + gigabytes(physical) + "; the run may swap";
+            if (!stop.empty()) {
+                stop = "FEM3D_TOO_LARGE: " + stop;
+                if (!meshOnly) throw std::runtime_error(stop);
+                warn = stop;
+            }
+            if (!warn.empty()) {
+                report["warnings"].push_back(warn);
+                log << "warning: " << warn << '\n';
+            }
+        }
         if (meshOnly) return finish("mesh_only", 0, "");
 
         // the model: materials per face, a winding group per current-carrying material

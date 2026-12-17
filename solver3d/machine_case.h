@@ -71,6 +71,10 @@ struct MachineCase {
     std::vector<PartRule> partRules;
 
     BandSpec band;
+    // gap_band.sectors: auto (also when omitted): band.sectors is 0 until the run sets it from the section's air gap
+    // (estimateBandSectors, gap_band.torque_tolerance)
+    bool autoSectors = false;
+    double sectorTolerance = 0.002;
     // section.sector: one of `count` sectors (start in radians); count 0: the full section
     SectorSpec sector;
     SectionMeshOptions mesh;
@@ -93,13 +97,18 @@ struct MachineCase {
     int stepSplits = 3; // MachineModel::stepSplits
     bool warmStart = true;
     int totalSteps = 1;
-    int bandStepsPerStep = 0; // rotor turn per step in band steps
-    int initialBandSteps = 0; // rotor angle at step 0 in band steps
+    bool slides = false;                     // the rotor turns (transient.slides[0])
+    double slideAngle = 0, initialAngle = 0; // its turn per step and angle at step 0 [rad]
+    int bandStepsPerStep = 0;                // the same in band steps (setBandSectors)
+    int initialBandSteps = 0;
     bool virtualWork = false;
     std::vector<FluxEntry> flux;
     bool fields = true;
     int fieldEvery = 1;
     int threads = 0;
+    // solver_3d.memory_limit_gb: the run stops before the solve when the memory estimate is above it; 0: no limit; < 0
+    // (not given): it stops when even the estimate's low end is above the physical memory, and warns above 80 % of it
+    double memoryLimitGB = -1;
     std::vector<std::string> warnings;
 
     int material(const std::string& name) const; // index into materials, -1 if none
@@ -107,6 +116,12 @@ struct MachineCase {
 
 // Reads and checks the case; file paths are resolved against the YAML's folder.
 MachineCase readMachineCase(const fs::path& yaml);
+
+// Sets the band's sector count and checks the sector model and the rotor's angles against it (whole band steps).
+void setBandSectors(MachineCase& c, int sectors);
+// The number the band's sector count must be a multiple of: the sector count, and the fewest sectors that make the
+// sector's start and the rotor's angles whole band steps.
+int bandSectorMultiple(const MachineCase& c);
 
 struct CaseHooks {
     // 8-bit RGB pixels, row-major from the top row

@@ -230,6 +230,70 @@ int main(int argc, char** argv) {
             rejects([&] { Expressions(YAML::Load("{step: 1}")); }, "reserved names", "reserved");
         }
 
+        std::cout << "the band's sector estimate and the magnetic parts nearest to it\n";
+        {
+            BandSpec band;
+            band.rInner = .010;
+            band.rOuter = .0105;
+            // the bound 0.85 (s / g)^2 sqrt(g / R): s 2 pi R / N at the middle radius R, falling like 1 / N^2
+            const double R = .01025, s = 2 * kPi * R / 1440;
+            check(std::abs(bandTorqueErrorBound(band, .0005, 1440) / (.85 * std::pow(s / .0005, 2) * std::sqrt(.0005 / R)) - 1) < 1e-14 &&
+                      std::abs(bandTorqueErrorBound(band, .0005, 720) / bandTorqueErrorBound(band, .0005, 1440) - 4) < 1e-12,
+                  "band torque error bound");
+            const BandSectorEstimate e = estimateBandSectors(band, .0005, .002, 1e-6, 360);
+            check(e.forError == 1248 && .0105 * (1 - std::cos(kPi / e.forDeflection)) <= 1e-6 && .0105 * (1 - std::cos(kPi / (e.forDeflection - 1))) > 1e-6 &&
+                      e.sectors == 1440 && e.bound < .002 && e.snap == 0 &&
+                      bandTorqueErrorBound(band, .0005, e.forError) <= .002 && bandTorqueErrorBound(band, .0005, e.forError - 1) > .002,
+                  "the fewest sectors for the bound, as a multiple of 360");
+            // a wide gap at a large radius: the band's polygon deflection decides (r (1 - cos(pi / N)) <= 1 um)
+            BandSpec wide;
+            wide.rInner = .05;
+            wide.rOuter = .06;
+            const BandSectorEstimate d = estimateBandSectors(wide, .01, .002, 1e-6, 1);
+            check(d.forDeflection > d.forError && d.sectors == d.forDeflection && .06 * (1 - std::cos(kPi / d.sectors)) <= 1e-6 &&
+                      .06 * (1 - std::cos(kPi / (d.sectors - 1))) > 1e-6,
+                  "the deflection bound when it needs more sectors");
+            rejects([&] { estimateBandSectors(band, 1e-9, .002, 1e-6, 1); }, "a gap that would need more than 10^7 sectors", "give gap_band.sectors");
+            // IEEJ-D: 2634 sectors for the bound; its slot corners (24 slots, +-2.047 deg, on the outer circle: angles from
+            // 2 pi) lie within a quarter step of the nodes first at 2640 (2634 to 2639: up to 0.5 steps, which failed the mesh)
+            BandSpec ieej;
+            ieej.rInner = .0275;
+            ieej.rOuter = .028;
+            std::vector<double> corners;
+            for (int k = 0; k < 24; ++k)
+                for (double s : {-1.0, 1.0}) corners.push_back((std::fmod(15 * k + s * 2.047 + 360, 360) + 360) * kPi / 180);
+            const BandSectorEstimate ie = estimateBandSectors(ieej, .0005, .002, 1e-6, 1, corners);
+            check(ie.forError == 2634 && ie.sectors == 2640 && ie.snap < .02 && bandSnap(corners, 2634) > .45,
+                  "sectors near the bound with the vertices on the band circles next to nodes");
+            // two vertices of one circle next to one node (also across angle 0) count as half a step; one on each circle
+            // does not
+            const double step = 2 * kPi / 360;
+            check(bandSnap({.1 * step, .2 * step}, 360) == .5 && bandSnap({.1 * step, 2 * kPi - .1 * step}, 360) == .5 &&
+                      std::abs(bandSnap({.1 * step, 2 * kPi + .1 * step}, 360) - .1) < 1e-9 && std::abs(bandSnap({.1 * step, 1.2 * step}, 360) - .2) < 1e-9 &&
+                      bandSnap({.45 * step, .55 * step}, 360) == .5 && std::abs(bandSnap({.3 * step, .7 * step}, 360) - .3) < 1e-9,
+                  "band vertex snap: two vertices next to one node, or next to neighbouring ones within 0.2 steps after the move");
+            rejects([&] { estimateBandSectors(band, .0005, .002, 1e-6, 360, {0, 1e-9}); }, "vertices that no band count separates",
+                    "give gap_band.sectors");
+            // the test machine: magnets out to 10 mm (rotor iron to 8 mm), the stator from 10.5 mm
+            const SectionOutline o = polygonSection(machineJson());
+            const auto role = [&](int p) { return o.parts[size_t(p)].role; };
+            const auto magnetic = nearestPartRadii(o, .010, .0105, [&](int p) { return role(p) != "slot"; });
+            const auto iron = nearestPartRadii(o, .010, .0105, [&](int p) { return role(p) == "rotor" || role(p) == "stator"; });
+            const auto none = nearestPartRadii(o, .010, .0105, [](int) { return false; });
+            check(std::abs(magnetic[0] - .010) < 1e-7 && std::abs(magnetic[1] - .0105) < 1e-7 && std::abs(iron[0] - .008) < 1e-7 &&
+                      std::abs(iron[1] - .0105) < 1e-7 && none[0] == .010 && none[1] == .0105,
+                  "nearest parts: the magnets, the rotor iron behind them, none (the band's radii)");
+            // thin rings (labels) near the band: 0.04 mm (a twelfth of the band's width) at 0.06 mm from it outside, 0.02 mm
+            // at 0.1 mm inside, and one 0.3 mm thick ring 3 mm inside
+            SectionOutline rings = o;
+            rings.labelAt = [&](const std::array<double, 2>& x) {
+                const double r = std::hypot(x[0], x[1]);
+                return (r > .01056 && r < .0106) || (r > .00988 && r < .0099) || (r > .0067 && r < .007) ? 0 : -1;
+            };
+            const auto thin = nearestPartRadii(rings, .010, .0105, [](int p) { return p == 0; });
+            check(std::abs(thin[0] - .0099) < 1e-7 && std::abs(thin[1] - .01056) < 1e-7, "nearest parts: thin rings next to the band");
+        }
+
         std::cout << "the test machine from YAML against the model built by hand\n";
         write(dir / "case.yaml", machineYaml(kPolygons, 3));
         check(quietRun(dir / "case.yaml", dir / "out") == 0, "polygon case runs");
@@ -603,6 +667,55 @@ int main(int argc, char** argv) {
             check(runMachineCase(levels, dir / "out-levels", {}, false, log) == 1 &&
                       readJson(dir / "out-levels" / "fem_report.json")["error"].get<std::string>().find("same mesh level") != std::string::npos,
                   "two extra levels that would move the same mesh level: exit 1");
+
+            // the band: the gap between the magnetic parts (magnets r 10 mm, stator 10.5 mm), the sectors from it (auto),
+            // the size estimate and the memory limit
+            const Json done = readJson(dir / "out" / "fem_report.json");
+            const double gap = done["band"]["magnetic_gap_m"].get<double>();
+            BandSpec band;
+            band.rInner = .010;
+            band.rOuter = .0105;
+            check(std::abs(gap - .0005) < 1e-7 && done["band"]["sectors"] == 360 && !done["band"].contains("auto") &&
+                      done["band"]["torque_error_bound"].get<double>() == bandTorqueErrorBound(band, gap, 360),
+                  "band report: the magnetic gap and the error bound of the given sectors", gap - .0005, 1e-7);
+            const double unknowns = done["estimate"]["unknowns"].get<double>(), edges = done["mesh"]["edges"].get<double>();
+            const double memory = done["estimate"]["memory_gb"].get<double>();
+            check(unknowns >= edges && unknowns < 1.05 * edges && memory > 0 && std::abs(done["estimate"]["memory_low_gb"].get<double>() * 1.6 - memory) < 1e-12 * memory &&
+                      done["estimate"]["memory_limit_gb"].is_null() && done["peak_memory_gb"].get<double>() > 0,
+                  "size estimate: the unknowns within 5 % above the prism edges, the memory and the measured peak", unknowns / edges - 1, .05);
+            const fs::path autoYaml = with("auto.yaml", "sectors: 360}", "sectors: auto}");
+            const MachineCase ca = readMachineCase(autoYaml);
+            check(ca.autoSectors && ca.band.sectors == 0 && bandSectorMultiple(ca) == 360 && !c.autoSectors,
+                  "gap_band.sectors: auto (7 deg steps: a multiple of 360)");
+            check(quietRun(autoYaml, dir / "out-auto", {}, true) == 0, "sectors: auto, mesh only");
+            const Json ra = readJson(dir / "out-auto" / "fem_report.json");
+            // 0.85 (s / g)^2 sqrt(g / R) <= 0.002: 1248 sectors, a multiple of 360: 1440
+            check(ra["band"]["sectors"] == 1440 && ra["band"]["auto"]["sectors_for_error"] == 1248 && ra["band"]["auto"]["multiple_of"] == 360 &&
+                      ra["band"]["torque_error_bound"].get<double>() < .002 && ra["mesh"]["band_triangles"] == 2 * 4 * 1440,
+                  "sectors: auto picks 1440 for the test machine (0.2 %)");
+            const MachineCase ct = readMachineCase(with("auto2.yaml", "sectors: 360}", "torque_tolerance: 0.001}"));
+            check(ct.autoSectors && ct.sectorTolerance == .001 && ct.warnings.empty(), "gap_band without sectors: auto, with its torque_tolerance");
+            check(quietRun(dir / "auto2.yaml", dir / "out-auto2", {}, true) == 0 && readJson(dir / "out-auto2" / "fem_report.json")["band"]["sectors"] == 1800,
+                  "torque_tolerance 0.1 %: 1765 sectors for the bound, 1800");
+            const MachineCase cw = readMachineCase(with("warn3.yaml", "sectors: 360}", "sectors: 360, torque_tolerance: 0.001}"));
+            check(cw.warnings.size() == 1 && cw.warnings[0].find("sectors: auto only") != std::string::npos, "torque_tolerance with given sectors: a warning");
+            rejects([&] { readMachineCase(with("bad12.yaml", "angle_deg: 7}", "angle_rad: 0.1}")); }, "a turn per step that no band can step (given sectors)",
+                    "whole number of band steps");
+            std::string text = machineYaml(kPolygons, 1);
+            for (const auto& [from, to] : {std::pair<std::string, std::string>{"sectors: 360", "sectors: auto"}, {"angle_deg: 7", "angle_rad: 0.1"}})
+                text.replace(text.find(from), from.size(), to);
+            write(dir / "bad13.yaml", text);
+            rejects([&] { readMachineCase(dir / "bad13.yaml"); }, "sectors: auto with a turn per step of no whole fraction of the turn", "whole fraction of the turn");
+            rejects([&] { readMachineCase(with("bad14.yaml", "sectors: 360}", "sectors: auto, torque_tolerance: 0}")); }, "torque_tolerance 0", "(0, 1)");
+            const fs::path limit = with("limit.yaml", "solver_3d: {linear: {tolerance: 1.0e-11}}", "solver_3d: {linear: {tolerance: 1.0e-11}, memory_limit_gb: 0.001}");
+            check(runMachineCase(limit, dir / "out-limit", {}, false, log) == 1 &&
+                      readJson(dir / "out-limit" / "fem_report.json")["error"].get<std::string>().rfind("FEM3D_TOO_LARGE", 0) == 0,
+                  "an estimate above solver_3d.memory_limit_gb: exit 1 before the solve");
+            check(quietRun(limit, dir / "out-limit-mesh", {}, true) == 0 &&
+                      readJson(dir / "out-limit-mesh" / "fem_report.json")["warnings"].dump().find("FEM3D_TOO_LARGE") != std::string::npos,
+                  "the same with --mesh-only: a warning");
+            rejects([&] { readMachineCase(with("bad15.yaml", "solver_3d: {linear: {tolerance: 1.0e-11}}", "solver_3d: {memory_limit_gb: -1}")); },
+                    "a negative memory limit", ">= 0");
         }
 
         std::cout << "a sector: the anti-periodic half of the test machine against the full section\n";

@@ -49,6 +49,15 @@ SectionOutline sectorOutline(const SectionOutline& outline, const SectorSpec& se
 // The part painted at x (the last part whose loops contain it), -1 for air, -2 outside the domain.
 int partAt(const SectionOutline& outline, const std::array<double, 2>& x);
 
+// The parts nearest to an annulus about the origin (the air-gap band, rInner < r < rOuter) on either side: along
+// `rays` rays from the origin, the largest radius <= rInner and the smallest >= rOuter where a part with
+// counts(part) lies (labelAt where the outline has it, else partAt), to 1e-4 of the band's width. The rays are sampled
+// from 1/64 of the width next to the band, each step 10 % longer than the last: a part thinner than about a tenth of
+// its distance from the band may be missed. A side with no such part (within the domain, or down to the origin) gives
+// the band's own radius.
+std::array<double, 2> nearestPartRadii(const SectionOutline& outline, double rInner, double rOuter, const std::function<bool(int)>& counts,
+                                       int rays = 1440);
+
 struct ArrangementOptions {
     double tolerance = 0;        // points closer than this are one point [m]; 0: 1e-8 of the outline's extent
     double deflection = 0.25e-6; // largest distance of an output polyline from its arc [m]

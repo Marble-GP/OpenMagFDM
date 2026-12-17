@@ -79,6 +79,31 @@ struct SectionMesh {
 };
 SectionMesh buildSectionMesh(const Arrangement& arrangement, const BandSpec& band, const SectionMeshOptions& options);
 
+// The band's sector count from the air gap (gap_band.sectors: auto). The relative error of the Arkkio torque from the
+// band's angular step s at its middle radius R, with g the gap between the magnetic parts on either side, stayed below
+// 0.85 (s / g)^2 sqrt(g / R) on surface-magnet machines (gaps 0.25 to 2 mm, radii 10 to 30 mm, open and narrow slots,
+// 4 band layers, the default grading) and on IEEJ-D (bound 0.66 / 0.17 % at 1440 / 2880 sectors, error 0.55 / 0.06 %).
+// The estimate needs the fewest sectors that keep the bound within `tolerance` and the band's polygons within
+// `deflection` of their circles, a multiple of `multiple`. Up to twice that it takes the fewest whose nodes lie
+// within a quarter step of the arrangement's vertices on the band circles (`vertexAngles`, as bandVertexAngles: the
+// mesher moves the nearest node onto each; half a step distorts the band's cells and may fail the mesh), else the
+// nearest; it throws when that is more than 0.4 steps away or two vertices of a circle are next to one node.
+struct BandSectorEstimate {
+    int sectors = 0;
+    int forError = 0, forDeflection = 0; // the fewest for the error bound and for the deflection
+    double bound = 0;                    // the error bound at `sectors`
+    double snap = 0;                     // bandSnap at `sectors`
+};
+double bandTorqueErrorBound(const BandSpec& band, double gap, int sectors);
+BandSectorEstimate estimateBandSectors(const BandSpec& band, double gap, double tolerance, double deflection, int multiple,
+                                       const std::vector<double>& vertexAngles = {});
+// The angles of the arrangement's vertices on the band circles (those the mesher moves onto band nodes): one turn per
+// circle, [0, 2 pi) on the inner circle and [2 pi, 4 pi) on the outer [rad]. bandSnap: their largest distance from the
+// nodes of `sectors` steps [band steps, 0 to 0.5]; 0.5 when two vertices of a circle are next to one node, or next to
+// neighbouring nodes and within 0.2 steps of each other after the move (the mesher's order check).
+std::vector<double> bandVertexAngles(const Arrangement& arrangement, const BandSpec& band);
+double bandSnap(const std::vector<double>& vertexAngles, int sectors);
+
 // The section with the rotor side turned by `steps` band steps (counter-clockwise): rotor-side nodes
 // rotate, the rotor copy of the sliding circle merges with the stator copy `steps` further on. In a sector the
 // rotor turns by steps mod the sector's steps (a whole sector is the same section, with the rotor's sources of the

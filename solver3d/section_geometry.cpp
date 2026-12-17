@@ -781,6 +781,51 @@ int partAt(const SectionOutline& o, const P2& x) {
     return -1;
 }
 
+std::array<double, 2> nearestPartRadii(const SectionOutline& o, double rInner, double rOuter, const std::function<bool(int)>& counts, int rays) {
+    require(rInner > 0 && rOuter > rInner && rays >= 1, "nearestPartRadii: 0 < rInner < rOuter and rays >= 1");
+    // samples from 1/64 of the band's width next to it, each step 10 % longer than the last (a part thinner than about a
+    // tenth of its distance from the band may be missed; a ray costs ~log(distance / width) samples)
+    const double width = rOuter - rInner, tolerance = width * 1e-4;
+    // 1: a counted part at radius r on the ray at angle t, 0: anything else, -1: outside the domain
+    const auto at = [&](double r, double t) {
+        const P2 x{r * std::cos(t), r * std::sin(t)};
+        const int p = partAt(o, x);
+        if (p == -2) return -1;
+        const int label = o.labelAt ? o.labelAt(x) : p;
+        return label >= 0 && counts(label) ? 1 : 0;
+    };
+    // from the band circle r0 along dir (-1 inward, +1 outward): the radius where the first counted part starts, or -1
+    // (also when it would lie at or beyond `stop`, the nearest found so far; < 0: none yet)
+    const auto search = [&](double t, double r0, double dir, double stop) {
+        double before = r0, step = width / 64;
+        for (int k = 1; k <= 100000; ++k, step *= 1.1) {
+            if (stop > 0 && (before - stop) * dir >= 0) return -1.0;
+            const double r = dir < 0 ? std::max(before - step, .5 * before) : before + step; // inward: at most halving
+            if (r < tolerance) return -1.0;
+            const int a = at(r, t);
+            if (a < 0) return -1.0;
+            if (a == 1) {
+                double out = before, in = r; // out: not counted, in: counted
+                while (std::abs(in - out) > tolerance) {
+                    const double m = .5 * (out + in);
+                    (at(m, t) == 1 ? in : out) = m;
+                }
+                return in;
+            }
+            before = r;
+        }
+        return -1.0;
+    };
+    double inner = -1, outer = -1;
+    for (int k = 0; k < rays; ++k) {
+        const double t = 2 * kPi * (k + .5) / rays;
+        const double ri = search(t, rInner, -1, inner), ro = search(t, rOuter, 1, outer);
+        if (ri > 0) inner = std::max(inner, ri);
+        if (ro > 0) outer = outer > 0 ? std::min(outer, ro) : ro;
+    }
+    return {inner > 0 ? std::min(inner, rInner) : rInner, outer > 0 ? std::max(outer, rOuter) : rOuter};
+}
+
 bool isPolygonSection(const Json& j) { return j.is_object() && j.contains("domain") && j.contains("parts") && !j.contains("edges"); }
 
 SectionOutline polygonSection(const Json& j) {
