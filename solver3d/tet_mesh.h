@@ -33,6 +33,8 @@ struct TetMesh {
 
     size_t tetrahedra() const { return tets.size(); }
     double volume(size_t t) const;
+    // Shape quality 12 (3 V)^(2/3) / sum of squared edge lengths: 1 for the regular tetrahedron, 0 when flat.
+    double shape(size_t t) const;
     Vec centroid(size_t t) const;
     // Orients every tetrahedron positively (degenerate ones are an error) and builds the derived topology.
     void finish();

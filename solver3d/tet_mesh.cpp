@@ -328,6 +328,16 @@ double TetMesh::volume(size_t t) const {
     return det3(sub(nodes[size_t(v[1])], x0), sub(nodes[size_t(v[2])], x0), sub(nodes[size_t(v[3])], x0)) / 6;
 }
 
+double TetMesh::shape(size_t t) const {
+    const auto& v = tets[t];
+    double l2 = 0;
+    for (const auto& e : kTetEdge) {
+        const Vec d = sub(nodes[size_t(v[size_t(e[1])])], nodes[size_t(v[size_t(e[0])])]);
+        l2 += d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
+    }
+    return l2 > 0 ? 12 * std::cbrt(9 * volume(t) * volume(t)) / l2 : 0;
+}
+
 Vec TetMesh::centroid(size_t t) const {
     Vec c{0, 0, 0};
     for (int k : tets[t])
