@@ -2,16 +2,18 @@
 // the Dirichlet boundary (A = B0 x r / 2), optional uniform magnetisation and current density per group.
 //
 //   tet_bench MESH.msh [scale=1] [B0=bx,by,bz] [mur.NAME=1000] [M.NAME=mx,my,mz] [J.NAME=jx,jy,jz]
-//             [natural=NAME,NAME] [tol=1e-8] [vtu=FILE]
+//             [bh.NAME=pure_iron] [kf.NAME=0.95] [natural=NAME,NAME] [tol=1e-8] [newton_tol=1e-6] [vtu=FILE]
 //             [sliding=SURFACE rotor=NAME,NAME [steps=k,k,..] [torque=r1,r2]]
 //
 // Prints per physical volume group its volume and mean B. A rotating machine (tet_machine.h): the sliding surface
 // (physical surface) and the rotor's physical volumes; every step of `steps` turns the rotor by that many sliding
 // steps (its magnetisation and current turn with it) and prints the torque by virtual work with the weight falling over r1..r2 [m]
 // and the co-energy.
+#include "machine.h"
 #include "tet.h"
 #include "tet_machine.h"
 #include <algorithm>
+#include <tuple>
 #include <chrono>
 #include <cmath>
 #include <iostream>
@@ -38,7 +40,8 @@ std::vector<std::string> list(const std::string& s) {
 
 int main(int argc, char** argv) {
     if (argc < 2) {
-        std::cerr << "usage: tet_bench MESH.msh [scale=1] [B0=bx,by,bz] [mur.NAME=..] [M.NAME=..] [J.NAME=..] [natural=..] [tol=..] [vtu=..]\n"
+        std::cerr << "usage: tet_bench MESH.msh [scale=1] [B0=bx,by,bz] [mur.NAME=..] [M.NAME=..] [J.NAME=..] [bh.NAME=pure_iron] [kf.NAME=..]\n"
+                     "       [natural=..] [tol=..] [newton_tol=..] [vtu=..]\n"
                      "       [sliding=SURFACE rotor=NAME,.. steps=k,.. torque=r1,r2]\n";
         return 2;
     }
@@ -88,6 +91,8 @@ int main(int argc, char** argv) {
         model.nu.assign(T, 1 / mu0);
         std::vector<Vec> M(T, Vec{0, 0, 0}), J(T, Vec{0, 0, 0});
         bool anyM = false, anyJ = false;
+        const auto iron = std::make_shared<const BHCurve>(BHCurve::fromFunction(pureIronB));
+        std::vector<double> kf(T, 1.0);
         for (const auto& [key, value] : kv) {
             const size_t dot = key.find('.');
             if (dot == std::string::npos) continue;
@@ -100,7 +105,39 @@ int main(int argc, char** argv) {
                 if (what == "mur") model.nu[t] = 1 / (mu0 * std::stod(value));
                 else if (what == "M") { M[t] = vec3(value); anyM = true; }
                 else if (what == "J") { J[t] = vec3(value); anyJ = true; }
+                else if (what == "bh") {
+                    if (value != "pure_iron") throw std::runtime_error("bh." + name + ": only pure_iron");
+                    if (model.curve.empty()) model.curve.assign(T, nullptr);
+                    model.curve[t] = iron.get();
+                } else if (what == "kf") kf[t] = std::stod(value);
                 else throw std::runtime_error("unknown key " + key);
+            }
+        }
+        // laminated iron (kf < 1): sheets normal to z, the laws of laminatedLaw (cached per material)
+        std::map<std::tuple<bool, double, double>, LaminatedLaw> laws;
+        for (size_t t = 0; t < T; ++t) {
+            if (kf[t] == 1) continue;
+            if (M[t] != Vec{0, 0, 0} || J[t] != Vec{0, 0, 0}) throw std::runtime_error("kf: only soft iron can be laminated");
+            MachineMaterial mat;
+            const bool curve = !model.curve.empty() && model.curve[t];
+            mat.mur = 1 / (mu0 * model.nu[t]);
+            if (curve) mat.bh = iron;
+            mat.stackingFactor = kf[t];
+            const auto key = std::make_tuple(curve, mat.mur, kf[t]);
+            if (!laws.count(key)) laws[key] = laminatedLaw(mat);
+            const LaminatedLaw& law = laws[key];
+            if (model.laminationNormal.empty()) {
+                model.laminationNormal.assign(T, Vec{0, 0, 0});
+                model.nuNormal.assign(T, 0.0);
+                model.curveNormal.assign(T, nullptr);
+            }
+            model.laminationNormal[t] = {0, 0, 1};
+            if (curve) {
+                model.curve[t] = law.inPlane.get();
+                model.curveNormal[t] = law.normal.get();
+            } else {
+                model.nu[t] = law.nuInPlane;
+                model.nuNormal[t] = law.nuNormal;
             }
         }
         if (anyM) model.magnetization = M;
@@ -117,6 +154,8 @@ int main(int argc, char** argv) {
         };
         MagnetoOptions o;
         if (kv.count("tol")) o.tolerance = std::stod(kv["tol"]);
+        NewtonOptions nw;
+        if (kv.count("newton_tol")) nw.tolerance = std::stod(kv["newton_tol"]);
         if (rotating) {
             const Vec span = kv.count("torque") ? vec3(kv["torque"]) : Vec{0, 0, 0};
             std::cout.precision(10);
@@ -137,7 +176,7 @@ int main(int argc, char** argv) {
                             mk.current[t] = {c * x[0] - s * x[1], s * x[0] + c * x[1], x[2]};
                         }
                     }
-                const TetResult r = solveTet(mk, o);
+                const TetResult r = solveTet(mk, o, nw);
                 allConverged = allConverged && r.converged;
                 double torque = NAN;
                 if (span[1] > span[0]) {
@@ -155,12 +194,16 @@ int main(int argc, char** argv) {
                     torque = virtualWorkTorque(mk, r.B, psi);
                 }
                 std::cout << "step " << k << " (" << angle * 180 / 3.14159265358979323846 << " deg): torque " << torque << " N m, coenergy "
-                          << r.coenergy << " J, cg " << r.iterations << (r.converged ? "" : " NOT CONVERGED") << ", setup " << r.setupSeconds
+                          << r.coenergy << " J, cg " << r.iterations;
+                if (r.newtonIterations > 0)
+                    std::cout << " in " << r.newtonIterations << " Newton (" << r.preconditionerBuilds << " preconditioners, " << r.lineSearchEvaluations
+                              << " line-search residuals)";
+                std::cout << (r.converged ? "" : " NOT CONVERGED") << ", setup " << r.setupSeconds
                           << " s, solve " << r.solveSeconds << " s\n";
             }
             return allConverged ? 0 : 1;
         }
-        const TetResult r = solveTet(model, o);
+        const TetResult r = solveTet(model, o, nw);
         std::cout << "solve: " << r.unknowns << " unknowns, " << r.nonzeros << " nonzeros, cg " << r.iterations << " (residual "
                   << r.relativeResidual << (r.converged ? "" : ", NOT CONVERGED") << "), setup " << r.setupSeconds << " s, solve "
                   << r.solveSeconds << " s, source divergence " << r.sourceDivergence << "\n";

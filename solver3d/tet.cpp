@@ -4,6 +4,8 @@
 #include <chrono>
 #include <climits>
 #include <cmath>
+#include <limits>
+#include <memory>
 #include <sstream>
 #include <stdexcept>
 
@@ -303,6 +305,12 @@ std::vector<double> boundaryValues(const TetModel& model, const Numbering& num) 
     return a;
 }
 
+bool laminated(const TetModel& model, size_t t) {
+    if (model.laminationNormal.empty()) return false;
+    const Vec& n = model.laminationNormal[t];
+    return n[0] != 0 || n[1] != 0 || n[2] != 0;
+}
+
 void checkModel(const TetModel& model) {
     require(model.mesh, "TetModel needs a mesh");
     const size_t T = model.mesh->tets.size();
@@ -312,6 +320,404 @@ void checkModel(const TetModel& model) {
     require(model.magnetization.empty() || model.magnetization.size() == T, "TetModel: magnetization size mismatch");
     require(model.current.empty() || model.current.size() == T, "TetModel: current size mismatch");
     require(!model.initial || model.initial->size() == model.mesh->edges.size(), "TetModel: initial guess size mismatch");
+    require(model.curve.empty() || model.curve.size() == T, "TetModel: curve size mismatch");
+    require(model.laminationNormal.empty() || model.laminationNormal.size() == T, "TetModel: lamination normal size mismatch");
+    require(model.curveNormal.empty() || model.curveNormal.size() == T, "TetModel: curveNormal size mismatch");
+    require(model.nuNormal.empty() || model.nuNormal.size() == T, "TetModel: nuNormal size mismatch");
+    for (size_t t = 0; t < T; ++t) {
+        if (!laminated(model, t)) continue;
+        const Vec& n = model.laminationNormal[t];
+        require(std::abs(dot(n, n) - 1) < 1e-9, "TetModel: a lamination normal is not a unit vector");
+        const bool curveN = !model.curveNormal.empty() && model.curveNormal[t];
+        require(curveN || (!model.nuNormal.empty() && model.nuNormal[t] > 0 && std::isfinite(model.nuNormal[t])),
+                "TetModel: a laminated tetrahedron needs nuNormal > 0 or curveNormal");
+    }
+}
+
+// The law of tetrahedron t at B (without the magnetisation): H, energy density w, the tangent dH/dB (`secant`: the
+// secant reluctivities; `peak`: the secant at each curve's peak permeability), and the Hiptmair-Xu weight (the mean
+// diagonal of the tangent). Isotropic: H = nu(|B|) B, dH/dB = nu I + (dnu/db / b) B B^T. Laminated with normal n:
+// the same over B_p = B - (B . n) n, and along n H_n = h_n(|B_n|) with dH_n/dB_n = dh_n/db.
+struct Law {
+    Vec H{0, 0, 0};
+    double energy = 0, weight = 0;
+    std::array<double, 9> D{};
+};
+Law law(const TetModel& model, size_t t, const Vec& B, bool secant = false, bool peak = false) {
+    Law out;
+    const BHCurve* curve = model.curve.empty() ? nullptr : model.curve[t];
+    const bool lam = laminated(model, t);
+    const Vec n = lam ? model.laminationNormal[t] : Vec{0, 0, 0};
+    const double bn = dot(B, n);
+    const Vec Bp{B[0] - bn * n[0], B[1] - bn * n[1], B[2] - bn * n[2]};
+    const double bp = std::sqrt(dot(Bp, Bp));
+    // H and the energy from the law itself; the tangent's reluctivity nuD and gamma = (dnu/db) / b
+    double nu, nuD, gamma = 0;
+    if (curve) {
+        nu = curve->nu(bp);
+        nuD = peak ? curve->peakNu() : nu;
+        if (bp > 0 && !secant && !peak) gamma = curve->dnu(bp) / bp;
+        out.energy = curve->energy(bp);
+    } else {
+        nu = nuD = model.nu[t];
+        out.energy = .5 * nu * bp * bp;
+    }
+    for (size_t i = 0; i < 3; ++i) {
+        out.H[i] = nu * Bp[i];
+        for (size_t j = 0; j < 3; ++j) out.D[3 * i + j] = nuD * ((i == j ? 1.0 : 0.0) - n[i] * n[j]) + gamma * Bp[i] * Bp[j];
+    }
+    if (lam) {
+        const BHCurve* cn = model.curveNormal.empty() ? nullptr : model.curveNormal[t];
+        const double b = std::abs(bn);
+        double nun, slope;
+        if (cn) {
+            nun = cn->nu(b);
+            slope = peak ? cn->peakNu() : secant ? nun : cn->slope(b);
+            out.energy += cn->energy(b);
+        } else {
+            nun = slope = model.nuNormal[t];
+            out.energy += .5 * nun * b * b;
+        }
+        for (size_t i = 0; i < 3; ++i) {
+            out.H[i] += nun * bn * n[i];
+            for (size_t j = 0; j < 3; ++j) out.D[3 * i + j] += slope * n[i] * n[j];
+        }
+    }
+    out.weight = (out.D[0] + out.D[4] + out.D[8]) / 3;
+    return out;
+}
+
+double quadratic(const Vec& a, const std::array<double, 9>& D, const Vec& b) {
+    double s = 0;
+    for (size_t i = 0; i < 3; ++i) s += a[i] * (D[3 * i] * b[0] + D[3 * i + 1] * b[1] + D[3 * i + 2] * b[2]);
+    return s;
+}
+
+// Removes the discrete divergence of the source f in place (with the edge mass matrix: the physical Helmholtz
+// projection f - M G L^-1 G^T f with L = G^T M G, the unit P1 Laplacian; else f - G (G^T G)^-1 G^T f) and returns
+// max |G^T f| / max |f| before it. M and L are filled when the projection or the gauge needs them.
+double projectSource(const Context& ctx, const Sparse& Gm, const Sparse& Gt, Vector& f, const MagnetoOptions& options, bool& mass,
+                     Sparse& M, Sparse& L) {
+    const Numbering& num = ctx.num;
+    const double scale = std::max(f.cwiseAbs().maxCoeff(), 1e-300);
+    const double before = num.nn > 0 ? (Gt * f).cwiseAbs().maxCoeff() : 0.0;
+    const bool project = options.projectSource && num.nn > 0 && before / scale > 1e-14;
+    mass = project && options.massProjection;
+    if (mass) {
+        M = ctx.edgePattern();
+        ctx.assembleEdges(M, [&](const Geometry& G, size_t, size_t a, size_t b) { return massEntry(G, a, b); });
+    }
+    if (project || (options.gaugeSolution && num.nn > 0)) L = mass ? ctx.nodalLaplacian(nullptr) : Sparse(Gt * Gm);
+    if (project) {
+        const Vector phi = krylov::solveLaplacian(L, Vector(Gt * f));
+        f -= mass ? Vector(M * (Gm * phi)) : Vector(Gm * phi);
+        const double left = (Gt * f).cwiseAbs().maxCoeff();
+        if (left > 1e-8 * before + 1e-12 * scale) {
+            std::ostringstream msg;
+            msg << "Source projection did not converge (divergence " << before / scale << " of max |f| before, " << left / scale << " after)";
+            throw std::runtime_error(msg.str());
+        }
+    }
+    return before / scale;
+}
+
+TetResult solveLinear(const TetModel& model, const MagnetoOptions& options) {
+    const auto setupStart = Clock::now();
+    const TetMesh& m = *model.mesh;
+    const size_t T = m.tets.size();
+    const Numbering num = numbering(model);
+    const Context ctx(model, num);
+    std::vector<double> aFull = boundaryValues(model, num);
+    // laminated tetrahedra: their reluctivity tensors
+    const bool lam = !model.laminationNormal.empty();
+    std::vector<Law> laws;
+    if (lam) {
+        laws.resize(T);
+        for (size_t t = 0; t < T; ++t) laws[t] = law(model, t, Vec{0, 0, 0});
+    }
+
+    Sparse K = ctx.edgePattern();
+    Vector rhs = ctx.source();
+    if (lam)
+        ctx.assembleEdges(K, [&](const Geometry& G, size_t t, size_t a, size_t b) { return G.volume * quadratic(G.curl[a], laws[t].D, G.curl[b]); },
+                          &aFull, &rhs);
+    else
+        ctx.assembleEdges(K, [&](const Geometry& G, size_t t, size_t a, size_t b) { return model.nu[t] * G.volume * dot(G.curl[a], G.curl[b]); },
+                          &aFull, &rhs);
+    Sparse Gm, Pi;
+    ctx.auxiliary(Gm, Pi);
+    const Sparse Gt = Gm.transpose();
+
+    TetResult result;
+    result.unknowns = size_t(num.ne);
+    result.nonzeros = size_t(K.nonZeros());
+    result.dirichletEdges = num.dirichletEdges;
+    bool mass = false;
+    Sparse M, L;
+    result.sourceDivergence = projectSource(ctx, Gm, Gt, rhs, options, mass, M, L);
+    result.setupSeconds = seconds(setupStart);
+
+    Vector x;
+    if (model.initial) {
+        x = Vector::Zero(num.ne);
+        for (int r = 0; r < num.ne; ++r) x[r] = (*model.initial)[size_t(num.rowEdge[size_t(r)])];
+    }
+    const auto pcStart = Clock::now();
+    const bool hx = options.preconditioner == Preconditioner::HiptmairXu;
+    std::vector<double> weight;
+    if (hx && lam) {
+        weight.resize(T);
+        for (size_t t = 0; t < T; ++t) weight[t] = laws[t].weight;
+    }
+    krylov::EdgeSystem system(K, options.preconditioner, &Gm, &Pi, hx ? ctx.nodalLaplacian(lam ? &weight : &model.nu) : Sparse(),
+                              options.gradientCorrection);
+    result.setupSeconds += seconds(pcStart);
+    const auto solveStart = Clock::now();
+    const krylov::Stats stats = system.solve(rhs, x, options.tolerance, options.maxIterations);
+    result.converged = stats.converged;
+    result.iterations = stats.iterations;
+    result.relativeResidual = stats.relativeResidual;
+    result.coenergy = .5 * rhs.dot(x);
+    if (options.gaugeSolution && num.nn > 0) x -= Gm * krylov::solveLaplacian(L, mass ? Vector(Gt * (M * x)) : Vector(Gt * x));
+    result.solveSeconds = seconds(solveStart);
+
+    for (int r = 0; r < num.ne; ++r) aFull[size_t(num.rowEdge[size_t(r)])] = x[r];
+    result.B.resize(T);
+    std::vector<double> e(T);
+#pragma omp parallel for schedule(static)
+    for (int64_t t = 0; t < int64_t(T); ++t) {
+        const size_t i = size_t(t);
+        result.B[i] = tetB(m, aFull, i);
+        e[i] = (lam ? law(model, i, result.B[i]).energy : .5 * model.nu[i] * dot(result.B[i], result.B[i])) * m.volume(i);
+    }
+    for (double v : e) result.energy += v;
+    result.a = std::move(aFull);
+    return result;
+}
+
+// One pass of the laws over all tetrahedra at the edge values a (all edges): the energy int w(B) dV, and optionally the
+// internal force F_r = int H(B) . curl w_r (free rows), the tangent K and the Hiptmair-Xu weights.
+double lawPass(const Context& ctx, const std::vector<double>& a, Sparse* K, Vector* F, std::vector<double>* weight, bool secant = false,
+               bool peak = false) {
+    const TetMesh& m = ctx.m;
+    const size_t T = m.tets.size();
+    std::vector<Law> laws(T);
+    std::vector<double> e(T);
+#pragma omp parallel for schedule(static)
+    for (int64_t ti = 0; ti < int64_t(T); ++ti) {
+        const size_t t = size_t(ti);
+        laws[t] = law(ctx.model, t, tetB(m, a, t), secant, peak);
+        e[t] = laws[t].energy * m.volume(t);
+    }
+    double W = 0;
+    for (double v : e) W += v;
+    if (weight)
+        for (size_t t = 0; t < T; ++t) (*weight)[t] = laws[t].weight;
+    if (F) {
+        const Numbering& num = ctx.num;
+#pragma omp parallel for schedule(dynamic, 1024)
+        for (int r = 0; r < num.ne; ++r) {
+            const size_t edge = size_t(num.rowEdge[size_t(r)]);
+            double s = 0;
+            for (int64_t k = ctx.edgeInc.start[edge]; k < ctx.edgeInc.start[edge + 1]; ++k) {
+                const size_t t = size_t(ctx.edgeInc.item[size_t(k)] / 6), loc = size_t(ctx.edgeInc.item[size_t(k)] % 6);
+                const Geometry G = geometry(m, t);
+                s += G.sign[loc] * G.volume * dot(laws[t].H, G.curl[loc]);
+            }
+            (*F)[r] = s;
+        }
+    }
+    if (K) ctx.assembleEdges(*K, [&](const Geometry& G, size_t t, size_t i, size_t j) { return G.volume * quadratic(G.curl[i], laws[t].D, G.curl[j]); });
+    return W;
+}
+
+// Newton iteration of R(a) = int H(B) . curl w - f = 0 (the prism path's solveNewton on tetrahedra).
+TetResult solveNewton(const TetModel& model, const MagnetoOptions& options, const NewtonOptions& newton) {
+    require(newton.maxIterations >= 1 && newton.tolerance > 0 && newton.lineSearchC > 0 && newton.lineSearchC < 1 &&
+                newton.lineSearchSigma > 0 && newton.lineSearchSigma < 1 && newton.maxStep >= 1 && newton.lineSearchTrials >= 1 &&
+                newton.etaMax > 0 && newton.etaMax < 1 && newton.gamma > 0 && newton.alpha > 0 && newton.rebuildIterations >= 0,
+            "Invalid Newton options");
+    const auto setupStart = Clock::now();
+    const TetMesh& m = *model.mesh;
+    const size_t T = m.tets.size();
+    const Numbering num = numbering(model);
+    const Context ctx(model, num);
+    std::vector<double> a = boundaryValues(model, num);
+    Vector f = ctx.source();
+    Sparse Gm, Pi;
+    ctx.auxiliary(Gm, Pi);
+    const Sparse Gt = Gm.transpose();
+    Sparse K = ctx.edgePattern();
+    TetResult result;
+    result.unknowns = size_t(num.ne);
+    result.nonzeros = size_t(K.nonZeros());
+    result.dirichletEdges = num.dirichletEdges;
+    bool mass = false;
+    Sparse M, L;
+    result.sourceDivergence = projectSource(ctx, Gm, Gt, f, options, mass, M, L);
+    result.setupSeconds = seconds(setupStart);
+    const auto solveStart = Clock::now();
+    double pcSetup = 0;
+
+    Vector x = Vector::Zero(num.ne);
+    if (model.initial)
+        for (int r = 0; r < num.ne; ++r) x[r] = (*model.initial)[size_t(num.rowEdge[size_t(r)])];
+    auto setFree = [&](const Vector& v) {
+        for (int r = 0; r < num.ne; ++r) a[size_t(num.rowEdge[size_t(r)])] = v[r];
+    };
+    // Convergence scale: the source; a problem driven only by Dirichlet values uses their load instead.
+    Vector F(num.ne);
+    double scale = f.norm();
+    if (!(scale > 0)) {
+        setFree(Vector::Zero(num.ne));
+        lawPass(ctx, a, nullptr, &F, nullptr);
+        scale = F.norm();
+        if (!(scale > 0)) x.setZero(); // no source and no boundary data: the solution is zero
+    }
+    setFree(x);
+    double W = lawPass(ctx, a, nullptr, &F, nullptr);
+    Vector r = F - f;
+    double rn = r.norm(), rPrev = 0, eta = newton.etaMax;
+    std::vector<double> weight(T);
+    bool converged = !(scale > 0);
+    std::unique_ptr<krylov::EdgeSystem> system;
+    double builtRate = 0;
+    bool rebuild = true;
+    const bool hx = options.preconditioner == Preconditioner::HiptmairXu;
+    int k = 0;
+    for (; !converged; ++k) {
+        result.residualHistory.push_back(rn / scale);
+        if (rn <= newton.tolerance * scale) {
+            converged = true;
+            break;
+        }
+        if (k >= newton.maxIterations) break;
+        if (newton.inexact) {
+            if (k > 0) {
+                double e = newton.gamma * std::pow(rn / rPrev, newton.alpha);
+                const double guard = newton.gamma * std::pow(eta, newton.alpha);
+                if (guard > .1) e = std::max(e, guard);
+                eta = e;
+            }
+            eta = std::min(newton.etaMax, std::max({eta, options.tolerance, .5 * newton.tolerance * scale / rn}));
+        } else {
+            eta = options.tolerance;
+        }
+        lawPass(ctx, a, &K, nullptr, &weight, k < newton.secantSteps, k == 0 && !model.initial && newton.peakStart);
+        Vector d;
+        krylov::Stats stats;
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            const bool build = rebuild || !system || !newton.reusePreconditioner;
+            if (build) {
+                const auto t = Clock::now();
+                if (system && newton.reusePreconditioner) {
+                    system->refresh(hx ? ctx.nodalLaplacian(&weight) : Sparse());
+                } else {
+                    system.reset();
+                    system = std::make_unique<krylov::EdgeSystem>(K, options.preconditioner, &Gm, &Pi, hx ? ctx.nodalLaplacian(&weight) : Sparse(),
+                                                                  options.gradientCorrection);
+                }
+                pcSetup += seconds(t);
+                ++result.preconditionerBuilds;
+            }
+            // with a kept preconditioner CG stops where a build and CG with a fresh one would have been as cheap
+            // (counted in iterations: results do not depend on timings)
+            int maxIterations = options.maxIterations;
+            if (!build && builtRate > 0)
+                maxIterations = int(std::min<double>(maxIterations, std::ceil(-std::log10(std::max(eta, 1e-16)) / builtRate) +
+                                                                        newton.rebuildIterations + 1));
+            d.resize(0);
+            stats = system->solve(-r, d, eta, maxIterations, !build);
+            result.iterations += stats.iterations;
+            const double decades = -std::log10(std::max(stats.relativeResidual, 1e-16));
+            if (build) {
+                if (stats.iterations > 0) builtRate = decades / stats.iterations;
+                rebuild = false;
+                break;
+            }
+            if (stats.converged && !stats.breakdown) {
+                const double fresh = builtRate > 0 ? std::ceil(decades / builtRate) : 0;
+                rebuild = stats.iterations > fresh + newton.rebuildIterations;
+                break;
+            }
+            rebuild = true;
+        }
+        result.relativeResidual = stats.relativeResidual;
+
+        // Line search on phi(alpha) = W(x + alpha d) - f.(x + alpha d), phi'(alpha) = R(x + alpha d).d: a safeguarded
+        // secant on phi' (bracketing, extrapolation up to maxStep) until the Armijo decrease and |phi'| <= sigma |phi'(0)|.
+        const double pi0 = W - f.dot(x), g0 = r.dot(d);
+        const double noise = 1e-12 * (std::abs(W) + std::abs(f.dot(x)));
+        double alpha = 1, lo = 0, glo = g0, hi = -1, ghi = 0;
+        bool accepted = false;
+        Vector xt, Ft(num.ne), bestX, bestF;
+        double Wt = 0, bestW = 0, bestPhi = std::numeric_limits<double>::infinity();
+        for (int trial = 0; trial < newton.lineSearchTrials && g0 < 0; ++trial) {
+            xt = x + alpha * d;
+            setFree(xt);
+            Wt = lawPass(ctx, a, nullptr, &Ft, nullptr);
+            ++result.lineSearchEvaluations;
+            const double phi = Wt - f.dot(xt), g = (Ft - f).dot(d);
+            const bool decrease = phi <= pi0 + newton.lineSearchC * alpha * g0 + noise;
+            if (decrease && std::abs(g) <= newton.lineSearchSigma * std::abs(g0)) {
+                accepted = true;
+                break;
+            }
+            if (decrease && phi < bestPhi) {
+                bestPhi = phi;
+                bestX = xt;
+                bestF = Ft;
+                bestW = Wt;
+            }
+            if (decrease && g < 0) {
+                lo = alpha;
+                glo = g;
+            } else {
+                hi = alpha;
+                ghi = g;
+            }
+            if (hi < 0) {
+                if (alpha >= newton.maxStep) break;
+                alpha = std::min(2 * alpha, newton.maxStep);
+            } else {
+                const double next = (decrease || g >= 0) && ghi > glo ? lo - glo * (hi - lo) / (ghi - glo) : .5 * (lo + hi);
+                const double margin = .1 * (hi - lo);
+                alpha = std::clamp(next, lo + margin, hi - margin);
+            }
+        }
+        if (!accepted && bestPhi < std::numeric_limits<double>::infinity()) {
+            xt = std::move(bestX);
+            Ft = std::move(bestF);
+            Wt = bestW;
+            accepted = true;
+        }
+        if (!accepted) {
+            setFree(x);
+            break;
+        }
+        x = std::move(xt);
+        setFree(x);
+        W = Wt;
+        rPrev = rn;
+        r = Ft - f;
+        rn = r.norm();
+    }
+    result.newtonIterations = k;
+    result.converged = converged;
+    result.nonlinearResidual = scale > 0 ? rn / scale : 0;
+    result.coenergy = f.dot(x) - W; // before the gauge (f.x changes under x -= G phi unless G^T f = 0)
+    if (options.gaugeSolution && num.nn > 0) {
+        x -= Gm * krylov::solveLaplacian(L, mass ? Vector(Gt * (M * x)) : Vector(Gt * x));
+        setFree(x);
+    }
+    result.energy = W;
+    result.setupSeconds += pcSetup;
+    result.solveSeconds = seconds(solveStart) - pcSetup;
+    result.B.resize(T);
+#pragma omp parallel for schedule(static)
+    for (int64_t t = 0; t < int64_t(T); ++t) result.B[size_t(t)] = tetB(m, a, size_t(t));
+    result.a = std::move(a);
+    return result;
 }
 } // namespace
 
@@ -336,81 +742,18 @@ Vec tetA(const TetMesh& m, const std::vector<double>& a, size_t t, const std::ar
     return A;
 }
 
-TetResult solveTet(const TetModel& model, const MagnetoOptions& options) {
+Vec tetH(const TetModel& model, size_t t, const Vec& B) {
+    Vec H = law(model, t, B).H;
+    if (!model.magnetization.empty())
+        for (size_t i = 0; i < 3; ++i) H[i] -= model.magnetization[t][i];
+    return H;
+}
+
+double tetEnergyDensity(const TetModel& model, size_t t, const Vec& B) { return law(model, t, B).energy; }
+
+TetResult solveTet(const TetModel& model, const MagnetoOptions& options, const NewtonOptions& newton) {
     checkModel(model);
-    const auto setupStart = Clock::now();
-    const TetMesh& m = *model.mesh;
-    const size_t T = m.tets.size();
-    const Numbering num = numbering(model);
-    const Context ctx(model, num);
-    std::vector<double> aFull = boundaryValues(model, num);
-
-    Sparse K = ctx.edgePattern();
-    Vector rhs = ctx.source();
-    ctx.assembleEdges(K, [&](const Geometry& G, size_t t, size_t a, size_t b) { return model.nu[t] * G.volume * dot(G.curl[a], G.curl[b]); },
-                      &aFull, &rhs);
-    Sparse Gm, Pi;
-    ctx.auxiliary(Gm, Pi);
-    const Sparse Gt = Gm.transpose();
-
-    TetResult result;
-    result.unknowns = size_t(num.ne);
-    result.nonzeros = size_t(K.nonZeros());
-    result.dirichletEdges = num.dirichletEdges;
-
-    // Source projection: remove the discrete divergence G^T f (with the edge mass matrix: the physical Helmholtz
-    // projection, f - M G L^-1 G^T f with L = G^T M G, the unit P1 Laplacian; else f - G (G^T G)^-1 G^T f).
-    const double scale = std::max(rhs.cwiseAbs().maxCoeff(), 1e-300);
-    const double before = num.nn > 0 ? (Gt * rhs).cwiseAbs().maxCoeff() : 0.0;
-    result.sourceDivergence = before / scale;
-    const bool project = options.projectSource && num.nn > 0 && result.sourceDivergence > 1e-14;
-    const bool mass = project && options.massProjection;
-    Sparse M, L;
-    if (mass) {
-        M = ctx.edgePattern();
-        ctx.assembleEdges(M, [&](const Geometry& G, size_t, size_t a, size_t b) { return massEntry(G, a, b); });
-    }
-    if (project || (options.gaugeSolution && num.nn > 0)) L = mass ? ctx.nodalLaplacian(nullptr) : Sparse(Gt * Gm);
-    if (project) {
-        const Vector phi = krylov::solveLaplacian(L, Vector(Gt * rhs));
-        rhs -= mass ? Vector(M * (Gm * phi)) : Vector(Gm * phi);
-        const double left = (Gt * rhs).cwiseAbs().maxCoeff();
-        if (left > 1e-8 * before + 1e-12 * scale) {
-            std::ostringstream msg;
-            msg << "Source projection did not converge (divergence " << before / scale << " of max |f| before, " << left / scale << " after)";
-            throw std::runtime_error(msg.str());
-        }
-    }
-    result.setupSeconds = seconds(setupStart);
-
-    Vector x;
-    if (model.initial) {
-        x = Vector::Zero(num.ne);
-        for (int r = 0; r < num.ne; ++r) x[r] = (*model.initial)[size_t(num.rowEdge[size_t(r)])];
-    }
-    const auto pcStart = Clock::now();
-    const bool hx = options.preconditioner == Preconditioner::HiptmairXu;
-    krylov::EdgeSystem system(K, options.preconditioner, &Gm, &Pi, hx ? ctx.nodalLaplacian(&model.nu) : Sparse(), options.gradientCorrection);
-    result.setupSeconds += seconds(pcStart);
-    const auto solveStart = Clock::now();
-    const krylov::Stats stats = system.solve(rhs, x, options.tolerance, options.maxIterations);
-    result.converged = stats.converged;
-    result.iterations = stats.iterations;
-    result.relativeResidual = stats.relativeResidual;
-    result.coenergy = .5 * rhs.dot(x);
-    if (options.gaugeSolution && num.nn > 0) x -= Gm * krylov::solveLaplacian(L, mass ? Vector(Gt * (M * x)) : Vector(Gt * x));
-    result.solveSeconds = seconds(solveStart);
-
-    for (int r = 0; r < num.ne; ++r) aFull[size_t(num.rowEdge[size_t(r)])] = x[r];
-    result.B.resize(T);
-    std::vector<double> e(T);
-#pragma omp parallel for schedule(static)
-    for (int64_t t = 0; t < int64_t(T); ++t) {
-        result.B[size_t(t)] = tetB(m, aFull, size_t(t));
-        e[size_t(t)] = .5 * model.nu[size_t(t)] * dot(result.B[size_t(t)], result.B[size_t(t)]) * m.volume(size_t(t));
-    }
-    for (double v : e) result.energy += v;
-    result.a = std::move(aFull);
-    return result;
+    const auto some = [](const std::vector<const BHCurve*>& v) { return std::any_of(v.begin(), v.end(), [](const BHCurve* c) { return c != nullptr; }); };
+    return some(model.curve) || some(model.curveNormal) ? solveNewton(model, options, newton) : solveLinear(model, options);
 }
 } // namespace omfdm::d3

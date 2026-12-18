@@ -36,6 +36,29 @@ double extrapolationRatio(const MachineState& before, const MachineState& last, 
 }
 } // namespace
 
+LaminatedLaw laminatedLaw(const MachineMaterial& m) {
+    LaminatedLaw law;
+    if (m.stackingFactor == 1) return law;
+    require(m.stackingFactor > 0 && m.stackingFactor < 1, "Stacking factor must be in (0, 1]");
+    require(m.br == 0 && !m.magnetization && m.phase < 0, "Only soft iron can be laminated (not magnets or coils)");
+    const double kf = m.stackingFactor;
+    if (m.bh) {
+        // the laws at the table points: in-plane B -> kf B + (1 - kf) mu0 H, axial H -> kf H + (1 - kf) B / mu0;
+        // both keep the slope 1/mu0 above the table
+        std::vector<double> H = m.bh->tableH(), B = m.bh->tableB(), Hx(H.size()), Bp(B.size());
+        for (size_t i = 0; i < H.size(); ++i) {
+            Bp[i] = m.laminateInPlane ? kf * B[i] + (1 - kf) * kMu0 * H[i] : B[i];
+            Hx[i] = kf * H[i] + (1 - kf) * B[i] / kMu0;
+        }
+        law.inPlane = m.laminateInPlane ? std::make_shared<const BHCurve>(H, Bp, m.bh->interpolation()) : m.bh;
+        law.normal = std::make_shared<const BHCurve>(Hx, B, m.bh->interpolation());
+    } else {
+        law.nuInPlane = m.laminateInPlane ? 1 / (kMu0 * (kf * m.mur + 1 - kf)) : 1 / (kMu0 * m.mur);
+        law.nuNormal = (kf / m.mur + 1 - kf) / kMu0;
+    }
+    return law;
+}
+
 BandTorque arkkioTorque(const PrismMesh& mesh, const std::vector<double>& a, const SectionMesh& sm) {
     const BandSpec& band = sm.band;
     // the torque on everything inside the band; an outer rotor takes the reaction
@@ -107,22 +130,11 @@ QuasiStaticMachine::QuasiStaticMachine(MachineModel model, MagnetoOptions option
         require(m.turns > 0 && std::isfinite(m.turns), "Coil turns must be positive");
         require(m.stackingFactor > 0 && m.stackingFactor <= 1, "Stacking factor must be in (0, 1]");
         if (m.stackingFactor == 1) continue;
-        require(m.br == 0 && !m.magnetization && m.phase < 0, "Only soft iron can be laminated (not magnets or coils)");
-        const double kf = m.stackingFactor;
-        if (m.bh) {
-            // the laws at the table points: in-plane B -> kf B + (1 - kf) mu0 H, axial H -> kf H + (1 - kf) B / mu0;
-            // both keep the slope 1/mu0 above the table
-            std::vector<double> H = m.bh->tableH(), B = m.bh->tableB(), Hx(H.size()), Bp(B.size());
-            for (size_t i = 0; i < H.size(); ++i) {
-                Bp[i] = m.laminateInPlane ? kf * B[i] + (1 - kf) * kMu0 * H[i] : B[i];
-                Hx[i] = kf * H[i] + (1 - kf) * B[i] / kMu0;
-            }
-            inPlane_[k] = m.laminateInPlane ? std::make_shared<const BHCurve>(H, Bp, m.bh->interpolation()) : m.bh;
-            axial_[k] = std::make_shared<const BHCurve>(Hx, B, m.bh->interpolation());
-        } else {
-            nuInPlane_[k] = m.laminateInPlane ? 1 / (kMu0 * (kf * m.mur + 1 - kf)) : 1 / (kMu0 * m.mur);
-            nuAxial_[k] = (kf / m.mur + 1 - kf) / kMu0;
-        }
+        const LaminatedLaw law = laminatedLaw(m);
+        inPlane_[k] = law.inPlane;
+        axial_[k] = law.normal;
+        nuInPlane_[k] = law.nuInPlane;
+        nuAxial_[k] = law.nuNormal;
     }
     rotorTriangle_.assign(sm.mesh.triangles.size(), 0);
     faceArea_.assign(model_.materials.size(), 0.0);

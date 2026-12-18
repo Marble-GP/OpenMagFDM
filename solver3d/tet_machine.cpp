@@ -225,12 +225,12 @@ TetMesh rotatedMesh(const MachineMesh& mm, int steps) {
 }
 
 void tetStress(const TetModel& model, size_t t, const Vec& B, double T[3][3]) {
-    const double nu = model.nu[t];
     const Vec M = model.magnetization.empty() ? Vec{0, 0, 0} : model.magnetization[t];
-    const double b2 = dot(B, B), mb = dot(M, B);
+    Vec H = tetH(model, t, B); // the law's H minus M
+    for (size_t i = 0; i < 3; ++i) H[i] += M[i];
+    const double coenergy = dot(H, B) - tetEnergyDensity(model, t, B), mb = dot(M, B);
     for (size_t i = 0; i < 3; ++i)
-        for (size_t j = 0; j < 3; ++j)
-            T[i][j] = nu * B[i] * B[j] - M[i] * B[j] - B[i] * M[j] - (i == j ? .5 * nu * b2 - mb : 0.0);
+        for (size_t j = 0; j < 3; ++j) T[i][j] = H[i] * B[j] - M[i] * B[j] - B[i] * M[j] - (i == j ? coenergy - mb : 0.0);
 }
 
 double virtualWorkTorque(const TetModel& model, const std::vector<Vec>& B, const std::vector<double>& psi) {

@@ -37,9 +37,9 @@ MachineMesh machineMesh(TetMesh mesh, int slidingGroup, const std::vector<int>& 
 // (rotor nodes move, the sliding surface's nodes stay); tetrahedra keep their order.
 TetMesh rotatedMesh(const MachineMesh& machine, int steps);
 
-// Stress of tetrahedron t of a linear model at flux density B for the virtual work of a deformation (prismStress's
-// formula): T_ij = H_i B_j - M0_i B_j - B_i M0_j - (1/2 nu |B|^2 - M0 . B) delta_ij with H = nu B (M0 = 0 without a
-// magnet): the Maxwell stress nu (B B - |B|^2 I / 2) in air.
+// Stress of tetrahedron t at flux density B for the virtual work of a deformation (prismStress's formula): with its law's
+// H = dw/dB (B-H curve, lamination) T_ij = H_i B_j - M0_i B_j - B_i M0_j - (H . B - w - M0 . B) delta_ij (M0 = 0 without
+// a magnet): the Maxwell stress nu0 (B B - |B|^2 I / 2) in air.
 void tetStress(const TetModel& model, size_t t, const Vec& B, double T[3][3]);
 
 // Torque about the z axis on everything where the weight psi (per node) is 1, by virtual work: the rotor side moves by

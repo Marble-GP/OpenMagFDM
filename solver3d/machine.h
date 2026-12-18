@@ -98,6 +98,14 @@ struct BandTorque {
 };
 BandTorque arkkioTorque(const PrismMesh& mesh, const std::vector<double>& a, const SectionMesh& section);
 
+// The laws of laminated iron (MachineMaterial::stackingFactor < 1), in the sheet plane and along the stacking direction:
+// curves with a B-H curve, else reluctivities [m/H]. A solid material (stacking factor 1) gives neither.
+struct LaminatedLaw {
+    std::shared_ptr<const BHCurve> inPlane, normal;
+    double nuInPlane = 0, nuNormal = 0;
+};
+LaminatedLaw laminatedLaw(const MachineMaterial& material);
+
 struct MachineSolution {
     int steps = 0;
     double angle = 0;     // rotor angle [rad]
