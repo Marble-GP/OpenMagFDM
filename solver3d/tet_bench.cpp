@@ -2,10 +2,15 @@
 // the Dirichlet boundary (A = B0 x r / 2), optional uniform magnetisation and current density per group.
 //
 //   tet_bench MESH.msh [scale=1] [B0=bx,by,bz] [mur.NAME=1000] [M.NAME=mx,my,mz] [J.NAME=jx,jy,jz]
-//             [natural=NAME,NAME] [tol=1e-8] [vtu=FILE] [report=NAME,NAME]
+//             [natural=NAME,NAME] [tol=1e-8] [vtu=FILE]
+//             [sliding=SURFACE rotor=NAME,NAME [steps=k,k,..] [torque=r1,r2]]
 //
-// Prints per physical volume group its volume and mean B (and mean B over `report` groups).
+// Prints per physical volume group its volume and mean B. A rotating machine (tet_machine.h): the sliding surface
+// (physical surface) and the rotor's physical volumes; every step of `steps` turns the rotor by that many sliding
+// steps (its magnetisation and current turn with it) and prints the torque by virtual work with the weight falling over r1..r2 [m]
+// and the co-energy.
 #include "tet.h"
+#include "tet_machine.h"
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -33,7 +38,8 @@ std::vector<std::string> list(const std::string& s) {
 
 int main(int argc, char** argv) {
     if (argc < 2) {
-        std::cerr << "usage: tet_bench MESH.msh [scale=1] [B0=bx,by,bz] [mur.NAME=..] [M.NAME=..] [J.NAME=..] [natural=..] [tol=..] [vtu=..]\n";
+        std::cerr << "usage: tet_bench MESH.msh [scale=1] [B0=bx,by,bz] [mur.NAME=..] [M.NAME=..] [J.NAME=..] [natural=..] [tol=..] [vtu=..]\n"
+                     "       [sliding=SURFACE rotor=NAME,.. steps=k,.. torque=r1,r2]\n";
         return 2;
     }
     try {
@@ -47,11 +53,36 @@ int main(int argc, char** argv) {
         const double mu0 = 4e-7 * 3.14159265358979323846;
         const double scale = kv.count("scale") ? std::stod(kv["scale"]) : 1.0;
         const auto t0 = std::chrono::steady_clock::now();
-        const TetMesh m = readGmsh(argv[1], scale);
+        const TetMesh base = readGmsh(argv[1], scale);
         const double readSeconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-        std::cout << "mesh: " << m.nodes.size() << " nodes, " << m.tets.size() << " tetrahedra, " << m.edges.size() << " edges, "
-                  << m.boundaryFaces.size() << " exterior faces (" << readSeconds << " s)\n";
-        const size_t T = m.tets.size();
+        std::cout << "mesh: " << base.nodes.size() << " nodes, " << base.tets.size() << " tetrahedra, " << base.edges.size() << " edges, "
+                  << base.boundaryFaces.size() << " exterior faces (" << readSeconds << " s)\n";
+        const size_t T = base.tets.size();
+        MachineMesh machine;
+        std::vector<int> steps{0};
+        const bool rotating = kv.count("sliding") > 0;
+        if (rotating) {
+            const int sg = base.surfaceGroup(kv["sliding"]);
+            if (sg < 0) throw std::runtime_error("no physical surface named " + kv["sliding"]);
+            std::vector<int> rotor;
+            for (const auto& name : list(kv["rotor"])) {
+                const int g = base.volumeGroup(name);
+                if (g < 0) throw std::runtime_error("no physical volume named " + name);
+                rotor.push_back(g);
+            }
+            const auto t1 = std::chrono::steady_clock::now();
+            machine = machineMesh(base, sg, rotor);
+            size_t rt = 0;
+            for (auto x : machine.rotorTet) rt += x;
+            std::cout << "sliding surface: " << machine.sliding.sectors << " sectors, " << machine.sliding.rings << " rings, "
+                      << machine.sliding.faces.size() << " triangles; rotor side " << rt << " tetrahedra ("
+                      << std::chrono::duration<double>(std::chrono::steady_clock::now() - t1).count() << " s)\n";
+            if (kv.count("steps")) {
+                steps.clear();
+                for (const auto& s : list(kv["steps"])) steps.push_back(std::stoi(s));
+            }
+        }
+        const TetMesh& m = rotating ? machine.mesh : base;
         TetModel model;
         model.mesh = &m;
         model.nu.assign(T, 1 / mu0);
@@ -86,6 +117,49 @@ int main(int argc, char** argv) {
         };
         MagnetoOptions o;
         if (kv.count("tol")) o.tolerance = std::stod(kv["tol"]);
+        if (rotating) {
+            const Vec span = kv.count("torque") ? vec3(kv["torque"]) : Vec{0, 0, 0};
+            std::cout.precision(10);
+            bool allConverged = true;
+            for (int k : steps) {
+                const TetMesh turned = rotatedMesh(machine, k);
+                TetModel mk = model;
+                mk.mesh = &turned;
+                const double angle = k * machine.sliding.step(), c = std::cos(angle), s = std::sin(angle);
+                for (size_t t = 0; t < T; ++t)
+                    if (machine.rotorTet[t]) {
+                        if (!mk.magnetization.empty()) {
+                            const Vec x = M[t];
+                            mk.magnetization[t] = {c * x[0] - s * x[1], s * x[0] + c * x[1], x[2]};
+                        }
+                        if (!mk.current.empty()) {
+                            const Vec x = J[t];
+                            mk.current[t] = {c * x[0] - s * x[1], s * x[0] + c * x[1], x[2]};
+                        }
+                    }
+                const TetResult r = solveTet(mk, o);
+                allConverged = allConverged && r.converged;
+                double torque = NAN;
+                if (span[1] > span[0]) {
+                    // psi must be 1 on the rotor (it may vary in air on either side): a rotor mostly outside r2 (outer
+                    // rotor) takes 1 - psi
+                    std::vector<double> psi = radialWeight(turned, span[0], span[1]);
+                    size_t ones = 0, zeros = 0;
+                    for (size_t i = 0; i < psi.size(); ++i)
+                        if (machine.rotorNode[i]) {
+                            ones += psi[i] == 1 ? 1 : 0;
+                            zeros += psi[i] == 0 ? 1 : 0;
+                        }
+                    if (zeros > ones)
+                        for (double& p : psi) p = 1 - p;
+                    torque = virtualWorkTorque(mk, r.B, psi);
+                }
+                std::cout << "step " << k << " (" << angle * 180 / 3.14159265358979323846 << " deg): torque " << torque << " N m, coenergy "
+                          << r.coenergy << " J, cg " << r.iterations << (r.converged ? "" : " NOT CONVERGED") << ", setup " << r.setupSeconds
+                          << " s, solve " << r.solveSeconds << " s\n";
+            }
+            return allConverged ? 0 : 1;
+        }
         const TetResult r = solveTet(model, o);
         std::cout << "solve: " << r.unknowns << " unknowns, " << r.nonzeros << " nonzeros, cg " << r.iterations << " (residual "
                   << r.relativeResidual << (r.converged ? "" : ", NOT CONVERGED") << "), setup " << r.setupSeconds << " s, solve "
