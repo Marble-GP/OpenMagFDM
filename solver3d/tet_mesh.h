@@ -52,6 +52,9 @@ constexpr int kTetEdge[6][2] = {{0, 1}, {0, 2}, {0, 3}, {1, 2}, {1, 3}, {2, 3}};
 // skipped. Other volume elements (hexahedra, prisms, pyramids) and second-order elements are an error. In format 2.2
 // an element listed once per physical group is kept once, with all its groups on its entity. Returns a finished mesh.
 TetMesh readGmsh(const fs::path& path, double scale = 1.0);
+// Writes the mesh as Gmsh 4.1 ASCII: its nodes, tetrahedra and file faces with their entities and physical groups.
+// readGmsh gives the same mesh back (nodes no element uses are dropped there).
+void writeGmsh(const fs::path& path, const TetMesh& mesh);
 
 // VTK unstructured grid of the tetrahedra: the entity tag, the first physical group (0: none) and optional
 // per-tetrahedron vectors and scalars.

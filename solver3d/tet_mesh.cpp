@@ -582,4 +582,59 @@ void writeTetVtu(const fs::path& path, const TetMesh& m, const std::vector<std::
     }
     writeVtu(path, pts, T, conn, off, types, data);
 }
+
+void writeGmsh(const fs::path& path, const TetMesh& m) {
+    require(m.tetEntity.size() == m.tets.size() && m.faceEntity.size() == m.faces.size(), "writeGmsh: one entity per tetrahedron and per face");
+    std::ofstream o(path, std::ios::binary);
+    require(bool(o), "Cannot write " + path.u8string());
+    o.precision(17);
+    o << "$MeshFormat\n4.1 0 8\n$EndMeshFormat\n";
+    const size_t names = m.volumeNames.size() + m.surfaceNames.size();
+    if (names > 0) {
+        o << "$PhysicalNames\n" << names << "\n";
+        for (const auto& [g, name] : m.surfaceNames) o << "2 " << g << " \"" << name << "\"\n";
+        for (const auto& [g, name] : m.volumeNames) o << "3 " << g << " \"" << name << "\"\n";
+        o << "$EndPhysicalNames\n";
+    }
+    // the entities in use (with their physical groups; the bounding boxes are not read back)
+    std::set<int> surfaces(m.faceEntity.begin(), m.faceEntity.end()), volumes(m.tetEntity.begin(), m.tetEntity.end());
+    const auto groups = [](const std::map<int, std::vector<int>>& of, int e) {
+        const auto it = of.find(e);
+        return it == of.end() ? std::vector<int>{} : it->second;
+    };
+    o << "$Entities\n0 0 " << surfaces.size() << ' ' << volumes.size() << "\n";
+    for (int dim : {2, 3})
+        for (int e : dim == 2 ? surfaces : volumes) {
+            const std::vector<int> g = groups(dim == 2 ? m.surfaceGroups : m.volumeGroups, e);
+            o << e << " 0 0 0 0 0 0 " << g.size();
+            for (int x : g) o << ' ' << x;
+            o << " 0\n";
+        }
+    o << "$EndEntities\n$Nodes\n";
+    const size_t N = m.nodes.size();
+    o << "1 " << N << " 1 " << N << "\n3 " << (volumes.empty() ? 0 : *volumes.begin()) << " 0 " << N << "\n";
+    for (size_t i = 0; i < N; ++i) o << i + 1 << "\n";
+    for (const Vec& x : m.nodes) o << x[0] << ' ' << x[1] << ' ' << x[2] << "\n";
+    o << "$EndNodes\n$Elements\n";
+    const size_t total = m.faces.size() + m.tets.size();
+    o << surfaces.size() + volumes.size() << ' ' << total << " 1 " << total << "\n";
+    size_t next = 1;
+    for (int e : surfaces) {
+        size_t n = 0;
+        for (int f : m.faceEntity) n += f == e ? 1 : 0;
+        o << "2 " << e << " 2 " << n << "\n";
+        for (size_t f = 0; f < m.faces.size(); ++f)
+            if (m.faceEntity[f] == e) o << next++ << ' ' << m.faces[f][0] + 1 << ' ' << m.faces[f][1] + 1 << ' ' << m.faces[f][2] + 1 << "\n";
+    }
+    for (int e : volumes) {
+        size_t n = 0;
+        for (int t : m.tetEntity) n += t == e ? 1 : 0;
+        o << "3 " << e << " 4 " << n << "\n";
+        for (size_t t = 0; t < m.tets.size(); ++t)
+            if (m.tetEntity[t] == e)
+                o << next++ << ' ' << m.tets[t][0] + 1 << ' ' << m.tets[t][1] + 1 << ' ' << m.tets[t][2] + 1 << ' ' << m.tets[t][3] + 1 << "\n";
+    }
+    o << "$EndElements\n";
+    require(bool(o), "Cannot write " + path.u8string());
+}
 } // namespace omfdm::d3

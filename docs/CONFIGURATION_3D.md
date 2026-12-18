@@ -6,7 +6,8 @@ triangles, extruded along z into prisms, and joined to a structured air-gap
 band that turns the rotor in whole band steps. The magnetic vector potential
 is solved with edge elements, with linear or nonlinear (B-H) iron, permanent
 magnets and current-driven windings; the torque comes from the Arkkio method
-in the band.
+in the band. A whole 3D model (a CAD model meshed by Gmsh with tetrahedra, or
+a Gmsh mesh) takes the place of the section with `mesh_3d`.
 
 The 3D solver is experimental (the `feature/v2-3d` branch). It is built only
 with `-DOMFDM_BUILD_3D=ON` and is not part of the 2D release packages.
@@ -21,7 +22,8 @@ MagFEM3D CONFIG.yaml --output FOLDER [--mesh-only]
 - `--output` names the result folder. It must be new or empty: MagFEM3D
   never overwrites results.
 - `--mesh-only` builds and checks the section mesh (`Mesh/`,
-  `fem_report.json`, with the size estimate) without solving.
+  `fem_report.json`, with the size estimate) without solving; with
+  `mesh_3d`, the tetrahedral mesh (Gmsh's run included).
 
 Before the solve the run estimates the unknowns and the memory
 (`fem_report.json`: `estimate`). The estimate `memory_gb` is an upper one:
@@ -45,8 +47,8 @@ the 3D-only blocks.
 - Shared keys: `variables`, `omp`, `material_presets`, `materials`,
   `flux_linkage` (the material form) and `transient` (`total_steps`, the
   first slide and `export_fields`).
-- 3D-only keys: `section`, `gap_band`, `section_mesh`, `stack`, `solver_3d`,
-  `torque`, `export`.
+- 3D-only keys: `section`, `gap_band`, `section_mesh`, `stack` (or
+  `mesh_3d` in their place), `solver_3d`, `torque`, `export`.
 - 2D-only keys (`coordinate_system`, `mesh`, `polar_domain`,
   `boundary_conditions`, `polar_boundary_conditions`, `nonlinear_solver`,
   `domain_decomposition`, `solver`) and 2D-only material keys
@@ -72,6 +74,7 @@ section: {}                  # polygons | image | cad, and parts rules
 gap_band: {}
 section_mesh: {}
 stack: {}
+# mesh_3d: {}                # a whole 3D model instead of the four blocks above
 material_presets: {}
 materials: {}
 flux_linkage: []
@@ -253,6 +256,136 @@ anti-periodic sector and a half periodic sector give the torque of the whole
 section to 0.05 % and the flux linkage to 2e-4 (the meshes differ). Over a
 sweep of 100 degrees the quarter sector stays within 0.13 % of the peak torque
 and takes 40 % of the whole model's time.
+
+## Whole 3D models (mesh_3d)
+
+Instead of a section extruded along z, `mesh_3d` takes the whole machine in
+3D: a CAD model that Gmsh meshes with tetrahedra, or a finished Gmsh mesh.
+End windings, skewed rotors and other shapes that change along z are modelled
+as drawn. The rotor turns about the z axis by whole steps of a sliding surface
+in the air gap, a cylinder whose triangulation is structured. `mesh_3d`
+replaces `section`, `gap_band`, `section_mesh` and `stack`; the other blocks
+are the same.
+
+```yaml
+mesh_3d:
+  cad: motor.step          # STEP (or IGES, BREP), or a .geo script; or msh: (below)
+  gmsh: C:/gmsh/gmsh.exe   # optional; else OMFDM_GMSH, the PATH, then a FreeCAD installation's gmsh
+  parts:                   # name -> the CAD file's solids, numbered from 1 in file order
+    stator_core: 1
+    rotor_core: 2
+    magnet: 3-6
+    coil_A_pos: [18, 19, 20, 21, 42, 43, 44, 45]
+    coil_B_pos: { solids: "26-29, 50-53", max_size: 0.002 }   # with a largest element size [m]
+  rotor: [rotor_core, magnet]    # the parts that turn
+  sliding_surface:
+    radius: 0.04025        # [m], in the air gap; it must cut no solid
+    sectors: 720           # steps per turn, a multiple of 4
+    axial_size: 0          # spacing of its rings along z [m]; 0: twice sizes.gap
+  sizes:
+    gap: 0                 # element size at the sliding surface [m]; 0: its angular step
+    max: 0                 # largest element [m]; 0: 16 times gap
+    growth: 1.25           # size growth with the distance from the sliding surface
+    curvature_points: 12   # elements per full circle on curved faces; 0: off
+    netgen: true           # Gmsh's Netgen optimiser after meshing
+  air:                     # the air cylinder about z round the model
+    radius: 0              # [m]; 0: the solids' extent plus padding
+    z0: -0.01              # bottom and top [m], both or neither; default: the solids' ends plus padding
+    z1: 0.07
+    padding: 0             # [m]; 0: half the solids' largest radius
+  coils:
+    stranded: true         # false: solid conductors (the conduction current)
+    axis: [0, 0, 1]        # the positive sense of the coils' current; default: automatic
+  torque_radii: [0.040, 0.0405]   # the torque weight's ramp [m]; default: the rotor's and the stator's radii at the gap
+```
+
+Gmsh is not part of MagFEM3D: the run writes a `.geo` script and runs the
+`gmsh` executable on it as a separate program (`Mesh/machine.geo`,
+`Mesh/gmsh.log`, the mesh `Mesh/machine.msh`). A STEP model is read in its
+own unit and converted to metres. A `.geo` file instead of a CAD file holds
+Gmsh commands of the OpenCASCADE factory, in metres, that make the solids.
+Every solid must be in exactly one part. The air round the solids is meshed
+too, and the sliding surface runs from the air's bottom to its top.
+
+A finished mesh is given as `msh: machine.msh` (Gmsh format 4.1 or 2.2,
+metres). It needs a physical surface `sliding` (or the name in
+`sliding_surface: { name: ... }`) whose triangles form the structured sliding
+surface: rings about the z axis with the same number of equally spaced nodes,
+and a triangulation that repeats with every step. The rotor side is
+everything connected to the `rotor` volumes through faces off that surface.
+With `msh`, the Gmsh keys (`gmsh`, `parts`, `sizes`, `air`, and the sliding
+surface's radius, sectors and axial size) are errors; `natural: [names]`
+lists physical surfaces that are symmetry planes (flux normal to them).
+
+Names and materials:
+
+- Each part (or physical volume) takes the material of its name. The air
+  that Gmsh adds is `air`: the `air` material when there is one, else
+  vacuum. A name listed in `rotor` needs no material (vacuum that turns).
+  Tetrahedra in no named physical volume are vacuum, with a warning.
+- The materials are those of the section models: `mu_r`, `bh`,
+  `magnetization` (evaluated at each tetrahedron's centroid, x and y),
+  `lamination` (laminated along z), `jz`. The run warns that `calc_force`
+  is not evaluated yet: the torque is the rotor's.
+- The exterior surface is flux-parallel (tangential A = 0), apart from
+  `natural` surfaces.
+
+Coils: every material with `jz` (or one named in `flux_linkage`) is a
+winding. Each connected piece of it is a conductor; the current follows the
+conductor's own shape from a conduction problem inside it, so bends, end
+windings and skewed sides need no drawn path. A conductor can be:
+
+- `terminals`: it reaches the flux-parallel boundary in exactly two patches,
+  such as a bar through the whole model: the current enters through one and
+  leaves through the other.
+- `open`: a bar inside the model with two flat end faces across its axis (a
+  coil side without its end windings), or a hairpin whose two legs end in
+  one plane. Where the current leaves the conductor the source projection
+  closes it, as with `coil_ends: confined` of the section models.
+- `loop`: a coil with its end windings (one hole): the current circulates.
+
+A conductor of the stator and the rotor at once is an error (it would cross
+the sliding surface). Each conductor carries a net current of `jz` times its
+section, and `$A` in `jz` is the material's section (summed over its
+conductors). A stranded coil has a uniform |J| across each of its sections,
+the net current over the local section. The section of a conductor whose
+cross-section changes along it is the effective one, the length over the
+integral of ds / S: end windings thinner than the slot make it smaller than
+the slot's, so at the same `jz` the coil carries less current. For a current
+density J in a slot of area S (one conductor in the material), write
+`jz: "J*S/$A"`.
+The positive sense is automatic: along +z for a coil side or a bar, the
+outward radius for a tooth coil's moment, +z for a coil about the axis.
+`coils.axis` sets it for bars and loops (a hairpin's sense stays automatic).
+`fem_report.json` lists each conductor (`coils`: kind, tetrahedra, section,
+mean length, rotor side).
+
+Steps and torque: the turn per step and the initial angle must be whole
+steps of the sliding surface (360 / `sectors` degrees). The torque on the
+rotor side is the virtual work of a turn whose weight falls linearly in r from
+1 at the rotor's outer radius to 0 at the stator's inner radius (in a radial
+gap Arkkio's formula); an outer rotor is detected. `torque_radii` sets the
+ramp; it must leave the weight 1 on every rotor part and 0 on every stator
+part, so a part that reaches across the gap's radius (an outer rotor's end
+disk, an iron end shield) cannot be modelled yet. Each step starts from the
+last converged one: the rotor side's edge values turn with it, and its edges
+to the sliding surface start from paths along the surface.
+
+Measured on a small two-pole test machine: the same model in tetrahedra (its
+prisms split, through `msh`) gives the torque within 1 % of the peak and the
+flux linkage within 0.03 % of the section model. Meshed by Gmsh from the
+solids, the cogging torque is 3 % off at 180 sectors and 0.4 % at 360. A
+rotor skewed in two steps (magnet halves at +-10 degrees) differs from the
+two-slice average of the unskewed model by 6 to 7 % of the unskewed peak in
+a 10 mm stack and by 1 to 2 % in a 40 mm one: the coupling across the step
+is real and about the same in both. Coil loops with end windings give the
+torque of the section model's `coil_ends: ring` within 0.1 %; their flux
+linkage is that of `extended` within 0.5 % (the end windings' shape differs
+from the rings'). On the IEEJ-D model from its STEP file (2 million
+tetrahedra, nonlinear iron, open coil sides) the torque is 2 % below the
+section model with `confined` coil ends; a step that starts from the
+previous one takes 11 or 12 Newton iterations instead of 37, about 140 s
+instead of 360 s. On CG's tolerance with tetrahedra, see Solver.
 
 ## Air-gap band and section mesh
 
@@ -510,7 +643,8 @@ transient:
 
 The turn per step (`angle_deg`, or `angle_rad`) and the rotor angle at
 step 0 (`initial_angle_deg`, or `initial_angle_rad`, default 0) must be
-whole numbers of band steps (360 / `sectors` degrees). With `sectors: auto`
+whole numbers of band steps (360 / `sectors` degrees; with `mesh_3d`, steps
+of the sliding surface). With `sectors: auto`
 they must be whole fractions of the turn (360 / n degrees), and the count
 is a multiple of every such n. Without `transient`,
 one step is solved with the rotor at 0; one step at another angle is
@@ -541,6 +675,14 @@ torque:
   partition_virtual_work: false   # also the rotor torque by partition-of-unity virtual work
 ```
 
+With `mesh_3d`: the Newton iterations default to 60 unless given (a cold
+start of a whole machine takes more than a section model's), and
+`step_splits` and `partition_virtual_work` are not used. Long thin
+tetrahedra in the air gap raise CG's rounding floor: on the test machine the
+true residual stops near 5e-10, and a step that starts from the last one
+begins some 50 times above the source. A linear tolerance below 1e-9 warns
+and may not converge; the default 1e-8 is safe.
+
 ## Results folder
 
 | Path | Content |
@@ -559,6 +701,25 @@ torque:
 
 Steps count from 0, as in 2D.
 
+With `mesh_3d` the folder differs as follows:
+
+- `Torque/torque.csv`: `step`, `rotor_angle_deg`, `torque_Nm` (virtual
+  work), `coenergy_J`, `energy_J`, `converged`, `newton_iterations`,
+  `cg_iterations`, `residual`, `preconditioner_builds`, `seconds`.
+- `Mesh/`: `mesh_check.json` (nodes, tetrahedra, edges, the shape quality
+  12 (3V)^(2/3) / the sum of squared edge lengths: smallest, median and the
+  count below 0.1; the sliding surface; per material its tetrahedra and
+  volume) and `mesh.vtu` (each tetrahedron's material and side); with `cad`
+  also Gmsh's `machine.msh`, `machine.geo` and `gmsh.log`.
+- `Fields/step_NNNN.vtu`: tetrahedra in the step's position, the same arrays
+  as below plus `material`.
+- `fem_report.json`: `mesh` (as `mesh_check.json`), `coils`, `torque` (the
+  weight's radii, `outer_rotor`), `steps` (`sliding_steps_per_step`,
+  `initial_angle_deg`, `step_angle_deg`) and `solver`; no section, band or
+  size estimate.
+- `.inputs/`: the YAML and a copy of the CAD file (`model.*`) or the mesh
+  (`mesh.*`).
+
 ### Field output
 
 ```yaml
@@ -567,7 +728,8 @@ export:
   field_every: 1      # every n-th step
 ```
 
-Every array holds one value per prism, at its centroid:
+Every array holds one value per prism (with `mesh_3d`, per tetrahedron), at
+its centroid:
 
 - `B` [T] and `B_magnitude`: always written with the fields.
 - `H` [A/m] and `H_magnitude`: H = H(B) - M0 with the prism's law (a B-H

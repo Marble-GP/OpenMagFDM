@@ -1,8 +1,10 @@
 #include "machine_case.h"
 #include "section_geometry.h"
+#include "tet_case.h"
 #include "sysinfo.h"
 #include "tinyexpr/tinyexpr.h"
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -537,8 +539,8 @@ MachineCase readMachineCase(const fs::path& yamlPath) {
     require(!y["model_3d"], "model_3d describes a voxel model (MagFDM3D), not a machine section");
     auto& w = c.warnings;
     checkKeys(y, "",
-              {"dimension", "variables", "omp", "section", "gap_band", "section_mesh", "stack", "material_presets", "materials", "flux_linkage",
-               "transient", "solver_3d", "torque", "export"},
+              {"dimension", "variables", "omp", "section", "gap_band", "section_mesh", "stack", "mesh_3d", "material_presets", "materials",
+               "flux_linkage", "transient", "solver_3d", "torque", "export"},
               {"coordinate_system", "mesh", "polar_domain", "boundary_conditions", "polar_boundary_conditions", "nonlinear_solver",
                "domain_decomposition", "solver"},
               w);
@@ -605,182 +607,294 @@ MachineCase readMachineCase(const fs::path& yamlPath) {
         require(c.threads >= 0 && c.threads <= 1024, "omp.threads must be 0..1024");
     }
 
-    // the section
-    const YAML::Node s = y["section"];
-    require(s && s.IsMap(), "section is required: polygons, image or cad");
-    checkKeys(s, "section", {"polygons", "image", "cad", "parts", "sector"}, {}, w);
-    require((s["polygons"] ? 1 : 0) + (s["image"] ? 1 : 0) + (s["cad"] ? 1 : 0) == 1, "section needs exactly one of polygons, image and cad");
-    if (s["polygons"]) {
-        c.sectionKind = "polygons";
-        c.sectionFile = file(s["polygons"], "section.polygons");
-    } else if (const YAML::Node im = s["image"]) {
-        c.sectionKind = "image";
-        checkKeys(im, "section.image", {"file", "pixel_size", "origin", "air_rgb", "fit", "fit_tolerance", "polar"}, {}, w);
-        c.sectionFile = file(im["file"], "section.image.file");
-        if (const YAML::Node pg = im["polar"]) {
-            // the polar lattice of the 2D solver (polar_domain), the full turn
-            checkKeys(pg, "section.image.polar", {"r_start", "r_end", "r_orientation", "theta_range", "theta_offset"}, {}, w);
-            c.polar = true;
-            c.polarGrid.rStart = num(pg["r_start"], "section.image.polar.r_start");
-            c.polarGrid.rEnd = num(pg["r_end"], "section.image.polar.r_end");
-            require(c.polarGrid.rStart >= 0 && c.polarGrid.rEnd > c.polarGrid.rStart, "section.image.polar: 0 <= r_start < r_end");
-            const std::string orientation = pg["r_orientation"] ? str(pg["r_orientation"], "section.image.polar.r_orientation") : "horizontal";
-            require(orientation == "horizontal" || orientation == "vertical", "section.image.polar.r_orientation: horizontal or vertical");
-            c.polarGrid.rOnColumns = orientation == "horizontal";
-            const double range = numOr(pg["theta_range"], 2 * kPi, "section.image.polar.theta_range");
-            require(std::abs(range - 2 * kPi) <= 1e-9 * 2 * kPi,
-                    "section.image.polar.theta_range: the 3D machine needs the whole turn (2*pi); a sector image is not supported");
-            c.polarGrid.thetaOffset = numOr(pg["theta_offset"], 0, "section.image.polar.theta_offset");
-            require(!im["origin"], "section.image.origin: a polar image is centred on the rotation axis");
-            c.pixel = numOr(im["pixel_size"], 0, "section.image.pixel_size");
-            require(c.pixel >= 0, "section.image.pixel_size must not be negative (0: the polar pixel at the band)");
-        } else {
-            c.pixel = num(im["pixel_size"], "section.image.pixel_size");
-            require(c.pixel > 0, "section.image.pixel_size must be positive");
-        }
-        if (im["origin"]) {
-            const auto o = list(im["origin"], 2, "section.image.origin");
-            c.hasOrigin = true;
-            c.origin = {o[0], o[1]};
-        }
-        if (im["air_rgb"]) {
-            const auto v = list(im["air_rgb"], 3, "section.image.air_rgb");
-            for (size_t k = 0; k < 3; ++k) {
-                require(v[k] >= 0 && v[k] <= 255 && v[k] == std::floor(v[k]), "section.image.air_rgb: three integers 0..255");
-                c.airRgb[k] = int(v[k]);
+    c.tetModel = bool(y["mesh_3d"]);
+    if (c.tetModel) {
+        // the whole 3D model in tetrahedra
+        for (const char* k : {"section", "gap_band", "section_mesh", "stack"})
+            require(!y[k], std::string("mesh_3d (a whole 3D model) replaces ") + k);
+        const YAML::Node t = y["mesh_3d"];
+        require(t.IsMap(), "mesh_3d must be a map: cad or msh, parts, rotor, sliding_surface, ...");
+        checkKeys(t, "mesh_3d", {"cad", "msh", "gmsh", "parts", "rotor", "sliding_surface", "sizes", "air", "natural", "coils", "torque_radii"}, {}, w);
+        require((t["cad"] ? 1 : 0) + (t["msh"] ? 1 : 0) == 1, "mesh_3d needs exactly one of cad (a CAD file Gmsh meshes) and msh (a Gmsh mesh)");
+        TetCaseSpec& ts = c.tet;
+        GmshMachineSpec& gs = ts.mesher;
+        const bool cad = bool(t["cad"]);
+        if (cad) ts.cad = file(t["cad"], "mesh_3d.cad");
+        else ts.msh = file(t["msh"], "mesh_3d.msh");
+        if (t["gmsh"]) ts.gmsh = file(t["gmsh"], "mesh_3d.gmsh").u8string();
+        auto cadOnly = [&](const char* key) { require(cad || !t[key], std::string("mesh_3d.") + key + ": with cad only (a mesh brings its own)"); };
+        for (const char* k : {"gmsh", "parts", "sizes", "air"}) cadOnly(k);
+        // the parts: names (materials) -> solids in the CAD file's order (1-based), "1,2,5-8", a list, or {solids, max_size}
+        if (cad) {
+            const YAML::Node p = t["parts"];
+            require(p && p.IsMap() && p.size() > 0, "mesh_3d.parts: a map of names (materials) to the CAD file's solids is required with cad");
+            for (const auto& kv : p) {
+                GmshPart part;
+                part.name = kv.first.as<std::string>();
+                const std::string where = "mesh_3d.parts." + part.name;
+                const bool withSize = kv.second.IsMap();
+                if (withSize) {
+                    checkKeys(kv.second, where, {"solids", "max_size"}, {}, w);
+                    part.size = numOr(kv.second["max_size"], 0, where + ".max_size");
+                    require(part.size >= 0, where + ".max_size must not be negative");
+                }
+                // (a new node, not an assignment: yaml-cpp assigns through a node to what it refers to)
+                const YAML::Node solids = withSize ? kv.second["solids"] : kv.second;
+                require(bool(solids), where + ": the solids (numbers in the CAD file's order from 1)");
+                std::vector<std::string> items;
+                if (solids.IsSequence())
+                    for (const auto& v : solids) items.push_back(str(v, where));
+                else {
+                    std::stringstream in(str(solids, where));
+                    for (std::string item; std::getline(in, item, ',');) items.push_back(item);
+                }
+                for (std::string item : items) {
+                    item.erase(std::remove_if(item.begin(), item.end(), [](unsigned char ch) { return std::isspace(ch) != 0; }), item.end());
+                    std::smatch mt;
+                    require(std::regex_match(item, mt, std::regex("([0-9]+)(?:-([0-9]+))?")), where + ": solids as numbers and ranges (1,2,5-8), not " + item);
+                    const int a = std::stoi(mt[1].str()), b = mt[2].matched ? std::stoi(mt[2].str()) : a;
+                    require(a >= 1 && b >= a && b - a < 1000000, where + ": a range from low to high, from 1");
+                    for (int k = a; k <= b; ++k) part.solids.push_back(k);
+                }
+                gs.parts.push_back(part);
             }
         }
-        c.fit.fit = flag(im["fit"], true, "section.image.fit");
-        c.fit.tolerance = numOr(im["fit_tolerance"], c.fit.tolerance, "section.image.fit_tolerance");
-        require(c.fit.tolerance > 0, "section.image.fit_tolerance must be positive");
+        require(t["rotor"] && t["rotor"].IsSequence() && t["rotor"].size() > 0, "mesh_3d.rotor: the list of the parts that turn");
+        for (const auto& r : t["rotor"]) ts.rotor.push_back(str(r, "mesh_3d.rotor[]"));
+        const YAML::Node ss = t["sliding_surface"];
+        require(!cad || (ss && ss.IsMap()), "mesh_3d.sliding_surface: {radius [m] in the air gap, sectors, axial_size} is required with cad");
+        if (ss) {
+            require(ss.IsMap(), "mesh_3d.sliding_surface must be a map");
+            checkKeys(ss, "mesh_3d.sliding_surface", {"radius", "sectors", "axial_size", "name"}, {}, w);
+            if (ss["name"]) ts.sliding = str(ss["name"], "mesh_3d.sliding_surface.name");
+            if (cad) {
+                gs.slidingName = ts.sliding;
+                gs.slidingRadius = num(ss["radius"], "mesh_3d.sliding_surface.radius");
+                gs.sectors = integer(ss["sectors"], gs.sectors, "mesh_3d.sliding_surface.sectors");
+                gs.axialSize = numOr(ss["axial_size"], 0, "mesh_3d.sliding_surface.axial_size");
+                require(gs.slidingRadius > 0 && gs.sectors >= 8 && gs.sectors % 4 == 0 && gs.axialSize >= 0,
+                        "mesh_3d.sliding_surface: radius > 0, sectors a multiple of 4 (at least 8), axial_size >= 0");
+            } else {
+                require(!ss["radius"] && !ss["sectors"] && !ss["axial_size"], "mesh_3d.sliding_surface: a mesh brings its own (only its name is read)");
+            }
+        }
+        if (const YAML::Node sz = t["sizes"]) {
+            checkKeys(sz, "mesh_3d.sizes", {"gap", "max", "growth", "curvature_points", "netgen"}, {}, w);
+            gs.gapSize = numOr(sz["gap"], gs.gapSize, "mesh_3d.sizes.gap");
+            gs.maxSize = numOr(sz["max"], gs.maxSize, "mesh_3d.sizes.max");
+            gs.growth = numOr(sz["growth"], gs.growth, "mesh_3d.sizes.growth");
+            gs.curvaturePoints = integer(sz["curvature_points"], gs.curvaturePoints, "mesh_3d.sizes.curvature_points");
+            gs.optimizeNetgen = flag(sz["netgen"], gs.optimizeNetgen, "mesh_3d.sizes.netgen");
+            require(gs.gapSize >= 0 && gs.maxSize >= 0 && gs.growth >= 1 && gs.curvaturePoints >= 0,
+                    "mesh_3d.sizes: gap >= 0, max >= 0, growth >= 1, curvature_points >= 0");
+        }
+        if (const YAML::Node a = t["air"]) {
+            checkKeys(a, "mesh_3d.air", {"radius", "z0", "z1", "padding"}, {}, w);
+            gs.airRadius = numOr(a["radius"], 0, "mesh_3d.air.radius");
+            gs.airZ0 = numOr(a["z0"], NAN, "mesh_3d.air.z0");
+            gs.airZ1 = numOr(a["z1"], NAN, "mesh_3d.air.z1");
+            gs.padding = numOr(a["padding"], 0, "mesh_3d.air.padding");
+            require(gs.airRadius >= 0 && gs.padding >= 0 && (std::isnan(gs.airZ0) == std::isnan(gs.airZ1)) && !(gs.airZ1 <= gs.airZ0),
+                    "mesh_3d.air: radius >= 0, padding >= 0, z0 < z1 (both or neither)");
+        }
+        if (const YAML::Node n = t["natural"]) {
+            require(!cad, "mesh_3d.natural: the natural surfaces of a mesh (msh only)");
+            require(n.IsSequence(), "mesh_3d.natural: a list of physical surface names");
+            for (const auto& v : n) ts.natural.push_back(str(v, "mesh_3d.natural[]"));
+        }
+        if (const YAML::Node co = t["coils"]) {
+            checkKeys(co, "mesh_3d.coils", {"stranded", "axis"}, {}, w);
+            ts.coils.stranded = flag(co["stranded"], true, "mesh_3d.coils.stranded");
+            if (co["axis"]) {
+                const auto v = list(co["axis"], 3, "mesh_3d.coils.axis");
+                ts.coils.reference = {v[0], v[1], v[2]};
+                require(std::hypot(v[0], v[1], v[2]) > 0, "mesh_3d.coils.axis must not be zero");
+            }
+        }
+        if (t["torque_radii"]) {
+            const auto r = list(t["torque_radii"], 2, "mesh_3d.torque_radii");
+            ts.torqueR1 = r[0];
+            ts.torqueR2 = r[1];
+            require(r[0] > 0 && r[1] > r[0], "mesh_3d.torque_radii: [r1, r2] with 0 < r1 < r2 (the weight's ramp in the air gap)");
+        }
     } else {
-        const YAML::Node cd = s["cad"];
-        c.sectionKind = "cad";
-        checkKeys(cd, "section.cad", {"file", "z", "box", "part_data", "deflection", "fit_tolerance", "corner_deg", "stl_unit"}, {}, w);
-        c.sectionFile = file(cd["file"], "section.cad.file");
-        c.cadZ = num(cd["z"], "section.cad.z");
-        if (cd["box"]) {
-            const auto b = list(cd["box"], 4, "section.cad.box");
-            require(b[2] > b[0] && b[3] > b[1], "section.cad.box: [x0, y0, x1, y1] with x1 > x0 and y1 > y0");
-            c.hasBox = true;
-            c.box = {b[0], b[1], b[2], b[3]};
+        // the section
+        const YAML::Node s = y["section"];
+        require(s && s.IsMap(), "section is required: polygons, image or cad");
+        checkKeys(s, "section", {"polygons", "image", "cad", "parts", "sector"}, {}, w);
+        require((s["polygons"] ? 1 : 0) + (s["image"] ? 1 : 0) + (s["cad"] ? 1 : 0) == 1, "section needs exactly one of polygons, image and cad");
+        if (s["polygons"]) {
+            c.sectionKind = "polygons";
+            c.sectionFile = file(s["polygons"], "section.polygons");
+        } else if (const YAML::Node im = s["image"]) {
+            c.sectionKind = "image";
+            checkKeys(im, "section.image", {"file", "pixel_size", "origin", "air_rgb", "fit", "fit_tolerance", "polar"}, {}, w);
+            c.sectionFile = file(im["file"], "section.image.file");
+            if (const YAML::Node pg = im["polar"]) {
+                // the polar lattice of the 2D solver (polar_domain), the full turn
+                checkKeys(pg, "section.image.polar", {"r_start", "r_end", "r_orientation", "theta_range", "theta_offset"}, {}, w);
+                c.polar = true;
+                c.polarGrid.rStart = num(pg["r_start"], "section.image.polar.r_start");
+                c.polarGrid.rEnd = num(pg["r_end"], "section.image.polar.r_end");
+                require(c.polarGrid.rStart >= 0 && c.polarGrid.rEnd > c.polarGrid.rStart, "section.image.polar: 0 <= r_start < r_end");
+                const std::string orientation = pg["r_orientation"] ? str(pg["r_orientation"], "section.image.polar.r_orientation") : "horizontal";
+                require(orientation == "horizontal" || orientation == "vertical", "section.image.polar.r_orientation: horizontal or vertical");
+                c.polarGrid.rOnColumns = orientation == "horizontal";
+                const double range = numOr(pg["theta_range"], 2 * kPi, "section.image.polar.theta_range");
+                require(std::abs(range - 2 * kPi) <= 1e-9 * 2 * kPi,
+                        "section.image.polar.theta_range: the 3D machine needs the whole turn (2*pi); a sector image is not supported");
+                c.polarGrid.thetaOffset = numOr(pg["theta_offset"], 0, "section.image.polar.theta_offset");
+                require(!im["origin"], "section.image.origin: a polar image is centred on the rotation axis");
+                c.pixel = numOr(im["pixel_size"], 0, "section.image.pixel_size");
+                require(c.pixel >= 0, "section.image.pixel_size must not be negative (0: the polar pixel at the band)");
+            } else {
+                c.pixel = num(im["pixel_size"], "section.image.pixel_size");
+                require(c.pixel > 0, "section.image.pixel_size must be positive");
+            }
+            if (im["origin"]) {
+                const auto o = list(im["origin"], 2, "section.image.origin");
+                c.hasOrigin = true;
+                c.origin = {o[0], o[1]};
+            }
+            if (im["air_rgb"]) {
+                const auto v = list(im["air_rgb"], 3, "section.image.air_rgb");
+                for (size_t k = 0; k < 3; ++k) {
+                    require(v[k] >= 0 && v[k] <= 255 && v[k] == std::floor(v[k]), "section.image.air_rgb: three integers 0..255");
+                    c.airRgb[k] = int(v[k]);
+                }
+            }
+            c.fit.fit = flag(im["fit"], true, "section.image.fit");
+            c.fit.tolerance = numOr(im["fit_tolerance"], c.fit.tolerance, "section.image.fit_tolerance");
+            require(c.fit.tolerance > 0, "section.image.fit_tolerance must be positive");
+        } else {
+            const YAML::Node cd = s["cad"];
+            c.sectionKind = "cad";
+            checkKeys(cd, "section.cad", {"file", "z", "box", "part_data", "deflection", "fit_tolerance", "corner_deg", "stl_unit"}, {}, w);
+            c.sectionFile = file(cd["file"], "section.cad.file");
+            c.cadZ = num(cd["z"], "section.cad.z");
+            if (cd["box"]) {
+                const auto b = list(cd["box"], 4, "section.cad.box");
+                require(b[2] > b[0] && b[3] > b[1], "section.cad.box: [x0, y0, x1, y1] with x1 > x0 and y1 > y0");
+                c.hasBox = true;
+                c.box = {b[0], b[1], b[2], b[3]};
+            }
+            if (cd["part_data"]) c.partData = file(cd["part_data"], "section.cad.part_data");
+            c.deflection = numOr(cd["deflection"], c.deflection, "section.cad.deflection");
+            c.fitTolerance = numOr(cd["fit_tolerance"], c.fitTolerance, "section.cad.fit_tolerance");
+            c.cornerDeg = numOr(cd["corner_deg"], c.cornerDeg, "section.cad.corner_deg");
+            c.stlUnit = numOr(cd["stl_unit"], c.stlUnit, "section.cad.stl_unit");
+            require(c.deflection > 0 && c.fitTolerance > 0 && c.stlUnit > 0, "section.cad: deflection, fit_tolerance and stl_unit must be positive");
+            require(c.cornerDeg > 0 && c.cornerDeg < 90, "section.cad.corner_deg must be between 0 and 90");
         }
-        if (cd["part_data"]) c.partData = file(cd["part_data"], "section.cad.part_data");
-        c.deflection = numOr(cd["deflection"], c.deflection, "section.cad.deflection");
-        c.fitTolerance = numOr(cd["fit_tolerance"], c.fitTolerance, "section.cad.fit_tolerance");
-        c.cornerDeg = numOr(cd["corner_deg"], c.cornerDeg, "section.cad.corner_deg");
-        c.stlUnit = numOr(cd["stl_unit"], c.stlUnit, "section.cad.stl_unit");
-        require(c.deflection > 0 && c.fitTolerance > 0 && c.stlUnit > 0, "section.cad: deflection, fit_tolerance and stl_unit must be positive");
-        require(c.cornerDeg > 0 && c.cornerDeg < 90, "section.cad.corner_deg must be between 0 and 90");
-    }
-    if (const YAML::Node parts = s["parts"]) {
-        require(c.sectionKind != "image", "section.parts: the parts of an image are the materials with rgb");
-        require(parts.IsSequence(), "section.parts must be a list of {match: {key: value}, material: name}");
-        for (const auto& r : parts) {
-            checkKeys(r, "section.parts[]", {"match", "material"}, {}, w);
-            PartRule rule;
-            rule.material = str(r["material"], "section.parts[].material");
-            require(r["match"] && r["match"].IsMap() && r["match"].size() > 0, "section.parts[].match must be a map of part keys and values");
-            for (const auto& m : r["match"]) rule.match.emplace_back(m.first.as<std::string>(), str(m.second, "section.parts[].match"));
-            c.partRules.push_back(rule);
-        }
-    }
-
-    if (const YAML::Node sc = s["sector"]) {
-        checkKeys(sc, "section.sector", {"count", "anti_periodic", "start_deg"}, {}, w);
-        c.sector.count = integer(sc["count"], 0, "section.sector.count");
-        c.sector.anti = flag(sc["anti_periodic"], false, "section.sector.anti_periodic");
-        c.sector.start = numOr(sc["start_deg"], 0, "section.sector.start_deg") * kPi / 180;
-        require(c.sector.count >= 2, "section.sector.count must be 2 or more");
-        require(!c.sector.anti || c.sector.count % 2 == 0, "section.sector: an anti-periodic sector needs an even count");
-    }
-
-    // the air-gap band and the section mesh
-    const YAML::Node g = y["gap_band"];
-    require(g && g.IsMap(), "gap_band is required: r_inner, r_outer [m] of the air-gap band about the rotation axis");
-    checkKeys(g, "gap_band", {"r_inner", "r_outer", "layers", "sectors", "torque_tolerance", "rotor"}, {}, w);
-    c.band.rInner = num(g["r_inner"], "gap_band.r_inner");
-    c.band.rOuter = num(g["r_outer"], "gap_band.r_outer");
-    require(c.band.rInner > 0 && c.band.rOuter > c.band.rInner, "gap_band: 0 < r_inner < r_outer");
-    c.band.layers = integer(g["layers"], c.band.layers, "gap_band.layers");
-    c.autoSectors = !g["sectors"] || (g["sectors"].IsScalar() && g["sectors"].Scalar() == "auto");
-    c.band.sectors = c.autoSectors ? 0 : integer(g["sectors"], c.band.sectors, "gap_band.sectors");
-    require(c.band.layers >= 2 && (c.autoSectors || c.band.sectors >= 8), "gap_band: layers >= 2 and sectors >= 8");
-    if (g["torque_tolerance"]) {
-        c.sectorTolerance = num(g["torque_tolerance"], "gap_band.torque_tolerance");
-        require(c.sectorTolerance > 0 && c.sectorTolerance < 1, "gap_band.torque_tolerance: a relative torque error in (0, 1)");
-        if (!c.autoSectors) w.push_back("gap_band.torque_tolerance is used with gap_band.sectors: auto only");
-    }
-    if (g["rotor"]) {
-        const std::string side = str(g["rotor"], "gap_band.rotor");
-        require(side == "inner" || side == "outer", "gap_band.rotor: inner or outer");
-        c.band.outerRotor = side == "outer";
-    }
-    if (const YAML::Node m = y["section_mesh"]) {
-        checkKeys(m, "section_mesh", {"gap_size", "max_size", "growth", "min_angle_deg", "deflection", "max_nodes", "parts"}, {}, w);
-        if (const YAML::Node parts = m["parts"]) {
-            require(parts.IsMap(), "section_mesh.parts: a map of material names (or air) to {max_size, edge_size} [m]");
-            for (const auto& kv : parts) {
-                const std::string name = kv.first.as<std::string>(), where = "section_mesh.parts." + name;
-                require(kv.second.IsMap(), where + ": {max_size, edge_size} [m]");
-                checkKeys(kv.second, where, {"max_size", "edge_size"}, {}, w);
-                const std::array<double, 2> h{numOr(kv.second["max_size"], 0, where + ".max_size"), numOr(kv.second["edge_size"], 0, where + ".edge_size")};
-                require(h[0] >= 0 && h[1] >= 0 && h[0] + h[1] > 0, where + ": max_size or edge_size > 0 [m]");
-                c.meshParts.emplace_back(name, h);
+        if (const YAML::Node parts = s["parts"]) {
+            require(c.sectionKind != "image", "section.parts: the parts of an image are the materials with rgb");
+            require(parts.IsSequence(), "section.parts must be a list of {match: {key: value}, material: name}");
+            for (const auto& r : parts) {
+                checkKeys(r, "section.parts[]", {"match", "material"}, {}, w);
+                PartRule rule;
+                rule.material = str(r["material"], "section.parts[].material");
+                require(r["match"] && r["match"].IsMap() && r["match"].size() > 0, "section.parts[].match must be a map of part keys and values");
+                for (const auto& m : r["match"]) rule.match.emplace_back(m.first.as<std::string>(), str(m.second, "section.parts[].match"));
+                c.partRules.push_back(rule);
             }
         }
-        c.mesh.gapSize = numOr(m["gap_size"], c.mesh.gapSize, "section_mesh.gap_size");
-        c.mesh.maxSize = numOr(m["max_size"], c.mesh.maxSize, "section_mesh.max_size");
-        c.mesh.growth = numOr(m["growth"], c.mesh.growth, "section_mesh.growth");
-        c.mesh.minAngleDeg = numOr(m["min_angle_deg"], c.mesh.minAngleDeg, "section_mesh.min_angle_deg");
-        c.mesh.deflection = numOr(m["deflection"], c.mesh.deflection, "section_mesh.deflection");
-        c.mesh.maxNodes = integer(m["max_nodes"], c.mesh.maxNodes, "section_mesh.max_nodes");
-        require(c.mesh.gapSize >= 0 && c.mesh.maxSize >= 0 && c.mesh.growth > 1 && c.mesh.deflection > 0 && c.mesh.maxNodes > 0,
-                "section_mesh: sizes >= 0, growth > 1, deflection > 0, max_nodes > 0");
-        require(c.mesh.minAngleDeg > 0 && c.mesh.minAngleDeg <= 33, "section_mesh.min_angle_deg must be in (0, 33]");
-    }
 
-    // the stack
-    const YAML::Node st = y["stack"];
-    require(st && st.IsMap(), "stack is required: z0, z1 [m]");
-    checkKeys(st, "stack", {"z0", "z1", "layers", "grading", "air", "part_ends", "coil_ends", "extra_levels"}, {}, w);
-    c.z0 = num(st["z0"], "stack.z0");
-    c.z1 = num(st["z1"], "stack.z1");
-    require(c.z1 > c.z0, "stack: z1 > z0");
-    c.layers = integer(st["layers"], c.layers, "stack.layers");
-    require(c.layers >= 1, "stack.layers must be at least 1");
-    if (const YAML::Node gr = st["grading"]) {
-        require(!st["layers"], "stack: layers or grading, not both");
-        checkKeys(gr, "stack.grading", {"first", "ratio"}, {}, w);
-        c.gradeFirst = num(gr["first"], "stack.grading.first");
-        c.gradeRatio = numOr(gr["ratio"], 1.25, "stack.grading.ratio");
-        require(c.gradeFirst > 0 && c.gradeRatio >= 1, "stack.grading: first > 0 and ratio >= 1");
+        if (const YAML::Node sc = s["sector"]) {
+            checkKeys(sc, "section.sector", {"count", "anti_periodic", "start_deg"}, {}, w);
+            c.sector.count = integer(sc["count"], 0, "section.sector.count");
+            c.sector.anti = flag(sc["anti_periodic"], false, "section.sector.anti_periodic");
+            c.sector.start = numOr(sc["start_deg"], 0, "section.sector.start_deg") * kPi / 180;
+            require(c.sector.count >= 2, "section.sector.count must be 2 or more");
+            require(!c.sector.anti || c.sector.count % 2 == 0, "section.sector: an anti-periodic sector needs an even count");
+        }
+
+        // the air-gap band and the section mesh
+        const YAML::Node g = y["gap_band"];
+        require(g && g.IsMap(), "gap_band is required: r_inner, r_outer [m] of the air-gap band about the rotation axis");
+        checkKeys(g, "gap_band", {"r_inner", "r_outer", "layers", "sectors", "torque_tolerance", "rotor"}, {}, w);
+        c.band.rInner = num(g["r_inner"], "gap_band.r_inner");
+        c.band.rOuter = num(g["r_outer"], "gap_band.r_outer");
+        require(c.band.rInner > 0 && c.band.rOuter > c.band.rInner, "gap_band: 0 < r_inner < r_outer");
+        c.band.layers = integer(g["layers"], c.band.layers, "gap_band.layers");
+        c.autoSectors = !g["sectors"] || (g["sectors"].IsScalar() && g["sectors"].Scalar() == "auto");
+        c.band.sectors = c.autoSectors ? 0 : integer(g["sectors"], c.band.sectors, "gap_band.sectors");
+        require(c.band.layers >= 2 && (c.autoSectors || c.band.sectors >= 8), "gap_band: layers >= 2 and sectors >= 8");
+        if (g["torque_tolerance"]) {
+            c.sectorTolerance = num(g["torque_tolerance"], "gap_band.torque_tolerance");
+            require(c.sectorTolerance > 0 && c.sectorTolerance < 1, "gap_band.torque_tolerance: a relative torque error in (0, 1)");
+            if (!c.autoSectors) w.push_back("gap_band.torque_tolerance is used with gap_band.sectors: auto only");
+        }
+        if (g["rotor"]) {
+            const std::string side = str(g["rotor"], "gap_band.rotor");
+            require(side == "inner" || side == "outer", "gap_band.rotor: inner or outer");
+            c.band.outerRotor = side == "outer";
+        }
+        if (const YAML::Node m = y["section_mesh"]) {
+            checkKeys(m, "section_mesh", {"gap_size", "max_size", "growth", "min_angle_deg", "deflection", "max_nodes", "parts"}, {}, w);
+            if (const YAML::Node parts = m["parts"]) {
+                require(parts.IsMap(), "section_mesh.parts: a map of material names (or air) to {max_size, edge_size} [m]");
+                for (const auto& kv : parts) {
+                    const std::string name = kv.first.as<std::string>(), where = "section_mesh.parts." + name;
+                    require(kv.second.IsMap(), where + ": {max_size, edge_size} [m]");
+                    checkKeys(kv.second, where, {"max_size", "edge_size"}, {}, w);
+                    const std::array<double, 2> h{numOr(kv.second["max_size"], 0, where + ".max_size"), numOr(kv.second["edge_size"], 0, where + ".edge_size")};
+                    require(h[0] >= 0 && h[1] >= 0 && h[0] + h[1] > 0, where + ": max_size or edge_size > 0 [m]");
+                    c.meshParts.emplace_back(name, h);
+                }
+            }
+            c.mesh.gapSize = numOr(m["gap_size"], c.mesh.gapSize, "section_mesh.gap_size");
+            c.mesh.maxSize = numOr(m["max_size"], c.mesh.maxSize, "section_mesh.max_size");
+            c.mesh.growth = numOr(m["growth"], c.mesh.growth, "section_mesh.growth");
+            c.mesh.minAngleDeg = numOr(m["min_angle_deg"], c.mesh.minAngleDeg, "section_mesh.min_angle_deg");
+            c.mesh.deflection = numOr(m["deflection"], c.mesh.deflection, "section_mesh.deflection");
+            c.mesh.maxNodes = integer(m["max_nodes"], c.mesh.maxNodes, "section_mesh.max_nodes");
+            require(c.mesh.gapSize >= 0 && c.mesh.maxSize >= 0 && c.mesh.growth > 1 && c.mesh.deflection > 0 && c.mesh.maxNodes > 0,
+                    "section_mesh: sizes >= 0, growth > 1, deflection > 0, max_nodes > 0");
+            require(c.mesh.minAngleDeg > 0 && c.mesh.minAngleDeg <= 33, "section_mesh.min_angle_deg must be in (0, 33]");
+        }
+
+        // the stack
+        const YAML::Node st = y["stack"];
+        require(st && st.IsMap(), "stack is required: z0, z1 [m]");
+        checkKeys(st, "stack", {"z0", "z1", "layers", "grading", "air", "part_ends", "coil_ends", "extra_levels"}, {}, w);
+        c.z0 = num(st["z0"], "stack.z0");
+        c.z1 = num(st["z1"], "stack.z1");
+        require(c.z1 > c.z0, "stack: z1 > z0");
+        c.layers = integer(st["layers"], c.layers, "stack.layers");
+        require(c.layers >= 1, "stack.layers must be at least 1");
+        if (const YAML::Node gr = st["grading"]) {
+            require(!st["layers"], "stack: layers or grading, not both");
+            checkKeys(gr, "stack.grading", {"first", "ratio"}, {}, w);
+            c.gradeFirst = num(gr["first"], "stack.grading.first");
+            c.gradeRatio = numOr(gr["ratio"], 1.25, "stack.grading.ratio");
+            require(c.gradeFirst > 0 && c.gradeRatio >= 1, "stack.grading: first > 0 and ratio >= 1");
+        }
+        if (const YAML::Node air = st["air"]) {
+            checkKeys(air, "stack.air", {"layers", "ratio", "length"}, {}, w);
+            c.airLayers = integer(air["layers"], 0, "stack.air.layers");
+            c.airRatio = numOr(air["ratio"], c.airRatio, "stack.air.ratio");
+            c.airLength = c.airLayers > 0 ? num(air["length"], "stack.air.length") : 0;
+            require(c.airLayers >= 0 && c.airRatio > 0 && (c.airLayers == 0 || c.airLength > 0), "stack.air: layers >= 0, ratio > 0, length > 0");
+        }
+        if (st["part_ends"]) {
+            const std::string e = str(st["part_ends"], "stack.part_ends");
+            require(e == "extended" || e == "actual", "stack.part_ends: extended (every part spans the stack) or actual (the parts' own z range)");
+            c.actualEnds = e == "actual";
+            require(!c.actualEnds || c.sectionKind != "image", "stack.part_ends: actual needs parts with a z range (polygons or cad)");
+        }
+        if (const YAML::Node ce = st["coil_ends"]) {
+            checkKeys(ce, "stack.coil_ends", {"type", "overhang", "ring_length"}, {}, w);
+            const std::string t = str(ce["type"], "stack.coil_ends.type");
+            require(t == "extended" || t == "confined" || t == "ring", "stack.coil_ends.type: extended, confined or ring");
+            c.coilEnds = t == "ring" ? MachineModel::CoilEnds::Ring : t == "confined" ? MachineModel::CoilEnds::Confined : MachineModel::CoilEnds::Extended;
+            c.coilOverhang = numOr(ce["overhang"], 0, "stack.coil_ends.overhang");
+            c.ringLength = numOr(ce["ring_length"], c.ringLength, "stack.coil_ends.ring_length");
+            require(c.coilOverhang >= 0 && c.ringLength > 0, "stack.coil_ends: overhang >= 0, ring_length > 0");
+            if (t == "extended" && (ce["overhang"] || ce["ring_length"])) w.push_back("stack.coil_ends: overhang and ring_length are not used with type extended");
+            if (t == "confined" && ce["ring_length"]) w.push_back("stack.coil_ends: ring_length is not used with type confined");
+        }
+        if (st["extra_levels"]) c.extraLevels = list(st["extra_levels"], 0, "stack.extra_levels");
     }
-    if (const YAML::Node air = st["air"]) {
-        checkKeys(air, "stack.air", {"layers", "ratio", "length"}, {}, w);
-        c.airLayers = integer(air["layers"], 0, "stack.air.layers");
-        c.airRatio = numOr(air["ratio"], c.airRatio, "stack.air.ratio");
-        c.airLength = c.airLayers > 0 ? num(air["length"], "stack.air.length") : 0;
-        require(c.airLayers >= 0 && c.airRatio > 0 && (c.airLayers == 0 || c.airLength > 0), "stack.air: layers >= 0, ratio > 0, length > 0");
-    }
-    if (st["part_ends"]) {
-        const std::string e = str(st["part_ends"], "stack.part_ends");
-        require(e == "extended" || e == "actual", "stack.part_ends: extended (every part spans the stack) or actual (the parts' own z range)");
-        c.actualEnds = e == "actual";
-        require(!c.actualEnds || c.sectionKind != "image", "stack.part_ends: actual needs parts with a z range (polygons or cad)");
-    }
-    if (const YAML::Node ce = st["coil_ends"]) {
-        checkKeys(ce, "stack.coil_ends", {"type", "overhang", "ring_length"}, {}, w);
-        const std::string t = str(ce["type"], "stack.coil_ends.type");
-        require(t == "extended" || t == "confined" || t == "ring", "stack.coil_ends.type: extended, confined or ring");
-        c.coilEnds = t == "ring" ? MachineModel::CoilEnds::Ring : t == "confined" ? MachineModel::CoilEnds::Confined : MachineModel::CoilEnds::Extended;
-        c.coilOverhang = numOr(ce["overhang"], 0, "stack.coil_ends.overhang");
-        c.ringLength = numOr(ce["ring_length"], c.ringLength, "stack.coil_ends.ring_length");
-        require(c.coilOverhang >= 0 && c.ringLength > 0, "stack.coil_ends: overhang >= 0, ring_length > 0");
-        if (t == "extended" && (ce["overhang"] || ce["ring_length"])) w.push_back("stack.coil_ends: overhang and ring_length are not used with type extended");
-        if (t == "confined" && ce["ring_length"]) w.push_back("stack.coil_ends: ring_length is not used with type confined");
-    }
-    if (st["extra_levels"]) c.extraLevels = list(st["extra_levels"], 0, "stack.extra_levels");
 
     // materials (2D format)
     const YAML::Node presets = y["material_presets"];
@@ -891,6 +1005,7 @@ MachineCase readMachineCase(const fs::path& yamlPath) {
             checkKeys(nw, "solver_3d.newton", {"tolerance", "max_iterations", "eta_max", "line_search_sigma", "max_step", "step_splits"}, {}, w);
             c.newton.tolerance = numOr(nw["tolerance"], c.newton.tolerance, "solver_3d.newton.tolerance");
             c.newton.maxIterations = integer(nw["max_iterations"], c.newton.maxIterations, "solver_3d.newton.max_iterations");
+            c.newtonIterationsGiven = bool(nw["max_iterations"]);
             c.newton.etaMax = numOr(nw["eta_max"], c.newton.etaMax, "solver_3d.newton.eta_max");
             c.newton.lineSearchSigma = numOr(nw["line_search_sigma"], c.newton.lineSearchSigma, "solver_3d.newton.line_search_sigma");
             c.newton.maxStep = numOr(nw["max_step"], c.newton.maxStep, "solver_3d.newton.max_step");
@@ -915,6 +1030,26 @@ MachineCase readMachineCase(const fs::path& yamlPath) {
     }
     for (const auto& [name, h] : c.meshParts)
         require(c.material(name) >= 0 || name == "air", "section_mesh.parts: unknown material " + name + " (a material name, or air)");
+    if (c.tetModel) {
+        // with cad the parts are known before Gmsh runs: check their materials and the rotor list here
+        if (!c.tet.cad.empty()) {
+            const auto& parts = c.tet.mesher.parts;
+            const auto isRotor = [&](const std::string& n) { return std::find(c.tet.rotor.begin(), c.tet.rotor.end(), n) != c.tet.rotor.end(); };
+            for (const auto& p : parts)
+                require(c.material(p.name) >= 0 || isRotor(p.name), "mesh_3d.parts." + p.name + " has no material (materials." + p.name + ")");
+            for (const auto& r : c.tet.rotor)
+                require(std::any_of(parts.begin(), parts.end(), [&](const GmshPart& p) { return p.name == r; }), "mesh_3d.rotor: " + r + " is not in mesh_3d.parts");
+        }
+        for (const auto& m : c.materials)
+            if (m.calcForce) w.push_back("materials." + m.name + ".calc_force: mesh_3d reports the rotor's torque only (forces on bodies come later)");
+        if (c.virtualWork) w.push_back("torque.partition_virtual_work: mesh_3d's torque is always by virtual work");
+        if (c.stepSplits != 3) w.push_back("solver_3d.newton.step_splits is not used with mesh_3d");
+        // measured on the test machine split from prisms (gap tetrahedra 0.125 x 0.18 x 5 mm): CG's true residual stops
+        // near 5e-10, and a warm start begins some 50 times above the source
+        if (c.linear.tolerance < 1e-9)
+            w.push_back("solver_3d.linear.tolerance below 1e-9: CG on tetrahedra (long thin ones in the air gap) stops near its rounding floor, steps may not converge");
+        return c;
+    }
     if (c.autoSectors)
         bandSectorMultiple(c); // the angles must allow a band (the count follows from the section in the run)
     else
@@ -966,12 +1101,20 @@ fs::path snapshotInputs(const MachineCase& c, const fs::path& out) {
     };
     copy(c.source, "source-config.yaml");
     YAML::Node y = loadYaml(dir / "source-config.yaml");
-    const std::string section = copy(c.sectionFile, "section" + c.sectionFile.extension().u8string());
-    if (c.sectionKind == "polygons")
-        y["section"]["polygons"] = section;
-    else
-        y["section"][c.sectionKind]["file"] = section;
-    if (!c.partData.empty()) y["section"]["cad"]["part_data"] = copy(c.partData, "part_data" + c.partData.extension().u8string());
+    if (c.tetModel) {
+        const bool cad = !c.tet.cad.empty();
+        const fs::path& f = cad ? c.tet.cad : c.tet.msh;
+        y["mesh_3d"][cad ? "cad" : "msh"] = copy(f, (cad ? "model" : "mesh") + f.extension().u8string());
+        // the gmsh executable is not copied: name it absolutely, else config.yaml resolves it inside .inputs/
+        if (!c.tet.gmsh.empty()) y["mesh_3d"]["gmsh"] = fs::absolute(fs::u8path(c.tet.gmsh)).lexically_normal().u8string();
+    } else {
+        const std::string section = copy(c.sectionFile, "section" + c.sectionFile.extension().u8string());
+        if (c.sectionKind == "polygons")
+            y["section"]["polygons"] = section;
+        else
+            y["section"][c.sectionKind]["file"] = section;
+        if (!c.partData.empty()) y["section"]["cad"]["part_data"] = copy(c.partData, "part_data" + c.partData.extension().u8string());
+    }
     const fs::path config = dir / "config.yaml";
     {
         YAML::Emitter e;
@@ -1180,6 +1323,11 @@ int runMachineCase(const fs::path& yaml, const fs::path& output, const CaseHooks
 #ifdef _OPENMP
         if (c.threads > 0) omp_set_num_threads(c.threads);
 #endif
+        if (c.tetModel) {
+            const int code = runTetCase(c, output, meshOnly, report, log);
+            log << "done in " << since() << " s" << (code == 0 ? "" : " (some steps did not converge)") << '\n';
+            return code == 0 ? finish(meshOnly ? "mesh_only" : "ok", 0, "") : finish("not_converged", 2, "");
+        }
         // the section and its parts' materials
         SectionOutline outline;
         std::vector<int> partMaterial;

@@ -1,13 +1,16 @@
 #pragma once
 #include <iosfwd>
 #include <set>
+#include "gmsh_machine.h"
 #include "machine.h"
 #include "section_image.h"
+#include "tet_coil.h"
 
 // A rotating machine on the prism mesh from an analysis YAML with `dimension: 3` (docs/CONFIGURATION_3D.md):
 // the section (a polygon section, a label image or the section of a CAD file), the air-gap band, the section
 // mesh, the stack, the materials in the 2D format and the rotor steps. MagFEM3D reads it and writes the
-// result folder.
+// result folder. With `mesh_3d` instead of the section, band, section mesh and stack, the machine is a whole 3D
+// model meshed in tetrahedra (tet_case.h).
 namespace omfdm::d3 {
 // Numbers and expressions of the YAML: tinyexpr text in which $name stands for a user variable (from
 // `variables`, which may use each other), a constant ($pi, $e, $mu0) or a runtime value (such as $step).
@@ -54,8 +57,23 @@ struct FluxEntry {
     std::string name, a, b; // flux linkage: mean over material a minus mean over material b (either may be empty)
 };
 
+// The whole 3D model (mesh_3d): a CAD file Gmsh meshes (gmsh_machine.h) or a Gmsh mesh, with a sliding surface in the
+// air gap (tet_machine.h); its physical volumes are named after the materials (Gmsh's remaining air: "air").
+struct TetCaseSpec {
+    fs::path cad, msh;          // exactly one: a CAD file (STEP, IGES, BREP), or a mesh (.msh)
+    std::string gmsh;           // the gmsh executable (cad); empty: findGmsh's search
+    GmshMachineSpec mesher;     // cad: parts, sliding surface, sizes, air (geometry set at the run)
+    std::vector<std::string> rotor;   // the parts (physical volumes) that turn
+    std::string sliding = "sliding";  // the sliding surface's physical surface
+    std::vector<std::string> natural; // natural (flux-normal) exterior surfaces of a mesh
+    CoilOptions coils;
+    double torqueR1 = 0, torqueR2 = 0; // the torque weight falls from 1 to 0 between these radii; 0: the air gap's
+};
+
 struct MachineCase {
     fs::path source; // the YAML
+    bool tetModel = false; // mesh_3d: a tetrahedral whole 3D model
+    TetCaseSpec tet;
     Expressions expressions;
     std::string sectionKind; // "polygons", "image" or "cad"
     fs::path sectionFile;
@@ -99,6 +117,7 @@ struct MachineCase {
     std::vector<CaseMaterial> materials;
     MagnetoOptions linear;
     NewtonOptions newton;
+    bool newtonIterationsGiven = false; // solver_3d.newton.max_iterations given (the tetrahedral route's default is higher)
     int stepSplits = 3; // MachineModel::stepSplits
     bool warmStart = true;
     int totalSteps = 1;
