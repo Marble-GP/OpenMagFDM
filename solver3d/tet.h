@@ -18,6 +18,12 @@
 // over the iterations). B is constant in a tetrahedron, so the law is evaluated once per tetrahedron and the tangent
 // dH/dB is exact.
 namespace omfdm::d3 {
+// A winding: its current density per tetrahedron per unit of its current (a coil's for 1 A, tet_coil.h).
+struct TetWinding {
+    std::vector<size_t> tets;
+    std::vector<Vec> current;
+};
+
 struct TetModel {
     const TetMesh* mesh = nullptr;
     std::vector<double> nu;          // per tetrahedron [m/H]
@@ -38,6 +44,15 @@ struct TetModel {
     std::vector<Vec> laminationNormal;
     std::vector<double> nuNormal;
     std::vector<const BHCurve*> curveNormal;
+    // Optional windings whose linkage int A . J dV the solve reports (TetResult::linkage).
+    std::vector<TetWinding> windings;
+    // Some winding's own current has a divergence (coil sides with open ends: only their sum closes, through the
+    // projection). Its linkage depends on the gauge, so with MagnetoOptions::massProjection the solution is gauged with
+    // the mass matrix even when the total source has no divergence (no load), as in the steps whose source is projected.
+    bool divergentWindings = false;
+    // Optional, per tetrahedron: the conductors (coils whose current must stay in the copper, such as loops with a
+    // uniform current density whose bends leave a divergence). A source divergence is removed inside them first.
+    std::vector<uint8_t> conductor;
 };
 
 struct TetResult {
@@ -58,6 +73,9 @@ struct TetResult {
     int lineSearchEvaluations = 0;
     double nonlinearResidual = 0;        // |R| / |f| at the end
     std::vector<double> residualHistory; // |R| / |f| at every Newton iterate
+    // int A . J dV of every TetModel winding [Wb per unit of its current]: on the gauged solution when the source is
+    // projected (then gauge invariant), with the projection's weights.
+    std::vector<double> linkage;
 };
 
 TetResult solveTet(const TetModel& model, const MagnetoOptions& options = {}, const NewtonOptions& newton = {});
@@ -66,6 +84,11 @@ TetResult solveTet(const TetModel& model, const MagnetoOptions& options = {}, co
 // and the energy density w(B) of its law (without the magnetisation) [J/m^3].
 Vec tetH(const TetModel& model, size_t t, const Vec& B);
 double tetEnergyDensity(const TetModel& model, size_t t, const Vec& B);
+
+// int A . J dV of a winding for the edge values a (all edges): f_w . a with the winding's source vector f_w (exact: A is
+// linear and J constant in a tetrahedron). It does not change when a gradient is added to a only if that current is
+// discretely divergence-free; TetResult::linkage is gauge invariant whenever the source is projected.
+double tetWindingLinkage(const TetMesh& mesh, const std::vector<double>& a, const TetWinding& winding);
 
 // Flux density of tetrahedron t and the vector potential at barycentric coordinates l (the edge interpolation of a).
 Vec tetB(const TetMesh& mesh, const std::vector<double>& a, size_t t);

@@ -324,6 +324,11 @@ void checkModel(const TetModel& model) {
     require(model.laminationNormal.empty() || model.laminationNormal.size() == T, "TetModel: lamination normal size mismatch");
     require(model.curveNormal.empty() || model.curveNormal.size() == T, "TetModel: curveNormal size mismatch");
     require(model.nuNormal.empty() || model.nuNormal.size() == T, "TetModel: nuNormal size mismatch");
+    require(model.conductor.empty() || model.conductor.size() == T, "TetModel: conductor mask size mismatch");
+    for (const TetWinding& w : model.windings) {
+        require(w.tets.size() == w.current.size(), "TetWinding: one current density per tetrahedron");
+        for (size_t t : w.tets) require(t < T, "TetWinding: tetrahedron out of range");
+    }
     for (size_t t = 0; t < T; ++t) {
         if (!laminated(model, t)) continue;
         const Vec& n = model.laminationNormal[t];
@@ -393,32 +398,151 @@ double quadratic(const Vec& a, const std::array<double, 9>& D, const Vec& b) {
     return s;
 }
 
-// Removes the discrete divergence of the source f in place (with the edge mass matrix: the physical Helmholtz
-// projection f - M G L^-1 G^T f with L = G^T M G, the unit P1 Laplacian; else f - G (G^T G)^-1 G^T f) and returns
-// max |G^T f| / max |f| before it. M and L are filled when the projection or the gauge needs them.
-double projectSource(const Context& ctx, const Sparse& Gm, const Sparse& Gt, Vector& f, const MagnetoOptions& options, bool& mass,
-                     Sparse& M, Sparse& L) {
-    const Numbering& num = ctx.num;
-    const double scale = std::max(f.cwiseAbs().maxCoeff(), 1e-300);
-    const double before = num.nn > 0 ? (Gt * f).cwiseAbs().maxCoeff() : 0.0;
-    const bool project = options.projectSource && num.nn > 0 && before / scale > 1e-14;
-    mass = project && options.massProjection;
-    if (mass) {
-        M = ctx.edgePattern();
-        ctx.assembleEdges(M, [&](const Geometry& G, size_t, size_t a, size_t b) { return massEntry(G, a, b); });
+// The gradient part of sources and solutions (MagnetoOptions::projectSource, gaugeSolution, massProjection), as on the
+// prisms. Unit weights: the source f - G L^-1 G^T f and the gauge x - G L^-1 G^T x, L = G^T G; with the edge mass
+// matrix M: f - M G L^-1 G^T f (the physical Helmholtz projection) and x - G L^-1 G^T M x, L = G^T M G (the unit P1
+// Laplacian). Either way (projected f) . x = f . (gauged x). With conductor tetrahedra (TetModel::conductor) the
+// divergence is first removed inside them alone (phi on their nodes, one pinned per connected conductor that touches
+// no fixed node, M_c their mass), so the current that closes it stays in the copper; what is left goes to the global
+// stage. The gauge applies the global step first and the conductor step after it (the transpose of the projection).
+struct GradientPart {
+    const Context& ctx;
+    const Sparse &G, &Gt;
+    bool mass;
+    const std::vector<uint8_t>* conductor;
+    bool conductorGauge = false; // the conductor step is part of the gauge
+    Sparse M, Mc, L;             // full and conductor mass, global Laplacian (built when needed)
+    Sparse Sc, Lc;               // conductor stage: node selection (free nodes -> conductor unknowns), S^T G^T Mc G S
+    GradientPart(const Context& c, const Sparse& g, const Sparse& gt, bool useMass)
+        : ctx(c), G(g), Gt(gt), mass(useMass), conductor(c.model.conductor.empty() ? nullptr : &c.model.conductor) {}
+    Vector applyMass(const Vector& v, bool insideOnly = false) {
+        Sparse& A = insideOnly ? Mc : M;
+        if (A.rows() == 0) {
+            A = ctx.edgePattern();
+            ctx.assembleEdges(A, [&](const Geometry& g, size_t t, size_t a, size_t b) {
+                return insideOnly && !(*conductor)[t] ? 0.0 : massEntry(g, a, b);
+            });
+        }
+        return A * v;
     }
-    if (project || (options.gaugeSolution && num.nn > 0)) L = mass ? ctx.nodalLaplacian(nullptr) : Sparse(Gt * Gm);
-    if (project) {
-        const Vector phi = krylov::solveLaplacian(L, Vector(Gt * f));
-        f -= mass ? Vector(M * (Gm * phi)) : Vector(Gm * phi);
+    Vector solveGlobal(const Vector& b) {
+        if (L.rows() == 0) L = mass ? ctx.nodalLaplacian(nullptr) : Sparse(Gt * G);
+        return krylov::solveLaplacian(L, b);
+    }
+    void setupConductor() {
+        if (Lc.rows() > 0 || !conductor) return;
+        const TetMesh& m = ctx.m;
+        const Numbering& num = ctx.num;
+        const size_t nn = size_t(num.nn), T = m.tets.size();
+        // connected conductors over their free nodes; a conductor touching a fixed node needs no pin
+        std::vector<int> parent(nn, -1);
+        std::vector<uint8_t> in(nn, 0), anchored(nn, 0);
+        const auto root = [&](int i) {
+            while (parent[size_t(i)] != i) i = parent[size_t(i)] = parent[size_t(parent[size_t(i)])];
+            return i;
+        };
+        for (size_t t = 0; t < T; ++t) {
+            if (!(*conductor)[t]) continue;
+            int first = -1;
+            bool fixed = false;
+            for (int v : m.tets[t]) {
+                const int i = num.node[size_t(v)];
+                if (i < 0) { fixed = true; continue; }
+                if (!in[size_t(i)]) { in[size_t(i)] = 1; parent[size_t(i)] = i; }
+                if (first < 0) first = i;
+                else {
+                    const int a = root(first), b = root(i);
+                    if (a != b) parent[size_t(std::max(a, b))] = std::min(a, b);
+                }
+            }
+            if (fixed && first >= 0) anchored[size_t(root(first))] = 1;
+        }
+        for (size_t i = 0; i < nn; ++i)
+            if (in[i] && anchored[i]) anchored[size_t(root(int(i)))] = 1;
+        std::vector<Eigen::Triplet<double>> sel;
+        int nc = 0;
+        for (size_t i = 0; i < nn; ++i) {
+            if (!in[i]) continue;
+            const int r = root(int(i));
+            if (r == int(i) && !anchored[i]) continue; // the pinned node of a free-floating conductor
+            sel.emplace_back(int(i), nc++, 1.0);
+        }
+        Sc = Sparse(Eigen::Index(nn), nc);
+        Sc.setFromTriplets(sel.begin(), sel.end());
+        std::vector<double> inside(T, 0.0);
+        for (size_t t = 0; t < T; ++t) inside[t] = (*conductor)[t] ? 1.0 : 0.0;
+        Lc = Sparse(Sc.transpose()) * (ctx.nodalLaplacian(&inside) * Sc);
+    }
+    // returns whether the global stage ran
+    bool project(Vector& f) {
+        const double size = f.cwiseAbs().maxCoeff(), before = (Gt * f).cwiseAbs().maxCoeff();
+        if (conductor) {
+            setupConductor();
+            conductorGauge = true;
+            if (Lc.rows() > 0) {
+                const Vector phi = krylov::solveLaplacian(Lc, Vector(Sc.transpose() * (Gt * f)));
+                f -= applyMass(G * (Sc * phi), true);
+            }
+            if ((Gt * f).cwiseAbs().maxCoeff() <= 1e-8 * before + 1e-12 * size) return false;
+        }
+        const Vector phi = solveGlobal(Gt * f);
+        f -= mass ? applyMass(G * phi) : Vector(G * phi);
+        // the Laplacian solve reports no failure: check what it left, allowing for rounding in the source itself
         const double left = (Gt * f).cwiseAbs().maxCoeff();
-        if (left > 1e-8 * before + 1e-12 * scale) {
+        if (left > 1e-8 * before + 1e-12 * size) {
             std::ostringstream msg;
-            msg << "Source projection did not converge (divergence " << before / scale << " of max |f| before, " << left / scale << " after)";
+            msg << "Source projection did not converge (divergence " << before / size << " of max |f| before, " << left / size << " after)";
             throw std::runtime_error(msg.str());
         }
+        return true;
     }
-    return before / scale;
+    void gauge(Vector& x) {
+        x -= G * solveGlobal(mass ? Vector(Gt * applyMass(x)) : Vector(Gt * x));
+        if (conductorGauge && conductor) {
+            setupConductor();
+            if (Lc.rows() > 0) x -= G * (Sc * krylov::solveLaplacian(Lc, Vector(Sc.transpose() * (Gt * applyMass(x, true)))));
+        }
+    }
+};
+
+// Removes the discrete divergence G^T rhs (the part no edge field can balance); returns its size relative to max |rhs|
+// before the projection. keep (TetModel::divergentWindings): the gauge keeps the weights and the conductor step of a
+// projection even when nothing is projected (a step without load), so that the windings' linkages are measured in one
+// gauge. The conductor step is kept whenever there are conductors (TetModel::conductor): a loaded step always runs it,
+// and a stranded loop's own current has a divergence in its bends, so its linkage depends on that step.
+double projectSource(Vector& rhs, GradientPart& gp, bool project, bool keep) {
+    const double scale = std::max(rhs.cwiseAbs().maxCoeff(), 1e-300);
+    const double relative = gp.G.cols() > 0 ? (gp.Gt * rhs).cwiseAbs().maxCoeff() / scale : 0.0;
+    if (project && gp.G.cols() > 0 && relative > 1e-14) {
+        // only the conductor stage ran: the total source is divergence-free, but a single winding's projected current
+        // need not be, so its linkage depends on the global gauge too: keep the weights a projecting step would use
+        if (!gp.project(rhs)) gp.mass = gp.mass && keep;
+    } else {
+        gp.mass = gp.mass && keep;
+        // the conductor step stays part of the gauge: a stranded loop's winding has a divergence in its bends, so a
+        // loaded step runs the conductor stage, and a step without current (no load) must use the same gauge
+        gp.conductorGauge = gp.conductor != nullptr;
+    }
+    return relative;
+}
+
+// TetResult::linkage from the final free unknowns x and all edge values a (the same field): with a projected source
+// the linkage is f_w . (gauged x) with the projection's weights. `gauge` asks for that step (not needed when x is
+// already gauged or the source is not projected).
+void windingLinkages(const TetModel& model, const Numbering& num, GradientPart& gp, bool gauge, const Vector& x, const std::vector<double>& a,
+                     TetResult& result) {
+    result.linkage.clear();
+    if (model.windings.empty()) return;
+    const std::vector<double>* field = &a;
+    std::vector<double> gauged;
+    if (gauge && num.nn > 0) {
+        Vector y = x;
+        gp.gauge(y);
+        gauged = a;
+        for (int r = 0; r < num.ne; ++r) gauged[size_t(num.rowEdge[size_t(r)])] = y[r];
+        field = &gauged;
+    }
+    for (const TetWinding& w : model.windings) result.linkage.push_back(tetWindingLinkage(*model.mesh, *field, w));
 }
 
 TetResult solveLinear(const TetModel& model, const MagnetoOptions& options) {
@@ -452,9 +576,8 @@ TetResult solveLinear(const TetModel& model, const MagnetoOptions& options) {
     result.unknowns = size_t(num.ne);
     result.nonzeros = size_t(K.nonZeros());
     result.dirichletEdges = num.dirichletEdges;
-    bool mass = false;
-    Sparse M, L;
-    result.sourceDivergence = projectSource(ctx, Gm, Gt, rhs, options, mass, M, L);
+    GradientPart gp(ctx, Gm, Gt, options.massProjection);
+    result.sourceDivergence = projectSource(rhs, gp, options.projectSource && num.nn > 0, model.divergentWindings);
     result.setupSeconds = seconds(setupStart);
 
     Vector x;
@@ -478,10 +601,11 @@ TetResult solveLinear(const TetModel& model, const MagnetoOptions& options) {
     result.iterations = stats.iterations;
     result.relativeResidual = stats.relativeResidual;
     result.coenergy = .5 * rhs.dot(x);
-    if (options.gaugeSolution && num.nn > 0) x -= Gm * krylov::solveLaplacian(L, mass ? Vector(Gt * (M * x)) : Vector(Gt * x));
+    if (options.gaugeSolution && num.nn > 0) gp.gauge(x);
     result.solveSeconds = seconds(solveStart);
 
     for (int r = 0; r < num.ne; ++r) aFull[size_t(num.rowEdge[size_t(r)])] = x[r];
+    windingLinkages(model, num, gp, options.projectSource && !options.gaugeSolution, x, aFull, result);
     result.B.resize(T);
     std::vector<double> e(T);
 #pragma omp parallel for schedule(static)
@@ -552,9 +676,8 @@ TetResult solveNewton(const TetModel& model, const MagnetoOptions& options, cons
     result.unknowns = size_t(num.ne);
     result.nonzeros = size_t(K.nonZeros());
     result.dirichletEdges = num.dirichletEdges;
-    bool mass = false;
-    Sparse M, L;
-    result.sourceDivergence = projectSource(ctx, Gm, Gt, f, options, mass, M, L);
+    GradientPart gp(ctx, Gm, Gt, options.massProjection);
+    result.sourceDivergence = projectSource(f, gp, options.projectSource && num.nn > 0, model.divergentWindings);
     result.setupSeconds = seconds(setupStart);
     const auto solveStart = Clock::now();
     double pcSetup = 0;
@@ -707,9 +830,10 @@ TetResult solveNewton(const TetModel& model, const MagnetoOptions& options, cons
     result.nonlinearResidual = scale > 0 ? rn / scale : 0;
     result.coenergy = f.dot(x) - W; // before the gauge (f.x changes under x -= G phi unless G^T f = 0)
     if (options.gaugeSolution && num.nn > 0) {
-        x -= Gm * krylov::solveLaplacian(L, mass ? Vector(Gt * (M * x)) : Vector(Gt * x));
+        gp.gauge(x);
         setFree(x);
     }
+    windingLinkages(model, num, gp, options.projectSource && !options.gaugeSolution, x, a, result);
     result.energy = W;
     result.setupSeconds += pcSetup;
     result.solveSeconds = seconds(solveStart) - pcSetup;
@@ -740,6 +864,20 @@ Vec tetA(const TetMesh& m, const std::vector<double>& a, size_t t, const std::ar
         for (int d = 0; d < 3; ++d) A[size_t(d)] += c * w[size_t(d)];
     }
     return A;
+}
+
+double tetWindingLinkage(const TetMesh& m, const std::vector<double>& a, const TetWinding& w) {
+    require(a.size() == m.edges.size(), "Edge vector size mismatch");
+    require(w.tets.size() == w.current.size(), "TetWinding: one current density per tetrahedron");
+    double sum = 0;
+    for (size_t k = 0; k < w.tets.size(); ++k) {
+        const size_t t = w.tets[k];
+        require(t < m.tets.size(), "TetWinding: tetrahedron out of range");
+        // A is linear in the tetrahedron: its mean is the value at the centroid
+        const Vec A = tetA(m, a, t, {.25, .25, .25, .25});
+        sum += m.volume(t) * dot(A, w.current[k]);
+    }
+    return sum;
 }
 
 Vec tetH(const TetModel& model, size_t t, const Vec& B) {
