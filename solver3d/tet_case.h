@@ -11,4 +11,13 @@ namespace omfdm::d3 {
 // Torque/, FluxLinkage/, Fields/, and report's mesh, coils, torque, solver and steps. Returns 0 when done (or the mesh
 // only), 2 when a step did not converge; throws on an error.
 int runTetCase(const MachineCase& c, const fs::path& output, bool meshOnly, Json& report, std::ostream& log);
+
+// The mesh's named groups by their part in the case; throws when a name of one is missing in the other.
+struct CaseGroups {
+    int sliding = -1;            // the sliding surface's physical surface
+    std::vector<int> rotor;      // the physical volumes that turn
+    std::set<int> natural;       // the natural physical surfaces
+    std::map<int, int> material; // physical volume -> index into MachineCase::materials (-1: air, or named by the rotor list only)
+};
+CaseGroups caseGroups(const MachineCase& c, const TetMesh& mesh);
 } // namespace omfdm::d3

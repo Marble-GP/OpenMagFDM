@@ -14,7 +14,7 @@ const help=`OpenMagFDM interactive server console
   users list|create|disable|enable|reset-password ...
   workspaces list|assign ...      List workspaces or assign an owner
   limits show [workspace]
-  limits set-default <configs|images|libraries|results|result-mib> <value|unlimited>
+  limits set-default <configs|images|models|libraries|results|result-mib> <value|unlimited>
   limits set <workspace> <category> <count|unlimited|default>
                                  Apply file limits immediately, without restarting
   storage                         Guided storage location / verified migration
@@ -159,13 +159,13 @@ class ServerConsole {
             if(args[0]==='configure') {
                 const scope=await this.ask('select',{message:'Limit scope',choices:[{name:'Default for all workspaces',value:'default'},{name:'One workspace',value:'workspace'}]});
                 const workspace=scope==='workspace'?await this.ask('input',{message:'Workspace ID',validate:value=>/^[A-Za-z0-9_-]{1,128}$/.test(value)||'Enter a workspace ID'}):null;
-                const category=await this.ask('select',{message:'Resource to limit',choices:[{name:'Configuration YAML files',value:'configs'},{name:'Input images',value:'images'},{name:'Material library files',value:'libraries'},{name:'Result folders (includes queued analyses)',value:'results'},{name:'Stored results (MiB; checked before new work)',value:'result-mib'}]});
+                const category=await this.ask('select',{message:'Resource to limit',choices:[{name:'Configuration YAML files',value:'configs'},{name:'Input images',value:'images'},{name:'3D model files',value:'models'},{name:'Material library files',value:'libraries'},{name:'Result folders (includes queued analyses)',value:'results'},{name:'Stored results (MiB; checked before new work)',value:'result-mib'}]});
                 const count=await this.ask('input',{message:`Maximum ${category==='result-mib'?'MiB':'count'} (0, unlimited${workspace?', or default':''})`,validate:value=>{if(workspace&&value==='default')return true;try{require('./limits').value(value);return true;}catch{return 'Enter a nonnegative integer or unlimited';}}});
                 return await this.execute(workspace?`limits set ${workspace} ${category} ${count}`:`limits set-default ${category} ${count}`);
             }
             if(args[0]==='storage'&&args.length===1) {
                 await this.execute('storage show');
-                const action=await this.ask('select',{message:'Storage action',choices:[{name:'Back',value:'back'},{name:'Move all workspace data by verified copy (retain originals)',value:'migrate-workspaces'},{name:'Set workspace root for configs, images, libraries and results',value:'set-workspace-root'},{name:'Move results only by verified copy (retain originals)',value:'migrate-results'},{name:'Set results location only',value:'set-results-root'}]});
+                const action=await this.ask('select',{message:'Storage action',choices:[{name:'Back',value:'back'},{name:'Move all workspace data by verified copy (retain originals)',value:'migrate-workspaces'},{name:'Set workspace root for configs, images, models, libraries and results',value:'set-workspace-root'},{name:'Move results only by verified copy (retain originals)',value:'migrate-results'},{name:'Set results location only',value:'set-results-root'}]});
                 if(action==='back')return;
                 const target=await this.ask('input',{message:'Absolute destination directory (empty for migration)',validate:value=>require('node:path').isAbsolute(value)&&!/["\r\n]/.test(value)||'Enter an absolute directory without double quotes'});
                 const wasRunning=!!this.child;

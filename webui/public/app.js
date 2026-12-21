@@ -4873,7 +4873,7 @@ function renderImagePropsTransform(pix, geo) {
 // and incremental rendering so a large results tree stays responsive. ----
 const BACKUP_CAT_LABEL = {
     configs: 'Configs', images: 'Uploaded images',
-    libraries: 'Material libraries', results: 'Analysis results',
+    libraries: 'Material libraries', models: '3D models', results: 'Analysis results',
 };
 const BACKUP_RENDER_BATCH = 150;
 
@@ -5121,7 +5121,7 @@ async function importUserData(input) {
         try { await refreshUserFiles(); } catch (_) {}
         fileManagerStatus(
             `Imported ${w.configs || 0} config(s), ${w.images || 0} image(s), ` +
-            `${w.libraries || 0} library file(s), ${w.results || 0} result file(s)` +
+            `${w.libraries || 0} library file(s), ${w.models || 0} 3D model(s), ${w.results || 0} result file(s)` +
             (nSkip ? ` (${nSkip} skipped)` : '') +
             `. Material libraries appear in the Library Manager.`,
             'success');
@@ -12468,10 +12468,11 @@ const USER_FILE_CATEGORY_LABEL = {
     configs: 'YAML configs',
     images: 'Input images',
     libraries: 'Material libraries',
+    models: '3D models',
     results: 'Analysis results',
 };
 const USER_FILE_CATEGORY_ICON = {
-    configs: '📝', images: '🖼️', libraries: '🧱', results: '📊',
+    configs: '📝', images: '🖼️', libraries: '🧱', models: '🧊', results: '📊',
 };
 
 function userFileKey(file) {
@@ -12501,8 +12502,10 @@ function updateUserFileSelectionControls() {
     const deleteButton = document.getElementById('deleteSelectedUserFilesBtn');
     if (deleteButton) deleteButton.disabled = totalSelected === 0 || !!AppState.fileDeleteBusy || !!AppState.fileImportBusy;
     document.querySelectorAll('.user-file-actions .btn-delete').forEach(button => { button.disabled = !!AppState.fileDeleteBusy || !!AppState.fileImportBusy; });
-    const importButton = document.getElementById('importBackupButton');
-    if (importButton) importButton.disabled = !!AppState.fileDeleteBusy || !!AppState.fileImportBusy;
+    for (const id of ['importBackupButton', 'uploadModelButton']) {
+        const importButton = document.getElementById(id);
+        if (importButton) importButton.disabled = !!AppState.fileDeleteBusy || !!AppState.fileImportBusy;
+    }
     const count = document.getElementById('userFileSelectedCount');
     if (count) count.textContent = `${totalSelected} selected`;
 }
@@ -12534,9 +12537,11 @@ function userFileHtml(file) {
     const date = file.modified ? new Date(file.modified).toLocaleString('en-US') : '';
     const size = fmtBytes(Number(file.size) || 0);
     const detail = file.category === 'results'
-        ? `${file.steps || 0} step(s) · ${size} · ${date}`
+        ? `${file.kind === 'result3d' ? '3D, ' : ''}${file.steps || 0} step(s) · ${size} · ${date}`
         : `${size} · ${date}`;
-    const openLabel = file.category === 'results' ? 'Preview' : 'Open';
+    // 3D models and 3D results have no view here (automation clients and ParaView read them).
+    const open = file.category === 'models' || file.kind === 'result3d' ? ''
+        : `<button class="btn-secondary btn-small" onclick="fileManagerOpen(this)">${file.category === 'results' ? 'Preview' : 'Open'}</button>`;
     const download = file.category === 'results' ? ''
         : `<button class="btn-secondary btn-small" onclick="fileManagerDownload(this)">Download</button>`;
     const checked = AppState.userFileSelection.has(userFileKey(file)) ? ' checked' : '';
@@ -12549,7 +12554,7 @@ function userFileHtml(file) {
             <div class="user-file-meta">${USER_FILE_CATEGORY_LABEL[file.category] || file.category} · ${detail}</div>
         </div>
         <div class="user-file-actions">
-            <button class="btn-secondary btn-small" onclick="fileManagerOpen(this)">${openLabel}</button>
+            ${open}
             ${download}
             <button class="btn-secondary btn-small" onclick="fileManagerEdit(this)">Edit</button>
             <button class="btn-delete btn-small" onclick="fileManagerDelete(this)">Delete</button>
@@ -12566,7 +12571,7 @@ function renderUserFiles() {
         updateUserFileSelectionControls();
         return;
     }
-    const order = ['configs', 'images', 'libraries', 'results'];
+    const order = ['configs', 'images', 'libraries', 'models', 'results'];
     let html = '';
     for (const category of order) {
         const group = visible.filter(file => file.category === category);
@@ -12640,6 +12645,8 @@ async function fileManagerDownload(button) {
         url = `/api/config?file=${encodeURIComponent(file.name)}&userId=${encodeURIComponent(AppState.userId)}`;
     } else if (file.category === 'libraries') {
         url = `/api/material-libraries/${encodeURIComponent(file.name)}?userId=${encodeURIComponent(AppState.userId)}`;
+    } else if (file.category === 'models') {
+        url = `/api/models/${encodeURIComponent(file.name)}?userId=${encodeURIComponent(AppState.userId)}`;
     } else {
         url = `/uploads/${encodeURIComponent(AppState.userId)}/${encodeURIComponent(file.name)}`;
     }
@@ -12654,6 +12661,38 @@ async function fileManagerDownload(button) {
         URL.revokeObjectURL(link.href);
     } catch (error) {
         fileManagerStatus(`Download failed: ${error.message}`, 'error');
+    }
+}
+
+async function uploadModelFile(input) {
+    const file = input && input.files && input.files[0];
+    if (input) input.value = '';   // re-selecting the same file fires change again
+    if (!file || AppState.fileImportBusy || AppState.fileDeleteBusy) return;
+    if (!AppState.userId) { fileManagerStatus('No user session yet', 'error'); return; }
+    AppState.fileImportBusy = true;
+    updateUserFileSelectionControls();
+    let message = '', type = 'success';
+    try {
+        fileOperationProgress(`Uploading ${file.name}…`);
+        const meta = await fetch(`/api/workspace/file?userId=${encodeURIComponent(AppState.userId)}&id=${encodeURIComponent(`models/${file.name}`)}`).then(r => r.json());
+        if (!meta.success) throw new Error(meta.error || 'The file name is not accepted');
+        if (meta.file && !confirm(`${file.name} exists and will be permanently replaced. Continue?`)) return;
+        const body = new FormData();
+        body.append('userId', AppState.userId);
+        body.append('name', file.name);
+        if (meta.file) body.append('expectedRevision', meta.file.revision);
+        body.append('model', file, file.name);
+        const response = await fetch('/api/models', { method: 'POST', body });
+        const data = await response.json().catch(() => ({}));
+        if (!response.ok || !data.success) throw new Error(data.error || `HTTP ${response.status}`);
+        message = `Uploaded ${file.name}. A 3D configuration names it as models/${file.name}.`;
+    } catch (error) {
+        message = `Upload failed: ${error.message}`; type = 'error';
+    } finally {
+        AppState.fileImportBusy = false;
+        fileOperationProgress();
+        updateUserFileSelectionControls();
+        if (message) { if (type === 'success') await refreshUserFiles(); fileManagerStatus(message, type); }
     }
 }
 
@@ -12710,7 +12749,7 @@ async function fileManagerEdit(button) {
     document.getElementById('fileEditName').textContent = file.name;
     document.getElementById('fileEditDescriptionField').hidden = file.category !== 'results';
     document.getElementById('fileEditHelp').textContent = 'References in YAML are not updated when you rename a file.' +
-        (file.category === 'images' ? ' Keep the original image extension.' : ['configs','libraries'].includes(file.category) ? ' Keep a .yaml or .yml extension.' : '');
+        (file.category === 'images' ? ' Keep the original image extension.' : file.category === 'models' ? ' Keep the original model extension.' : ['configs','libraries'].includes(file.category) ? ' Keep a .yaml or .yml extension.' : '');
     document.getElementById('fileEditSave').textContent = 'Save changes';
     document.getElementById('fileEditSave').disabled = true;
     document.getElementById('fileEditCancel').disabled = false;
@@ -12743,6 +12782,7 @@ function fileRenameError(target, value) {
     if (value.length > 100 || /[\\/<>:"|?*\x00-\x1f]/.test(value) || /[. ]$/.test(value)) return 'Use a name of up to 100 characters without path separators or reserved filename characters.';
     if (['configs','libraries'].includes(target.category) && !/\.(yaml|yml)$/.test(value)) return 'Use a .yaml or .yml extension.';
     if (target.category === 'images' && value.slice(value.lastIndexOf('.')).toLowerCase() !== target.name.slice(target.name.lastIndexOf('.')).toLowerCase()) return 'Keep the original image filename extension.';
+    if (target.category === 'models' && value.slice(value.lastIndexOf('.')).toLowerCase() !== target.name.slice(target.name.lastIndexOf('.')).toLowerCase()) return 'Keep the original model filename extension.';
     return '';
 }
 async function saveFileEditor() {

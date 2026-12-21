@@ -1,9 +1,13 @@
-// MagFEM3D: a rotating machine on the prism mesh from an analysis YAML with dimension: 3 (machine_case.h,
-// docs/CONFIGURATION_3D.md).
+// MagFEM3D: a rotating machine from an analysis YAML with dimension: 3 (machine_case.h, docs/CONFIGURATION_3D.md).
+#include "inspect.h"
 #include "machine_case.h"
+#include "sysinfo.h"
 #include <fstream>
+#include <functional>
 #include <iostream>
 #include <iterator>
+#include <string>
+#include <vector>
 #ifdef OMFDM3D_HAVE_OPENCV
 #include <opencv2/imgcodecs.hpp>
 #endif
@@ -16,12 +20,40 @@ using namespace omfdm::d3;
 
 namespace {
 const char* kUsage =
-    "MagFEM3D 0.1.0 - rotating machines on the 3D prism mesh\n"
+    "MagFEM3D " OMFDM3D_VERSION " - rotating machines in 3D\n"
     "  MagFEM3D CONFIG.yaml --output FOLDER [--mesh-only]\n"
     "    CONFIG.yaml  analysis with dimension: 3 (docs/CONFIGURATION_3D.md)\n"
     "    --output     result folder (new or empty)\n"
-    "    --mesh-only  build and check the section mesh, no solve\n"
-    "  exit code: 0 done, 2 a step did not converge, 1 error (fem_report.json in the folder)\n";
+    "    --mesh-only  build and check the mesh, no solve\n"
+    "  exit code: 0 done, 2 a step did not converge, 1 error (fem_report.json in the folder)\n"
+    "  MagFEM3D --check CONFIG.yaml      read the case and its files, no run\n"
+    "  MagFEM3D --inspect MODEL          the parts of a polygon section (.json), the solids of a CAD file (.step, .iges,\n"
+    "                                    .brep; needs Gmsh) or the groups of a Gmsh mesh (.msh)\n"
+    "  MagFEM3D --capabilities           the version and what this build reads\n"
+    "  these three print JSON with \"ok\"; exit code 0 when it is true, else 1\n";
+
+// Prints a query's JSON; an error is {"ok": false, "error"}.
+int printQuery(const std::function<Json()>& query) {
+    Json j;
+    try {
+        j = query();
+        j["ok"] = !j.contains("problems") || j["problems"].empty();
+    } catch (const std::exception& e) {
+        j = {{"ok", false}, {"error", e.what()}};
+    }
+    // messages of the system may not be UTF-8
+    std::cout << j.dump(2, ' ', false, Json::error_handler_t::replace) << '\n';
+    return j["ok"].get<bool>() ? 0 : 1;
+}
+
+Json capabilities(const CaseHooks& h) {
+    const fs::path gmsh = findGmsh();
+    return {{"solver", "MagFEM3D"},
+            {"version", OMFDM3D_VERSION},
+            {"image_sections", bool(h.readImage)},
+            {"cad_sections", bool(h.cadSection)},
+            {"gmsh", gmsh.empty() ? Json(nullptr) : Json(gmsh.u8string())}};
+}
 
 CaseHooks hooks() {
     CaseHooks h;
@@ -69,14 +101,19 @@ CaseHooks hooks() {
 #endif
     return h;
 }
-} // namespace
 
-int main(int argc, char** argv) {
+// args: the command line's words after the program, in UTF-8
+int run(const std::vector<std::string>& args) {
+    std::cout << std::unitbuf; // the steps' lines reach a program that reads them through a pipe as they come
+    endChildrenWithProcess();
     try {
+        if (args.size() == 1 && args[0] == "--capabilities") return printQuery([] { return capabilities(hooks()); });
+        if (args.size() == 2 && args[0] == "--check") return printQuery([&] { return checkMachineCase(fs::u8path(args[1]), hooks()); });
+        if (args.size() == 2 && args[0] == "--inspect") return printQuery([&] { return inspectModel(fs::u8path(args[1])); });
         fs::path config, output;
         bool meshOnly = false;
-        for (int i = 1; i < argc; ++i) {
-            const std::string a = argv[i];
+        for (size_t i = 0; i < args.size(); ++i) {
+            const std::string& a = args[i];
             if (a == "--help" || a == "-h") {
                 std::cout << kUsage;
                 return 0;
@@ -84,12 +121,12 @@ int main(int argc, char** argv) {
             if (a == "--mesh-only") {
                 meshOnly = true;
             } else if (a == "--output") {
-                require(i + 1 < argc && output.empty(), "--output needs one folder");
-                output = argv[++i];
+                require(i + 1 < args.size() && output.empty(), "--output needs one folder");
+                output = fs::u8path(args[++i]);
             } else {
                 require(a.rfind("--", 0) != 0, "Unknown option " + a);
                 require(config.empty(), "One configuration file only");
-                config = a;
+                config = fs::u8path(a);
             }
         }
         if (config.empty() || output.empty()) {
@@ -102,3 +139,15 @@ int main(int argc, char** argv) {
         return 1;
     }
 }
+} // namespace
+
+#ifdef _WIN32
+// the narrow command line loses every character outside the ANSI code page
+int wmain(int argc, wchar_t** argv) {
+    std::vector<std::string> args;
+    for (int i = 1; i < argc; ++i) args.push_back(fs::path(argv[i]).u8string());
+    return run(args);
+}
+#else
+int main(int argc, char** argv) { return run(std::vector<std::string>(argv + 1, argv + argc)); }
+#endif

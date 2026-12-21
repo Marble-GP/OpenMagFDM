@@ -16,4 +16,12 @@ function locate(base,saved='',env=process.env.SOLVER_PATH) {
     const selected=env||saved||candidates.find(available)||candidates[0];
     return {path:selected,available:available(selected),source:env?'environment':saved?'saved':'automatic'};
 }
-module.exports={locate,validate};
+// The 3D solver (an optional program): SOLVER3D_PATH, next to the 2D solver in use, or a build folder.
+function locate3d(base,solver2d='',env=process.env.SOLVER3D_PATH) {
+    const name=process.platform==='win32'?'MagFEM3D.exe':'MagFEM3D';
+    const builds=['build','build_3d'].flatMap(folder=>[path.join(base,folder,'solver3d','Release',name),path.join(base,folder,'solver3d',name)]);
+    const candidates=[path.join(base,name),...(solver2d?[path.join(path.dirname(solver2d),name)]:[]),...builds];
+    const selected=env||candidates.find(available)||candidates[0];
+    return {path:selected,available:available(selected),source:env?'environment':'automatic'};
+}
+module.exports={locate,locate3d,validate};

@@ -10,12 +10,16 @@ const yazl = require('yazl');
 const yaml = require('js-yaml');
 const { fail, noLinks, locked, segments, roots } = require('./workspace');
 const { inspectImage } = require('./images');
+const { MODEL_ID, MAX_MODEL_BYTES, inspectModelFile } = require('./models');
 const MAX_ARCHIVE = 1024 * 1024 * 1024;
+// The permission an upload needs, and its largest size, by kind.
+const permissionOf = kind => kind === 'download' ? 'read' : kind === 'image' ? 'images' : 'edit';
+const limitOf = kind => kind === 'image' ? 10 * 1024 * 1024 : kind === 'model' ? MAX_MODEL_BYTES : MAX_ARCHIVE;
 class Transfers {
     constructor() {
         this.records = new Map();
         this.unregisterReservations=require('./limits').registerReservations((base,user)=>[...this.records.values()]
-            .filter(r=>r.base===base&&r.user===user&&r.kind==='backup'&&Date.now()<=r.expires)
+            .filter(r=>r.base===base&&r.user===user&&['backup','model'].includes(r.kind)&&Date.now()<=r.expires)
             .reduce((sum,r)=>sum+Math.max(0,r.size-r.received),0));
         this.timer = setInterval(() => { void this.cleanup(); }, 60000); this.timer.unref();
     }
@@ -49,30 +53,30 @@ class Transfers {
     }
     async allocate(actor, ws, kind, size) {
         if (this.records.size >= 32 || [...this.records.values()].filter(r=>r.user===actor.user).length >= 4) fail('LIMIT_EXCEEDED','Too many active transfers',429);
-        actor.guard(kind === 'download' ? 'read' : kind === 'image' ? 'images' : 'edit');
-        if (!Number.isSafeInteger(size) || size<0 || size>MAX_ARCHIVE || (kind==='image' && size>10*1024*1024)) fail('LIMIT_EXCEEDED','Transfer is too large');
-        if (kind === 'backup') {
-            // The archive occupies result storage before import. Reserve the
+        actor.guard(permissionOf(kind));
+        if (!Number.isSafeInteger(size) || size<0 || size>limitOf(kind)) fail('LIMIT_EXCEEDED','Transfer is too large');
+        if (kind === 'backup' || kind === 'model') {
+            // The upload occupies result storage before import. Reserve the
             // unreceived bytes of concurrent uploads as well as this one.
             await require('./limits').checkResults(ws.base, ws.user, { bytes: size });
         }
         const id=crypto.randomUUID();
         const filename=await ws.resolve(`results/.mcp-transfers/${id}.bin`,{create:true,internal:true});
         await fs.mkdir(path.dirname(filename),{recursive:true});
-        actor.guard(kind === 'download' ? 'read' : kind === 'image' ? 'images' : 'edit');
+        actor.guard(permissionOf(kind));
         await fs.writeFile(filename,Buffer.alloc(0),{flag:'wx',mode:0o600});
         const r={id,base:ws.base,filename,kind,size,received:0,actor:actor.id,user:actor.user,expires:Date.now()+3600000,ready:kind==='download',busy:false};
         this.records.set(id,r); return {transferId:id,size,chunkBytes:256*1024,expires:new Date(r.expires).toISOString()};
     }
     async append(actor,input) {
         return locked(`transfer:${input.transferId}`,async()=>{
-            const r=this.get(actor,input.transferId); actor.guard(r.kind==='image'?'images':'edit');
+            const r=this.get(actor,input.transferId); actor.guard(permissionOf(r.kind));
             if(r.kind==='download'||r.ready) fail('INVALID_STATE','Transfer is not writable');
             if(input.offset!==r.received) fail('OFFSET_CONFLICT','Resume from the returned received offset',409);
             if(!/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(input.base64)) fail('INVALID_INPUT','Invalid base64');
             const b=Buffer.from(input.base64,'base64');
             if(b.length>256*1024||b.length===0||r.received+b.length>r.size) fail('LIMIT_EXCEEDED','Invalid chunk length');
-            await noLinks(r.filename); actor.guard(r.kind==='image'?'images':'edit');
+            await noLinks(r.filename); actor.guard(permissionOf(r.kind));
             await fs.appendFile(r.filename,b); r.received+=b.length; r.ready=r.received===r.size;
             return {transferId:r.id,received:r.received,ready:r.ready};
         });
@@ -100,6 +104,16 @@ class Transfers {
         const b=await fs.readFile(r.filename); inspectImage(b);
         if(!/^images\/[^/]+\.(png|jpe?g|bmp)$/i.test(input.id)) fail('INVALID_INPUT','Invalid image filename');
         return ws.write(input.id,b,input.expectedRevision,{permission:'images'});
+    }
+    async model(actor,ws,input) {
+        return locked(`transfer:${input.transferId}`,async()=>{
+            const r=this.get(actor,input.transferId);
+            if(r.kind!=='model'||!r.ready) fail('INVALID_STATE','Model transfer is not ready');
+            await noLinks(r.filename);
+            if(!MODEL_ID.test(input.id)) fail('INVALID_INPUT','Expected a 3D model file ID, such as models/motor.step');
+            await inspectModelFile(r.filename,input.id);
+            return ws.store(input.id,r.size,temporary=>fs.copyFile(r.filename,temporary,fsSync.constants.COPYFILE_EXCL),input.expectedRevision);
+        });
     }
     async export(actor,ws,input) {
         const transfer=await this.begin(actor,ws,'download'); const r=this.get(actor,transfer.transferId); r.busy=true; r.ready=false;
@@ -193,6 +207,12 @@ class Transfers {
                 const buffer=Buffer.concat(chunks);
                 if(name.startsWith('images/')){actor.guard('images');inspectImage(buffer);}else yaml.load(buffer.toString('utf8'));
                 await ws.write(name,buffer,expected.get(name),{permission:name.startsWith('images/')?'images':'edit'});
+            } else if(name.startsWith('models/')) {
+                if(!MODEL_ID.test(name)||size>MAX_MODEL_BYTES)fail('INVALID_INPUT','Not a 3D model file, or above its size limit');
+                await ws.store(name,size,async temporary=>{
+                    await pipeline(await stream(),fsSync.createWriteStream(temporary,{flags:'wx',mode:0o600}));
+                    await inspectModelFile(temporary,name);
+                },expected.get(name));
             } else {
                 const current=await ws.checkRevision(name,expected.get(name)); if(ws.busy(name))fail('BUSY','Active result cannot be replaced',409);
                 const p=await ws.resolve(name,{create:true});await fs.mkdir(path.dirname(p),{recursive:true});

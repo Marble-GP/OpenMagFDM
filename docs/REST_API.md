@@ -7,7 +7,7 @@ HTTPS address in shared mode. Baseline: v1.8.0. See [CLI](CLI.md) and [Operation
 
 - Send JSON mutations with `Content-Type: application/json`; uploads use multipart.
 - `userId` is a workspace ID, not authorization. Shared access is checked against the login session. Explicitly send the workspace, even where `default` is accepted.
-- Logical file IDs are `configs/<name>`, `images/<name>`, `libraries/<name>` and `results/<folder>`.
+- Logical file IDs are `configs/<name>`, `images/<name>`, `libraries/<name>`, `models/<name>` (3D model files) and `results/<folder>`.
 - A result query uses the returned `outputs/<workspace>/<folder>` identifier, never an OS path. `file` is relative to that result, e.g. `Az/step_0001`. URL-encode parameters.
 - Revisions are opaque 64-character SHA-256 hexadecimal values. Retrieve before updating/deleting.
 - Responses may be JSON, YAML text, images, TIFF or ZIP. Some legacy getters return HTTP 200 with `success:false` on error: inspect status, body and Content-Type.
@@ -94,7 +94,9 @@ retrieved revision. Use a fresh idempotency key per new analysis, reuse on retry
 | `POST /api/material-libraries` | multipart `userId,library` | New YAML `filename,revision` |
 | `GET /api/material-libraries/:filename` | query `userId` | YAML, `X-File-Revision` |
 | `PUT /api/material-libraries/:filename` | JSON `userId,content,expectedRevision` | `{success,filename,revision}` |
-| `GET /api/user-files` | query `userId` | `{success,files}` across categories |
+| `POST /api/models` | multipart `userId,model,name?,expectedRevision?` | 3D model file `.json,.step,.stp,.iges,.igs,.brep,.stl,.msh` up to 512 MiB; replacing needs the current revision; `{success,file}` |
+| `GET /api/models/:filename` | query `userId` | The file as a download |
+| `GET /api/user-files` | query `userId` | `{success,files}` across categories; `kind` is `result3d` for results of the 3D solver |
 | `GET /api/workspace/file` | query `userId,id` | `{success,file}`; absent target is `file:null` |
 | `PUT /api/user-files/rename` | JSON `userId,category,name,newName,revision` | Rename within a category; `{success,file,warning?}` |
 

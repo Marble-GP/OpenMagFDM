@@ -36,6 +36,33 @@ above 80 % of it; `memory_limit_gb: 0` turns the check off. With `--mesh-only`
 it warns instead of stopping. The measured peak is `peak_memory_gb`. With
 `mesh_3d` the check comes after the mesh is made and before the first step.
 
+Three queries print one JSON object with `ok` (exit code 0 when it is true, else
+1; an error is `{"ok": false, "error": ...}`) and write no results:
+
+```text
+MagFEM3D --check CONFIG.yaml
+MagFEM3D --inspect MODEL
+MagFEM3D --capabilities
+```
+
+- `--check` reads the configuration and its files as a run does: unknown keys and
+  bad values are the `error`; missing files and parts without a material are
+  `problems`; `materials` lists each material's kind and, for polygon sections and
+  meshes, how many parts use it; `warnings` are those of the YAML. It builds no
+  mesh.
+- `--inspect` lists the parts of a polygon section (`.json`: extents, radii, areas,
+  and `free_annuli_m`, the radii that no part reaches, where the air-gap band can
+  lie), the numbered solids of a CAD file (`.step`,
+  `.iges`, `.brep`, read by Gmsh: extents, volume, centroid, the radii of their
+  corners) or the named volumes and surfaces of a `.msh`. Lengths are metres.
+- `--capabilities` gives the version, whether image and CAD sections can be read
+  and where Gmsh is.
+
+The WebUI server runs 3D analyses for MCP clients in this way; see
+[MCP integration](MCP_INTEGRATION.md). It gives MagFEM3D a folder it has prepared:
+when CONFIG is `FOLDER/.inputs/config.yaml` and `FOLDER` holds nothing but `.inputs`
+and `run-inputs.json`, the run takes them as they are and makes no copies.
+
 Exit codes: `0` done, `2` a step did not converge (the results are written),
 `1` an error. Once the folder exists, an error is also written to
 `fem_report.json` (`status: error`, `error`).
@@ -289,7 +316,8 @@ mesh_3d:
     max: 0                 # largest element [m]; 0: 16 times gap
     growth: 1.25           # size growth with the distance from the sliding surface
     curvature_points: 12   # elements per full circle on curved faces; 0: off
-    netgen: true           # Gmsh's Netgen optimiser after meshing
+    netgen: true           # Gmsh's Netgen optimiser after meshing (left out with a warning when gmsh was built without it, as in
+                           # the packages of Debian and Ubuntu)
   air:                     # the air cylinder about z round the model
     radius: 0              # [m]; 0: the solids' extent plus padding
     z0: -0.01              # bottom and top [m], both or neither; default: the solids' ends plus padding
@@ -705,12 +733,12 @@ and may not converge; the default 1e-8 is safe.
 
 | Path | Content |
 |------|---------|
-| `fem_report.json` | `dimension: 3`, `status` (`ok`, `not_converged`, `mesh_only`, `error`), `exit_code`, `warnings`, the section (source, faces, material areas, image fit), the band (`band`: sectors, air gap, error bound), the size estimate (`estimate`: `unknowns`, `nodes`, `prisms`, `memory_gb`, `memory_low_gb`, `memory_limit_gb`, `physical_memory_gb`) and the measured `peak_memory_gb`, the magnets read from demagnetisation curves (`demagnetisation_curves`: `Br_T`, `recoil_mu_r`, `Hcb_A_per_m`), the mesh check, the steps, the solver summary and the force bodies (`forces`) |
+| `fem_report.json` | `dimension: 3`, `status` (`ok`, `not_converged`, `mesh_only`, `error`), `exit_code`, `warnings`, the section (source, faces, material areas, image fit), the band (`band`: sectors, air gap, error bound), the size estimate (`estimate`: `unknowns`, `nodes`, `prisms`, `memory_gb`, `memory_low_gb`, `memory_limit_gb`, `physical_memory_gb`) and the measured `peak_memory_gb`, the magnets read from demagnetisation curves (`demagnetisation_curves`: `Br_T`, `recoil_mu_r`, `Hcb_A_per_m`), the mesh check, the steps, the solver summary, the force bodies (`forces`) and the materials' names (`materials`: the field files number them in this order from 0) |
 | `Torque/torque.csv` | per step: `rotor_angle_deg`, `torque_Nm` (Arkkio, whole stack), `torque_Nm_per_m`, the spread over band layers, `puvw_torque_Nm` (when enabled), `coenergy_J`, `energy_J`, `gap_rms_Br_T`, `converged`, `newton_iterations`, `cg_iterations`, `residual`, `seconds` (every solve of the step), `step_splits` |
 | `Forces/forces.csv` | per step and `calc_force` body: `step`, `rotor_angle_deg`, `body`, `force_x_N`, `force_y_N`, `force_z_N`, `torque_x_Nm`, `torque_y_Nm`, `torque_z_Nm` (whole stack, about the origin), then `_other` |
 | `FluxLinkage/flux_linkage.csv` | `step` and one column per `flux_linkage` entry [Wb] (the 2D columns) |
 | `FluxLinkage/winding_linkage.csv` | per winding group: its current density and psi = integral of A . j over the group per unit current density [Wb m^2] |
-| `Fields/step_NNNN.vtu` | prisms with B, H, A, J, M (vectors), `B_magnitude`, `H_magnitude`, `mu_r` and `energy_density` (see Field output) |
+| `Fields/step_NNNN.vtu` | prisms with B, H, A, J, M (vectors), `B_magnitude`, `H_magnitude`, `mu_r`, `energy_density` and `material` (its number in the report's `materials`, -1 for faces of no material; see Field output) |
 | `Mesh/section.vtu` | the section triangles with their region |
 | `Mesh/mesh_check.json` | per face: the exact area, the mesh area and their difference; smallest angle; the band |
 | `Mesh/section_check.svg` | the section painted by material, face numbers, and a table of areas and mesh errors |
@@ -731,8 +759,7 @@ With `mesh_3d` the folder differs as follows:
   count below 0.1; the sliding surface; the air gap with its element size
   per gap width; per material its tetrahedra and volume) and `mesh.vtu` (each tetrahedron's material and side); with `cad`
   also Gmsh's `machine.msh`, `machine.geo` and `gmsh.log`.
-- `Fields/step_NNNN.vtu`: tetrahedra in the step's position, the same arrays
-  as below plus `material`.
+- `Fields/step_NNNN.vtu`: tetrahedra in the step's position, the same arrays.
 - `fem_report.json`: `mesh` (as `mesh_check.json`), `coils`, `torque` (the
   weight's radii, `outer_rotor`, `largest_gap_spread_Nm`,
   `relative_gap_spread`), `steps` (`sliding_steps_per_step`,

@@ -401,6 +401,7 @@ int main(int argc, char** argv) {
                   "cad: the solids, Gmsh's mesh and the script's copy");
             const auto hasWarning = [](const Json& r, const char* text) { return r["warnings"].dump().find(text) != std::string::npos; };
             check(!hasWarning(rep, "air gap") && !hasWarning(rep, "badly shaped") && !hasWarning(rep, "differ by"), "180 sectors: no coarse-mesh warning");
+            check(rep["mesh"]["netgen"].get<bool>() != hasWarning(rep, "Netgen optimiser"), "a gmsh without the Netgen optimiser is told");
             // too few sectors (the step 1.8 times the gap: 12 % off), rings far apart (flat tetrahedra: 20 % off)
             std::string coarse = y.str(), flat = y.str();
             coarse.replace(coarse.find("sectors: 180"), 12, "sectors: 72");

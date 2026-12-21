@@ -207,3 +207,24 @@ test('combined edit retries only the unsaved description after a successful rena
     assert.equal(writes[0].body.revision,'file-r1');assert.equal(writes[2].body.expectedRevision,'notes-r1');
     assert.equal(f.elements.fileEditDialog.open,false);
 });
+
+test('3D models are listed with download but no view, and an upload confirms a replacement',async()=>{
+    const f=fixture([{category:'models',name:'motor.step'}]);
+    const model=f.context.userFileHtml({category:'models',kind:'model',name:'motor.step',size:3}),result=f.context.userFileHtml({category:'results',kind:'result3d',name:'run',steps:2});
+    assert.match(model,/3D models/);assert.match(model,/fileManagerDownload/);assert.doesNotMatch(model+result,/fileManagerOpen/);
+    assert.match(result,/3D, 2 step/);assert.match(f.context.userFileHtml({category:'results',kind:'result',name:'run'}),/Preview/);
+    assert.match(f.context.fileRenameError({category:'models',name:'motor.step'},'motor.msh'),/extension/);
+    assert.equal(f.context.fileRenameError({category:'models',name:'motor.step'},'motor2.STEP'),'');
+    const calls=[],questions=[];let listed=0;
+    class Form{constructor(){this.fields={};}append(name,value){this.fields[name]=value;}}
+    Object.assign(f.context,{FormData:Form,refreshUserFiles:async()=>{++listed;},confirm:text=>{questions.push(text);return true;},
+        fetch:async(url,options)=>{calls.push([url,options]);return response(url.startsWith('/api/workspace/file')?{success:true,file:{revision:'old'}}:{success:true,file:{}});}});
+    const input={files:[{name:'motor.step'}],value:'x'};
+    await f.context.uploadModelFile(input);
+    assert.equal(input.value,'');assert.equal(questions.length,1);assert.equal(calls[1][0],'/api/models');
+    assert.deepEqual([calls[1][1].body.fields.name,calls[1][1].body.fields.expectedRevision,calls[1][1].body.fields.userId],['motor.step','old','alice']);
+    assert.equal(listed,1);assert.match(f.elements.fileManagerStatus.textContent,/models\/motor\.step/);assert.equal(f.state.fileImportBusy,false);
+    f.context.fetch=async url=>url.startsWith('/api/workspace/file')?response({success:true,file:null}):({ok:false,status:400,json:async()=>({success:false,error:'The content is not a .step file'})});
+    await f.context.uploadModelFile({files:[{name:'motor.step'}]});
+    assert.match(f.elements.fileManagerStatus.textContent,/Upload failed: The content is not/);assert.equal(f.state.fileImportBusy,false);
+});

@@ -23,6 +23,11 @@ struct GmshGeometry {
 struct GmshSolid {
     int tag = 0;
     Vec lo{0, 0, 0}, hi{0, 0, 0};
+    // only with probeGmsh's `details`: the volume [m^3], the centroid [m] and the radii about the z axis between which
+    // its vertices lie (a cylindrical face has vertices on it, a flat one may come nearer to the axis than they do)
+    double volume = 0;
+    Vec centroid{0, 0, 0};
+    double vertexR0 = 0, vertexR1 = 0;
 };
 
 struct GmshPart {
@@ -69,10 +74,13 @@ fs::path findGmsh(const std::string& hint = {});
 // Runs gmsh inside `dir` with these arguments (plain ASCII, names relative to dir), its output into dir/logName; throws
 // with the log's errors when it fails.
 void runGmsh(const fs::path& gmsh, const fs::path& dir, const std::vector<std::string>& args, const std::string& logName);
-// The geometry's solids (writes probe.geo and probe.log into workDir).
-std::vector<GmshSolid> probeGmsh(const fs::path& gmsh, const GmshGeometry& geometry, const fs::path& workDir);
+// The geometry's solids (writes probe.geo and probe.log into workDir); with `details` also their volumes, centroids and vertex radii.
+std::vector<GmshSolid> probeGmsh(const fs::path& gmsh, const GmshGeometry& geometry, const fs::path& workDir, bool details = false);
+// Whether this gmsh was built with the Netgen optimiser (Debian's and Ubuntu's packages are not: Mesh.OptimizeNetgen is
+// an error there). Its answer is kept in workDir/gmsh_info.log.
+bool gmshHasNetgen(const fs::path& gmsh, const fs::path& workDir);
 // Writes machine.geo into workDir and meshes it into workDir/machine.msh (format 4.1 binary; log gmsh.log), copied to
-// `msh` when that is elsewhere.
-void meshMachine(const fs::path& gmsh, const GmshMachineSpec& spec, const std::vector<GmshSolid>& solids, const fs::path& workDir,
+// `msh` when that is elsewhere. Returns whether the Netgen optimiser ran: spec.optimizeNetgen, and gmsh has it.
+bool meshMachine(const fs::path& gmsh, GmshMachineSpec spec, const std::vector<GmshSolid>& solids, const fs::path& workDir,
                  const fs::path& msh);
 } // namespace omfdm::d3

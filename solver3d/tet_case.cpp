@@ -51,6 +51,31 @@ struct CaseCoil {
 };
 } // namespace
 
+CaseGroups caseGroups(const MachineCase& c, const TetMesh& mesh) {
+    const TetCaseSpec& ts = c.tet;
+    CaseGroups groups;
+    groups.sliding = mesh.surfaceGroup(ts.sliding);
+    require(groups.sliding >= 0, "mesh_3d: the mesh has no physical surface " + ts.sliding + " (the sliding surface)");
+    for (const auto& name : ts.rotor) {
+        const int g = mesh.volumeGroup(name);
+        require(g >= 0, "mesh_3d.rotor: the mesh has no physical volume " + name);
+        groups.rotor.push_back(g);
+    }
+    for (const auto& name : ts.natural) {
+        const int g = mesh.surfaceGroup(name);
+        require(g >= 0, "mesh_3d.natural: the mesh has no physical surface " + name);
+        groups.natural.insert(g);
+    }
+    // physical volumes -> materials: a material's name, the remaining air, or a group of the rotor list only
+    for (const auto& [g, name] : mesh.volumeNames) {
+        const int mi = c.material(name);
+        require(mi >= 0 || name == ts.mesher.airName || std::find(ts.rotor.begin(), ts.rotor.end(), name) != ts.rotor.end(),
+                "mesh_3d: the physical volume " + name + " has no material (materials." + name + ")");
+        groups.material[g] = mi;
+    }
+    return groups;
+}
+
 int runTetCase(const MachineCase& c, const fs::path& output, bool meshOnly, Json& report, std::ostream& log) {
     const TetCaseSpec& ts = c.tet;
     const fs::path meshDir = output / "Mesh";
@@ -59,6 +84,7 @@ int runTetCase(const MachineCase& c, const fs::path& output, bool meshOnly, Json
 
     // the mesh: Gmsh's from the CAD file, or the given one
     TetMesh mesh;
+    bool netgenMissing = false;
     auto t0 = Clock::now();
     if (!ts.cad.empty()) {
         const fs::path gmsh = findGmsh(ts.gmsh);
@@ -75,8 +101,10 @@ int runTetCase(const MachineCase& c, const fs::path& output, bool meshOnly, Json
         const std::vector<double> rings = slidingRings(spec, solids);
         log << "gmsh " << gmsh.u8string() << ": " << solids.size() << " solids; sliding surface r " << spec.slidingRadius << " m, " << spec.sectors
             << " sectors, " << rings.size() << " rings\n";
-        meshMachine(gmsh, spec, solids, meshDir, meshDir / "machine.msh");
+        const bool netgen = meshMachine(gmsh, spec, solids, meshDir, meshDir / "machine.msh");
+        netgenMissing = spec.optimizeNetgen && !netgen;
         meshReport["gmsh"] = gmsh.u8string();
+        meshReport["netgen"] = netgen;
         meshReport["solids"] = solids.size();
         meshReport["gmsh_seconds"] = since(t0);
         meshReport["file"] = "Mesh/machine.msh";
@@ -84,34 +112,14 @@ int runTetCase(const MachineCase& c, const fs::path& output, bool meshOnly, Json
         mesh = readGmsh(meshDir / "machine.msh");
     } else {
         mesh = readGmsh(ts.msh);
-        meshReport["file"] = ".inputs/mesh" + ts.msh.extension().u8string(); // the snapshot's name
+        meshReport["file"] = ".inputs/" + ts.msh.filename().u8string(); // the snapshot's copy
     }
 
-    // the sliding surface, the rotor side, the natural surfaces
-    const int sg = mesh.surfaceGroup(ts.sliding);
-    require(sg >= 0, "mesh_3d: the mesh has no physical surface " + ts.sliding + " (the sliding surface)");
-    std::vector<int> rotorGroups;
-    for (const auto& name : ts.rotor) {
-        const int g = mesh.volumeGroup(name);
-        require(g >= 0, "mesh_3d.rotor: the mesh has no physical volume " + name);
-        rotorGroups.push_back(g);
-    }
-    std::set<int> natural;
-    for (const auto& name : ts.natural) {
-        const int g = mesh.surfaceGroup(name);
-        require(g >= 0, "mesh_3d.natural: the mesh has no physical surface " + name);
-        natural.insert(g);
-    }
-    // physical volumes -> materials: a material's name, the remaining air, or a group of the rotor list only
-    std::map<int, int> groupMaterial;
-    for (const auto& [g, name] : mesh.volumeNames) {
-        const int mi = c.material(name);
-        require(mi >= 0 || name == ts.mesher.airName || std::find(ts.rotor.begin(), ts.rotor.end(), name) != ts.rotor.end(),
-                "mesh_3d: the physical volume " + name + " has no material (materials." + name + ")");
-        groupMaterial[g] = mi;
-    }
+    const CaseGroups groupsOf = caseGroups(c, mesh);
+    const std::set<int>& natural = groupsOf.natural;
+    const std::map<int, int>& groupMaterial = groupsOf.material;
     t0 = Clock::now();
-    const MachineMesh machine = machineMesh(std::move(mesh), sg, rotorGroups);
+    const MachineMesh machine = machineMesh(std::move(mesh), groupsOf.sliding, groupsOf.rotor);
     const TetMesh& m = machine.mesh;
     const size_t T = m.tetrahedra(), N = m.nodes.size();
     std::vector<int> tetMaterial(T, -1);
@@ -135,6 +143,9 @@ int runTetCase(const MachineCase& c, const fs::path& output, bool meshOnly, Json
     };
     const auto rounded = [](double v) { std::ostringstream s; s << std::setprecision(2) << v; return s.str(); };
     const auto percent = [&](double v) { return rounded(100 * v) + " %"; };
+    if (netgenMissing)
+        warn("mesh_3d.sizes.netgen: this gmsh was built without the Netgen optimiser (as the packages of Debian and Ubuntu are); the mesh was "
+             "not optimised, so its worst elements are poorer. The builds from gmsh.info have it");
     if (unnamed > 0) warn("mesh_3d: " + std::to_string(unnamed) + " tetrahedra are in no named physical volume (taken as vacuum)");
     size_t rotorTets = 0;
     for (auto x : machine.rotorTet) rotorTets += x;

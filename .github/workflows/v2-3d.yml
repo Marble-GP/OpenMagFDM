@@ -11,12 +11,18 @@ on:
       - 'solver3d/**'
       - 'tools/voxelizer/**'
       - 'CMakeLists.txt'
+      - 'webui/automation/**'
+      - 'webui/server.js'
+      - 'webui/tests/mcp_3d_smoke.cjs'
       - '.github/workflows/v2-3d.yml'
   pull_request:
     paths:
       - 'solver3d/**'
       - 'tools/voxelizer/**'
       - 'CMakeLists.txt'
+      - 'webui/automation/**'
+      - 'webui/server.js'
+      - 'webui/tests/mcp_3d_smoke.cjs'
       - '.github/workflows/v2-3d.yml'
   workflow_dispatch:
 
@@ -58,6 +64,19 @@ jobs:
       env:
         OMFDM_REQUIRE_GMSH: 1
       run: ctest --test-dir build --output-on-failure
+
+    - uses: actions/setup-node@v6
+      with:
+        node-version-file: '.node-version'
+        cache: npm
+        cache-dependency-path: webui/package-lock.json
+
+    - name: 3D analyses through MCP (the WebUI server with these solvers)
+      env:
+        OMFDM_REQUIRE_GMSH: 1
+      run: |
+        npm --prefix webui ci
+        node webui/tests/mcp_3d_smoke.cjs --solver3d "$PWD/build/solver3d/MagFEM3D" --solver "$PWD/build/MagFDMsolver"
 
   macos:
     runs-on: macos-latest

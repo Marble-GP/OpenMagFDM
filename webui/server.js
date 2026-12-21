@@ -47,6 +47,7 @@ const serverSettings = dataStorage.configure(BASE_DIR);
 const UPLOAD_DIR = dataStorage.root(BASE_DIR, 'uploads');
 // Explicit environment override > saved administrator setting > standard layouts.
 const solverLocation = require('./automation/solver-location');
+const { groupOptions, markGroup, signal: signalChild } = require('./automation/process-group');
 let SOLVER_PATH = solverLocation.locate(BASE_DIR).path;
 const CONFIG_PATH = path.join(BASE_DIR, 'sample_config.yaml');
 const USER_CONFIGS_DIR = dataStorage.root(BASE_DIR, 'configs');
@@ -431,7 +432,10 @@ function registerTrackedSolverProcess(child, metadata = {}) {
 
 function spawnTrackedSolver(args, metadata = {}, options = {}) {
     assertSolverCapacity();
-    const child = spawn(SOLVER_PATH, args, { cwd: BASE_DIR, ...options });
+    // options.executable: the 3D solver, which leads a process group of its own (it runs Gmsh)
+    const { executable, ...spawnOptions } = options;
+    const child = executable ? markGroup(spawn(executable, args, { cwd: BASE_DIR, ...spawnOptions, ...groupOptions }))
+        : spawn(SOLVER_PATH, args, { cwd: BASE_DIR, ...spawnOptions });
     registerTrackedSolverProcess(child, metadata);
     return child;
 }
@@ -475,7 +479,7 @@ function terminateChildProcess(child, options = {}) {
 
         child.once('close', finish);
         try {
-            child.kill('SIGTERM');
+            signalChild(child, 'SIGTERM');
         } catch (error) {
             console.warn(`Failed to send SIGTERM to child ${child.pid || 'unknown'}: ${error.message}`);
         }
@@ -485,7 +489,7 @@ function terminateChildProcess(child, options = {}) {
             if (!isChildRunning(child)) return finish();
             forced = true;
             try {
-                child.kill('SIGKILL');
+                signalChild(child, 'SIGKILL');
             } catch (error) {
                 console.warn(`Failed to send SIGKILL to child ${child.pid || 'unknown'}: ${error.message}`);
             }
@@ -531,7 +535,7 @@ function createChildCloseWaiter(child) {
 function forceKillChild(child) {
     if (!isChildRunning(child)) return false;
     try {
-        return child.kill('SIGKILL');
+        return signalChild(child, 'SIGKILL');
     } catch (error) {
         console.warn(`Failed final SIGKILL for child ${child.pid || 'unknown'}: ${error.message}`);
         return false;
@@ -815,6 +819,19 @@ async function isAnalysisResult(folderPath) {
             return false;
         }
     }
+}
+
+// A result folder of the 3D solver, by its mesh check, its torque or (a run that ended before them) its report or its
+// configuration. The 2D result views do not read these.
+async function is3dResult(folderPath) {
+    for (const file of [path.join('Mesh', 'mesh_check.json'), path.join('Torque', 'torque.csv')])
+        try { await fs.access(path.join(folderPath, file)); return true; } catch { /* the next one */ }
+    try { if (JSON.parse(await fs.readFile(path.join(folderPath, 'fem_report.json'), 'utf8'))?.engine === 'fem3d') return true; } catch { /* no report */ }
+    try { return require('./automation/fem3d').isFem3d(yaml.load(await fs.readFile(path.join(folderPath, '.inputs', 'config.yaml'), 'utf8'))); } catch { return false; }
+}
+async function count3dSteps(folderPath) {
+    try { return (await fs.readdir(path.join(folderPath, 'Fields'))).filter(name => /^step_\d+\.vtu$/.test(name)).length; }
+    catch (error) { if (error.code === 'ENOENT') return 0; throw error; }
 }
 
 // Field steps of a result folder; 0 for FEM mesh-only results without Az.
@@ -1151,6 +1168,9 @@ app.post('/api/config', async (req, res) => {
 // Backup GUI and MCP use the same streaming, scoped and revision-aware service.
 require('./automation/gui-backup').installBackupRoutes(app, BASE_DIR, () => automation,
     multer({storage, limits:{fileSize:1024*1024*1024, files:1, fields:16}}));
+
+require('./automation/gui-models').installModelRoutes(app, BASE_DIR, (user, id) => automation.jobs.busy(user, id),
+    multer({storage, limits:{fileSize:require('./automation/models').MAX_MODEL_BYTES, files:1, fields:16}}));
 
 // Validate YAML configuration without saving
 // Side-effect-free versioned inspection, shared with the GUI. Text only;
@@ -3504,6 +3524,8 @@ app.get('/api/user-files', async (req, res) => {
             name => /\.(png|jpe?g|bmp)$/i.test(name));
         await addRegularFiles(getUserLibsDir(userIdKey), 'libraries', 'library',
             name => /\.ya?ml$/i.test(name));
+        await addRegularFiles(path.join(dataStorage.root(BASE_DIR, 'models'), userIdKey), 'models', 'model',
+            name => require('./automation/models').MODEL_ID.test(`models/${name}`));
 
         const outputDir = path.join(OUTPUTS_DIR, userIdKey);
         let outputNames = [];
@@ -3512,13 +3534,14 @@ app.get('/api/user-files', async (req, res) => {
         for (const entry of outputNames) {
             if (!entry.isDirectory()) continue;
             const folderPath = path.join(outputDir, entry.name);
-            if (!await isAnalysisResult(folderPath)) continue;
+            const flat = await isAnalysisResult(folderPath);
+            if (!flat && !await is3dResult(folderPath)) continue;
             const stat = await fs.stat(folderPath);
             files.push({
-                category: 'results', kind: 'result', name: entry.name,
+                category: 'results', kind: flat ? 'result' : 'result3d', name: entry.name,
                 size: await getDirectorySize(folderPath),
                 modified: stat.mtime.toISOString(),
-                steps: await countResultSteps(folderPath),
+                steps: await (flat ? countResultSteps : count3dSteps)(folderPath),
                 path: `outputs/${userIdKey}/${entry.name}`,
             });
         }
@@ -3887,12 +3910,14 @@ async function submitAnalysisJob(input, options = {}) {
         const userDir = getUserDir(userIdKey);
         const configPath = options.prepared?.configPath || resolveUserFilePath(userDir, configFile, 'configFile');
         const userUploadDir = getUserUploadsDir(userIdKey);
-        const imagePath = options.prepared?.imagePath || resolveUserFilePath(userUploadDir, imageFile, 'imageFile');
+        // A 3D run (automation only) has no image: its configuration names the model files.
+        const solver3d = options.prepared?.dimension === 3 ? solverLocation.locate3d(BASE_DIR, SOLVER_PATH).path : null;
+        const imagePath = solver3d ? null : options.prepared?.imagePath || resolveUserFilePath(userUploadDir, imageFile, 'imageFile');
 
         // Validate files exist
         await fs.access(configPath);
-        await fs.access(imagePath);
-        await fs.access(SOLVER_PATH);
+        if (imagePath) await fs.access(imagePath);
+        await fs.access(solver3d || SOLVER_PATH);
         guard();
 
         // Merge material library if provided
@@ -3957,11 +3982,12 @@ async function submitAnalysisJob(input, options = {}) {
 
         // Spawn solver in background
         solverProcess = spawnTrackedSolver(
-            [effectiveConfigPath, imagePath, outputPath],
+            solver3d ? [effectiveConfigPath, '--output', outputPath, ...(options.prepared.meshOnly ? ['--mesh-only'] : [])]
+                : [effectiveConfigPath, imagePath, outputPath],
             { purpose: 'job', userId: userIdKey, jobId },
             // Diagnostic CSVs / DD scratch files use relative paths inside C++.
             // An automation run must keep those inside its assigned result.
-            options.prepared ? {cwd: outputPath, windowsHide: true} : {}
+            options.prepared ? {cwd: outputPath, windowsHide: true, ...(solver3d ? {executable: solver3d} : {})} : {}
         );
         job.process = solverProcess;
         jobs.set(jobId, job);
@@ -3976,9 +4002,17 @@ async function submitAnalysisJob(input, options = {}) {
             if (!line.trim()) return;
             job.log = appendCappedLog(job.log, line);
         };
+        let solver3dError = null;
         const consumeStdoutLine = (line) => {
             if (!line.trim()) return;
             appendJobLine(line);
+            if (solver3d) {
+                // "step k/n: ..." comes after each step, "error: ..." before a failed end.
+                const done = /^step (\d+)\/(\d+): /.exec(line);
+                if (done) job.progress = Math.min(99, Math.round(Number(done[1]) / Number(done[2]) * 100));
+                if (line.startsWith('error: ')) solver3dError = line.slice(7);
+                return;
+            }
             if (line.startsWith('FEM mesh generated (mesh_only, no solve)')) job.femMeshOnly = true;
             const stepMatch = line.match(/---\s*Step\s+(\d+)\s*\/\s*(\d+)\s*---/i);
             if (stepMatch) {
@@ -3987,6 +4021,11 @@ async function submitAnalysisJob(input, options = {}) {
                 job.progress = Math.round(((current - 1) / total) * 100);
             }
             if (line.includes('completed successfully')) job.progress = 100;
+        };
+        const consumeStderrLine = (line) => {
+            if (!line.trim()) return;
+            appendJobLine(`[err] ${line}`);
+            if (solver3d && line.startsWith('MagFEM3D: ')) solver3dError = line.slice(10);
         };
         const cleanMergedTemp = () => {
             if (!mergedTempPath) return;
@@ -3998,7 +4037,7 @@ async function submitAnalysisJob(input, options = {}) {
             if (finalized) return;
             finalized = true;
             if (stdoutPartial.trim()) consumeStdoutLine(truncateLogLine(stdoutPartial.trim()));
-            if (stderrPartial.trim()) appendJobLine(`[err] ${truncateLogLine(stderrPartial.trim())}`);
+            if (stderrPartial.trim()) consumeStderrLine(truncateLogLine(stderrPartial.trim()));
             if (error) appendJobLine(`[error] ${error.message}`);
 
             const outcome = error && !job.cancelRequested
@@ -4015,6 +4054,11 @@ async function submitAnalysisJob(input, options = {}) {
                 job.converged = false;
                 job.message = 'FEM mesh generated (solver.fem.mesh_only): no fields were solved; inspect it with the FEM Mesh plot';
             }
+            if (solver3d && options.prepared.meshOnly && code === 0) {
+                job.converged = false;
+                job.message = '3D mesh generated (mesh only): no fields were solved';
+            }
+            if (outcome.status === 'failed' && solver3dError) job.message = solver3dError;
             job.finished = new Date().toISOString();
             if (job.process === solverProcess) job.process = null;
             if (outcome.completed) {
@@ -4034,9 +4078,7 @@ async function submitAnalysisJob(input, options = {}) {
         solverProcess.stderr.on('data', (data) => {
             const parsed = splitCappedLines(stderrPartial, data.toString());
             stderrPartial = parsed.partial;
-            for (const line of parsed.lines) {
-                if (line.trim()) appendJobLine(`[err] ${line}`);
-            }
+            for (const line of parsed.lines) consumeStderrLine(line);
         });
         solverProcess.once('error', (error) => {
             processError = error;
@@ -4842,6 +4884,7 @@ const { AutomationRuntime } = require('./automation/runtime');
 const automation = new AutomationRuntime(BASE_DIR, {
     configureSolver: saved => { SOLVER_PATH = solverLocation.locate(BASE_DIR,saved).path; },
     solverStatus: () => ({...solverLocation.locate(BASE_DIR,automation.access.state.solverPath),activePath:SOLVER_PATH}),
+    locate3d: () => solverLocation.locate3d(BASE_DIR,SOLVER_PATH),
     jobs, submitAnalysisJob, mergeLibraryIntoConfig, isChildRunning, terminateChildProcess, userHasActiveSolver, getSolverVersion, maxConcurrentJobs: MAX_CONCURRENT_JOBS, workspaceEnabled: user=>accounts.workspaceEnabled(user),
     legacySolverActive:user=>runningProcesses.has(user),
     detectPolarGeometry, warpPolar, quantizeImage

@@ -1325,12 +1325,83 @@ void checkMemory(const MachineCase& c, Json size, double high, double low, const
     }
 }
 
+Json checkMachineCase(const fs::path& yaml, const CaseHooks& hooks) {
+    const MachineCase c = readMachineCase(yaml);
+    const bool cadMesh = c.tetModel && !c.tet.cad.empty();
+    Json files = Json::array(), problems = Json::array();
+    bool allThere = true;
+    auto file = [&](const std::string& key, const fs::path& path) {
+        std::error_code ec;
+        const bool exists = fs::is_regular_file(path, ec);
+        files.push_back({{"key", key}, {"file", path.u8string()}, {"exists", exists}});
+        if (!exists) problems.push_back(key + ": no such file: " + path.u8string());
+        allThere = allThere && exists;
+    };
+    if (c.tetModel) {
+        file(cadMesh ? "mesh_3d.cad" : "mesh_3d.msh", cadMesh ? c.tet.cad : c.tet.msh);
+        if (cadMesh && findGmsh(c.tet.gmsh).empty()) problems.push_back("mesh_3d.cad: gmsh was not found (set OMFDM_GMSH, or put gmsh on the PATH)");
+    } else {
+        file(c.sectionKind == "polygons" ? "section.polygons" : "section." + c.sectionKind + ".file", c.sectionFile);
+        if (!c.partData.empty()) file("section.cad.part_data", c.partData);
+        if (c.sectionKind == "image" && !hooks.readImage) problems.push_back("section.image: this build reads no images (OpenCV was not found)");
+        if (c.sectionKind == "cad" && !hooks.cadSection) problems.push_back("section.cad: this build reads no CAD files (use section.polygons)");
+    }
+    // the parts of a polygon section and the volumes of a mesh, by material
+    std::vector<size_t> parts(c.materials.size(), 0);
+    bool partsKnown = false;
+    if (allThere && (c.sectionKind == "polygons" || (c.tetModel && !cadMesh))) {
+        try {
+            if (c.tetModel) {
+                for (const auto& [g, m] : caseGroups(c, readGmsh(c.tet.msh)).material)
+                    if (m >= 0) ++parts[size_t(m)];
+            } else {
+                const SectionOutline outline = polygonSection(readJson(c.sectionFile));
+                for (size_t k = 0; k < outline.parts.size(); ++k) ++parts[size_t(materialOfPart(c, outline.parts[k].data, k))];
+            }
+            partsKnown = true;
+        } catch (const std::exception& e) {
+            problems.push_back(e.what());
+        }
+    }
+    Json materials = Json::array(), warnings = c.warnings;
+    bool nonlinear = false;
+    for (size_t i = 0; i < c.materials.size(); ++i) {
+        const CaseMaterial& m = c.materials[i];
+        Json j = {{"name", m.name},
+                  {"kind", m.winding ? "winding" : m.magnetization ? "magnet" : m.air() ? "air" : "iron"},
+                  {"nonlinear", m.bh != nullptr}};
+        if (!m.bh) j["mu_r"] = m.mur;
+        if (partsKnown) {
+            j["parts"] = parts[i];
+            if (parts[i] == 0 && !m.air()) warnings.push_back("materials." + m.name + ": no part uses it");
+        }
+        materials.push_back(j);
+        nonlinear = nonlinear || m.bh;
+    }
+    return {{"model", c.tetModel ? "mesh_3d" : "section"},
+            {"source", c.tetModel ? (cadMesh ? "cad" : "msh") : c.sectionKind},
+            {"steps", c.totalSteps},
+            {"nonlinear", nonlinear},
+            {"files", files},
+            {"materials", materials},
+            {"warnings", warnings},
+            {"problems", problems}};
+}
+
 int runMachineCase(const fs::path& yaml, const fs::path& output, const CaseHooks& hooks, bool meshOnly, std::ostream& log) {
     const auto start = std::chrono::steady_clock::now();
     auto since = [&] { return std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count(); };
     const MachineCase given = readMachineCase(yaml); // a bad case stops here, before any output
-    if (fs::exists(output))
-        require(fs::is_directory(output) && fs::is_empty(output), "The output folder must be new or empty: " + output.u8string());
+    std::error_code absent;
+    const bool prepared = fs::equivalent(yaml, output / ".inputs" / "config.yaml", absent); // the caller's snapshot
+    if (fs::exists(output)) {
+        require(fs::is_directory(output), "The output is not a folder: " + output.u8string());
+        for (const auto& e : fs::directory_iterator(output)) {
+            const fs::path name = e.path().filename();
+            require(prepared && (name == ".inputs" || name == "run-inputs.json"),
+                    "The output folder must be new or empty" + std::string(prepared ? " (but for its .inputs and run-inputs.json)" : "") + ": " + output.u8string());
+        }
+    }
     fs::create_directories(output);
     Json report = {{"engine", "fem3d"}, {"dimension", 3}, {"solver", "MagFEM3D"}, {"status", "running"}};
     auto finish = [&](const std::string& status, int code, const std::string& error) {
@@ -1343,8 +1414,9 @@ int runMachineCase(const fs::path& yaml, const fs::path& output, const CaseHooks
         return code;
     };
     try {
-        MachineCase c = readMachineCase(snapshotInputs(given, output));
+        MachineCase c = prepared ? given : readMachineCase(snapshotInputs(given, output));
         report["warnings"] = c.warnings;
+        for (const CaseMaterial& m : c.materials) report["materials"].push_back(m.name); // the field files' material numbers
         for (const auto& w : c.warnings) log << "warning: " << w << '\n';
         for (const CaseMaterial& m : c.materials)
             if (m.demagnetisation) {
@@ -1977,22 +2049,20 @@ int runMachineCase(const fs::path& yaml, const fs::path& output, const CaseHooks
                     return n;
                 };
                 const std::vector<double> bmag = norms(fld.B);
-                std::vector<double> mur, hmag;
-                if (wants("mu_r")) {
-                    mur.resize(P);
-                    for (size_t p = 0; p < P; ++p) {
-                        const int face = mesh.section.region[p % T];
-                        const MachineMaterial* mm = face == sm.bandFace ? nullptr : &model.materials[size_t(face)];
-                        const double zc = .5 * (mesh.z[p / T] + mesh.z[p / T + 1]);
-                        const bool inside = mm && zc > mm->z0 && zc < mm->z1;
-                        mur[p] = !fld.nu.empty() ? 1 / (kMu0 * fld.nu[p]) : inside ? mm->mur : 1.0;
-                    }
+                std::vector<double> mur(wants("mu_r") ? P : 0), hmag, material(P);
+                for (size_t p = 0; p < P; ++p) {
+                    const int face = mesh.section.region[p % T];
+                    const MachineMaterial* mm = face == sm.bandFace ? nullptr : &model.materials[size_t(face)];
+                    const double zc = .5 * (mesh.z[p / T] + mesh.z[p / T + 1]);
+                    const bool inside = mm && zc > mm->z0 && zc < mm->z1;
+                    material[p] = inside ? faceMaterial[size_t(face)] : -1;
+                    if (!mur.empty()) mur[p] = !fld.nu.empty() ? 1 / (kMu0 * fld.nu[p]) : inside ? mm->mur : 1.0;
                 }
                 const bool more = wants("H") || wants("A") || wants("J") || wants("M") || wants("energy_density");
                 const QuasiStaticMachine::Fields more3 = more ? machine.fields() : QuasiStaticMachine::Fields{};
                 if (wants("H")) hmag = norms(more3.H);
                 std::vector<std::pair<std::string, const std::vector<Vec>*>> vectors{{"B", &fld.B}};
-                std::vector<std::pair<std::string, const std::vector<double>*>> scalars{{"B_magnitude", &bmag}};
+                std::vector<std::pair<std::string, const std::vector<double>*>> scalars{{"B_magnitude", &bmag}, {"material", &material}};
                 if (wants("H")) {
                     vectors.push_back({"H", &more3.H});
                     scalars.push_back({"H_magnitude", &hmag});

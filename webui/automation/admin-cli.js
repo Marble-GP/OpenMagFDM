@@ -4,7 +4,7 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const {privateDirectory,atomicJSON,ensurePrivateDirectory} = require('./access');
 const {passwordHash} = require('./accounts');
-const {userKey,noLinks,digest,locked} = require('./workspace');
+const {userKey,noLinks,digest,locked,roots} = require('./workspace');
 const {readSettings,root,configure} = require('./storage');
 const HELP = `OpenMagFDM server CLI
   help | --help | -h                 Show this help (also: <group> --help)
@@ -22,7 +22,7 @@ const HELP = `OpenMagFDM server CLI
   network local
   network shared --cert <path> --key <path> [--host address]
   limits show [workspace]
-  limits set-default <configs|images|libraries|results|result-mib> <value|unlimited>
+  limits set-default <configs|images|models|libraries|results|result-mib> <value|unlimited>
   limits set <workspace> <category> <value|unlimited|default>
 
 With a terminal attached, starting the server opens an interactive console.
@@ -33,15 +33,15 @@ For packaged installs, use: webui-server[.exe] <command>
 One-shot storage/network/limit changes require the server to be stopped.
 In the interactive console, account/owner/limit changes apply while running;
 storage/network changes use stop, change settings, then start in that console.
-Workspace-root settings cover configs/uploads/user-libs/outputs; a separate
+Workspace-root settings cover configs/uploads/models/user-libs/outputs; a separate
 results-root override takes precedence. migrate-workspaces consolidates all
-four categories and clears that override after verified copying. Originals stay.
+categories and clears that override after verified copying. Originals stay.
 Limits apply per workspace (the existing browser userId), across WebUI and MCP.
 Input counts include nested files. results counts result folders; result-mib
 limits stored result bytes in MiB. Result limits default to unlimited.
 Result storage is checked before admission/import/write and queued starts;
 a running solver can exceed it. No result is automatically deleted or cancelled.
-Defaults: configs 20, images 20, libraries unlimited. 0 blocks new files.
+Defaults: configs 20, images 20, models 20, libraries unlimited. 0 blocks new files.
 Existing files are retained; replacement remains possible at/above the limit.
 Start again after offline changes. 'default' removes a workspace override.
 `;
@@ -105,7 +105,7 @@ async function command(base,args,{password:askPassword=password,live=false}={}) 
         } else {
             if(command==='list') {
                 const found=new Set(Object.keys(data.owners));configure(base);
-                for(const folder of ['configs','uploads','user-libs','outputs'])try{for(const e of await fs.readdir(root(base,folder),{withFileTypes:true}))if(e.isDirectory())found.add(e.name);}catch(e){if(e.code!=='ENOENT')throw e;}
+                for(const folder of Object.values(roots))try{for(const e of await fs.readdir(root(base,folder),{withFileTypes:true}))if(e.isDirectory())found.add(e.name);}catch(e){if(e.code!=='ENOENT')throw e;}
                 console.table([...found].map(workspace=>({workspace,owner:data.owners[workspace]||'(unassigned)'})));return;
             }
             if(command!=='assign')throw Error('Use workspaces assign <workspace> <account>');
@@ -122,7 +122,7 @@ async function command(base,args,{password:askPassword=password,live=false}={}) 
         settings.fileLimits ||= {defaults:{},workspaces:{}};
         settings.fileLimits.defaults ||= {};settings.fileLimits.workspaces ||= {};
         const category=command==='set-default'?value:rest[0];
-        if(!Object.hasOwn(limits.defaults,category))throw Error('Category must be configs, images, libraries, results or result-mib');
+        if(!Object.hasOwn(limits.defaults,category))throw Error(`Category must be one of ${Object.keys(limits.defaults).join(', ')}`);
         if(command==='set-default')settings.fileLimits.defaults[category]=limits.value(rest[0]);
         else if(command==='set') {
             const workspace=userKey(value);
@@ -135,17 +135,17 @@ async function command(base,args,{password:askPassword=password,live=false}={}) 
     }
     if(group==='storage') {
         const workspaceRoot=settings.workspaceRoot?path.resolve(settings.workspaceRoot):path.resolve(base);
-        if(command==='show'){console.log(JSON.stringify({workspaceRoot,configsRoot:root(base,'configs'),imagesRoot:root(base,'uploads'),librariesRoot:root(base,'user-libs'),resultsRoot:root(base,'outputs'),resultsRootOverride:settings.resultsRoot||null},null,2));return;}
+        if(command==='show'){console.log(JSON.stringify({workspaceRoot,configsRoot:root(base,'configs'),imagesRoot:root(base,'uploads'),modelsRoot:root(base,'models'),librariesRoot:root(base,'user-libs'),resultsRoot:root(base,'outputs'),resultsRootOverride:settings.resultsRoot||null},null,2));return;}
         if(!['set-workspace-root','migrate-workspaces','set-results-root','migrate-results'].includes(command))throw Error('Unknown storage command');
         if(!value||!path.isAbsolute(value))throw Error('An absolute directory is required');
         const target=path.resolve(value),source=root(base,'outputs');await noLinks(target,{missing:true});
         if(within(target,directory)||within(directory,target))throw Error('Workspace storage must not overlap private server state');
-        const targets=command.endsWith('workspaces')||command==='set-workspace-root'?['configs','uploads','user-libs','outputs'].map(folder=>path.join(target,folder)):[target];
+        const targets=command.endsWith('workspaces')||command==='set-workspace-root'?Object.values(roots).map(folder=>path.join(target,folder)):[target];
         for(const location of targets)for(const publicDir of [path.join(base,'public'),path.join(base,'webui','public'),path.join(base,'icon'),path.join(base,'webui','icon')]) {
             if(within(location,publicDir)||within(publicDir,location))throw Error('Workspace storage must not overlap public web assets');
         }
         if(command==='migrate-workspaces') {
-            const folders=['configs','uploads','user-libs','outputs'];
+            const folders=Object.values(roots);
             for(const folder of folders){const original=root(base,folder);if(within(original,target)||within(target,original))throw Error('Source and destination must not overlap');}
             await fs.mkdir(target,{recursive:true});if((await fs.readdir(target)).length)throw Error('Migration destination must be empty');
             for(const folder of folders)await copyVerified(root(base,folder),path.join(target,folder));

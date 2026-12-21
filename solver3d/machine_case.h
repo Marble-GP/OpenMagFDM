@@ -162,8 +162,17 @@ struct CaseHooks {
     std::function<Json(const MachineCase& c)> cadSection;
 };
 
+// The case as read, without running it (MagFEM3D --check): {"model": "section" | "mesh_3d", "source": "polygons" |
+// "image" | "cad" | "msh", "steps", "nonlinear", "files": [{"key", "file", "exists"}], "materials": [{"name", "kind":
+// "air" | "iron" | "magnet" | "winding", "mu_r", "nonlinear", "parts"}], "warnings", "problems"}. Problems stop the run:
+// missing files, a polygon section's part or a mesh's volume without a material, what this build cannot read, no Gmsh.
+// The geometry itself is checked by a run with meshOnly. Throws when the YAML is rejected.
+Json checkMachineCase(const fs::path& yaml, const CaseHooks& hooks);
+
 // Runs the case into `output` (a new or empty folder): the input snapshot (.inputs/, run-inputs.json), the
 // section, the mesh and its check (Mesh/), the steps (Torque/, FluxLinkage/, Fields/) and fem_report.json.
+// A `yaml` that is output/.inputs/config.yaml is the snapshot itself, made by the caller: it runs as it is, and the
+// folder holds nothing but .inputs/ and run-inputs.json.
 // Returns 0 when done, 2 when a step did not converge, 1 on an error (reported in fem_report.json once the
 // folder exists).
 int runMachineCase(const fs::path& yaml, const fs::path& output, const CaseHooks& hooks, bool meshOnly, std::ostream& log);

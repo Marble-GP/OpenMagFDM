@@ -152,6 +152,11 @@ int main(int argc, char** argv) {
             s.slidingRadius = .05;
             machineGeo(s, solids);
         });
+        refuses("a sliding surface name that ends its Gmsh string", "without double quotes", [&] {
+            auto s = spec;
+            s.slidingName = "x\") = {1}; Printf(\"no\"); //";
+            machineGeo(s, solids);
+        });
         refuses("a part named like the air", "reserved", [&] {
             GmshMachineSpec s = spec;
             s.parts[0].name = "air";

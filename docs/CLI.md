@@ -110,12 +110,12 @@ unassigned workspaces. Assignment and disabling do not delete or move files.
 
 ```text
 limits show [workspace]
-limits set-default <configs|images|libraries|results|result-mib> <value|unlimited>
+limits set-default <configs|images|models|libraries|results|result-mib> <value|unlimited>
 limits set <workspace> <category> <value|unlimited|default>
 ```
 
-Defaults are 20 configuration files, 20 input images and unlimited material
-libraries per workspace. Counts include nested files in that input category,
+Defaults are 20 configuration files, 20 input images, 20 3D model files and
+unlimited material libraries per workspace. Counts include nested files in that input category,
 not generated results or frozen run inputs. Limits apply to WebUI, MCP and
 backup imports. A count is a nonnegative integer; `0` blocks creation.
 `unlimited` removes the cap; `default` removes a workspace override and is only
@@ -158,7 +158,7 @@ storage migrate-results <absolute-empty-directory>
 
 `storage show` prints the workspace root, each resolved category path and any results override.
 The default workspace root is the application directory, with `configs`,
-`uploads`, `user-libs` and `outputs` beneath it.
+`uploads`, `models`, `user-libs` and `outputs` beneath it.
 
 ```text
 stop
@@ -167,7 +167,7 @@ start
 ```
 
 `set-workspace-root` changes settings only. It does not move existing data, and
-preserves a separate results override. `migrate-workspaces` copies all four
+preserves a separate results override. `migrate-workspaces` copies all
 categories from their currently resolved locations, including separately stored
 results, verifies file counts/hashes, then switches to the new common root and
 clears the results override. Original data is retained.

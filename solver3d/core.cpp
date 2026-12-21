@@ -11,8 +11,8 @@
 namespace omfdm::d3 {
 void require(bool ok, const std::string& message) { if (!ok) throw std::runtime_error(message); }
 std::string digest(const fs::path& path) { return omfdm::inputDigest(path); }
-Json readJson(const fs::path& path) { std::ifstream in(path); require(bool(in), "Cannot read " + path.string()); Json j; in >> j; return j; }
-void writeJson(const fs::path& path, const Json& j) { std::ofstream out(path); out << j.dump(2) << '\n'; require(bool(out), "Cannot write " + path.string()); }
+Json readJson(const fs::path& path) { std::ifstream in(path); require(bool(in), "Cannot read " + path.u8string()); Json j; in >> j; return j; }
+void writeJson(const fs::path& path, const Json& j) { std::ofstream out(path); out << j.dump(2) << '\n'; require(bool(out), "Cannot write " + path.u8string()); }
 size_t Grid::count() const { return size_t(size[0]) * size[1] * size[2]; }
 size_t Grid::index(int x, int y, int z) const { return size_t(x) + size_t(size[0]) * (y + size_t(size[1]) * z); }
 Index Grid::position(size_t i) const { return {int(i % size[0]), int((i / size[0]) % size[1]), int(i / (size_t(size[0]) * size[1]))}; }

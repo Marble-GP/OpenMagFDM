@@ -51,13 +51,12 @@ std::string num(double v) {
     return o.str();
 }
 
+// A Gmsh string. Gmsh knows no escapes: a quote ends the string (what follows would run as commands), and so does its
+// 1024 character limit.
 std::string quoted(const std::string& s) {
-    std::string out = "\"";
-    for (char c : s) {
-        if (c == '"' || c == '\\') out += '\\';
-        out += c;
-    }
-    return out + "\"";
+    require(s.size() < 1000 && std::none_of(s.begin(), s.end(), [](unsigned char c) { return c == '"' || c == '\\' || c < 32 || c == 127; }),
+            "A name or path for gmsh must be shorter than 1000 bytes, without double quotes, backslashes and control characters: " + s.substr(0, 200));
+    return "\"" + s + "\"";
 }
 
 // a command-line argument (paths: no quotes inside on Windows; single quotes elsewhere)
@@ -378,7 +377,7 @@ void runGmsh(const fs::path& gmsh, const fs::path& dir, const std::vector<std::s
     throw std::runtime_error("gmsh failed (exit " + std::to_string(status) + ", log " + log.u8string() + ")" + errors);
 }
 
-std::vector<GmshSolid> probeGmsh(const fs::path& gmsh, const GmshGeometry& geometry, const fs::path& workDir) {
+std::vector<GmshSolid> probeGmsh(const fs::path& gmsh, const GmshGeometry& geometry, const fs::path& workDir, bool details) {
     fs::create_directories(workDir);
     const fs::path geo = workDir / "probe.geo", log = workDir / "probe.log";
     {
@@ -386,8 +385,20 @@ std::vector<GmshSolid> probeGmsh(const fs::path& gmsh, const GmshGeometry& geome
         out << header() << geometryCommands(geometry)
             << "For k In {0:#v()-1}\n"
                "  bb() = BoundingBox Volume{v(k)};\n"
-               "  Printf(\"OMFDM solid %g %.17g %.17g %.17g %.17g %.17g %.17g\", v(k), bb(0), bb(1), bb(2), bb(3), bb(4), bb(5));\n"
-               "EndFor\n";
+               "  Printf(\"OMFDM solid %g %.17g %.17g %.17g %.17g %.17g %.17g\", v(k), bb(0), bb(1), bb(2), bb(3), bb(4), bb(5));\n";
+        if (details)
+            out << "  m = Mass Volume{v(k)};\n"
+                   "  c() = CenterOfMass Volume{v(k)};\n"
+                   "  r0 = 1e22;\n"
+                   "  r1 = 0;\n"
+                   "  pp() = PointsOf{ Volume{v(k)}; };\n"
+                   "  For j In {0:#pp()-1}\n"
+                   "    xyz() = Point{pp(j)};\n"
+                   "    r0 = Min(r0, Sqrt(xyz(0)^2 + xyz(1)^2));\n"
+                   "    r1 = Max(r1, Sqrt(xyz(0)^2 + xyz(1)^2));\n"
+                   "  EndFor\n"
+                   "  Printf(\"OMFDM details %.17g %.17g %.17g %.17g %.17g %.17g\", m, c(0), c(1), c(2), r0, r1);\n";
+        out << "EndFor\n";
         require(bool(out), "Cannot write " + geo.u8string());
     }
     runGmsh(gmsh, workDir, {"probe.geo", "-parse_and_exit"}, "probe.log");
@@ -395,6 +406,13 @@ std::vector<GmshSolid> probeGmsh(const fs::path& gmsh, const GmshGeometry& geome
     std::string line;
     std::vector<GmshSolid> solids;
     while (std::getline(in, line)) {
+        if (const size_t d = line.find("OMFDM details "); d != std::string::npos && !solids.empty()) {
+            std::istringstream s(line.substr(d + 14));
+            GmshSolid& x = solids.back();
+            s >> x.volume >> x.centroid[0] >> x.centroid[1] >> x.centroid[2] >> x.vertexR0 >> x.vertexR1;
+            require(bool(s), "Cannot read gmsh's details line: " + line);
+            continue;
+        }
         const size_t at = line.find("OMFDM solid ");
         if (at == std::string::npos) continue;
         std::istringstream s(line.substr(at + 12));
@@ -409,9 +427,19 @@ std::vector<GmshSolid> probeGmsh(const fs::path& gmsh, const GmshGeometry& geome
     return solids;
 }
 
-void meshMachine(const fs::path& gmsh, const GmshMachineSpec& spec, const std::vector<GmshSolid>& solids, const fs::path& workDir,
+bool gmshHasNetgen(const fs::path& gmsh, const fs::path& workDir) {
+    runGmsh(gmsh, workDir, {"-info"}, "gmsh_info.log");
+    std::ifstream in(workDir / "gmsh_info.log");
+    std::string line;
+    while (std::getline(in, line))
+        if (line.find("Build options") != std::string::npos) return line.find(" Netgen") != std::string::npos;
+    return true; // no list: as the official builds
+}
+
+bool meshMachine(const fs::path& gmsh, GmshMachineSpec spec, const std::vector<GmshSolid>& solids, const fs::path& workDir,
                  const fs::path& msh) {
     fs::create_directories(workDir);
+    spec.optimizeNetgen = spec.optimizeNetgen && gmshHasNetgen(gmsh, workDir);
     const fs::path geo = workDir / "machine.geo";
     {
         std::ofstream out(geo);
@@ -427,5 +455,6 @@ void meshMachine(const fs::path& gmsh, const GmshMachineSpec& spec, const std::v
         fs::copy_file(written, msh, fs::copy_options::overwrite_existing);
         fs::remove(written, ec);
     }
+    return spec.optimizeNetgen;
 }
 } // namespace omfdm::d3

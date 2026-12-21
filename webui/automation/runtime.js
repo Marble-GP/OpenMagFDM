@@ -11,9 +11,11 @@ const {Images}=require('./images');
 const {Transfers}=require('./transfers');
 const {Workspace,fail,locked,noLinks}=require('./workspace');
 const {serverFor}=require('./tools');
+const {Solver3d}=require('./fem3d');
 class AutomationRuntime {
     constructor(base,backend,options={}) {
-        this.base=base;this.backend=backend;this.access=new Access(base,options);this.jobs=new AnalysisJobs(base,this.access,backend);
+        this.base=base;this.backend=backend;this.access=new Access(base,options);
+        this.solver3d=new Solver3d(()=>this.backend.locate3d?.()??{path:'',available:false});this.jobs=new AnalysisJobs(base,this.access,backend,this.solver3d);
         this.images=new Images(backend);this.transfers=new Transfers();this.listener=null;this.handler=null;this.error=null;this.ready=false;this.active=0;this.closed=false;
         this.retryTimer=null;this.retryAt=null;this.retryAttempt=0;
         this.retryBaseMs=options.listenerRetryBaseMs??1000;
@@ -79,7 +81,7 @@ class AutomationRuntime {
         });
     }
     async close(){
-        this.closed=true;this.jobs.stop();this.ready=false;this.access.ready=false;
+        this.closed=true;this.jobs.stop();this.solver3d.close();this.ready=false;this.access.ready=false;
         this.cancelRetry();
         await this.initializing;
         await locked(`${this.access.filename}:listener`,()=>this.stopListener());

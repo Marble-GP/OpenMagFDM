@@ -5,7 +5,7 @@ const fsSync = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const { pipeline } = require('node:stream/promises');
-const roots = Object.freeze({ configs: 'configs', libraries: 'user-libs', images: 'uploads', results: 'outputs' });
+const roots = Object.freeze({ configs: 'configs', libraries: 'user-libs', images: 'uploads', models: 'models', results: 'outputs' });
 const queues = new Map();
 class WorkspaceError extends Error {
     constructor(code, message, status = 400) { super(message); this.code = code; this.statusCode = status; }
@@ -163,7 +163,11 @@ class Workspace {
         if ((current?.revision ?? null) !== expected) fail('REVISION_CONFLICT', 'The target changed; retrieve its current revision before retrying', 409);
         return current;
     }
-    async write(id, buffer, expectedRevision, { permission = 'edit', authorize = this.guard, internal = false } = {}) {
+    async write(id, buffer, expectedRevision, options = {}) {
+        return this.store(id, buffer.length, temporary => fs.writeFile(temporary, buffer, { flag: 'wx', mode: 0o600 }), expectedRevision, options);
+    }
+    // As write, for content that is not in memory: fill creates the given temporary file.
+    async store(id, size, fill, expectedRevision, { permission = 'edit', authorize = this.guard, internal = false } = {}) {
         return locked(this.lockKey, async () => {
             const p = await this.resolve(id, { create: true, internal });
             const current = await this.checkRevision(id, expectedRevision);
@@ -173,12 +177,12 @@ class Workspace {
             const category = id.split('/')[0];
             const limits = require('./limits').effective(require('./storage').settings(this.base), this.user);
             const limit = limits[category];
-            if (category==='results') await require('./limits').checkResultWrite(this,id,buffer.length,current);
+            if (category==='results') await require('./limits').checkResultWrite(this,id,size,current);
             else if (!current && Number.isInteger(limit) && (await this.walk(category)).length >= limit) fail('QUOTA_EXCEEDED', `${category} file limit (${limit}) reached; ask the administrator to adjust limits. No files were removed`, 409);
             await noLinks(path.dirname(p), { missing: true }); await fs.mkdir(path.dirname(p), { recursive: true });
             const temporary = path.join(path.dirname(p), `.write-${crypto.randomUUID()}`);
             try {
-                await fs.writeFile(temporary, buffer, { flag: 'wx', mode: 0o600 });
+                await fill(temporary);
                 await this.resolve(id, { create: true, internal });
                 authorize(permission); if (current) authorize('replace');
                 await fs.rename(temporary, p);

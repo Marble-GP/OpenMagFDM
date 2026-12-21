@@ -30,6 +30,18 @@ std::size_t peakMemoryBytes() {
 #endif
 }
 
+void endChildrenWithProcess() {
+#ifdef _WIN32
+    // a job that kills its processes when its last handle closes: this process keeps the only one until it ends
+    const HANDLE job = CreateJobObjectW(nullptr, nullptr);
+    if (!job) return;
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION info{};
+    info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    if (!SetInformationJobObject(job, JobObjectExtendedLimitInformation, &info, sizeof info) || !AssignProcessToJobObject(job, GetCurrentProcess()))
+        CloseHandle(job);
+#endif
+}
+
 std::size_t physicalMemoryBytes() {
 #ifdef _WIN32
     MEMORYSTATUSEX s{};

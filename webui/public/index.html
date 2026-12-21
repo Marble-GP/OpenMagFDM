@@ -1621,7 +1621,7 @@
         <div class="tab-content" id="tab-files">
             <div class="file-manager-container">
                 <!-- All user-owned files live here: YAML, input images,
-                     material libraries, and completed analysis results. -->
+                     material libraries, 3D models, and completed analysis results. -->
                 <div class="file-list-panel">
                     <h2>File Manager</h2>
                     <p style="color: #666; margin-bottom: 12px;">
@@ -1640,11 +1640,15 @@
                         <button class="btn-secondary" id="importBackupButton" onclick="document.getElementById('importDataInput').click()">Import backup</button>
                         <input type="file" id="importDataInput" accept=".zip,application/zip,application/json,.json"
                                style="display:none" onchange="importUserData(this)">
+                        <button class="btn-secondary" id="uploadModelButton" title="A polygon section (.json), CAD model or Gmsh mesh for 3D analyses" onclick="document.getElementById('uploadModelInput').click()">Upload 3D model</button>
+                        <input type="file" id="uploadModelInput" accept=".json,.step,.stp,.iges,.igs,.brep,.stl,.msh"
+                               style="display:none" onchange="uploadModelFile(this)">
                         <select id="fileManagerFilter" onchange="renderUserFiles()" style="padding: 7px; border:1px solid #dee2e6; border-radius:4px;">
                             <option value="all">All file types</option>
                             <option value="configs">YAML configs</option>
                             <option value="images">Input images</option>
                             <option value="libraries">Material libraries</option>
+                            <option value="models">3D models</option>
                             <option value="results">Analysis results</option>
                         </select>
                         <span id="userFileSelectedCount" style="color:#666; font-size:0.9rem;">0 selected</span>

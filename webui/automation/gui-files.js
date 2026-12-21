@@ -2,6 +2,7 @@
 // GUI adapters for the same revision-checked operations used by MCP.
 // The legacy GUI workspace selector is not an authentication mechanism.
 const {Workspace, fail} = require('./workspace');
+const {MODEL_ID} = require('./models');
 function installFileRoutes(app, base, busy, renameResult = async () => {}) {
     const {FileOperations} = require('./operations');
     const {privateDirectory} = require('./access');
@@ -35,7 +36,7 @@ function installFileRoutes(app, base, busy, renameResult = async () => {}) {
     app.delete('/api/user-files', route((req, ws) => ws.remove(`${req.body.category}/${req.body.name}`, revision(req))));
     app.put('/api/user-files/rename', route(async (req, ws) => {
         const {category, name, newName} = req.body;
-        if (!['configs','images','libraries','results'].includes(category) ||
+        if (!['configs','images','libraries','models','results'].includes(category) ||
             typeof name !== 'string' || typeof newName !== 'string' ||
             !name || !newName || /[\\/]/.test(name) || /[\\/]/.test(newName) || newName.length > 100)
             fail('INVALID_INPUT', 'Invalid file name');
@@ -45,6 +46,10 @@ function installFileRoutes(app, base, busy, renameResult = async () => {}) {
             const oldExt = /\.(png|jpe?g|bmp)$/i.exec(name), newExt = /\.(png|jpe?g|bmp)$/i.exec(newName);
             if (!oldExt || !newExt || oldExt[1].toLowerCase() !== newExt[1].toLowerCase())
                 fail('INVALID_INPUT', 'Keep the original image filename extension');
+        }
+        if (category === 'models') {
+            const extension = value => MODEL_ID.exec(`models/${value}`)?.[1].toLowerCase();
+            if (!extension(name) || extension(name) !== extension(newName)) fail('INVALID_INPUT', 'Keep the original model filename extension');
         }
         const file = await ws.rename(`${category}/${name}`, `${category}/${newName}`, revision(req));
         let warning;

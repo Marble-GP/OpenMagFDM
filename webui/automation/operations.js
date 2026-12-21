@@ -2,7 +2,7 @@
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const crypto = require('node:crypto');
-const {Workspace, userKey, segments, fail, noLinks} = require('./workspace');
+const {Workspace, roots, userKey, segments, fail, noLinks} = require('./workspace');
 const {atomicJSON} = require('./access');
 function deletionError(error) {
     if (error.statusCode) return error.message;
@@ -47,7 +47,7 @@ class FileOperations {
         if (!Array.isArray(files) || !files.length || files.length > 100) fail('INVALID_INPUT', 'Select 1..100 files');
         for (const file of files) {
             const parts = segments(file.id);
-            if (parts.length !== 2 || !['results','images','configs','libraries'].includes(parts[0]) || !/^[a-f0-9]{64}$/.test(file.revision)) fail('INVALID_INPUT', 'Expected file ID and revision');
+            if (parts.length !== 2 || !Object.hasOwn(roots,parts[0]) || !/^[a-f0-9]{64}$/.test(file.revision)) fail('INVALID_INPUT', 'Expected file ID and revision');
         }
         if (this.pending.has(user)) fail('BUSY', 'A deletion is already running for this workspace', 409);
         this.pending.add(user);

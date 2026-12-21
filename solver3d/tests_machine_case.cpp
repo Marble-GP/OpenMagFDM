@@ -5,6 +5,8 @@
 #include "machine_case.h"
 #include "section_geometry.h"
 #include "test_machine_model.h"
+#include <cstdint>
+#include <cstring>
 #include <fstream>
 #include <iostream>
 #include <map>
@@ -20,6 +22,17 @@ void check(bool ok, const std::string& what, double value = NAN, double limit = 
     if (!std::isnan(value)) std::cout << " (" << value << (std::isnan(limit) ? "" : " vs " + std::to_string(limit)) << ")";
     std::cout << '\n';
     if (!ok) ++failures;
+}
+// an array of a raw appended .vtu file
+template <class T> std::vector<T> vtuArrayOf(const std::string& vtu, const std::string& name) {
+    const size_t tag = vtu.find("Name=\"" + name + "\""), offset = vtu.find("offset=\"", tag), data = vtu.find("<AppendedData encoding=\"raw\">");
+    require(tag < data && offset < data && data != std::string::npos, "no array " + name);
+    const char* block = vtu.data() + vtu.find('_', data) + 1 + std::stoull(vtu.substr(offset + 8, 24));
+    uint64_t bytes = 0;
+    std::memcpy(&bytes, block, 8);
+    std::vector<T> v(size_t(bytes) / sizeof(T));
+    std::memcpy(v.data(), block + 8, size_t(bytes));
+    return v;
 }
 template <class F> void rejects(F f, const std::string& what, const std::string& expected) {
     try {
@@ -362,6 +375,36 @@ int main(int argc, char** argv) {
             const Json inputs = readJson(dir / "out" / "run-inputs.json");
             check(inputs["files"].size() == 2 && fs::exists(dir / "out" / ".inputs" / "config.yaml") && fs::exists(dir / "out" / ".inputs" / "section.json"),
                   "input snapshot: the YAML and the section");
+            {
+                // a caller's own snapshot: OUTPUT/.inputs/config.yaml runs in place, with the same result; nothing else may be there
+                const fs::path own = dir / "out-prepared";
+                fs::create_directories(own / ".inputs");
+                for (const char* f : {"config.yaml", "section.json"}) fs::copy_file(dir / "out" / ".inputs" / f, own / ".inputs" / f);
+                write(own / "run-inputs.json", "{\"version\": 1}\n");
+                std::ostringstream log;
+                check(runMachineCase(own / ".inputs" / "config.yaml", own, {}, false, log) == 0 && read(own / "run-inputs.json") == "{\"version\": 1}\n" &&
+                          csv(own / "Torque" / "torque.csv")[2][2] == rows[2][2] && !fs::exists(own / ".inputs" / "source-config.yaml"),
+                      "a prepared folder runs in place, its inputs untouched");
+                rejects([&] { runMachineCase(own / ".inputs" / "config.yaml", own, {}, false, log); }, "a prepared folder with results", "new or empty");
+            }
+            // the material number of every prism
+            {
+                check(report["materials"].size() == 9 && report["materials"][1] == "iron", "fem_report: the materials in the field files' order");
+                const std::string vtu = read(dir / "out" / "Fields" / "step_0002.vtu");
+                const std::vector<double> points = vtuArrayOf<double>(vtu, "Points"), material = vtuArrayOf<double>(vtu, "material");
+                const std::vector<int64_t> corners = vtuArrayOf<int64_t>(vtu, "connectivity");
+                std::vector<double> volume(9, 0);
+                for (size_t p = 0; p < material.size(); ++p) {
+                    if (material[p] < 0) continue;
+                    const auto at = [&](size_t corner, size_t k) { return points[3 * size_t(corners[6 * p + corner]) + k]; };
+                    const double area = .5 * std::abs((at(1, 0) - at(0, 0)) * (at(2, 1) - at(0, 1)) - (at(2, 0) - at(0, 0)) * (at(1, 1) - at(0, 1)));
+                    volume[size_t(material[p])] += area * std::abs(at(3, 2) - at(0, 2));
+                }
+                double worst = 0;
+                for (size_t m = 1; m < 9; ++m)
+                    worst = std::max(worst, std::abs(volume[m] / (.01 * report["section"]["material_area_m2"][report["materials"][m].get<std::string>()].get<double>()) - 1));
+                check(worst < 1e-3 && volume[0] == 0, "the field files' material array: every material's volume is its area times the stack", worst, 1e-3);
+            }
             for (const char* f : {"Mesh/section.vtu", "Mesh/mesh_check.json", "Mesh/section_check.svg", "Fields/step_0000.vtu", "Fields/step_0002.vtu",
                                   "FluxLinkage/winding_linkage.csv"})
                 check(fs::exists(dir / "out" / f), std::string("writes ") + f);

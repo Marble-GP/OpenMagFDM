@@ -73,7 +73,8 @@ const JobsPanel = (() => {
             const actions=node('td');
             if(active.has(j.status))actions.append(button('Cancel',()=>cancel(j.jobId)));
             if(j.status==='held')actions.append(button('Resume queue',resume));
-            if(!active.has(j.status))actions.append(button('Open results',()=>openResult(j)));
+            // the result views read 2D results only
+            if(!active.has(j.status)&&j.dimension!==3)actions.append(button('Open results',()=>openResult(j)));
             row.append(actions);panel.append(row);
         }
         next=page.nextOffset;

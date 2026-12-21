@@ -131,6 +131,7 @@ Set environment variables before startup; the console passes them to its server.
 |---|---|
 | `PORT` | 3000; WebUI/REST port |
 | `SOLVER_PATH` | Absolute solver override |
+| `SOLVER3D_PATH` | Absolute path of the experimental 3D solver `MagFEM3D` (else next to the solver, or in `build` / `build_3d`) |
 | `MAX_SOLVER_PROCESSES` | 2; solver process cap |
 | `MAX_CONCURRENT_JOBS` | 2; job concurrency cap |
 | `MAX_CONCURRENT_JOBS_PER_USER` | 1; per-workspace cap |

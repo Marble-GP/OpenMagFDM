@@ -3,12 +3,16 @@ const fs = require('node:fs/promises');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const yaml = require('js-yaml');
-const { Workspace, fail, locked, noLinks, digest, userKey } = require('./workspace');
+const { Workspace, fail, locked, noLinks, digest, userKey, roots } = require('./workspace');
 const { atomicJSON, hash } = require('./access');
+const { isFem3d, fileReferences, referencedFile, scrubber } = require('./fem3d');
+// Files named by a 2D configuration, by key.
 const REFERENCE_KEYS = new Set(['initial_az_path', 'value_profile', 'gamma_profile']);
 class AnalysisJobs {
-    constructor(base, access, backend) {
-        this.base = base; this.access = access; this.backend = backend; this.records = [];
+    // solver3d: the 3D solver's service (fem3d.js), when there is one
+    constructor(base, access, backend, solver3d = null) {
+        this.base = base; this.access = access; this.backend = backend; this.solver3d = solver3d; this.records = [];
+        this.scrubbers = new Map();
         this.filename = path.join(access.directory, 'jobs.json');
         this.stopping = false; this.pumping = null; this.lastUser = null;
         this.served = new Map(); this.sequence = 0; this.retryTimer = null;
@@ -40,11 +44,21 @@ class AnalysisJobs {
         const live = this.backend.jobs.get(record.jobId);
         return live ? { ...record, status: live.status, progress: live.progress, completed: live.completed, converged: live.converged, warning: live.warning, exitCode: live.exitCode, finished: live.finished, message: live.message } : record;
     }
+    // The solver's texts for clients: the workspace's folders by their category, no other path of this computer.
+    scrub(user, text) {
+        const gmsh = this.solver3d?.gmsh || null, key = `${user}:${gmsh}`;
+        if (!this.scrubbers.has(key)) {
+            const storage = require('./storage');
+            this.scrubbers.set(key, scrubber([...Object.entries(roots).map(([category, folder]) => [path.join(storage.root(this.base, folder), user), category]),
+                [this.base, '[workspace]'], [gmsh, 'gmsh']]));
+        }
+        return this.scrubbers.get(key)(text);
+    }
     public(record) {
         const j = this.current(record);
-        return { jobId: j.jobId, workspace:j.user, source: j.source, configName:j.configName||null, imageName:j.imageName||null, resultId: j.resultId, status: j.status, progress: j.progress || 0,
+        return { jobId: j.jobId, workspace:j.user, source: j.source, dimension:j.dimension||2, ...(j.meshOnly?{meshOnly:true}:{}), configName:j.configName||null, imageName:j.imageName||null, modelName:j.modelName||null, resultId: j.resultId, status: j.status, progress: j.progress || 0,
             completed: !!j.completed, converged: !!j.converged, warning: !!j.warning, exitCode: j.exitCode ?? null,
-            resultPath: j.resultPath || null, created: j.created, finished: j.finished || null, message: j.message || null };
+            resultPath: j.resultPath || null, created: j.created, finished: j.finished || null, message: j.message ? this.scrub(j.user, j.message) : null };
     }
     list(user) { return this.records.filter(j => j.user === user).map(j => this.public(j)).reverse(); }
     page(user,{view='active',offset=0,limit=20}={}) {
@@ -61,7 +75,7 @@ class AnalysisJobs {
         const record = this.records.find(j => j.user === user && j.jobId === jobId);
         if (!record) fail('NOT_FOUND', 'Job not found', 404);
         const live = this.backend.jobs.get(jobId);
-        const scrub = line => String(line).split(this.base).join('[workspace]');
+        const scrub = line => this.scrub(user, line);
         return { ...this.public(record), logTail: (live?.log || record.logTail || []).slice(-50).map(scrub) };
     }
     async deleteHistory(user, period) {
@@ -153,7 +167,7 @@ class AnalysisJobs {
             try {out=await ws.resolve(record.resultId);}catch(error){record.status='failed';record.message='Saved input directory unavailable';record.finished=new Date().toISOString();await this.save();continue;}
             try {await require('./limits').checkResults(this.base,record.user,{starting:true});}
             catch(error){if(error.code!=='QUOTA_EXCEEDED')throw error;record.status='held';record.message=error.message+' Adjust limits, then resume the queue.';await this.save();continue;}
-            const prepared = {outputPath:out, configPath:path.join(out,'.inputs','config.yaml'), imagePath:path.join(out,'.inputs',path.basename(record.prepared.imagePath))};
+            const prepared = {outputPath:out, configPath:path.join(out,'.inputs','config.yaml'), imagePath:record.prepared.imagePath?path.join(out,'.inputs',path.basename(record.prepared.imagePath)):null, dimension:record.dimension||2, meshOnly:!!record.meshOnly};
             try {
                 record.status = 'preparing'; await this.save();
                 await this.backend.submitAnalysisJob({configFile:'snapshot',imageFile:'snapshot',userId:record.user}, {
@@ -174,6 +188,36 @@ class AnalysisJobs {
         }
     }
 
+    // The configuration a run or a check reads, with its material library merged in. The caller holds the workspace's lock.
+    async configuration(ws, input) {
+        for (const [entry, category] of [[input.config,'configs'],[input.image,'images'],[input.library,'libraries']]) {
+            if (!entry) continue;
+            if (!entry.id.startsWith(`${category}/`)) fail('INVALID_INPUT', `Expected ${category} input`);
+            await ws.checkRevision(entry.id, entry.revision);
+        }
+        const config = await ws.readUnlocked(input.config.id, { text: true, length: 512 * 1024 });
+        if (config.nextOffset !== null) fail('LIMIT_EXCEEDED', 'Configuration too large');
+        let content = config.content;
+        if (input.library) {
+            const lib = await ws.readUnlocked(input.library.id, { text: true, length: 512 * 1024 });
+            if (lib.nextOffset !== null) fail('LIMIT_EXCEEDED', 'Material library too large');
+            content = this.backend.mergeLibraryIntoConfig(content, lib.content);
+        }
+        let parsed;
+        try { parsed = yaml.load(content); }
+        catch (e) { fail('INVALID_CONFIG', `The configuration is not valid YAML: ${e.reason || 'syntax error'}${e.mark ? ` (line ${e.mark.line + 1})` : ''}`); }
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) fail('INVALID_CONFIG', 'Expected a configuration mapping');
+        return parsed;
+    }
+    // A 3D case as the solver reads it, without a run.
+    async check(actor, input) {
+        actor.guard('run');
+        const ws = new Workspace(this.base, actor.user, { guard: actor.guard });
+        const parsed = await locked(ws.lockKey, () => this.configuration(ws, input));
+        if (!isFem3d(parsed)) fail('INVALID_INPUT', 'analysis_check reads 3D configurations (dimension: 3). Check a 2D one with yaml_inspect; for a FEM mesh start it with solver.fem.mesh_only.');
+        if (!this.solver3d) fail('SOLVER_UNAVAILABLE', 'This server has no 3D solver', 503);
+        return this.solver3d.check(ws, parsed);
+    }
     async start(actor, input) {
         actor.guard('run');
         const requestHash = hash(JSON.stringify(input));
@@ -189,27 +233,18 @@ class AnalysisJobs {
             await ws.init();
             const jobId = crypto.randomUUID(); const resultId = `results/output_${actor.id.startsWith('gui:') ? 'webui' : 'mcp'}_${jobId}`;
             const out = await ws.resolve(resultId, { create: true });
-            const record = { key, requestHash, jobId, user: actor.user, source: actor.name, configName:input.config.id.split('/').pop(), imageName:input.image.id.split('/').pop(), resultId, status: 'preparing', created: new Date().toISOString(), browserRequestHash: input.browserRequestHash };
+            const record = { key, requestHash, jobId, user: actor.user, source: actor.name, configName:input.config.id.split('/').pop(), imageName:input.image?.id.split('/').pop()||null, resultId, status: 'preparing', created: new Date().toISOString(), browserRequestHash: input.browserRequestHash };
             // Record BEFORE spawning. An uncertain/restarted request never launches twice.
             this.records.push(record); await this.save();
             try {
                 await locked(ws.lockKey, async () => {
                     actor.guard('run');
-                    for (const [entry, category] of [[input.config,'configs'],[input.image,'images'],[input.library,'libraries']]) {
-                        if (!entry) continue;
-                        if (!entry.id.startsWith(`${category}/`)) fail('INVALID_INPUT', `Expected ${category} input`);
-                        await ws.checkRevision(entry.id, entry.revision);
-                    }
-                    const config = await ws.readUnlocked(input.config.id, { text: true, length: 512 * 1024 });
-                    if (config.nextOffset !== null) fail('LIMIT_EXCEEDED', 'Configuration too large');
-                    let content = config.content;
-                    if (input.library) {
-                        const lib = await ws.readUnlocked(input.library.id, { text: true, length: 512 * 1024 });
-                        if (lib.nextOffset !== null) fail('LIMIT_EXCEEDED', 'Material library too large');
-                        content = this.backend.mergeLibraryIntoConfig(content, lib.content);
-                    }
-                    const parsed = yaml.load(content);
-                    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) fail('INVALID_CONFIG', 'Expected a configuration mapping');
+                    const parsed = await this.configuration(ws, input), three = isFem3d(parsed);
+                    if (three && input.image) fail('INVALID_INPUT', 'A 3D analysis (dimension: 3) takes no image input: its YAML names the model files (section.image.file for an image)');
+                    if (!three && !input.image) fail('INVALID_INPUT', 'A 2D analysis needs an image input');
+                    if (!three && input.meshOnly !== undefined) fail('INVALID_INPUT', 'meshOnly is for 3D analyses; in 2D set solver.fem.mesh_only in the YAML');
+                    if (three && !this.solver3d) fail('SOLVER_UNAVAILABLE', 'This server has no 3D solver', 503);
+                    if (three) this.solver3d.require();
                     const snapshot = path.join(out, '.inputs');
                     const manifest = [], copies=[];
                     const planCopy = async (id, dest) => {
@@ -223,6 +258,13 @@ class AnalysisJobs {
                     };
                     await planCopy(input.config.id,path.join(snapshot,'source-config.yaml'));
                     if(input.library)await planCopy(input.library.id,path.join(snapshot,'materials.yaml'));
+                    // The files a 3D analysis names lie next to its YAML, under fixed names.
+                    if (three) for (const reference of fileReferences(parsed)) {
+                        await referencedFile(ws, reference);
+                        await planCopy(reference.id, path.join(snapshot, reference.name));
+                        reference.set(reference.name);
+                        record.modelName ||= reference.id.split('/').pop();
+                    }
                     let visited = 0; const seen = new WeakSet();
                     const visit = async obj => {
                         if (!obj || typeof obj !== 'object') return;
@@ -230,7 +272,7 @@ class AnalysisJobs {
                         seen.add(obj);
                         for (const [k,v] of Object.entries(obj)) {
                             if (++visited > 50000) fail('LIMIT_EXCEEDED', 'Configuration is too complex');
-                            if (REFERENCE_KEYS.has(k) && v !== '') {
+                            if (!three && REFERENCE_KEYS.has(k) && v !== '') {
                                 if (typeof v !== 'string') fail('INVALID_PATH', 'File references must be workspace IDs');
                                 // Require explicit category IDs; do not interpret paths relative to process cwd.
                                 const dest = path.join(snapshot, `reference-${manifest.length}.bin`);
@@ -239,11 +281,11 @@ class AnalysisJobs {
                         }
                     };
                     await visit(parsed);
-                    const imagePath = path.join(snapshot, 'model' + path.extname(input.image.id));
-                    await planCopy(input.image.id, imagePath);
+                    const imagePath = three ? null : path.join(snapshot, 'model' + path.extname(input.image.id));
+                    if (!three) await planCopy(input.image.id, imagePath);
                     const configPath = path.join(snapshot, 'config.yaml');
                     const effectiveConfig=yaml.dump(parsed, { lineWidth: -1 });
-                    const metadata={ version: 1, inputs: input, files: manifest, effectiveConfigHash: hash(effectiveConfig), solverVersion: await this.backend.getSolverVersion?.() || 'unknown' };
+                    const metadata={ version: 1, inputs: input, files: manifest, effectiveConfigHash: hash(effectiveConfig), solverVersion: (three ? (await this.solver3d.capabilities()).version : await this.backend.getSolverVersion?.()) || 'unknown' };
                     const bytes=manifest.reduce((sum,file)=>sum+file.size,0)+Buffer.byteLength(effectiveConfig)+Buffer.byteLength(JSON.stringify(metadata,null,2));
                     await require('./limits').checkResults(this.base,actor.user,{newResults:1,bytes,starting:true});
                     await fs.mkdir(out, { recursive: false });
@@ -261,6 +303,7 @@ class AnalysisJobs {
                     }
                     actor.guard('run');
                     record.prepared = {configPath, imagePath, outputPath:out};
+                    if (three) { record.dimension = 3; record.meshOnly = input.meshOnly === true; }
                     record.resultPath = `outputs/${record.user}/${path.basename(out)}`;
                     record.status = 'queued';
                     await this.save();
