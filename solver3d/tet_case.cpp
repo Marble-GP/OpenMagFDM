@@ -5,10 +5,12 @@
 #include <cmath>
 #include <cstdio>
 #include <fstream>
+#include <iomanip>
 #include <iterator>
 #include <map>
 #include <optional>
 #include <ostream>
+#include <sstream>
 #include <stdexcept>
 #include <unordered_map>
 
@@ -17,6 +19,16 @@ namespace {
 constexpr double kPi = 3.14159265358979323846;
 constexpr double kMu0 = 4e-7 * kPi;
 using Clock = std::chrono::steady_clock;
+// the memory estimate [bytes]: a base and a size per edge; measured peaks (0.16 to 2.4 million edges, with and without
+// coils) were 1.15 to 1.65 times below it
+constexpr double kMemoryBase = 60e6, kMemoryPerEdge = 1350, kMemoryPerEdgeNonlinear = 1600, kMemoryOverestimate = 1.7;
+// the torque scale of steps without torque, as a part of the gap's pressure torque (a loaded machine's shear is a few %)
+constexpr double kIdleTorque = .01;
+// warnings of a coarse mesh, from the test machine and IEEJ-D against prisms: elements round the sliding surface up to
+// the air gap's width (errors 0.4 % at 0.36, 3 % at 0.7, 12 % at 1.8 widths), under 1 % of badly shaped tetrahedra
+// (5 % at 1.8 % of them, 20 % at 5 to 7 %), and the torques inside and outside the sliding surface within 5 % (33 %
+// where the error is 20 %)
+constexpr double kGapElement = 1, kPoorShape = .1, kPoorFraction = .01, kGapSpread = .05;
 
 double since(Clock::time_point t) { return std::chrono::duration<double>(Clock::now() - t).count(); }
 std::ofstream csvFile(const fs::path& path) {
@@ -117,11 +129,13 @@ int runTetCase(const MachineCase& c, const fs::path& output, bool meshOnly, Json
         }
         if (!named) ++unnamed;
     }
-    if (unnamed > 0) {
-        const std::string warning = "mesh_3d: " + std::to_string(unnamed) + " tetrahedra are in no named physical volume (taken as vacuum)";
-        log << "warning: " << warning << '\n';
-        report["warnings"].push_back(warning);
-    }
+    const auto warn = [&](const std::string& text) {
+        log << "warning: " << text << '\n';
+        report["warnings"].push_back(text);
+    };
+    const auto rounded = [](double v) { std::ostringstream s; s << std::setprecision(2) << v; return s.str(); };
+    const auto percent = [&](double v) { return rounded(100 * v) + " %"; };
+    if (unnamed > 0) warn("mesh_3d: " + std::to_string(unnamed) + " tetrahedra are in no named physical volume (taken as vacuum)");
     size_t rotorTets = 0;
     for (auto x : machine.rotorTet) rotorTets += x;
     const int S = machine.sliding.sectors;
@@ -132,7 +146,10 @@ int runTetCase(const MachineCase& c, const fs::path& output, bool meshOnly, Json
         std::vector<double> q(T);
         for (size_t t = 0; t < T; ++t) q[t] = m.shape(t);
         std::sort(q.begin(), q.end());
-        const size_t below = size_t(std::lower_bound(q.begin(), q.end(), .1) - q.begin());
+        const size_t below = size_t(std::lower_bound(q.begin(), q.end(), kPoorShape) - q.begin());
+        if (double(below) > kPoorFraction * double(T))
+            warn("mesh_3d: " + percent(double(below) / double(T)) + " of the tetrahedra are badly shaped (quality below 0.1); torque errors of 5 to 20 % were "
+                 "measured with such meshes" + (ts.cad.empty() ? "" : ": lower mesh_3d.sliding_surface.axial_size (its rings) or raise its sectors"));
         meshReport["nodes"] = N;
         meshReport["tetrahedra"] = T;
         meshReport["edges"] = m.edges.size();
@@ -151,7 +168,6 @@ int runTetCase(const MachineCase& c, const fs::path& output, bool meshOnly, Json
             if (count[i] > 0) volumes[c.materials[i].name] = {{"tetrahedra", count[i]}, {"volume_m3", V[i]}};
         meshReport["materials"] = volumes;
         meshReport["details"] = "Mesh/mesh_check.json";
-        writeJson(meshDir / "mesh_check.json", meshReport);
         std::vector<double> material(T), side(T);
         for (size_t t = 0; t < T; ++t) {
             material[t] = tetMaterial[t];
@@ -159,7 +175,46 @@ int runTetCase(const MachineCase& c, const fs::path& output, bool meshOnly, Json
         }
         writeTetVtu(meshDir / "mesh.vtu", m, {}, {{"material", &material}, {"rotor", &side}});
     }
+    // the air gap round the sliding surface: between the rotor's and the stator's parts nearest to it
+    const double rs = radius(m.nodes[size_t(machine.sliding.node[0])]);
+    size_t outerTets = 0, innerTets = 0;
+    for (size_t t = 0; t < T; ++t)
+        if (machine.rotorTet[t] && tetMaterial[t] >= 0 && !c.materials[size_t(tetMaterial[t])].air()) (radius(m.centroid(t)) > rs ? outerTets : innerTets)++;
+    const bool outerRotor = outerTets > innerTets;
+    double gapR1 = 0, gapR2 = 0;
+    {
+        double rotorEdge = outerRotor ? INFINITY : 0, statorEdge = outerRotor ? 0 : INFINITY;
+        for (size_t t = 0; t < T; ++t) {
+            if (tetMaterial[t] < 0 || c.materials[size_t(tetMaterial[t])].air()) continue;
+            for (int v : m.tets[t]) {
+                const double r = radius(m.nodes[size_t(v)]);
+                if (machine.rotorTet[t]) rotorEdge = outerRotor ? std::min(rotorEdge, r) : std::max(rotorEdge, r);
+                else if (outerRotor ? r < rs : r > rs) statorEdge = outerRotor ? std::max(statorEdge, r) : std::min(statorEdge, r);
+            }
+        }
+        gapR1 = outerRotor ? statorEdge : rotorEdge;
+        gapR2 = outerRotor ? rotorEdge : statorEdge;
+    }
+    const bool gapFound = gapR1 < rs && rs < gapR2 && std::isfinite(gapR1) && std::isfinite(gapR2);
+    if (gapFound) {
+        const double element = rs * dphi / (gapR2 - gapR1);
+        meshReport["air_gap"] = {{"r1_m", gapR1}, {"r2_m", gapR2}, {"element_per_gap", element}};
+        if (element > kGapElement)
+            warn("mesh_3d: the sliding surface's step is " + rounded(element) + " times the air gap; the torque may be off by 5 % or more: use at least " +
+                 std::to_string(int(std::ceil(2 * kPi * rs / (kGapElement * (gapR2 - gapR1)) / 4)) * 4) + " sectors");
+    }
+    writeJson(meshDir / "mesh_check.json", meshReport);
     report["mesh"] = meshReport;
+    {
+        std::vector<char> used(c.materials.size(), 0);
+        for (int mi : tetMaterial)
+            if (mi >= 0) used[size_t(mi)] = 1;
+        bool curves = false;
+        for (size_t i = 0; i < c.materials.size(); ++i) curves = curves || (used[i] && c.materials[i].bh);
+        const double high = (kMemoryBase + (curves ? kMemoryPerEdgeNonlinear : kMemoryPerEdge) * double(m.edges.size())) / 1073741824.0;
+        checkMemory(c, {{"unknowns", m.edges.size()}, {"nodes", N}, {"tetrahedra", T}}, high, high / kMemoryOverestimate,
+                    ts.cad.empty() ? "coarsen the mesh" : "coarsen the mesh (mesh_3d.sizes, mesh_3d.sliding_surface, the parts' max_size)", meshOnly, report, log);
+    }
     if (meshOnly) return 0;
 
     // the rotor's steps: whole steps of the sliding surface
@@ -274,26 +329,11 @@ int runTetCase(const MachineCase& c, const fs::path& output, bool meshOnly, Json
     if (!c.newtonIterationsGiven) newton.maxIterations = std::max(newton.maxIterations, 60);
 
     // the torque's weight: 1 on the rotor, 0 on the stator, falling linearly in r across the air gap
-    const double rs = radius(m.nodes[size_t(machine.sliding.node[0])]);
-    size_t outside = 0, inner = 0;
-    for (size_t t = 0; t < T; ++t)
-        if (machine.rotorTet[t] && tetMaterial[t] >= 0 && !c.materials[size_t(tetMaterial[t])].air()) (radius(m.centroid(t)) > rs ? outside : inner)++;
-    const bool outerRotor = outside > inner;
     double r1 = ts.torqueR1, r2 = ts.torqueR2;
     if (r1 == 0) {
-        double rotorEdge = outerRotor ? INFINITY : 0, statorEdge = outerRotor ? 0 : INFINITY;
-        for (size_t t = 0; t < T; ++t) {
-            if (tetMaterial[t] < 0 || c.materials[size_t(tetMaterial[t])].air()) continue;
-            for (int v : m.tets[t]) {
-                const double r = radius(m.nodes[size_t(v)]);
-                if (machine.rotorTet[t]) rotorEdge = outerRotor ? std::min(rotorEdge, r) : std::max(rotorEdge, r);
-                else if (outerRotor ? r < rs : r > rs) statorEdge = outerRotor ? std::max(statorEdge, r) : std::min(statorEdge, r);
-            }
-        }
-        r1 = outerRotor ? statorEdge : rotorEdge;
-        r2 = outerRotor ? rotorEdge : statorEdge;
-        require(r1 < rs && rs < r2 && std::isfinite(r1) && std::isfinite(r2),
-                "mesh_3d: no air gap around the sliding surface between the rotor's and the stator's parts; give mesh_3d.torque_radii");
+        require(gapFound, "mesh_3d: no air gap around the sliding surface between the rotor's and the stator's parts; give mesh_3d.torque_radii");
+        r1 = gapR1;
+        r2 = gapR2;
     }
     std::vector<double> psi = radialWeight(m, r1, r2);
     if (outerRotor)
@@ -306,6 +346,15 @@ int runTetCase(const MachineCase& c, const fs::path& output, bool meshOnly, Json
                 throw std::runtime_error("mesh_3d.torque_radii: the torque weight must be 1 on the rotor's parts and 0 on the stator's (" +
                                          c.materials[size_t(tetMaterial[t])].name + " lies between " + std::to_string(r1) + " and " + std::to_string(r2) + " m)");
     }
+    // the same torque from the gap inside and outside the sliding surface alone: equal but for the mesh's error
+    std::vector<double> psiInside, psiOutside;
+    if (r1 < rs && rs < r2) {
+        psiInside = radialWeight(m, r1, rs);
+        psiOutside = radialWeight(m, rs, r2);
+        if (outerRotor)
+            for (auto* w : {&psiInside, &psiOutside})
+                for (double& p : *w) p = 1 - p;
+    }
     report["torque"] = {{"method", "virtual work, weight falling linearly in r (Arkkio's formula in a radial gap)"},
                         {"r1_m", r1},
                         {"r2_m", r2},
@@ -315,7 +364,8 @@ int runTetCase(const MachineCase& c, const fs::path& output, bool meshOnly, Json
     // results
     fs::create_directories(output / "Torque");
     std::ofstream torque = csvFile(output / "Torque" / "torque.csv");
-    torque << "step,rotor_angle_deg,torque_Nm,coenergy_J,energy_J,converged,newton_iterations,cg_iterations,residual,preconditioner_builds,seconds\n";
+    torque << "step,rotor_angle_deg,torque_Nm,coenergy_J,energy_J,converged,newton_iterations,cg_iterations,residual,preconditioner_builds,seconds,"
+              "gap_inside_Nm,gap_outside_Nm\n";
     std::ofstream flux, windings;
     if (!c.flux.empty() || !groups.empty()) {
         fs::create_directories(output / "FluxLinkage");
@@ -337,7 +387,7 @@ int runTetCase(const MachineCase& c, const fs::path& output, bool meshOnly, Json
 
     bool allConverged = true;
     int solved = 0, convergedSteps = 0, maxNewton = 0, maxCg = 0;
-    double maxResidual = 0;
+    double maxResidual = 0, maxTorque = 0, maxSpread = 0, maxPressure = 0;
     std::vector<double> previous;
     std::vector<std::array<int, 2>> previousEdges;
     int previousSteps = 0;
@@ -413,6 +463,18 @@ int runTetCase(const MachineCase& c, const fs::path& output, bool meshOnly, Json
         }
         const TetResult r = solveTet(mk, linear, newton);
         const double tq = virtualWorkTorque(mk, r.B, psi);
+        const bool spread = !psiInside.empty();
+        const double inside = spread ? virtualWorkTorque(mk, r.B, psiInside) : tq, outside = spread ? virtualWorkTorque(mk, r.B, psiOutside) : tq;
+        maxTorque = std::max(maxTorque, std::abs(tq));
+        maxSpread = std::max(maxSpread, std::abs(inside - outside));
+        {
+            // the torque of the gap's magnetic pressure B^2 / (2 mu0) taken as a shear stress
+            double w = 0;
+            for (size_t t = 0; t < T; ++t)
+                if (const double rc = radius(m.centroid(t)); rc > r1 && rc < r2)
+                    w += m.volume(t) * (r.B[t][0] * r.B[t][0] + r.B[t][1] * r.B[t][1] + r.B[t][2] * r.B[t][2]);
+            maxPressure = std::max(maxPressure, w / (2 * kMu0) * rs / (r2 - r1));
+        }
         ++solved;
         convergedSteps += r.converged ? 1 : 0;
         allConverged = allConverged && r.converged;
@@ -422,7 +484,7 @@ int runTetCase(const MachineCase& c, const fs::path& output, bool meshOnly, Json
         maxResidual = std::max(maxResidual, residual);
         const double stepSeconds = since(stepStart);
         torque << step << ',' << angle * 180 / kPi << ',' << tq << ',' << r.coenergy << ',' << r.energy << ',' << (r.converged ? 1 : 0) << ','
-               << r.newtonIterations << ',' << r.iterations << ',' << residual << ',' << r.preconditionerBuilds << ',' << stepSeconds << '\n'
+               << r.newtonIterations << ',' << r.iterations << ',' << residual << ',' << r.preconditionerBuilds << ',' << stepSeconds << ',' << inside << ',' << outside << '\n'
                << std::flush;
         if (flux.is_open() || windings.is_open()) {
             std::vector<double> psiSum(c.materials.size(), 0.0);
@@ -505,6 +567,13 @@ int runTetCase(const MachineCase& c, const fs::path& output, bool meshOnly, Json
             previousSteps = s;
         }
     }
+    // the spread against the largest torque, or 1 % of the pressure's when the steps hold no torque to speak of
+    const double scale = std::max(maxTorque, kIdleTorque * maxPressure);
+    report["torque"]["largest_gap_spread_Nm"] = maxSpread;
+    report["torque"]["relative_gap_spread"] = scale > 0 ? maxSpread / scale : 0;
+    if (maxSpread > kGapSpread * scale)
+        warn("the torques from the gap inside and outside the sliding surface differ by " + percent(maxSpread / scale) +
+             " of the largest torque (Torque/torque.csv, gap_inside_Nm and gap_outside_Nm): the mesh is too coarse there for the torque");
     report["solver"] = {{"nonlinear", nonlinear},      {"converged", allConverged}, {"max_newton_iterations", maxNewton},
                         {"max_cg_iterations", maxCg}, {"max_residual", maxResidual}};
     report["steps"] = {{"total", c.totalSteps},

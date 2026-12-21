@@ -27,12 +27,14 @@ MagFEM3D CONFIG.yaml --output FOLDER [--mesh-only]
 
 Before the solve the run estimates the unknowns and the memory
 (`fem_report.json`: `estimate`). The estimate `memory_gb` is an upper one:
-measured peaks were 1 to 1.6 times below it, down to `memory_low_gb`. The run
+measured peaks were 1 to 1.6 times below it, down to `memory_low_gb` (with
+`mesh_3d` 1.1 to 1.7 times; Gmsh's own memory is not in it). The run
 stops with `FEM3D_TOO_LARGE` when `memory_gb` is above
 `solver_3d.memory_limit_gb`. Without that key it stops only when even
 `memory_low_gb` is above the physical memory, and warns when `memory_gb` is
 above 80 % of it; `memory_limit_gb: 0` turns the check off. With `--mesh-only`
-it warns instead of stopping. The measured peak is `peak_memory_gb`.
+it warns instead of stopping. The measured peak is `peak_memory_gb`. With
+`mesh_3d` the check comes after the mesh is made and before the first step.
 
 Exit codes: `0` done, `2` a step did not converge (the results are written),
 `1` an error. Once the folder exists, an error is also written to
@@ -371,6 +373,22 @@ disk, an iron end shield) cannot be modelled yet. Each step starts from the
 last converged one: the rotor side's edge values turn with it, and its edges
 to the sliding surface start from paths along the surface.
 
+A mesh too coarse for the torque warns (`fem_report.json`: `warnings`), the
+first two already with `--mesh-only`:
+
+- the sliding surface's step (360 / `sectors` degrees) is wider than the air
+  gap: the test machine's torque was 0.4 % off at 0.36 gap widths, 3 % at
+  0.7 and 12 % at 1.8. The warning names the sectors needed.
+- more than 1 % of the tetrahedra are badly shaped (quality below 0.1),
+  mostly when the sliding surface's rings lie much farther apart than its
+  steps: torque errors of 5 to 20 % were seen. Lower `axial_size`.
+- the torques taken from the gap inside and outside the sliding surface alone
+  (`gap_inside_Nm`, `gap_outside_Nm`) differ by more than 5 % of the largest
+  torque. They are equal in an exact field; on good meshes they differed by
+  0.1 to 3 %.
+
+No warning is no proof: check a result that matters on a finer mesh.
+
 Measured on a small two-pole test machine: the same model in tetrahedra (its
 prisms split, through `msh`) gives the torque within 1 % of the peak and the
 flux linkage within 0.03 % of the section model. Meshed by Gmsh from the
@@ -705,18 +723,21 @@ With `mesh_3d` the folder differs as follows:
 
 - `Torque/torque.csv`: `step`, `rotor_angle_deg`, `torque_Nm` (virtual
   work), `coenergy_J`, `energy_J`, `converged`, `newton_iterations`,
-  `cg_iterations`, `residual`, `preconditioner_builds`, `seconds`.
+  `cg_iterations`, `residual`, `preconditioner_builds`, `seconds`,
+  `gap_inside_Nm`, `gap_outside_Nm` (the torque from the part of the ramp
+  inside and outside the sliding surface).
 - `Mesh/`: `mesh_check.json` (nodes, tetrahedra, edges, the shape quality
   12 (3V)^(2/3) / the sum of squared edge lengths: smallest, median and the
-  count below 0.1; the sliding surface; per material its tetrahedra and
-  volume) and `mesh.vtu` (each tetrahedron's material and side); with `cad`
+  count below 0.1; the sliding surface; the air gap with its element size
+  per gap width; per material its tetrahedra and volume) and `mesh.vtu` (each tetrahedron's material and side); with `cad`
   also Gmsh's `machine.msh`, `machine.geo` and `gmsh.log`.
 - `Fields/step_NNNN.vtu`: tetrahedra in the step's position, the same arrays
   as below plus `material`.
 - `fem_report.json`: `mesh` (as `mesh_check.json`), `coils`, `torque` (the
-  weight's radii, `outer_rotor`), `steps` (`sliding_steps_per_step`,
-  `initial_angle_deg`, `step_angle_deg`) and `solver`; no section, band or
-  size estimate.
+  weight's radii, `outer_rotor`, `largest_gap_spread_Nm`,
+  `relative_gap_spread`), `steps` (`sliding_steps_per_step`,
+  `initial_angle_deg`, `step_angle_deg`), `solver` and `estimate` (with
+  `tetrahedra` for `prisms`); no section or band.
 - `.inputs/`: the YAML and a copy of the CAD file (`model.*`) or the mesh
   (`mesh.*`).
 

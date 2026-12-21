@@ -25,6 +25,9 @@ permissions:
 
 env:
   BUILD_TYPE: Release
+  # The tests of the CAD route run Gmsh as an external program. Where a job
+  # installs it, OMFDM_REQUIRE_GMSH makes a missing gmsh a failure (without
+  # it those parts are skipped, as on Windows here).
 
 jobs:
   linux:
@@ -41,8 +44,9 @@ jobs:
           libyaml-cpp-dev libtiff-dev \
           libocct-foundation-dev libocct-modeling-data-dev \
           libocct-modeling-algorithms-dev libocct-visualization-dev \
-          libocct-ocaf-dev libocct-data-exchange-dev
+          libocct-ocaf-dev libocct-data-exchange-dev gmsh
         dpkg -l | grep -i 'libocct-foundation' || true
+        gmsh --version
 
     - name: Configure
       run: cmake -B build -DCMAKE_BUILD_TYPE=${{env.BUILD_TYPE}} -DOMFDM_BUILD_3D=ON
@@ -51,6 +55,8 @@ jobs:
       run: cmake --build build -j$(nproc)
 
     - name: Test (2D and 3D)
+      env:
+        OMFDM_REQUIRE_GMSH: 1
       run: ctest --test-dir build --output-on-failure
 
   macos:
@@ -59,9 +65,13 @@ jobs:
     - uses: actions/checkout@v7
 
     - name: Install dependencies
-      run: brew install cmake eigen yaml-cpp opencascade
+      run: |
+        brew install cmake eigen yaml-cpp opencascade gmsh
+        gmsh --version
 
     - name: Build and test solver3d
+      env:
+        OMFDM_REQUIRE_GMSH: 1
       run: |
         cmake -S solver3d -B build_solver3d -DCMAKE_BUILD_TYPE=${{env.BUILD_TYPE}} \
           -DCMAKE_PREFIX_PATH="$(brew --prefix)"

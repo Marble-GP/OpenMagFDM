@@ -4,6 +4,7 @@
 // prism path's.
 #include "gmsh_machine.h"
 #include "tet_machine.h"
+#include "test_gmsh.h"
 #include "test_machine_model.h"
 #include <cmath>
 #include <iostream>
@@ -158,7 +159,7 @@ int main(int argc, char** argv) {
         });
 
         // with gmsh: the test machine
-        const fs::path gmsh = findGmsh();
+        const fs::path gmsh = testGmsh();
         if (gmsh.empty()) {
             std::cout << "  gmsh not found (OMFDM_GMSH, PATH, FreeCAD): meshing skipped\n";
         } else {

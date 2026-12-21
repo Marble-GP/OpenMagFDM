@@ -7,6 +7,7 @@
 #include "gmsh_machine.h"
 #include "tet_coil.h"
 #include "tet_machine.h"
+#include "test_gmsh.h"
 #include "test_machine_model.h"
 #include <cmath>
 #include <fstream>
@@ -435,7 +436,7 @@ int main(int argc, char** argv) {
             check(shift < 1e-4 * size, "no-load and small-load flux linkages agree", shift / size, 1e-4);
         }
 
-        const fs::path gmsh = findGmsh();
+        const fs::path gmsh = testGmsh();
         if (gmsh.empty()) {
             std::cout << "gmsh not found: the torus coil is skipped\n";
         } else {

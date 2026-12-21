@@ -5,6 +5,7 @@
 // torque against the prisms'.
 #include "machine_case.h"
 #include "tet_machine.h"
+#include "test_gmsh.h"
 #include "test_machine_model.h"
 #include <algorithm>
 #include <fstream>
@@ -279,7 +280,14 @@ int main(int argc, char** argv) {
             for (const char* f : {"Mesh/mesh_check.json", "Mesh/mesh.vtu", "Fields/step_0000.vtu", "Fields/step_0002.vtu", "FluxLinkage/winding_linkage.csv"})
                 check(fs::exists(dir / "out" / f), std::string("writes ") + f);
             check(header(dir / "out" / "FluxLinkage" / "flux_linkage.csv") == "step,Phi_A,Phi_B,Phi_C", "flux_linkage.csv columns");
-            check(header(dir / "out" / "Torque" / "torque.csv").rfind("step,rotor_angle_deg,torque_Nm,coenergy_J", 0) == 0, "torque.csv columns");
+            check(header(dir / "out" / "Torque" / "torque.csv") ==
+                      "step,rotor_angle_deg,torque_Nm,coenergy_J,energy_J,converged,newton_iterations,cg_iterations,residual,preconditioner_builds,seconds,"
+                      "gap_inside_Nm,gap_outside_Nm",
+                  "torque.csv columns");
+            // the ramp's two halves average to the whole ramp's torque (the sliding surface lies in the gap's middle)
+            const auto t0 = csv(dir / "out" / "Torque" / "torque.csv")[0];
+            check(std::abs(.5 * (t0[11] + t0[12]) / t0[2] - 1) < 1e-9, "the torques inside and outside the sliding surface average to the torque",
+                  .5 * (t0[11] + t0[12]) / t0[2] - 1, 1e-9);
             const std::string vtu = read(dir / "out" / "Fields" / "step_0001.vtu");
             bool all = true;
             for (const char* a : {"B", "B_magnitude", "material", "H", "A", "J", "M", "mu_r", "energy_density"})
@@ -289,6 +297,24 @@ int main(int argc, char** argv) {
             check(run(dir / "out" / ".inputs" / "config.yaml", dir / "out-rerun") == 0 &&
                       csv(dir / "out-rerun" / "Torque" / "torque.csv")[2][2] == rows[2][2],
                   "the snapshot reruns to the same torque");
+        }
+
+        // the size estimate and its limit (an estimate above it stops before the solve; --mesh-only warns)
+        {
+            const Json est = readJson(dir / "out" / "fem_report.json")["estimate"];
+            const double peak = readJson(dir / "out" / "fem_report.json")["peak_memory_gb"].get<double>();
+            std::cout << "    estimate " << est["memory_low_gb"] << " to " << est["memory_gb"] << " GB, measured peak " << peak << " GB\n";
+            check(est["unknowns"] == readJson(dir / "out" / "fem_report.json")["mesh"]["edges"] && est["memory_gb"].get<double>() > 0 && est["memory_limit_gb"].is_null(),
+                  "fem_report.json: the size estimate");
+            const std::string limited = "solver_3d: {linear: {tolerance: 1.0e-9}, memory_limit_gb: 0.001}\n";
+            std::string y = caseYaml(kMsh, 1);
+            y.replace(y.find("solver_3d:"), y.find('\n', y.find("solver_3d:")) + 1 - y.find("solver_3d:"), limited);
+            write(dir / "limit.yaml", y);
+            refuses(dir / "limit.yaml", dir / "out-limit", "an estimate above solver_3d.memory_limit_gb", "FEM3D_TOO_LARGE");
+            check(!fs::exists(dir / "out-limit" / "Torque"), "the refusal comes before the solve");
+            check(run(dir / "limit.yaml", dir / "out-limit-mesh", true) == 0 &&
+                      readJson(dir / "out-limit-mesh" / "fem_report.json")["warnings"].dump().find("FEM3D_TOO_LARGE") != std::string::npos,
+                  "--mesh-only: the limit warns");
         }
 
         // a mesh-only run
@@ -333,7 +359,7 @@ int main(int argc, char** argv) {
         check(!fs::exists(dir / "out-bad9") && !fs::exists(dir / "out-bad10") && !fs::exists(dir / "out-bad11"), "the reader's refusals leave no output");
 
         // the CAD route: the solids as a .geo script, Gmsh at 180 sectors, cogging at 20 deg against the prisms
-        const fs::path gmsh = findGmsh();
+        const fs::path gmsh = testGmsh();
         if (gmsh.empty()) {
             std::cout << "  gmsh not found (OMFDM_GMSH, PATH, FreeCAD): the CAD route skipped\n";
         } else {
@@ -373,6 +399,23 @@ int main(int argc, char** argv) {
             check(rep["mesh"]["solids"] == 10 && rep["mesh"]["file"] == "Mesh/machine.msh" && fs::exists(dir / "out-cad" / "Mesh" / "machine.msh") &&
                       fs::exists(dir / "out-cad" / ".inputs" / "model.geo"),
                   "cad: the solids, Gmsh's mesh and the script's copy");
+            const auto hasWarning = [](const Json& r, const char* text) { return r["warnings"].dump().find(text) != std::string::npos; };
+            check(!hasWarning(rep, "air gap") && !hasWarning(rep, "badly shaped") && !hasWarning(rep, "differ by"), "180 sectors: no coarse-mesh warning");
+            // too few sectors (the step 1.8 times the gap: 12 % off), rings far apart (flat tetrahedra: 20 % off)
+            std::string coarse = y.str(), flat = y.str();
+            coarse.replace(coarse.find("sectors: 180"), 12, "sectors: 72");
+            coarse.replace(coarse.find("angle_deg: 2,"), 13, "angle_deg: 5,");
+            flat.replace(flat.find("sectors: 180"), 12, "sectors: 180, axial_size: 0.005");
+            write(dir / "coarse.yaml", coarse);
+            write(dir / "flat.yaml", flat);
+            check(run(dir / "coarse.yaml", dir / "out-coarse", true) == 0 && hasWarning(readJson(dir / "out-coarse" / "fem_report.json"), "times the air gap"),
+                  "72 sectors: --mesh-only warns of the elements in the air gap");
+            check(run(dir / "flat.yaml", dir / "out-flat") == 0, "a sliding surface with rings far apart runs");
+            const Json flatReport = readJson(dir / "out-flat" / "fem_report.json");
+            std::cout << "    rings 5 mm apart: torque " << csv(dir / "out-flat" / "Torque" / "torque.csv")[0][2] << " N*m, spread "
+                      << flatReport["torque"]["relative_gap_spread"] << '\n';
+            check(hasWarning(flatReport, "badly shaped") && hasWarning(flatReport, "inside and outside the sliding surface"),
+                  "rings far apart: warns of the shapes and of the torque's spread");
             if (!ec && !gmshRelative.empty()) {
                 std::ifstream f(dir / "out-cad" / ".inputs" / "config.yaml");
                 std::string line, value;

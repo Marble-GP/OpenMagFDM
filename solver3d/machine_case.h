@@ -150,6 +150,11 @@ void setBandSectors(MachineCase& c, int sectors);
 // sector's start and the rotor's angles whole band steps.
 int bandSectorMultiple(const MachineCase& c);
 
+// The size check before a solve: writes report's estimate (`size`, which holds "unknowns", with the memory between low
+// and high [GB], the limit and the physical memory) and throws FEM3D_TOO_LARGE when it does not fit
+// (solver_3d.memory_limit_gb, else the physical memory); with meshOnly, or when it only may swap, it warns.
+void checkMemory(const MachineCase& c, Json size, double high, double low, const std::string& coarsen, bool meshOnly, Json& report, std::ostream& log);
+
 struct CaseHooks {
     // 8-bit RGB pixels, row-major from the top row
     std::function<std::vector<unsigned char>(const fs::path& path, int& width, int& height)> readImage;

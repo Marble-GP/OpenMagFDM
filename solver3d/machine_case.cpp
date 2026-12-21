@@ -1292,6 +1292,39 @@ std::ofstream openCsv(const fs::path& path) {
 }
 } // namespace
 
+void checkMemory(const MachineCase& c, Json size, double high, double low, const std::string& coarsen, bool meshOnly, Json& report, std::ostream& log) {
+    // a limit given: the estimate's high end must stay below it; by default the run stops only when even its low end is
+    // above the physical memory, and warns when the high end is above 80 % of it
+    const double physical = double(physicalMemoryBytes()) / 1073741824.0;
+    const bool given = c.memoryLimitGB >= 0;
+    const auto gigabytes = [](double v) { std::ostringstream s; s << std::setprecision(3) << v << " GB"; return s.str(); };
+    const std::string unknowns = std::to_string(size["unknowns"].get<size_t>()) + " unknowns",
+                      what = "the estimated memory " + gigabytes(low) + " to " + gigabytes(high) + " (" + unknowns + ")";
+    size["memory_gb"] = high;
+    size["memory_low_gb"] = low;
+    size["memory_limit_gb"] = given && c.memoryLimitGB > 0 ? Json(c.memoryLimitGB) : Json(nullptr);
+    size["physical_memory_gb"] = physical > 0 ? Json(physical) : Json(nullptr);
+    report["estimate"] = size;
+    log << "estimate: " << unknowns << ", " << gigabytes(low) << " to " << gigabytes(high) << " (limit "
+        << (given ? (c.memoryLimitGB > 0 ? gigabytes(c.memoryLimitGB) : "none") : "physical memory " + gigabytes(physical)) << ")\n";
+    std::string stop, warn;
+    if (given && c.memoryLimitGB > 0 && high > c.memoryLimitGB)
+        stop = what + " is above solver_3d.memory_limit_gb " + gigabytes(c.memoryLimitGB) + ": " + coarsen + ", or raise the limit";
+    else if (!given && physical > 0 && low > physical)
+        stop = what + " is above the physical memory " + gigabytes(physical) + ": " + coarsen + " (solver_3d.memory_limit_gb: 0 runs it anyway)";
+    else if (!given && physical > 0 && high > .8 * physical)
+        warn = what + " reaches above 80 % of the physical memory " + gigabytes(physical) + "; the run may swap";
+    if (!stop.empty()) {
+        stop = "FEM3D_TOO_LARGE: " + stop;
+        if (!meshOnly) throw std::runtime_error(stop);
+        warn = stop;
+    }
+    if (!warn.empty()) {
+        report["warnings"].push_back(warn);
+        log << "warning: " << warn << '\n';
+    }
+}
+
 int runMachineCase(const fs::path& yaml, const fs::path& output, const CaseHooks& hooks, bool meshOnly, std::ostream& log) {
     const auto start = std::chrono::steady_clock::now();
     auto since = [&] { return std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count(); };
@@ -1638,39 +1671,8 @@ int runMachineCase(const fs::path& yaml, const fs::path& output, const CaseHooks
         {
             const bool nonlinear = std::any_of(c.materials.begin(), c.materials.end(), [](const CaseMaterial& m) { return m.bh != nullptr; });
             const CaseSize size = caseSize(sm.mesh, levels.size() - 1, nonlinear);
-            // a limit given: the estimate (an upper one) must stay below it; by default the run stops only when even the
-            // lowest peak seen against the estimate (1 / kMemoryOverestimate of it) is above the physical memory, and warns
-            // when the estimate is above 80 % of it
-            const double gb = 1073741824.0, physical = double(physicalMemoryBytes()) / gb, low = size.memoryGB / kMemoryOverestimate;
-            const bool given = c.memoryLimitGB >= 0;
-            report["estimate"] = {{"unknowns", size.edges},
-                                  {"nodes", size.nodes},
-                                  {"prisms", size.prisms},
-                                  {"memory_gb", size.memoryGB},
-                                  {"memory_low_gb", low},
-                                  {"memory_limit_gb", given && c.memoryLimitGB > 0 ? Json(c.memoryLimitGB) : Json(nullptr)},
-                                  {"physical_memory_gb", physical > 0 ? Json(physical) : Json(nullptr)}};
-            const auto gigabytes = [](double v) { std::ostringstream s; s << std::setprecision(3) << v << " GB"; return s.str(); };
-            log << "estimate: " << size.edges << " unknowns, " << gigabytes(low) << " to " << gigabytes(size.memoryGB) << " (limit "
-                << (given ? (c.memoryLimitGB > 0 ? gigabytes(c.memoryLimitGB) : "none") : "physical memory " + gigabytes(physical)) << ")\n";
-            const std::string what = "the estimated memory " + gigabytes(low) + " to " + gigabytes(size.memoryGB) + " (" + std::to_string(size.edges) + " unknowns)",
-                              coarser = ": coarsen the section mesh (section_mesh), the band (gap_band.sectors) or the z layers (stack)";
-            std::string stop, warn;
-            if (given && c.memoryLimitGB > 0 && size.memoryGB > c.memoryLimitGB)
-                stop = what + " is above solver_3d.memory_limit_gb " + gigabytes(c.memoryLimitGB) + coarser + ", or raise the limit";
-            else if (!given && physical > 0 && low > physical)
-                stop = what + " is above the physical memory " + gigabytes(physical) + coarser + " (solver_3d.memory_limit_gb: 0 runs it anyway)";
-            else if (!given && physical > 0 && size.memoryGB > .8 * physical)
-                warn = what + " reaches above 80 % of the physical memory " + gigabytes(physical) + "; the run may swap";
-            if (!stop.empty()) {
-                stop = "FEM3D_TOO_LARGE: " + stop;
-                if (!meshOnly) throw std::runtime_error(stop);
-                warn = stop;
-            }
-            if (!warn.empty()) {
-                report["warnings"].push_back(warn);
-                log << "warning: " << warn << '\n';
-            }
+            checkMemory(c, {{"unknowns", size.edges}, {"nodes", size.nodes}, {"prisms", size.prisms}}, size.memoryGB, size.memoryGB / kMemoryOverestimate,
+                        "coarsen the section mesh (section_mesh), the band (gap_band.sectors) or the z layers (stack)", meshOnly, report, log);
         }
         if (meshOnly) return finish("mesh_only", 0, "");
 
