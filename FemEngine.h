@@ -71,6 +71,14 @@ public:
     // the line search and the assembled K(A)A - rhs at the current solution,
     // relative to the largest assembled entry.
     double residualAgreement();
+    // Test hook: unknowns above which Newton steps are solved by AMG + CG
+    // (< 0: the default) and CG's iteration limit, and the steps of the last
+    // solve that were.
+    void setNewtonIterative(long long unknowns, int maxIterations = kAmgMaxIterations) {
+        newtonIterativeUnknowns_ = unknowns;
+        newtonAmgIterations_ = maxIterations;
+    }
+    int iterativeSteps() const { return lastIterativeSteps_; }
     // Test hook: override the source J_z(x,y) (used by MMS).
     void setSourceFunction(std::function<double(double,double)> f) { sourceFn_ = f; }
     double dx() const { return dx_; }
@@ -220,6 +228,9 @@ private:
     std::vector<Point2D> extraInteriorPoints_;
     int lastIterations_ = 0;
     int lastFixedPointSteps_ = 0;
+    long long newtonIterativeUnknowns_ = -1;
+    int newtonAmgIterations_ = kAmgMaxIterations;
+    int lastIterativeSteps_ = 0;
     double fixedPointContraction_ = 0.0;
     double lastResidual_ = 0.0;
     bool lastConverged_ = false;

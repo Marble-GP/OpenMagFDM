@@ -146,7 +146,9 @@ struct MeshBuildOptions {
     // it is minSpacing) and from a finer material. 0: no grading (the sizes
     // change at the interfaces; the angle refinement grades the mesh).
     double maxGrowthRatio = 0.0;
-    int maxNodes = 200000;
+    // Node budget: a guard against sizes far finer than intended. 1.1 million
+    // nodes peak at about 3 GB.
+    int maxNodes = 2000000;
     bool subpixelBoundaries = false;
     // Opposite sides get identical node positions (left/right, bottom/top).
     // With a polar lattice these are the lattice directions (the theta one).

@@ -77,9 +77,9 @@
       "validParents": ["mesh"]
     },
     "max_nodes": {
-      "description": "FEM mesh node budget.",
+      "description": "FEM mesh node budget (default 2000000): a larger mesh stops with FEM_MESH_TOO_LARGE.",
       "type": "integer",
-      "example": "max_nodes: 200000",
+      "example": "max_nodes: 2000000",
       "validParents": ["mesh"]
     },
     "refinement": {

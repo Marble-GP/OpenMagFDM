@@ -110,6 +110,42 @@ static bool solveSymmetric(const SpMat& M, const Eigen::VectorXd& b, Eigen::Vect
     return ldltSolveChecked(ldlt, M, b, x) || luSolve(M, b, x);
 }
 
+// Smoothed-aggregation AMG + CG for large symmetric systems. solve() accepts
+// a solution only when its residual is small: a failed setup, stalled CG or
+// an indefinite matrix returns false and the caller solves directly.
+class AmgCg {
+public:
+    bool compute(const SpMat& M, double tolerance, int maxIterations = kAmgMaxIterations) {
+        solver_.reset();
+        accept_ = std::max(kSolveResidualTolerance, 10.0 * tolerance);
+        typename Solver::params params;
+        params.solver.tol = tolerance;
+        params.solver.maxiter = maxIterations;
+        try {
+            // AMGCL's Eigen adapter reads the outer index as the row.
+            const Eigen::SparseMatrix<double,Eigen::RowMajor> byRow(M);
+            solver_ = std::make_unique<Solver>(byRow, params);
+        } catch (...) { return false; }
+        return true;
+    }
+    bool solve(const SpMat& M, const Eigen::VectorXd& b, Eigen::VectorXd& x) const {
+        if (!solver_) return false;
+        const std::vector<double> rhs(b.data(), b.data() + b.size());
+        std::vector<double> sol(rhs.size(), 0.0);
+        try { (*solver_)(rhs, sol); } catch (...) { return false; }
+        x = Eigen::Map<const Eigen::VectorXd>(sol.data(), (Eigen::Index)sol.size());
+        return x.allFinite() && (M * x - b).norm() <= accept_ * std::max(b.norm(), kTinyNorm);
+    }
+private:
+    using Solver = amgcl::make_solver<
+        amgcl::amg<amgcl::backend::builtin<double>,
+                   amgcl::coarsening::smoothed_aggregation,
+                   amgcl::relaxation::spai0>,
+        amgcl::solver::cg<amgcl::backend::builtin<double>>>;
+    std::unique_ptr<Solver> solver_;
+    double accept_ = kSolveResidualTolerance;
+};
+
 } // namespace
 
 // Normalise a soft-magnetic B-H table to the form the FEM constitutive law
@@ -950,7 +986,11 @@ void FemEngine::computeElementMagnetization() {
 void FemEngine::buildTriangleIndex() {
     const DomainRect d = physicalBox();
     const double Lx = d.x1 - d.x0, Ly = d.y1 - d.y0;
-    triangleCell_ = std::max({meshOpts_.maxSpacing, dx_, dy_, kDegenerate});
+    // At most about two mean element sizes: with max_spacing alone a mesh much
+    // finer than it (fem_max_spacing, the refinement) puts most of its
+    // triangles into a few cells, and every lookup scans them.
+    const double meanCell = 2.0 * std::sqrt(Lx * Ly / std::max<size_t>(1, mesh_.triangles.size()));
+    triangleCell_ = std::max(std::min(std::max({meshOpts_.maxSpacing, dx_, dy_}), meanCell), kDegenerate);
     gridNx_ = std::max(1, (int)std::ceil(Lx / triangleCell_) + 1);
     gridNy_ = std::max(1, (int)std::ceil(Ly / triangleCell_) + 1);
     triangleGrid_.assign((size_t)gridNx_ * gridNy_, {});
@@ -962,6 +1002,9 @@ void FemEngine::buildTriangleIndex() {
             minx = std::min(minx, p.x); maxx = std::max(maxx, p.x);
             miny = std::min(miny, p.y); maxy = std::max(maxy, p.y);
         }
+        // pointInTri accepts points this far outside.
+        const double pad = 2.0 * kBarycentricTolerance * std::max(maxx - minx, maxy - miny);
+        minx -= pad; maxx += pad; miny -= pad; maxy += pad;
         const int ix0 = std::max(0, (int)std::floor((minx - d.x0) / triangleCell_));
         const int ix1 = std::min(gridNx_-1, (int)std::floor((maxx - d.x0) / triangleCell_));
         const int iy0 = std::max(0, (int)std::floor((miny - d.y0) / triangleCell_));
@@ -1321,43 +1364,13 @@ bool FemEngine::solveLinear() {
 
     Eigen::VectorXd af;
     const size_t nFree = freeNodes.size();
-    if (nFree > 30000) {
-        // AMGCL smoothed-aggregation AMG + CG for large systems (E1).
-        typedef amgcl::make_solver<
-            amgcl::amg<
-                amgcl::backend::builtin<double>,
-                amgcl::coarsening::smoothed_aggregation,
-                amgcl::relaxation::spai0
-            >,
-            amgcl::solver::cg<amgcl::backend::builtin<double>>
-        > AMGSolver;
-        std::vector<double> rhs_vec(rf.data(), rf.data() + rf.size());
-        std::vector<double> x_vec(rf.size(), 0.0);
-        AMGSolver::params params;
-        params.solver.tol = kAmgTolerance;
-        params.solver.maxiter = kAmgMaxIterations;
-        bool ok = true;
-        try {
-            // AMGCL's Eigen adapter reads the outer index as the row.
-            const Eigen::SparseMatrix<double,Eigen::RowMajor> byRow(Kff);
-            AMGSolver amg(byRow, params);
-            amg(rhs_vec, x_vec);
-            // Accept only what the residual check below will accept too.
-            const Eigen::Map<const Eigen::VectorXd> x(x_vec.data(), x_vec.size());
-            ok = (Kff * x - rf).norm() <= kSolveResidualTolerance * rf.norm();
-        } catch (...) { ok = false; }
-        if (!ok) {
-            std::cerr << "[WARNING] FEM: AMG did not converge; solving with SparseLU" << std::endl;
-            Eigen::SparseLU<Eigen::SparseMatrix<double>> fb;
-            fb.compute(Kff);
-            if (fb.info() != Eigen::Success) { A_.setZero(K_.rows()); return false; }
-            Eigen::VectorXd x = fb.solve(rf);
-            if (fb.info() != Eigen::Success) { A_.setZero(K_.rows()); return false; }
-            af = x;
-        } else {
-            af = Eigen::Map<Eigen::VectorXd>(x_vec.data(), x_vec.size());
-        }
-    } else if (!solveSymmetric(Kff, rf, af)) {
+    bool solved = false;
+    if (nFree > kIterativeUnknowns) {
+        AmgCg amg;
+        solved = amg.compute(Kff, kAmgTolerance) && amg.solve(Kff, rf, af);
+        if (!solved) std::cerr << "[WARNING] FEM: AMG did not converge; solving directly" << std::endl;
+    }
+    if (!solved && !solveSymmetric(Kff, rf, af)) {
         std::cerr << "FEM: factorization or solve failed" << std::endl;
         A_.setZero(K_.rows());
         return false;
@@ -3033,7 +3046,16 @@ int FemEngine::solveField() {
     // (fill-reducing ordering) is done once per solve().
     Eigen::SimplicialLDLT<SpMat> tangentLDLT;
     Eigen::Index tangentNnz = -1;
-    bool fpReady = false;
+    // Large systems: AMG + CG, the factorizations only where it fails (a
+    // factor's time and memory grow faster than the mesh).
+    const bool iterative = freeNodes.size() >
+        (newtonIterativeUnknowns_ >= 0 ? (size_t)newtonIterativeUnknowns_ : kNewtonIterativeUnknowns);
+    // Off for the rest of the solve once it fails on a Newton step (an
+    // indefinite tangent would cost kAmgMaxIterations in every step).
+    bool newtonIterative = iterative;
+    AmgCg fpAmg;
+    lastIterativeSteps_ = 0;
+    bool fpReady = false, fpIterative = false;
     const int fpBudget = kFixedPointBudgetFactor * nonlinearMaxIter_;
 
     // Convergence scale: the source norm. A problem driven only by Dirichlet
@@ -3086,7 +3108,19 @@ int FemEngine::solveField() {
             const Eigen::VectorXd b = reduceVector(fullRhs);
             Eigen::VectorXd x;
             bool ok = false;
-            if (tangent) {
+            if (newtonIterative) {
+                AmgCg amg;
+                ok = amg.compute(M, kAmgNewtonTolerance, newtonAmgIterations_) && amg.solve(M, b, x);
+                if (ok) {
+                    ++lastIterativeSteps_;
+                } else {
+                    newtonIterative = false;
+                    std::cerr << "[WARNING] FEM: AMG did not converge in a Newton step; solving directly from here on" << std::endl;
+                }
+            }
+            if (ok) {
+                // solved iteratively
+            } else if (tangent) {
                 if (M.nonZeros() != tangentNnz) {
                     tangentLDLT.analyzePattern(M);
                     tangentNnz = M.nonZeros();
@@ -3143,8 +3177,11 @@ int FemEngine::solveField() {
                 Eigen::SparseMatrix<double,Eigen::RowMajor> Kfp;
                 assembleFixedPointMatrix(Kfp);
                 fpMatrix = reduceMatrix(Kfp);
-                fpLDLT.compute(fpMatrix);
-                if (fpLDLT.info() != Eigen::Success) return 1;
+                fpIterative = iterative && fpAmg.compute(fpMatrix, kAmgTolerance, newtonAmgIterations_);
+                if (!fpIterative) {
+                    fpLDLT.compute(fpMatrix);
+                    if (fpLDLT.info() != Eigen::Success) return 1;
+                }
                 fpReady = true;
             }
             Eigen::VectorXd bestA = A0;
@@ -3154,7 +3191,12 @@ int FemEngine::solveField() {
             while (lastFixedPointSteps_ < fpBudget) {
                 const Eigen::VectorXd rk = reduceVector(Rk);
                 Eigen::VectorXd x;
-                if (!ldltSolveChecked(fpLDLT, fpMatrix, rk, x)) return 1;
+                if (fpIterative && !fpAmg.solve(fpMatrix, rk, x)) {
+                    fpIterative = false; // from here on with the factorization
+                    fpLDLT.compute(fpMatrix);
+                    if (fpLDLT.info() != Eigen::Success) return 1;
+                }
+                if (!fpIterative && !ldltSolveChecked(fpLDLT, fpMatrix, rk, x)) return 1;
                 if (std::getenv("OMFDM_PROFILE")) // ||R||_{K_FP^-1}: must decrease every step
                     std::fprintf(stderr, "FEM_PROFILE fixed_point step=%d dual_residual=%.6e\n",
                                  lastFixedPointSteps_, std::sqrt(std::max(0.0, rk.dot(x))));
@@ -3403,6 +3445,14 @@ int FemEngine::refine(const std::string& outDir, std::string& err) {
             return tt[1] < 0 || mesh_.triangles[tt[0]].material != mesh_.triangles[tt[1]].material;
         };
         std::vector<Point2D> newPts;
+        // The points so far by cells of minDist: a point closer than that lies
+        // in the same or a neighbouring cell (comparing all pairs is quadratic,
+        // minutes per round near max_nodes).
+        std::map<std::pair<long long,long long>, std::vector<Point2D>> placed;
+        auto cellOf = [&](double px, double py) {
+            return std::make_pair((long long)std::floor((px - d.x0) / minDist), (long long)std::floor((py - d.y0) / minDist));
+        };
+        for (const auto& p : extra) placed[cellOf(p.x, p.y)].push_back(p);
         auto addPoint = [&](double px, double py) {
             if (polar()) {
                 // Within a quarter pixel of the lattice domain (chord
@@ -3415,8 +3465,14 @@ int FemEngine::refine(const std::string& outDir, std::string& err) {
                                                 : (q.x >= d.x0 - kSideTolerance * dx_ && q.x <= d.x1 + kSideTolerance * dx_));
                 if (!aIn || !bIn) return;
             } else if (px < d.x0 || px > d.x1 || py < d.y0 || py > d.y1) return;
-            for (const auto& p : extra) if (std::hypot(p.x-px, p.y-py) < minDist) return;
-            for (const auto& p : newPts) if (std::hypot(p.x-px, p.y-py) < minDist) return;
+            const auto cell = cellOf(px, py);
+            for (long long i = -1; i <= 1; ++i)
+                for (long long j = -1; j <= 1; ++j) {
+                    const auto it = placed.find({cell.first + i, cell.second + j});
+                    if (it == placed.end()) continue;
+                    for (const auto& p : it->second) if (std::hypot(p.x-px, p.y-py) < minDist) return;
+                }
+            placed[cell].push_back({px, py});
             newPts.push_back({px, py});
         };
         auto addBoundaryMidpoint = [&](double px, double py) {

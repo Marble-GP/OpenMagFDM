@@ -277,6 +277,13 @@ Other mesh keys are `boundary_tolerance`, `min_angle_deg` and `max_nodes`;
 refinement also takes `theta` and `target_relative_error`. With a
 `calc_force` material the mesh is refined for the forces automatically.
 
+`max_nodes` (default 2000000; 200000 up to v1.8.0) guards against element
+sizes far finer than intended: a mesh above it stops with
+`FEM_MESH_TOO_LARGE`, and the adaptive refinement keeps the last mesh below
+it. It is no memory limit; a nonlinear motor model of 1.1 million nodes
+peaked at 3.1 GB, while writing the results. Above about 150000 unknowns the
+Newton steps are solved iteratively (AMG + CG), below directly.
+
 FEM forces: every `calc_force` material gets the virtual work of a rigid
 motion of its elements, whether it touches other bodies, the domain boundary
 or a periodic seam or not.

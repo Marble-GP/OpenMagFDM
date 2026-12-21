@@ -178,8 +178,14 @@ constexpr double kSizeCheckFactor = 1.5;
 // the pixel edges, so it cannot reach the pixel centres.
 constexpr double kThinFeatureTolerancePx = 0.499;
 
-// AMG + CG (large linear systems).
+// AMG + CG above this many unknowns: the linear problem, and the Newton steps
+// (IEEJ-D motor, one step: 0.15 s direct, 0.19 s AMG at 106 thousand nodes;
+// 1.1 s and 0.55 s at 334 thousand).
+constexpr size_t kIterativeUnknowns = 30000;
+constexpr size_t kNewtonIterativeUnknowns = 150000;
 constexpr double kAmgTolerance = 1e-10;
+// Relative residual of a Newton step.
+constexpr double kAmgNewtonTolerance = 1e-8;
 constexpr int kAmgMaxIterations = 5000;
 
 // ---------------------------------------------------------------------------
