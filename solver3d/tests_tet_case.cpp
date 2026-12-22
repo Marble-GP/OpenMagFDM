@@ -415,8 +415,11 @@ int main(int argc, char** argv) {
             const Json flatReport = readJson(dir / "out-flat" / "fem_report.json");
             std::cout << "    rings 5 mm apart: torque " << csv(dir / "out-flat" / "Torque" / "torque.csv")[0][2] << " N*m, spread "
                       << flatReport["torque"]["relative_gap_spread"] << '\n';
-            check(hasWarning(flatReport, "badly shaped") && hasWarning(flatReport, "inside and outside the sliding surface"),
-                  "rings far apart: warns of the shapes and of the torque's spread");
+            // the spread depends on the gmsh's mesh (37 % with gmsh 4.15 and Netgen's optimiser, 4.7 % with Ubuntu's 4.14, which
+            // has none): its warning comes above 5 %, and only then
+            check(hasWarning(flatReport, "badly shaped"), "rings far apart: warns of the shapes");
+            check(hasWarning(flatReport, "inside and outside the sliding surface") == (flatReport["torque"]["relative_gap_spread"].get<double>() > .05),
+                  "the torque's spread is told above 5 %, and only then");
             if (!ec && !gmshRelative.empty()) {
                 std::ifstream f(dir / "out-cad" / ".inputs" / "config.yaml");
                 std::string line, value;
