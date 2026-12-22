@@ -173,3 +173,18 @@ test('a queue longer than the overview is shown whole', async () => {
     assert.equal(f.ids.jobsWaiting.children.length, 130); assert.equal(f.ids.jobsWaitingCount.textContent, '(130)');
     assert.match(f.ids.workspaceRun.textContent, /130 waiting/);
 });
+test('a refused submission gets a new key, one without an answer keeps its key', async () => {
+    const f = fixture(); await f.settle();
+    const stored = new Map(), keys = []; let status = 404, count = 0;
+    f.context.localStorage = { getItem: k => stored.get(k) ?? null, setItem: (k, v) => stored.set(k, v), removeItem: k => stored.delete(k) };
+    f.context.crypto = { randomUUID: () => `key-${++count}` };
+    const fetch = f.context.fetch;
+    f.context.fetch = async (url, options = {}) => {
+        if (options.method !== 'POST') return fetch(url, options);
+        keys.push(JSON.parse(options.body).idempotencyKey);
+        if (!status) throw Error('offline');
+        return { ok: false, status, json: async () => ({ success: false, error: 'section.polygons: not in this workspace' }) };
+    };
+    for (status of [404, 503, 0, 500, 404]) await assert.rejects(f.panel.submit({ configFile: 'a.yaml' }));
+    assert.deepEqual(keys, ['key-1', 'key-2', 'key-3', 'key-3', 'key-3']);
+});

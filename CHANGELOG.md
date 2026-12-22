@@ -28,6 +28,8 @@ investigations remain under `docs/archive/research/`.
   and remaining time, the queue in its order (reorder, hold, cancel) with the
   reason why a job waits, and the log of any job. The Run page and the header
   show the same state.
+- WebUI: 3D analyses (`dimension: 3`) can be written from a starter, checked,
+  meshed and run from the Configuration and Model & Run pages.
 - The number of parallel solver processes, the limit per workspace and the
   threads of each solver are settings: Jobs page or console `solver ...`
   (`docs/OPERATIONS.md`). The environment variables still take precedence.

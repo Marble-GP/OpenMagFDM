@@ -8,7 +8,7 @@ function fixture(files) {
     const context=vm.createContext({AppState:state,document:{getElementById:id=>elements[id],querySelectorAll:()=>[],querySelector:()=>elements.fileEditCancel},console,AbortSignal,performance,
         WorkspaceCore:require('../public/workspace-core'),confirm:()=>true,fmtBytes:String,
         refreshResultsList:async()=>{},refreshConfigList:async()=>{},refreshImageList:async()=>{},clearFilePreview(){},recordMetric(){},Workbench:{refresh(){}},ResultImprovements:{syncDescription(){},rename(){}},setTimeout:fn=>{fn();}});
-    vm.runInContext(moduleScript('files/file-manager.js')+'\n'+declarations('escapeHtml','workspaceFileMeta'),context);
+    vm.runInContext(moduleScript('files/file-manager.js')+'\n'+declarations('escapeHtml','workspaceFileMeta','uploadModel'),context);
     return {context,state,elements};
 }
 const response=data=>({ok:true,json:async()=>data});

@@ -73,10 +73,11 @@ export async function loadSelectedConfig() {
     await loadConfig();
 }
 
-export async function loadConfig() {
+// discard: the unsaved text the user already agreed to lose; any other unsaved text is asked about.
+export async function loadConfig({ discard = null } = {}) {
     const select = document.getElementById('configFileSelect');
     const fileName = select.value || 'sample_config.yaml';
-    if (AppState.configSaving || (Workbench.dirty() && !confirm('Discard unsaved configuration changes and load another file?'))) {
+    if (AppState.configSaving || (Workbench.dirty() && AppState.aceEditor?.getValue() !== discard && !confirm('Discard unsaved configuration changes and load another file?'))) {
         select.value = AppState.loadedConfigFile || fileName;
         syncConfigPicker();
         return false;

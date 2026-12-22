@@ -240,3 +240,16 @@ input, select { max-width:100%; color:var(--ink); }
  .results-current { grid-template-columns:1fr 1fr; }
  .results-current > div:first-child { grid-column:1/-1; }
 }
+/* Parts of a page for 2D or 3D configurations (body[data-dimension], set by shell/workbench.js) */
+body[data-dimension="3"] .only-2d:not(.opened), body:not([data-dimension="3"]) .only-3d { display:none!important; }
+#template3dSelect { max-width:230px; }
+#model3dStatus, #model3dContents, #model3dCheck { margin-top:12px; }
+#model3dContents p { font-size:13px; color:var(--muted); margin:6px 0 10px; }
+.fem3d-table { font-size:12px; margin:8px 0; }
+.fem3d-table th,.fem3d-table td { padding:5px 8px; }
+#model3dContents .jobs-table-wrap, #model3dCheck .jobs-table-wrap { max-height:22rem; }
+.fem3d-notes { font-size:13px; line-height:1.6; margin:10px 0; padding:10px 14px; border:1px solid var(--line); border-radius:7px; background:#f8fafc; overflow-wrap:anywhere; }
+.fem3d-notes ul { margin:4px 0 0; padding-left:18px; }
+.fem3d-notes[data-tone=ok] { background:#eef8f0; border-color:#bfe0c8; }
+.fem3d-notes[data-tone=warn] { background:#fff5df; border-color:#e9d39a; }
+.fem3d-notes[data-tone=bad] { background:#fff0f0; border-color:#e3b1b5; }

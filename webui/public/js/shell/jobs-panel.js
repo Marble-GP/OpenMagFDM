@@ -17,7 +17,7 @@ export const JobsPanel = (() => {
 
     async function request(url, options = {}) {
         const response = await fetch(url, { ...options, signal: AbortSignal.timeout(30000) }), data = await response.json();
-        if (!response.ok || !data.success) throw Error(data.error || 'Job service unavailable');
+        if (!response.ok || !data.success) throw Object.assign(Error(data.error || 'Job service unavailable'), { status: response.status });
         return data;
     }
     const post = (path, body = {}, method = 'POST') => request(`/api/jobs${path}`, {
@@ -31,7 +31,14 @@ export const JobsPanel = (() => {
         try { pending = JSON.parse(localStorage.getItem(storageKey)); } catch {}
         if (!pending || pending.signature !== signature) pending = { signature, key: crypto.randomUUID() };
         try { localStorage.setItem(storageKey, JSON.stringify(pending)); } catch {}
-        const job = await post('', { ...input, idempotencyKey: pending.key });
+        let job;
+        try { job = await post('', { ...input, idempotencyKey: pending.key }); }
+        catch (error) {
+            // A refusal is final: with the same key the server would answer with the refused job, also after the
+            // user has corrected the inputs. Without an answer the key stays, so that nothing starts twice.
+            if ((error.status >= 400 && error.status < 500) || error.status === 503) try { localStorage.removeItem(storageKey); } catch {}
+            throw error;
+        }
         try { localStorage.removeItem(storageKey); } catch {}
         // the job is accepted, but its solver may have failed to start or a limit may hold it
         if (isRunning(job) || job.status === 'completed') showStatus('solverStatus', `${jobName(job)} has started.`, 'success');

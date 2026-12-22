@@ -1168,6 +1168,7 @@ require('./automation/gui-backup').installBackupRoutes(app, BASE_DIR, () => auto
 
 require('./automation/gui-models').installModelRoutes(app, BASE_DIR, (user, id) => automation.jobs.busy(user, id),
     multer({storage, limits:{fileSize:require('./automation/models').MAX_MODEL_BYTES, files:1, fields:16}}));
+require('./automation/gui-fem3d').installFem3dRoutes(app, BASE_DIR, async () => { await browserJobsReady(); return automation; });
 
 // Validate YAML configuration without saving
 // Side-effect-free versioned inspection, shared with the GUI. Text only;
@@ -4096,12 +4097,13 @@ app.post('/api/jobs', async (req, res) => {
         };
         if (typeof req.body.idempotencyKey !== 'string' || !req.body.idempotencyKey || req.body.idempotencyKey.length > 128) throw makeProcessError('idempotencyKey is required', 'INVALID_INPUT',400);
         const prior = service.records.find(j => j.key === `gui:${user}:${req.body.idempotencyKey}`);
-        const requestHash = require('node:crypto').createHash('sha256').update(JSON.stringify({configFile:req.body.configFile,imageFile:req.body.imageFile,materialLibraryFile:req.body.materialLibraryFile})).digest('hex');
+        const requestHash = require('node:crypto').createHash('sha256').update(JSON.stringify({configFile:req.body.configFile,imageFile:req.body.imageFile,materialLibraryFile:req.body.materialLibraryFile,meshOnly:req.body.meshOnly})).digest('hex');
         if (prior) {
             if (prior.browserRequestHash !== requestHash) throw makeProcessError('Idempotency key reused with different inputs','IDEMPOTENCY_CONFLICT',409);
             return res.json({success:true,...service.public(prior)});
         }
-        const input = {config:await reference('configs',req.body.configFile),image:await reference('images',req.body.imageFile),idempotencyKey:req.body.idempotencyKey,browserRequestHash:requestHash};
+        // a 3D analysis takes no image: its YAML names the model files
+        const input = {config:await reference('configs',req.body.configFile),...(req.body.imageFile?{image:await reference('images',req.body.imageFile)}:{}),...(req.body.meshOnly===undefined?{}:{meshOnly:req.body.meshOnly===true}),idempotencyKey:req.body.idempotencyKey,browserRequestHash:requestHash};
         if (req.body.materialLibraryFile) input.library = await reference('libraries',req.body.materialLibraryFile);
         const job = await service.start({id:`gui:${user}`,user,name:'WebUI',guard:()=>{}},input);
         const record = service.records.find(j => j.jobId === job.jobId); record.browserRequestHash = requestHash; await service.save();

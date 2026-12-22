@@ -10,6 +10,7 @@ import {
     openLibraryManager, restoreActiveLibrary, saveLibrary, setActiveLibrary, switchLibTab,
     uploadLibrary,
 } from '../config/material-library.js';
+import { newFrom3dTemplate } from '../config/template3d.js';
 import { initCustomSelect } from '../core/custom-select.js';
 import { loadLibraries } from '../core/libraries.js';
 import { AppState } from '../core/state.js';
@@ -17,7 +18,7 @@ import { Workbench } from '../shell/workbench.js';
 
 export const handlers = {
     clearActiveLibrary, closeLibraryManager, deleteConfig, deleteLibrary, handleLibraryUpload,
-    loadSelectedConfig, newLibrary, onLibBHAxisChange, openLibraryManager, saveConfig, saveConfigAs,
+    loadSelectedConfig, newFrom3dTemplate, newLibrary, onLibBHAxisChange, openLibraryManager, saveConfig, saveConfigAs,
     saveLibrary, setActiveLibrary, switchLibTab, uploadLibrary,
 };
 

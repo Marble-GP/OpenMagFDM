@@ -113,6 +113,33 @@ test('a 3D analysis runs from a snapshot with its model files and without an ima
     await assert.rejects(f.call('analysis_start', { config, idempotencyKey: 'none' }), { code: 'SOLVER_UNAVAILABLE' });
 });
 
+test('the WebUI\'s 3D routes: capabilities, starters, check and contents', async t => {
+    const f = await fixture(t), express = require('express'), app = express();
+    app.use(express.json());
+    require('../automation/gui-fem3d').installFem3dRoutes(app, f.base, async () => f.runtime);
+    const server = app.listen(0, '127.0.0.1'); await new Promise(resolve => server.once('listening', resolve)); t.after(() => server.close());
+    const ask = async (route, body) => { const response = await fetch(`http://127.0.0.1:${server.address().port}${route}`, body ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ userId: 'user_a', ...body }) } : {}); return { status: response.status, ...await response.json() }; };
+    assert.deepEqual(await ask('/api/fem3d?userId=user_a'), { status: 200, success: true, ...SOLVER });
+    assert.equal((await ask('/api/fem3d?userId=../x')).status, 400);
+    const starter = await ask('/api/fem3d/template?userId=user_a&kind=machine');
+    assert.equal(yaml.load(starter.content).section.polygons, starter.model.id);
+    assert.equal(yaml.load((await ask('/api/fem3d/template?userId=user_a&kind=cad')).content).mesh_3d.cad, 'models/motor.step');
+    assert.equal((await ask('/api/fem3d/template?userId=user_a&kind=toString')).status, 400);
+
+    await f.put('configs/m.yaml', starter.content);
+    assert.deepEqual((({ status, code }) => [status, code])(await ask('/api/fem3d/check', { configFile: 'm.yaml' })), [404, 'NOT_FOUND']);
+    await f.put(starter.model.id, starter.model.content);
+    f.runtime.solver3d.answer = { ok: false, problems: [`no part in ${await f.ws.resolve(starter.model.id)}`] };
+    assert.deepEqual((await ask('/api/fem3d/check', { configFile: 'm.yaml' })).check, { ok: false, problems: [`no part in ${starter.model.id}`] });
+    assert.equal((await ask('/api/fem3d/check', { configFile: 'none.yaml' })).status, 404);
+
+    f.runtime.solver3d.answer = { ok: true, kind: 'polygons', parts: [] };
+    assert.deepEqual((await ask('/api/models/example_machine.json/contents?userId=user_a')).contents, { kind: 'polygons', parts: [] });
+    f.runtime.solver3d.answer = { ok: false, error: 'not a section' };
+    assert.deepEqual((({ status, error }) => [status, error])(await ask('/api/models/example_machine.json/contents?userId=user_a')), [400, 'not a section']);
+    assert.equal((await ask('/api/models/a.geo/contents?userId=user_a')).status, 400);
+});
+
 test('model files: writing, uploads by content, backups and the file manager routes', async t => {
     const f = await fixture(t);
     await assert.rejects(f.call('model_write', { id: 'models/a.json', content: '{"parts": []}', expectedRevision: null }), { code: 'INVALID_MODEL' });

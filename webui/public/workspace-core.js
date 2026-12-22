@@ -31,6 +31,9 @@
             growth: num(mesh.max_growth_ratio, 'none (default)'), materialSizes: sizes.join(', '),
             refinement: enabled === true ? true : enabled === undefined && anyForce ? 'forces' : false};
     }
+    // The files a 3D configuration names: [{key, id}]
+    const MODEL_KEYS = ['section.polygons', 'section.image.file', 'section.cad.file', 'section.cad.part_data', 'mesh_3d.cad', 'mesh_3d.msh'];
+    const modelFiles = doc => MODEL_KEYS.map(key => ({key, id: key.split('.').reduce((at, part) => at?.[part], doc)})).filter(({id}) => typeof id === 'string' && id);
     function dirty(current, saved) { return saved !== null && current !== saved; }
     function inspect(content, schema, yaml) {
         const diagnostics = assist.analyze(content, schema, yaml);
@@ -46,6 +49,7 @@
         } : object && String(doc.dimension) === '3' ? {
             kind: 'config',
             engine: 'fem3d',
+            modelFiles: modelFiles(doc),
             femMesh: null,
             coordinates: `3D (${['section', 'mesh_3d'].filter(key => doc[key]).join(', ') || 'no model yet'})`,
             solver: 'newton',

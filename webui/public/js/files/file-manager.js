@@ -4,7 +4,7 @@ import { setCookie } from '../core/session.js';
 import { recordMetric } from '../core/metrics.js';
 import { AppState } from '../core/state.js';
 import { escapeHtml, fmtBytes, showStatus } from '../core/ui.js';
-import { workspaceFileMeta } from '../core/workspace-files.js';
+import { uploadModel, workspaceFileMeta } from '../core/workspace-files.js';
 import { clearFilePreview, showOutputPreview } from './preview.js';
 import { ResultImprovements } from '../results/result-notes.js';
 import { ensurePage, switchTab } from '../router.js';
@@ -208,6 +208,7 @@ export async function fileManagerOpen(button) {
             await loadSelectedConfig();
         } else if (file.category === 'images') {
             if (!await switchTab('run')) return;
+            document.getElementById('inputImagePanel')?.classList.add('opened'); // also beside a 3D configuration
             await refreshImageList();
             const select = document.getElementById('imageSelect');
             select.value = file.name;
@@ -263,17 +264,7 @@ export async function uploadModelFile(input) {
     let message = '', type = 'success';
     try {
         fileOperationProgress(`Uploading ${file.name}…`);
-        const meta = await fetch(`/api/workspace/file?userId=${encodeURIComponent(AppState.userId)}&id=${encodeURIComponent(`models/${file.name}`)}`).then(r => r.json());
-        if (!meta.success) throw new Error(meta.error || 'The file name is not accepted');
-        if (meta.file && !confirm(`${file.name} exists and will be permanently replaced. Continue?`)) return;
-        const body = new FormData();
-        body.append('userId', AppState.userId);
-        body.append('name', file.name);
-        if (meta.file) body.append('expectedRevision', meta.file.revision);
-        body.append('model', file, file.name);
-        const response = await fetch('/api/models', { method: 'POST', body });
-        const data = await response.json().catch(() => ({}));
-        if (!response.ok || !data.success) throw new Error(data.error || `HTTP ${response.status}`);
+        if (!await uploadModel(file)) return;
         message = `Uploaded ${file.name}. A 3D configuration names it as models/${file.name}.`;
     } catch (error) {
         message = `Upload failed: ${error.message}`; type = 'error';

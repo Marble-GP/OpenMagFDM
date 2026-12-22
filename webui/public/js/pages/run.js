@@ -1,4 +1,5 @@
 // Page "Model & Run".
+import { AppState } from '../core/state.js';
 import {
     closeDetectColorsModal, copyDetectedYaml, detectColors, detectRefreshLibraryList,
     insertMaterialsSection, rerunDetect,
@@ -18,21 +19,30 @@ import {
 import {
     applyQuantizeFilter, closeQuantizeFilterModal, openQuantizeFilterModal, runAutoTune,
 } from '../run/quantize.js';
-import { runSolver } from '../run/solver.js';
+import { checkModel3d, refreshModel3d, uploadModel3d } from '../run/model3d.js';
+import { runMeshOnly, runSolver } from '../run/solver.js';
 import { insertCartesianTemplate } from '../run/yaml-templates.js';
+import { Workbench } from '../shell/workbench.js';
 
 export const handlers = {
-    applyPolarTransform, applyQuantizeFilter, closeDetectColorsModal, closeImagePropertiesModal,
+    applyPolarTransform, applyQuantizeFilter, checkModel3d, closeDetectColorsModal, closeImagePropertiesModal,
     closeMagnetizationPreviewModal, closePolarPreprocessModal, closeQuantizeFilterModal,
     copyDetectedYaml, deleteSelectedImage, detectColors, detectRefreshLibraryList, handleImageUpload,
     insertCartesianTemplate, insertMaterialsSection, insertPolarYaml, loadSelectedImage,
     openImagePropertiesModal, openMagnetizationPreviewModal, openPolarPreprocessModal,
     openQuantizeFilterModal, renderMagnetizationFieldOverlay, rerunDetect, rerunPolarDetect,
-    runAutoTune, runSolver, savePolarImage, snapToDetectedPeriod, switchPolarView,
-    useAirGapAsInner,
+    runAutoTune, runMeshOnly, runSolver, savePolarImage, snapToDetectedPeriod, switchPolarView,
+    uploadModel3d, useAirGapAsInner,
 };
 
 export async function init() {
     initInputImageViewer();
+    Workbench.onChange(() => { if (AppState.currentTab === 'run') void refreshModel3d(); });
     await refreshImageList();
+}
+
+export function enter() {
+    document.getElementById('inputImagePanel').classList.remove('opened'); // Files opens it for an image
+    Workbench.refresh();
+    void refreshModel3d(true); // files may have come or gone on another page
 }

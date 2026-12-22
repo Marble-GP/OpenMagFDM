@@ -67,6 +67,16 @@ Exit codes: `0` done, `2` a step did not converge (the results are written),
 `1` an error. Once the folder exists, an error is also written to
 `fem_report.json` (`status: error`, `error`).
 
+### In the WebUI
+
+1. *Configuration* → "New 3D configuration…" writes a starter: a rotating
+   machine from a section that runs as it is, or a whole CAD model to fill in.
+2. *Model & Run* then shows the model files the YAML names (`models/NAME.step`,
+   `images/NAME.png`), uploads them, and lists the parts of a file.
+3. "Check configuration" is `--check`, "Mesh only" is `--mesh-only`, and
+   "Run Solver" the run. All of them read the saved configuration; the last two
+   are jobs of the queue.
+
 ## Compatibility with the 2D YAML
 
 The 3D file uses the 2D format wherever the meaning carries over, so a 2D

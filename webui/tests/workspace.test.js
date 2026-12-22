@@ -52,6 +52,13 @@ test('cancelled load retains text and restores selected filename', async () => {
     assert.equal(await f.context.loadConfig(),false);
     assert.equal(f.text(),'draft'); assert.equal(f.select.value,'a.yaml');
 });
+test('a load discards only the draft the user agreed to lose', async () => {
+    const f=fixture(); let asked=0; f.context.confirm=()=>{++asked;return false;};
+    f.context.fetch=async()=>({ok:false}); f.edit('draft');
+    assert.equal(await f.context.loadConfig({discard:'draft'}),false); assert.equal(asked,0);
+    assert.equal(f.state.configData,'saved'); // a failed load leaves the draft unsaved
+    f.edit('newer'); assert.equal(await f.context.loadConfig({discard:'draft'}),false); assert.equal(asked,1);
+});
 test('late loads cannot overwrite edits made in flight', async () => {
     const f=fixture(); let resolve;
     f.context.fetch=()=>new Promise(r=>{resolve=r;});
@@ -135,6 +142,16 @@ test('run preflight blocks missing image and in-flight configuration operations'
         const f=runFixture('save');Object.assign(f.state,patch);
         assert.equal(await f.api.prepareRun(),null);assert.equal(f.saves(),0);
     }
+});
+test('a 3D configuration needs no image, and only it can be checked or meshed alone', async () => {
+    const f=runFixture('saved'); f.state.uploadedImageFilename=null; f.state.configData='dimension: 3\nmesh_3d: {cad: models/a.step}\n';
+    assert.deepEqual({...await f.api.prepareRun()},{configFile:'a.yaml',userId:'fixture',materialLibraryFile:null});
+    assert.deepEqual({...await f.api.prepareRun({action:'mesh'})},{configFile:'a.yaml',meshOnly:true,userId:'fixture',materialLibraryFile:null});
+    f.state.uploadedImageFilename='model.png'; assert.equal('imageFile' in await f.api.prepareRun({action:'check'}),false);
+    f.state.configData='coordinate_system: cartesian';
+    for (const action of ['mesh','check']) assert.equal(await f.api.prepareRun({action}),null);
+    assert.deepEqual(core.inspect('dimension: 3\nsection: {cad: {file: models/a.step, part_data: models/p.json}}',schema,yaml).summary.modelFiles,
+        [{key:'section.cad.file',id:'models/a.step'},{key:'section.cad.part_data',id:'models/p.json'}]);
 });
 test('inspection API agrees with GUI core and rejects non-text input', async t => {
     process.env.OPENMAGFDM_NO_LISTEN='1'; process.env.OPENMAGFDM_SKIP_INIT='1';

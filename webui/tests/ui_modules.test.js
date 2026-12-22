@@ -22,7 +22,7 @@ const modules = new Map(files.map(file => {
             if (node.callee.type === 'Import') info.dynamic.push(resolve(node.arguments[0].value));
             if (node.callee.name === 'loadLibraries') for (const a of node.arguments) if (a.type === 'StringLiteral') info.libraries.add(a.value);
         },
-        ExportNamedDeclaration({node: {declaration: d}}) { for (const n of d.id ? [d.id] : d.declarations.map(x => x.id)) info.exports.add(n.name); },
+        ExportNamedDeclaration({node: {declaration: d, specifiers}}) { for (const s of specifiers) info.exports.add(s.exported.name); if (d) for (const n of d.id ? [d.id] : d.declarations.map(x => x.id)) info.exports.add(n.name); },
         VariableDeclarator({node, scope}) {
             if (node.id.name === 'handlers' && scope.path.isProgram()) for (const p of node.init.properties) info.handlers.add(p.key.name);
         },

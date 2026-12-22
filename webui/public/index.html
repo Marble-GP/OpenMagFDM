@@ -1149,7 +1149,7 @@
         <!-- Header -->
         <header>
             <div class="workspace-brand"><small>Magnetic analysis workspace</small><h1>OpenMagFDM</h1></div>
-            <div class="workspace-user">2D field analysis<br>Workspace: <span id="userIdDisplay"></span></div>
+            <div class="workspace-user">Field analysis<br>Workspace: <span id="userIdDisplay"></span></div>
         </header>
 
         <!-- Tabs Navigation -->
@@ -1281,6 +1281,11 @@
                     <button class="btn-danger" onclick="deleteConfig()">Delete</button>
                     <button class="btn-primary" onclick="saveConfig()">Save</button>
                     <button class="btn-secondary" onclick="saveConfigAs()">Save As...</button>
+                    <select id="template3dSelect" class="btn-secondary" aria-label="New 3D configuration" title="A new configuration for the 3D solver (experimental)" onchange="newFrom3dTemplate(this)">
+                        <option value="">New 3D configuration…</option>
+                        <option value="machine">Rotating machine from a section (runs as it is)</option>
+                        <option value="cad">Whole 3D CAD model (to fill in)</option>
+                    </select>
                     <span style="margin-left: 12px; padding-left: 12px; border-left: 1px solid #dee2e6;
                                 display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap;">
                         <button class="btn-secondary" onclick="openLibraryManager()">Material Library Manager</button>
@@ -1310,13 +1315,26 @@
         <div class="tab-content" id="tab-run">
             <section class="workspace-card" aria-labelledby="reviewHeading">
                 <h2 id="reviewHeading">Execution review</h2>
-                <p id="workspaceReviewNote">Authored settings, before formula evaluation. The selected image below is the image sent to the solver.</p>
+                <p id="workspaceReviewNote">Authored settings, before formula evaluation.</p>
                 <dl class="review-grid" id="workspaceReview"></dl>
                 <button class="btn-secondary" onclick="switchTab('config')">Edit configuration</button>
             </section>
             <div class="run-section">
+                <!-- Left Panel of a 3D configuration: its model files -->
+                <div class="panel only-3d">
+                    <h3>3D model</h3>
+                    <p class="page-intro">The files the configuration names, from this workspace's 3D models and images.</p>
+                    <ul id="model3dFiles" class="jobs-waiting"></ul>
+                    <p id="model3dEmpty" class="page-intro">The configuration names no model yet: section.polygons, section.image.file, section.cad.file, mesh_3d.cad or mesh_3d.msh.</p>
+                    <button class="btn-secondary" onclick="document.getElementById('uploadModel3dInput').click()" title="A polygon section or part data (.json), a section image (.png, .jpg, .bmp), a CAD model (.step, .iges, .brep, .stl) or a Gmsh mesh (.msh)">Upload model or image</button>
+                    <input type="file" id="uploadModel3dInput" accept=".png,.jpg,.jpeg,.bmp,.json,.step,.stp,.iges,.igs,.brep,.stl,.msh" hidden onchange="uploadModel3d(this)">
+                    <div id="model3dStatus"></div>
+                    <div id="model3dContents"></div>
+                    <p id="model3dSolver" class="page-intro"></p>
+                </div>
+
                 <!-- Left Panel: Image Upload -->
-                <div class="panel">
+                <div class="panel only-2d" id="inputImagePanel">
                     <h3>Input Image</h3>
                     <div style="margin-bottom: 10px;">
                         <select id="imageSelect" style="width: 100%; padding: 8px; border: 1px solid #dee2e6; border-radius: 3px;">
@@ -1407,20 +1425,24 @@
                 <!-- Right Panel: Solver Control -->
                 <div class="panel">
                     <h3>Solver Control</h3>
-                    <p class="page-intro">Run with the saved inputs, then open Results to load data and explore plots.</p>
-                    <button class="btn-secondary" onclick="ResultsWorkspace.chooseResult()">Open Results / load data</button>
+                    <p class="page-intro only-2d">Run with the saved inputs, then open Results to load data and explore plots.</p>
+                    <p class="page-intro only-3d">Check the configuration, look at the mesh, then run.</p>
+                    <button class="btn-secondary only-2d" onclick="ResultsWorkspace.chooseResult()">Open Results / load data</button>
 
                     <div class="button-group" style="margin-top: 15px;">
+                        <button class="btn-secondary only-3d" onclick="checkModel3d()" id="checkModel3dBtn" title="Read the configuration and its files as the solver does, without a run">Check configuration</button>
+                        <button class="btn-secondary only-3d" onclick="runMeshOnly()" id="meshOnlyBtn" title="Build and check the mesh and estimate the memory; no fields">Mesh only</button>
                         <button class="btn-primary" onclick="runSolver()" id="solverBtn">Run Solver</button>
                     </div>
                     <div id="solverStatus"></div>
                     <div id="runJobs"></div>
+                    <div id="model3dCheck" class="only-3d"></div>
                     <p><span id="jobsOverview" role="status">Connecting to the job service…</span> <a href="/jobs" onclick="switchTab('jobs'); return false;">Queue, logs and finished jobs</a></p>
                     <p id="jobsResultNotice" role="status"></p>
                 </div>
 
                 <!-- Results Preview (Full Width) -->
-                <div class="panel" style="grid-column: 1 / -1;">
+                <div class="panel only-2d" style="grid-column: 1 / -1;">
                     <h3>Quick Preview</h3>
                     <div class="result-grid" id="previewGrid">
                         <div class="result-plot" id="previewPlot1"></div>

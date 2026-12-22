@@ -47,6 +47,7 @@ step:
 | `core/` | shared state, session, small helpers, on-demand libraries |
 | `shell/` | parts seen on every page: header context, state of the jobs, result list, MCP activity |
 | `pages/` | one entry per page: `handlers`, `init()` (first visit), `enter()` (every visit) |
+| `fem3d/` | what the 3D parts of several pages share |
 | `config/`, `run/`, `jobs/`, `results/`, `plots/`, `files/` | the features of the pages |
 
 - A page is imported on its first visit. Code of another page is reached with

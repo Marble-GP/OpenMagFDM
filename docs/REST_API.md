@@ -96,6 +96,10 @@ retrieved revision. Use a fresh idempotency key per new analysis, reuse on retry
 | `PUT /api/material-libraries/:filename` | JSON `userId,content,expectedRevision` | `{success,filename,revision}` |
 | `POST /api/models` | multipart `userId,model,name?,expectedRevision?` | 3D model file `.json,.step,.stp,.iges,.igs,.brep,.stl,.msh` up to 512 MiB; replacing needs the current revision; `{success,file}` |
 | `GET /api/models/:filename` | query `userId` | The file as a download |
+| `GET /api/models/:filename/contents` | query `userId` | `{success,contents}`: parts of a section, solids of a CAD file (runs Gmsh), groups of a mesh |
+| `GET /api/fem3d` | query `userId` | What the 3D solver can do: `available,version,imageSections,cadSections,gmsh` |
+| `GET /api/fem3d/template` | query `userId,kind` (`machine`, `cad`) | A starter configuration: `content`, and `model:{id,content}` when it needs one |
+| `POST /api/fem3d/check` | JSON `userId,configFile`, optional `materialLibraryFile` | `{success,check}`: the solver's reading of a 3D configuration, without a run |
 | `GET /api/user-files` | query `userId` | `{success,files}` across categories; `kind` is `result3d` for results of the 3D solver |
 | `GET /api/workspace/file` | query `userId,id` | `{success,file}`; absent target is `file:null` |
 | `PUT /api/user-files/rename` | JSON `userId,category,name,newName,revision` | Rename within a category; `{success,file,warning?}` |
@@ -112,7 +116,7 @@ establish physical validity, evaluated expressions, file resolution or convergen
 
 | Method / path | Input | Response |
 |---|---|---|
-| `POST /api/jobs` | JSON `userId,configFile,imageFile,idempotencyKey`, optional `materialLibraryFile` | 202 initially, 200 on retry; `jobId,status,resultId,...` |
+| `POST /api/jobs` | JSON `userId,configFile,imageFile,idempotencyKey`, optional `materialLibraryFile`; 3D (`dimension: 3`) without `imageFile`, optional `meshOnly: true` | 202 initially, 200 on retry; `jobId,status,resultId,...` |
 | `GET /api/jobs` | query `userId` | `{success,jobs}`, newest first, including history |
 | `GET /api/jobs` (current source) | query `userId,view,offset,limit` | Paged active/history view and counts; see below |
 | `GET /api/jobs/:jobId` | query `userId` | State, progress, completion/convergence/warning, `logTail` |
