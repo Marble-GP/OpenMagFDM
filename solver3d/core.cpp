@@ -11,6 +11,8 @@
 namespace omfdm::d3 {
 void require(bool ok, const std::string& message) { if (!ok) throw std::runtime_error(message); }
 std::string digest(const fs::path& path) { return omfdm::inputDigest(path); }
+// Through a stream: YAML::LoadFile takes a narrow name, which loses characters outside the ANSI code page on Windows.
+YAML::Node readYaml(const fs::path& path) { std::ifstream in(path, std::ios::binary); require(bool(in), "Cannot read " + path.u8string()); return YAML::Load(in); }
 Json readJson(const fs::path& path) { std::ifstream in(path); require(bool(in), "Cannot read " + path.u8string()); Json j; in >> j; return j; }
 void writeJson(const fs::path& path, const Json& j) { std::ofstream out(path); out << j.dump(2) << '\n'; require(bool(out), "Cannot write " + path.u8string()); }
 size_t Grid::count() const { return size_t(size[0]) * size[1] * size[2]; }
@@ -53,7 +55,7 @@ double Config::number(const YAML::Node& node) const {
 Config readConfig(const fs::path& path, int step) {
     Config c; c.source = fs::absolute(path); c.step = step; require(step >= 0, "step must be nonnegative");
     c.variables = {{"pi",std::acos(-1.)},{"e",std::exp(1.)},{"mu0",4e-7*std::acos(-1.)}};
-    c.yaml = YAML::LoadFile(c.source.string());
+    c.yaml = readYaml(c.source);
     auto m = c.yaml["model_3d"];
     require(m && m.IsMap() && m["schema_version"].as<int>(0) == 1, "model_3d.schema_version: 1 is required");
     // Resolve only variables needed by the 3D section: unrelated 2D runtime variables remain untouched.

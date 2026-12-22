@@ -25,7 +25,7 @@ VtuArray vtuArray(const std::string& name, const std::string& type, int componen
 inline void writeVtu(const fs::path& path, const std::vector<double>& points, size_t cells, const std::vector<int64_t>& connectivity,
                      const std::vector<int64_t>& offsets, const std::vector<uint8_t>& types, const std::vector<VtuArray>& cellData) {
     std::ofstream f(path, std::ios::binary);
-    require(bool(f), "Cannot write " + path.string());
+    require(bool(f), "Cannot write " + path.u8string());
     std::vector<VtuArray> blocks;
     blocks.push_back(vtuArray("Points", "Float64", 3, points));
     blocks.push_back(vtuArray("connectivity", "Int64", 1, connectivity));
@@ -51,6 +51,6 @@ inline void writeVtu(const fs::path& path, const std::vector<double>& points, si
         f.write(b.bytes.data(), std::streamsize(n));
     }
     f << "\n</AppendedData>\n</VTKFile>\n";
-    require(bool(f), "Cannot write " + path.string());
+    require(bool(f), "Cannot write " + path.u8string());
 }
 } // namespace omfdm::d3

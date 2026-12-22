@@ -1,5 +1,6 @@
 #include "core.h"
 #include "operators.h"
+#include "vtu.h"
 #include <fstream>
 #include <iostream>
 #include <cmath>
@@ -58,6 +59,11 @@ int main(int argc,char** argv){try{
     auto yaml=root/"shared.yaml";{std::ofstream o(yaml);o<<"variables:\n  excitation: 2\n  unused_2d: $A*$N\nmaterial_presets:\n  copper: {conductivity: 10, magnetization: {Br: 1, angle: 0}}\nmaterials:\n  copper: {preset: copper, rgb: [255,0,0], jz: '$A', magnetization: {angle: 1}}\nmodel_3d:\n  schema_version: 1\n  geometry: {voxels: ring.vti, manifest: ring-manifest.json}\n  regions:\n    wire: {solid_ids: [1], material: copper}\n  coils:\n    - name: wire\n      regions: [wire]\n      model: bulk_dc\n      current: $excitation*cos(pi*$step)\n      cut: {faces: cut.json}\n";}
     auto config=readConfig(yaml,1);near(config.coils[0].current,-2,1e-12,"shared expression and step");near(config.materials.at("copper")["magnetization"]["Br"].as<double>(),1,0,"preset deep merge");near(config.materials.at("copper")["magnetization"]["angle"].as<double>(),1,0,"preset override");
     auto frozen=snapshot(config,root/"snapshot");check(frozen.voxels!=config.voxels&&digest(frozen.voxels)==digest(config.voxels),"input snapshot");
+    { // names outside any one ANSI code page
+        const fs::path other=root/fs::u8path("\xE7\xB5\x90\xE6\x9E\x9C\xC5\x91");fs::create_directories(other);const fs::path named=root/fs::u8path("\xE7\xB5\x90\xE6\x9E\x9C\xC5\x91.yaml");fs::copy_file(yaml,named);
+        near(readConfig(named,1).coils[0].current,-2,1e-12,"configuration with a non-ASCII name");snapshot(readConfig(named,1),other/"snapshot");
+        writeVtu(other/"cell.vtu",{0,0,0,1,0,0,0,1,0},1,{0,1,2},{3},{5},{});check(fs::file_size(other/"cell.vtu")>0,"VTU in a folder with a non-ASCII name");
+    }
     auto mutate=[&](const std::string& name,const std::function<void(YAML::Node)>& edit){auto node=YAML::LoadFile(yaml.string());edit(node);auto file=root/name;{std::ofstream o(file);o<<node;}rejects([&]{readConfig(file);},name);};
     mutate("bad-turns.yaml",[](YAML::Node n){n["model_3d"]["coils"][0]["turns"]=2;});
     mutate("bad-variable.yaml",[](YAML::Node n){n["model_3d"]["coils"][0]["current"]="$A";});

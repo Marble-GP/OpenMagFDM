@@ -15,6 +15,7 @@ using Vec = std::array<double, 3>;
 using Index = std::array<int, 3>;
 void require(bool condition, const std::string& message);
 std::string digest(const fs::path& path);
+YAML::Node readYaml(const fs::path& path);
 Json readJson(const fs::path& path);
 void writeJson(const fs::path& path, const Json& value);
 struct Grid {

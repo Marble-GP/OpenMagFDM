@@ -89,7 +89,7 @@ Config snapshot(const Config& c,const fs::path& folder){
     require(!fs::exists(folder),"Output already exists; choose a new directory");require(fs::create_directories(folder/".inputs"),"Cannot create snapshot");
     Json manifest={{"version",1},{"solverVersion","3d-preprocessor-0.1.0"},{"step",c.step},{"files",Json::array()}};
     auto copy=[&](const fs::path& source,const std::string& name){auto target=folder/".inputs"/name;auto hash=digest(source);fs::copy_file(source,target);require(digest(target)==hash&&digest(source)==hash,"Input changed during snapshot");manifest["files"].push_back({{"path",".inputs/"+name},{"sha256",hash},{"source",source.u8string()}});return name;};
-    copy(c.source,"source-config.yaml");auto yaml=YAML::LoadFile((folder/".inputs/source-config.yaml").string());auto m=yaml["model_3d"];
+    copy(c.source,"source-config.yaml");auto yaml=readYaml(folder/".inputs/source-config.yaml");auto m=yaml["model_3d"];
     m["geometry"]["voxels"]=copy(c.voxels,"model.vti");m["geometry"]["manifest"]=copy(c.manifest,"voxel-manifest.json");
     for(size_t i=0;i<c.coils.size();++i){const auto& coil=c.coils[i];auto n=m["coils"][i];if(!coil.cut.empty())n["cut"]["faces"]=copy(coil.cut,coil.name+"-cut.json");else{n["terminals"]["inlet"]["faces"]=copy(coil.inlet,coil.name+"-inlet.json");n["terminals"]["outlet"]["faces"]=copy(coil.outlet,coil.name+"-outlet.json");}}
     auto config=folder/".inputs/config.yaml";{auto out=output(config);out<<yaml;}

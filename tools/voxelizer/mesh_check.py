@@ -39,6 +39,8 @@ def read_vti(path):
     for tag in re.finditer(r"<DataArray[^>]*>", head[head.index("<CellData"):]):
         text = tag.group(0)
         name = re.search(r'Name="([^"]*)"', text).group(1)
+        if 'type="UInt32"' not in text:
+            continue  # the mix_fraction and mix_normal arrays of --subsample are Float32
         offset = int(re.search(r'offset="(\d+)"', text).group(1))
         length = struct.unpack_from("<Q", data, offset)[0]
         arrays[name] = np.frombuffer(data, dtype="<u4", count=length // 4, offset=offset + 8).reshape(n[2], n[1], n[0])
@@ -100,7 +102,7 @@ def main():
     out.mkdir(parents=True, exist_ok=True)
     n, spacing, origin, arrays = read_vti(root / "model.vti")
     solid = arrays["solid_id"]
-    manifest = json.loads((root / "manifest.json").read_text())
+    manifest = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
     ids = int(solid.max())
     colours = palette(ids)
     failures = []

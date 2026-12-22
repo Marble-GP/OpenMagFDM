@@ -6,8 +6,10 @@
 #include <omp.h>
 #endif
 using namespace omfdm::d3;
-int main(int argc,char** argv){try{
-    if(argc<2||std::string(argv[1])=="--help"){
+// argv: the command line in UTF-8, the program first
+static int run(const std::vector<std::string>& argv){try{
+    const int argc=int(argv.size());
+    if(argc<2||argv[1]=="--help"){
         std::cout<<"MagFDM3D 0.1.0 - experimental current-source preprocessor (no magnetic solve)\n"
         "  validate --config FILE [--step N]\n  prepare-current --config FILE --output NEW_DIRECTORY [--step N]\n"
         "  select-faces --config FILE --coil NAME --output NEW_JSON --point X,Y,Z --normal X,Y,Z\n"
@@ -37,3 +39,9 @@ int main(int argc,char** argv){try{
         auto result=prepareCurrent(grid,domain,coil);saveResult(folder/coil.name,grid,domain,result);accepted=accepted&&result.accepted;summary["coils"].push_back({{"name",coil.name},{"accepted",result.accepted}});std::cout<<coil.name<<": "<<result.diagnostics.dump()<<'\n';}
     if(command=="prepare-current"){summary["accepted"]=accepted;writeJson(folder/"result.json",summary);}return accepted?0:2;
 }catch(const std::exception& e){std::cerr<<"MagFDM3D: "<<e.what()<<'\n';return 1;}}
+#ifdef _WIN32
+// the narrow command line loses every character outside the ANSI code page
+int wmain(int argc,wchar_t** argv){std::vector<std::string> args;for(int i=0;i<argc;++i)args.push_back(fs::path(argv[i]).u8string());return run(args);}
+#else
+int main(int argc,char** argv){return run(std::vector<std::string>(argv,argv+argc));}
+#endif
