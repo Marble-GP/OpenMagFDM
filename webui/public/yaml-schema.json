@@ -17,7 +17,7 @@
       "validParents": ["solver"]
     },
     "force_method": {
-      "description": "FDM Forces rows: 'virtual_work' (default; every calc_force material gets the virtual work of a rigid motion of its pixels, touching other bodies, a side or a periodic seam or not) or 'amperian' (the Distributed Amperian rows of v1.8; a magnetised calc_force body must not touch a non-periodic side).",
+      "description": "FDM Forces rows: 'virtual_work' (default; every calc_force material gets the virtual work of a rigid motion of its pixels, touching other bodies, a side or a periodic seam or not) or 'amperian' (the Distributed Amperian rows of v1.8; a magnetised calc_force body must not touch a non-periodic side). The FEM ignores it.",
       "values": ["virtual_work", "amperian"],
       "example": "force_method: virtual_work",
       "validParents": ["fdm"]
@@ -77,7 +77,7 @@
       "validParents": ["mesh"]
     },
     "max_nodes": {
-      "description": "FEM mesh node budget (default 2000000): a larger mesh stops with FEM_MESH_TOO_LARGE.",
+      "description": "FEM mesh node budget (default 2000000): a larger mesh stops with FEM_MESH_TOO_LARGE. Unless it is set, the automatic force refinement stops at 200000 nodes.",
       "type": "integer",
       "example": "max_nodes: 2000000",
       "validParents": ["mesh"]

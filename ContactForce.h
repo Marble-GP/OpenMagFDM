@@ -23,6 +23,13 @@
 // All weights add up to one at every pixel, so the rows, the other bodies and
 // the sides balance exactly, and a lone body feels nothing from itself.
 //
+// A body of non-magnetic pixels only (a coil) gets its Lorentz force instead,
+// the sum of J x B over its pixels, and the rest of its virtual work goes to
+// the magnetic bodies it touches (as the 2D FEM and the 3D solver): the face
+// tractions between a coil and iron are a small difference of large iron
+// stresses, and the slot coils of a test machine came out 30 % off. Coils that
+// touch no magnetic body keep their Lorentz force only.
+//
 // Where g changes matters on a pixel grid. A face on the staircase surface of
 // a permeable body carries a large traction that swings from face to face at
 // the corners; it cancels only when the whole surface is weighted alike (a
@@ -38,6 +45,7 @@
 #include <Eigen/Dense>
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <limits>
 #include <map>
 #include <stdexcept>
@@ -79,11 +87,12 @@ struct ContactInput {
     // source magnetisation (global x/y components) and B (Bx, By or the local
     // Br, Btheta in polar coordinates).
     Eigen::MatrixXd az, nu, mx, my, b1, b2;
+    Eigen::MatrixXd jz; // current density of the pixels (the Lorentz rows)
     // Per pixel (row-major y * cols + x): configured material (-1: none, e.g.
     // an anti-aliased shade) and whether the pixel is a solid (a current, a
-    // magnetisation or mu != mu0).
+    // magnetisation or mu != mu0), and a magnetic one (the last two).
     std::vector<int> material;
-    std::vector<char> solid;
+    std::vector<char> solid, magnetic;
     std::vector<char> calcForce; // per material
 };
 
@@ -110,10 +119,14 @@ inline ContactResult contactVirtualWork(const ContactInput& in, const ContactGri
         || (g.polar && (g.rStart < 0 || g.periodic1))
         || (g.anti1 && !g.periodic1) || (g.anti2 && !g.periodic2))
         throw std::invalid_argument("Invalid contact force grid");
-    for (const auto* m : {&in.az, &in.nu, &in.mx, &in.my, &in.b1, &in.b2})
+    for (const auto* m : {&in.az, &in.nu, &in.mx, &in.my, &in.b1, &in.b2, &in.jz}) {
         if (m->rows() != rows || m->cols() != cols)
             throw std::invalid_argument("Invalid contact force arrays");
-    if ((int)in.material.size() != N || (int)in.solid.size() != N)
+        const double* v = m->data();
+        for (int k = 0; k < N; ++k)
+            if (!std::isfinite(v[k])) throw std::invalid_argument("Invalid contact force arrays: the field is not finite");
+    }
+    if ((int)in.material.size() != N || (int)in.solid.size() != N || (int)in.magnetic.size() != N)
         throw std::invalid_argument("Invalid contact force pixel maps");
     ContactResult out;
     out.body.assign(nMat, ContactLoad{});
@@ -214,13 +227,55 @@ inline ContactResult contactVirtualWork(const ContactInput& in, const ContactGri
         stepD[x] = std::hypot(g.h1, mid); // between columns x and x + 1
     }
     const double inf = std::numeric_limits<double>::infinity();
-    auto distance = [&](auto&& seed, std::vector<double>& d) {
+    // One sweep of the pixel rows, up (dir 1) or down (-1): the shortest path
+    // through the row before and along the row (old: a buffer of one row).
+    auto sweepRows = [&](std::vector<double>& d, int dir, std::vector<double>& old) {
+        bool changed = false;
+        const int last = cols - 1;
+        for (int i = 0; i < rows; ++i) {
+            const int y = dir > 0 ? i : rows - 1 - i;
+            double* c = d.data() + (size_t)y * cols;
+            std::memcpy(old.data(), c, sizeof(double) * cols);
+            int before = y - dir;
+            if (before < 0 || before >= rows) before = g.periodic2 ? (before + rows) % rows : -1;
+            if (before >= 0) {
+                const double* p = d.data() + (size_t)before * cols;
+                const double *t = stepT.data(), *s = stepD.data();
+                auto lower = [](double a, double b) { return a < b ? a : b; };
+                for (int x = 0; x < cols; ++x) c[x] = lower(p[x] + t[x], c[x]);
+                for (int x = 1; x < cols; ++x) c[x] = lower(p[x - 1] + s[x - 1], c[x]);
+                for (int x = 0; x < last; ++x) c[x] = lower(p[x + 1] + s[x], c[x]);
+                if (g.periodic1) {
+                    c[0] = lower(p[last] + s[last], c[0]);
+                    c[last] = lower(p[0] + s[last], c[last]);
+                }
+            }
+            double carry = !g.periodic1 ? inf : dir > 0 ? c[last] : c[0];
+            for (int j = 0; j < cols; ++j) {
+                const int x = dir > 0 ? j : last - j;
+                carry += g.h1;
+                if (carry < c[x]) c[x] = carry;
+                else carry = c[x];
+            }
+            changed = changed || std::memcmp(old.data(), c, sizeof(double) * cols) != 0;
+        }
+        return changed;
+    };
+    auto distance = [&](const std::vector<int>& seeds, std::vector<double>& d) {
         d.assign(N, inf);
-        for (int k = 0; k < N; ++k) if (seed(k)) d[k] = 0.0;
+        for (int k : seeds) d[k] = 0.0;
+        if (!g.geodesic) {
+            std::vector<double> old(cols);
+            for (int sweep = 0; sweep < 1000; ++sweep) {
+                const bool up = sweepRows(d, 1, old), down = sweepRows(d, -1, old);
+                if (!up && !down) break;
+            }
+            return;
+        }
         for (int sweep = 0; sweep < 1000; ++sweep) {
             bool changed = false;
             auto relax = [&](int k, int n, double w) {
-                if (g.geodesic && in.solid[k]) return;
+                if (in.solid[k]) return;
                 if (n >= 0 && d[n] + w < d[k]) { d[k] = d[n] + w; changed = true; }
             };
             for (int y = 0; y < rows; ++y) for (int x = 0; x < cols; ++x) {
@@ -247,19 +302,25 @@ inline ContactResult contactVirtualWork(const ContactInput& in, const ContactGri
         if (g.power == 4.0) { const double q = 1.0 / (d * d); return q * q; }
         return g.power == 1.0 ? 1.0 / d : std::pow(d, -g.power);
     };
-    // Seeds of a set of solids: its pixels and its skin, the air pixels that
-    // touch them (8 neighbours).
-    auto touchesSet = [&](int p, auto&& member) {
-        if (in.solid[p]) return member(p);
-        if (member(p)) return true;
-        if (!g.skin) return false;
-        const int y = p / cols, x = p % cols;
+    // Seeds of the clusters, of the pieces and of the sides: the pixels of
+    // the set and its skin, the air pixels that touch them (8 neighbours).
+    std::vector<std::vector<int>> clusterSeeds(nC), pieceSeeds(K);
+    std::vector<int> wallSeeds;
+    for (int k = 0; k < N; ++k) {
+        if (wall[k]) wallSeeds.push_back(k);
+        if (!in.solid[k]) continue;
+        auto seed = [&](int p) {
+            clusterSeeds[cluster[k]].push_back(p);
+            if (piece[k] >= 0) pieceSeeds[piece[k]].push_back(p);
+        };
+        seed(k);
+        if (!g.skin) continue;
+        const int y = k / cols, x = k % cols;
         for (int dy = -1; dy <= 1; ++dy) for (int dx = -1; dx <= 1; ++dx) {
             const int n = neighbour(y, x, dy, dx);
-            if (n >= 0 && in.solid[n] && member(n)) return true;
+            if (n >= 0 && !in.solid[n]) seed(n);
         }
-        return false;
-    };
+    }
     // Pass 1: per free pixel the sum of w(d) over all sets of solids, every
     // cluster in order and the sides last (a batch of fields at a time: the
     // same sum for any thread count and whatever the marking of the clusters).
@@ -287,14 +348,16 @@ inline ContactResult contactVirtualWork(const ContactInput& in, const ContactGri
             for (int i = 0; i < n; ++i) {
                 const int c = first + i;
                 if (c == nC) {
-                    if (anyWall) distance([&](int p) { return wall[p] != 0; }, field[i]);
+                    if (anyWall) distance(wallSeeds, field[i]);
                     else field[i].assign(N, inf);
                 } else {
-                    distance([&](int p) { return touchesSet(p, [&](int q) { return cluster[q] == c; }); }, field[i]);
+                    distance(clusterSeeds[c], field[i]);
                 }
             }
-            for (int i = 0; i < n; ++i)
-                for (int p = 0; p < N; ++p) {
+            // per pixel the sets in order
+            #pragma omp parallel for schedule(static)
+            for (int p = 0; p < N; ++p)
+                for (int i = 0; i < n; ++i) {
                     if (field[i][p] == inf) continue;
                     total[p] += inv(field[i][p]);
                     if (g.blend == 1) offer(p, field[i][p], first + i);
@@ -373,8 +436,8 @@ inline ContactResult contactVirtualWork(const ContactInput& in, const ContactGri
         if (P == 1) w[0].assign(N, 0.0);
         #pragma omp parallel for schedule(dynamic, 1)
         for (int i = 0; i <= P; ++i) {
-            if (i == P) distance([&](int p) { return touchesSet(p, [&](int q) { return cluster[q] == c; }); }, w[P]);
-            else if (P > 1) distance([&](int p) { return touchesSet(p, [&](int q) { return piece[q] == pk[i]; }); }, w[i]);
+            if (i == P) distance(clusterSeeds[c], w[P]);
+            else if (P > 1) distance(pieceSeeds[pk[i]], w[i]);
         }
         // Weights in place of the distances.
         #pragma omp parallel for schedule(static)
@@ -446,6 +509,65 @@ inline ContactResult contactVirtualWork(const ContactInput& in, const ContactGri
                 ContactLoad& l = pieceLoad[pk[i]];
                 l.fx += acc[0]; l.fy += acc[1]; l.torque += acc[2];
             }
+    }
+    // Plain pieces (non-magnetic pixels only; an anti-aliased shade counts as
+    // the material it joined): the Lorentz force of their currents. The rest
+    // of their virtual work goes to the magnetic pieces they touch, by contact
+    // length; else (touching at a corner, or through another coil) to those of
+    // their cluster, by contact length with its plain pieces, else in equal
+    // shares: the sum of a cluster with a magnetic piece stays its virtual work.
+    std::vector<char> plain(K, 1);
+    for (int k = 0; k < N; ++k)
+        if (piece[k] >= 0 && in.magnetic[k] && (in.material[k] >= 0 || pieceBody[piece[k]] == nMat)) plain[piece[k]] = 0;
+    if (std::find(plain.begin(), plain.end(), 1) != plain.end()) {
+        std::vector<ContactLoad> lorentz(K);
+        std::map<std::pair<int,int>, double> contact; // length between a plain and a magnetic piece
+        for (int y = 0; y < rows; ++y) for (int x = 0; x < cols; ++x) {
+            const int a = at(y, x);
+            if (piece[a] < 0) continue;
+            for (int dir = 0; dir < 2; ++dir) {
+                const int b = neighbour(y, x, dir, 1 - dir);
+                if (b < 0 || piece[b] < 0 || plain[piece[a]] == plain[piece[b]]) continue;
+                const double length = dir ? g.h1 : (g.polar ? radius(x) + 0.5 * g.h1 : 1.0) * g.h2;
+                contact[plain[piece[a]] ? std::make_pair(piece[a], piece[b]) : std::make_pair(piece[b], piece[a])] += length;
+            }
+            const double j = in.jz(y, x);
+            if (!plain[piece[a]] || j == 0.0) continue;
+            // the cell of the pixel (half of it on a side through its centre)
+            double area = (g.polar ? radius(x) : 1.0) * g.h1 * g.h2;
+            if ((x == 0 && g.half1[0]) || (x == cols - 1 && g.half1[1])) area *= 0.5;
+            if ((y == 0 && g.half2[0]) || (y == rows - 1 && g.half2[1])) area *= 0.5;
+            ContactLoad& l = lorentz[piece[a]];
+            const double f1 = -j * in.b2(y, x) * area, f2 = j * in.b1(y, x) * area;
+            if (g.polar) {
+                const double th = g.thetaOffset + y * g.h2, c = std::cos(th), s = std::sin(th);
+                l.fx += f1 * c - f2 * s; l.fy += f1 * s + f2 * c; l.torque += radius(x) * f2;
+            } else {
+                l.fx += f1; l.fy += f2; l.torque += x * g.h1 * f2 - y * g.h2 * f1;
+            }
+        }
+        std::vector<double> plainContact(K, 0.0), share(K);
+        for (const auto& kv : contact) plainContact[kv.first.second] += kv.second;
+        for (int k = 0; k < K; ++k) {
+            if (!plain[k]) continue;
+            const double dx = pieceLoad[k].fx - lorentz[k].fx, dy = pieceLoad[k].fy - lorentz[k].fy,
+                         dt = pieceLoad[k].torque - lorentz[k].torque;
+            double sum = 0.0;
+            for (int rule = 0; rule < 3 && !(sum > 0.0); ++rule)
+                for (int j = 0; j < K; ++j) {
+                    share[j] = 0.0;
+                    if (plain[j] || pieceCluster[j] != pieceCluster[k]) continue;
+                    if (rule == 0) { const auto it = contact.find({k, j}); share[j] = it == contact.end() ? 0.0 : it->second; }
+                    else share[j] = rule == 1 ? plainContact[j] : 1.0;
+                    sum += share[j];
+                }
+            for (int j = 0; j < K && sum > 0.0; ++j) {
+                if (share[j] == 0.0) continue;
+                const double s = share[j] / sum;
+                pieceLoad[j].fx += s * dx; pieceLoad[j].fy += s * dy; pieceLoad[j].torque += s * dt;
+            }
+            pieceLoad[k] = lorentz[k];
+        }
     }
     for (int k = 0; k < K; ++k) {
         for (ContactLoad* l : {pieceBody[k] < nMat ? &out.body[pieceBody[k]] : nullptr, &out.clusters[pieceCluster[k]].load}) {

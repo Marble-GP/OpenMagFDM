@@ -293,10 +293,11 @@ or a periodic seam or not.
   with the magnet, else with the non-magnetic body, else with both bodies
   (iron on iron), so its shear on a magnet follows the magnetisation.
 - A body of non-magnetic materials only (a coil) gets its Lorentz force
-  (current density times B over its area). The rest of its virtual work goes
-  to the magnetic bodies it touches (else to those of its group), so a
-  `_GROUP` row with iron or a magnet in it is unchanged; touching coils alone
-  sum their Lorentz forces.
+  (current density times B over its area); with a current, `mu_r` within
+  0.001 of 1 counts as non-magnetic (copper's 0.999991). The rest of its
+  virtual work goes to the magnetic bodies it touches (else to those of its
+  group), so a `_GROUP` row with iron or a magnet in it is unchanged; touching
+  coils alone sum their Lorentz forces.
 - On a side the boundary under the body moves with it. On a periodic or
   anti-periodic seam the body continues on the other side, so a rotor of a
   sector model that reaches the inner radius and the seams gets its torque
@@ -314,7 +315,14 @@ or a periodic seam or not.
 - The automatic force refinement stops when the forces of the groups change
   less than `force_tolerance` between two rounds. On a very coarse image
   (a few pixels across the air gap) it can stop early; set
-  `solver.fem.mesh.max_spacing` or the refinement rounds for such models.
+  `solver.fem.mesh.max_spacing` or the refinement rounds for such models. It
+  also stops before a mesh of more than 200000 nodes (status `node_limit` in
+  `fem_report.json`), because it runs in every step and every parallel chunk;
+  setting `max_nodes` replaces that limit.
+- The force on a small body far from the others follows the mesh close to it.
+  On a coarse mesh without refinement such a row had an error of about 3 %
+  where v1.8.0 had 1 %; with the automatic refinement most rows stay within
+  about 2 %. Give such a body a `fem_max_spacing`.
 
 Known limits:
 
@@ -325,6 +333,9 @@ Known limits:
 - Anti-periodic theta over the full turn is not supported.
 - FEM and FDM results differ by their discretisation error, mostly the field
   mesh; refine both for a comparison.
+- A polar sector that reaches the axis (`r_start: 0`) often fails with
+  `FEM_MESH_FAILED` (minimum angle, inverted triangles) when the image has
+  narrow pixels at the axis; use a small positive `r_start`.
 
 ## Force, flux and output
 
@@ -339,6 +350,9 @@ rows when every member has `calc_force`).
 FDM forces:
 
 - Between touching bodies the row is the force across a vanishing air gap.
+- A body of non-magnetic materials only (a coil) gets its Lorentz force; the
+  magnetic bodies it touches get the rest of its virtual work, so their
+  `_GROUP` row is unchanged.
 - On a side the boundary under the body moves with it; on a periodic or
   anti-periodic seam the body continues on the other side (a sector rotor on
   the inner radius gets its torque).
@@ -351,7 +365,12 @@ FDM forces:
 - `solver.fdm.force_method: amperian` gives the Distributed Amperian rows of
   v1.8 instead (`virtual_work` is the default). There a magnetised
   `calc_force` body must not touch a non-periodic side, and the rows of
-  touching materials are a decomposition of their `_GROUP` row.
+  touching materials are a decomposition of their `_GROUP` row. Any other
+  value is an error; the FEM ignores the key.
+- Of materials with the same `rgb` the last one holds the pixels, in the field
+  and in the forces.
+- A transient run without `Forces` in its exported fields does not evaluate
+  the forces.
 
 Legacy Maxwell-stress implementations remain research APIs but are not the
 default export path.

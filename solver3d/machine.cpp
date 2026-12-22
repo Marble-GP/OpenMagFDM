@@ -611,7 +611,9 @@ MachineSolution QuasiStaticMachine::solveStep(const MachineState& state, bool wa
             forceClass[p] = rotorTriangle_[t] ? 2 : 1;
         if (bodies && (carries || magnetised)) {
             prismBody[p] = model_.faceBody[size_t(f)] >= 0 ? model_.faceBody[size_t(f)] : model_.bodies;
-            prismKind[p] = !magnetised ? kNonMagnetic : magnet ? kMagnet : kSoft;
+            // a conductor's own weak susceptibility (copper: mu_r 0.999991) makes no iron of a coil
+            const bool conductor = carries && !m.bh && !magnet && std::abs(m.mur - 1) <= 1e-3;
+            prismKind[p] = !magnetised || conductor ? kNonMagnetic : magnet ? kMagnet : kSoft;
         }
         if (!inside) continue;
         pm.nu[p] = 1 / (kMu0 * m.mur);

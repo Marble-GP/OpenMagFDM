@@ -661,9 +661,9 @@ stack [N, N m], torques about the origin (the rotation axis is z).
 - The bottom and top planes are boundary when the air layers keep the iron and
   magnets off them (coil sides may run through them, as `extended` coil ends
   do); iron that reaches them (an extruded model) leaves them free.
-- A coil's row (any material with `mu_r` 1, no B-H curve and no magnet) is the
-  Lorentz force on its current, ring ends excluded; the iron it lies on gets
-  the rest of their joint force.
+- A coil's row (a material with a current, `mu_r` within 0.001 of 1, no B-H
+  curve and no magnet) is the Lorentz force on its current, ring ends excluded;
+  the iron it lies on gets the rest of their joint force.
 - `_other` is the sum of the materials without `calc_force`, the end rings
   and the boundary: all rows of a step add up to zero.
 

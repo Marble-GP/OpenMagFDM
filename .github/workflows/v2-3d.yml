@@ -8,6 +8,9 @@ on:
   push:
     branches: ['feature/v2-3d*']
     paths:
+      - '*.cpp'
+      - '*.h'
+      - 'tests/**'
       - 'solver3d/**'
       - 'tools/voxelizer/**'
       - 'CMakeLists.txt'
@@ -17,6 +20,9 @@ on:
       - '.github/workflows/v2-3d.yml'
   pull_request:
     paths:
+      - '*.cpp'
+      - '*.h'
+      - 'tests/**'
       - 'solver3d/**'
       - 'tools/voxelizer/**'
       - 'CMakeLists.txt'
@@ -64,6 +70,11 @@ jobs:
       env:
         OMFDM_REQUIRE_GMSH: 1
       run: ctest --test-dir build --output-on-failure
+
+    - name: Build the 2D solver without OpenMP
+      run: |
+        cmake -B build_serial -DCMAKE_BUILD_TYPE=${{env.BUILD_TYPE}} -DCMAKE_DISABLE_FIND_PACKAGE_OpenMP=ON
+        cmake --build build_serial -j$(nproc) --target MagFDMsolver
 
     - uses: actions/setup-node@v6
       with:

@@ -3,6 +3,27 @@
 All notable user-facing changes are summarized here. Detailed technical
 investigations remain under `docs/archive/research/`.
 
+## Unreleased
+
+- Forces on every `calc_force` material, in the FDM and the FEM: the virtual
+  work of a rigid motion of it, whether it touches other bodies, a side of the
+  domain or a periodic seam or not. v1.8.0 skipped such bodies, among them
+  sector rotors. Between touching bodies the row is the force across a
+  vanishing air gap; a coil (also one with copper's `mu_r`) gets its Lorentz
+  force. `_GROUP` rows remain.
+- The FDM's Forces rows are now virtual work by default, so their values
+  differ from v1.8.0; `solver.fdm.force_method: amperian` gives the former
+  Distributed Amperian rows. FEM rows also changed: free bodies share the
+  motion of the air by the fourth power of the distance (was the first).
+- FEM: `max_nodes` is 2000000 by default (was 200000) and large meshes solve
+  their Newton steps iteratively. The automatic force refinement still stops at
+  200000 nodes unless `max_nodes` is set.
+- FDM: a magnet that shares its `rgb` with a later material no longer
+  magnetises that material's pixels.
+- Experimental: a 3D magnetostatic solver `MagFEM3D` (rotating machines from
+  sections, whole 3D models; `docs/CONFIGURATION_3D.md`) and 3D analyses
+  through MCP. Not built by default (`OMFDM_BUILD_3D`).
+
 ## 1.8.0 — 2026-12-10
 
 - Make the image-based 2D FEM engine (`solver.engine: fem`) run the FDM's

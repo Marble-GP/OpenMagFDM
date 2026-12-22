@@ -423,8 +423,11 @@ void MagneticFieldAnalyzer::loadConfig(const std::string& config_path) {
         this->config_path = config_path;  // retained for DD sub-domain base-config reload
         std::cout << "Configuration loaded from: " << config_path << std::endl;
 
-        // Refuse a bad force method before the solve, not after it.
-        if (config["solver"] && config["solver"]["fdm"] && config["solver"]["fdm"]["force_method"]) {
+        // Refuse a bad force method before the solve, not after it. (The FEM
+        // reads its configuration through this class too, and has no such key.)
+        const bool fdmEngine = !config["solver"] || !config["solver"]["engine"]
+            || config["solver"]["engine"].as<std::string>() != "fem";
+        if (fdmEngine && config["solver"] && config["solver"]["fdm"] && config["solver"]["fdm"]["force_method"]) {
             const std::string method = config["solver"]["fdm"]["force_method"].as<std::string>();
             if (method != "virtual_work" && method != "amperian")
                 throw std::invalid_argument("solver.fdm.force_method must be virtual_work or amperian, not '" + method + "'");
@@ -2150,6 +2153,13 @@ void MagneticFieldAnalyzer::computeMagnetizationGrids(int step) {
             }
         }
         cv::Vec3b rgb(rgb_vec[0], rgb_vec[1], rgb_vec[2]);
+        // Of materials sharing a colour the last one holds the pixels, as in mu_map and jz_map.
+        std::string holder;
+        for (const auto& mat : config["materials"]) {
+            const auto c = mat.second["rgb"].as<std::vector<int>>(std::vector<int>{255, 255, 255});
+            if (c[0] == rgb_vec[0] && c[1] == rgb_vec[1] && c[2] == rgb_vec[2]) holder = mat.first.as<std::string>();
+        }
+        if (holder != mat_name) continue;
 
         const bool is_array_pattern = (mc.pattern == "radial_array" || mc.pattern == "parallel_array");
         if (mc.pattern == "polar_anisotropy" || is_array_pattern) {
@@ -10205,6 +10215,10 @@ void MagneticFieldAnalyzer::calculateForceDistributedAmperian(int step, double s
     cv::Mat flipped;
     cv::flip(image, flipped, 0);
     std::cout << "\n=== Amperian force: body-local free, permanent and face-induced currents ===\n";
+    // Of materials sharing a colour the last one holds the pixels, as in the field.
+    std::map<std::vector<int>, std::string> holder;
+    for (const auto& material : config["materials"])
+        holder[material.second["rgb"].as<std::vector<int>>(std::vector<int>{255,255,255})] = material.first.as<std::string>();
     for (const auto& material : config["materials"]) {
         const auto& props = material.second;
         if (!props["calc_force"].as<bool>(false)) continue;
@@ -10214,7 +10228,8 @@ void MagneticFieldAnalyzer::calculateForceDistributedAmperian(int step, double s
         result.rgb = cv::Scalar(rgb[0],rgb[1],rgb[2]);
         Eigen::MatrixXd dn = Eigen::MatrixXd::Zero(rows,cols);
         Eigen::MatrixXd mx = dn, my = dn, jf = dn;
-        for (int y=0; y<rows; ++y) for (int x=0; x<cols; ++x) {
+        const bool holds = holder.at(rgb) == result.material_name;
+        for (int y=0; holds && y<rows; ++y) for (int x=0; x<cols; ++x) {
             const int row = transpose ? x : y, col = transpose ? y : x;
             const cv::Vec3b pixel = flipped.at<cv::Vec3b>(row,col);
             if (pixel[0]!=rgb[0] || pixel[1]!=rgb[1] || pixel[2]!=rgb[2]) continue;
@@ -10278,7 +10293,7 @@ void MagneticFieldAnalyzer::calculateForceGroupsAmperian(const Eigen::MatrixXd& 
         const cv::Vec3b pixel = flipped.at<cv::Vec3b>(row, col);
         const size_t k = static_cast<size_t>(y) * cols + x;
         for (size_t m = 0; m < mats.size(); ++m)
-            if (pixel[0] == mats[m].rgb[0] && pixel[1] == mats[m].rgb[1] && pixel[2] == mats[m].rgb[2]) { material[k] = (int)m; break; }
+            if (pixel[0] == mats[m].rgb[0] && pixel[1] == mats[m].rgb[1] && pixel[2] == mats[m].rgb[2]) material[k] = (int)m; // the last one, as the field
         const double mu = mu_map(row, col);
         body[k] = std::fabs(mu / MU_0 - 1.0) > 1e-9 || jz_map(row, col) != 0.0 ||
                   (magnetized && (Mx_map(row, col) != 0.0 || My_map(row, col) != 0.0)) ||
@@ -10398,9 +10413,10 @@ void MagneticFieldAnalyzer::calculateForceContactVirtualWork(int step) {
     in.b2 = normalized(g.polar ? Btheta : By);
     const int rows = static_cast<int>(in.az.rows()), cols = static_cast<int>(in.az.cols());
     in.nu = Eigen::MatrixXd::Zero(rows, cols);
-    in.mx = in.nu; in.my = in.nu;
+    in.mx = in.nu; in.my = in.nu; in.jz = in.nu;
     in.material.assign(static_cast<size_t>(rows) * cols, -1);
     in.solid.assign(in.material.size(), 0);
+    in.magnetic = in.solid;
     struct Mat { std::string name; std::array<int,3> rgb; bool currentOfStep; };
     std::vector<Mat> mats;
     for (const auto& material : config["materials"]) {
@@ -10424,17 +10440,20 @@ void MagneticFieldAnalyzer::calculateForceContactVirtualWork(int step) {
         const int row = transpose ? x : y, col = transpose ? y : x;
         const size_t k = static_cast<size_t>(y) * cols + x;
         const cv::Vec3b pixel = flipped.at<cv::Vec3b>(row, col);
-        for (size_t m = 0; m < mats.size(); ++m)
+        // Of materials sharing a colour the last one holds the pixel, as in the field.
+        for (int m = (int)mats.size() - 1; m >= 0; --m)
             if (pixel[0] == mats[m].rgb[0] && pixel[1] == mats[m].rgb[1] && pixel[2] == mats[m].rgb[2]) {
-                in.material[k] = (int)m; ++pixels[m]; break;
+                in.material[k] = m; ++pixels[m]; break;
             }
         const double mu = mu_map(row, col);
         if (!(mu > 0) || !std::isfinite(mu)) throw std::runtime_error("Invalid permeability in the force calculation");
         in.nu(y, x) = 1.0 / mu;
         if (magnetized) { in.mx(y, x) = Mx_map(row, col); in.my(y, x) = My_map(row, col); }
-        in.solid[k] = std::fabs(mu / MU_0 - 1.0) > 1e-9 || jz_map(row, col) != 0.0
-                   || in.mx(y, x) != 0.0 || in.my(y, x) != 0.0
-                   || (in.material[k] >= 0 && mats[in.material[k]].currentOfStep);
+        in.jz(y, x) = jz_map(row, col);
+        // A conductor's own weak susceptibility (copper: mu_r 0.999991) makes no iron of a coil.
+        const bool current = in.jz(y, x) != 0.0 || (in.material[k] >= 0 && mats[in.material[k]].currentOfStep);
+        in.magnetic[k] = std::fabs(mu / MU_0 - 1.0) > (current ? 1e-3 : 1e-9) || in.mx(y, x) != 0.0 || in.my(y, x) != 0.0;
+        in.solid[k] = in.magnetic[k] || current;
     }
     const ContactResult res = contactVirtualWork(in, g);
     const double cx = g.polar ? 0 : (cols - 1) * g.h1 / 2, cy = g.polar ? 0 : (rows - 1) * g.h2 / 2;
@@ -10673,7 +10692,7 @@ void MagneticFieldAnalyzer::exportForcesToCSV(const std::string& output_path) co
     if (force_method_used == "amperian") {
         file << "# Force calculation method: Amperian, J = J_free + curl(M_source) + div((nu_body-nu0_body) grad(Az)), F = integral(J x B)\n";
     } else if (force_method_used == "virtual_work") {
-        file << "# Force calculation method: contact virtual work: each calc_force material gets the virtual work of a rigid motion of its pixels (touching bodies and sides included; all bodies and sides balance exactly)\n";
+        file << "# Force calculation method: contact virtual work: each calc_force material gets the virtual work of a rigid motion of its pixels (touching bodies and sides included; all bodies and sides balance exactly), a non-magnetic one (a coil) its Lorentz force\n";
     }
 
     file << "# Per-material Magnetic_Energy is not evaluated (legacy zero placeholder); use _SYSTEM_TOTAL only\n";
@@ -13678,8 +13697,9 @@ void MagneticFieldAnalyzer::performTransientAnalysis(const std::string& output_d
         auto prof_t_force = std::chrono::high_resolution_clock::now();
         // <<PROFILING_TIMER_END>>
 
-        // 3. Forces of the configured method (contact virtual work by default)
-        calculateForces(step);
+        // 3. Forces of the configured method (contact virtual work by default),
+        // when they are written
+        if (shouldExportField("Forces")) calculateForces(step);
 
         // <<PROFILING_TIMER_BEGIN>>
         prof_d_force = std::chrono::duration_cast<std::chrono::milliseconds>(

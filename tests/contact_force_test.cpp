@@ -1,12 +1,14 @@
 // FDM Forces rows of the contact virtual work (ContactForce.h, the default
 // solver.fdm.force_method): every calc_force material gets a row, touching
 // other bodies, a side or a periodic seam or not.
+#include "ContactForce.h"
 #include "MagneticFieldAnalyzer.h"
 #include <filesystem>
 #include <fstream>
 #include <functional>
 #include <iomanip>
 #include <iostream>
+#include <limits>
 #include <map>
 #include <sstream>
 #ifdef _OPENMP
@@ -176,6 +178,109 @@ void magnetOnIron(const fs::path& root) {
 #endif
 }
 
+// A coil in an iron slot gets its Lorentz force (the Amperian row of a
+// non-magnetic body is the sum of J x B over its pixels), the iron the rest of
+// the group's virtual work. (From the face tractions alone the coil's row was
+// 30 % off.)
+void coilInSlot(const fs::path& root) {
+    Case c;
+    c.nx = c.ny = 96;
+    c.paint = [](int x, int y) {
+        if (x >= 40 && x < 52 && y >= 40 && y < 56) return RED;
+        if (x >= 24 && x < 52 && y >= 28 && y < 68) return GREY;
+        if (x >= 66 && x < 74 && y >= 56 && y < 80) return GREEN;
+        return WHITE;
+    };
+    c.materials = "  iron: {rgb: [128,128,128], mu_r: 1000, calc_force: true}\n"
+                  "  coil: {rgb: [255,0,0], mu_r: 1, jz: 3e6, calc_force: true}\n"
+                  "  pm: {rgb: [0,200,0], mu_r: 1.05, calc_force: true, magnetization: {Br: 1, pattern: parallel, angle: 30}}\n";
+    const auto vw = run(root / "slot_vw", c);
+    c.extra = "solver: {fdm: {force_method: amperian}}\n";
+    const auto amp = run(root / "slot_amp", c);
+    const Row &coil = vw.at("coil"), &ref = amp.at("coil"), &grp = vw.at("_GROUP:iron+coil");
+    const double scale = std::hypot(ref[FX], ref[FY]);
+    std::cout << "COIL IN SLOT fx=" << coil[FX] << " fy=" << coil[FY] << " (J x B " << ref[FX] << ", " << ref[FY] << "), group fx="
+              << grp[FX] << " (Amperian " << amp.at("_GROUP:iron+coil")[FX] << ")\n";
+    for (const int k : {FX, FY}) near(coil[k], ref[k], 1e-9 * scale, "Coil in a slot vs its Lorentz force");
+    near(coil[TQ], ref[TQ], 1e-9 * scale * .1, "Torque of a coil in a slot");
+    for (const int k : {FX, FY, TQ})
+        near(coil[k] + vw.at("iron")[k], grp[k], 1e-9 * std::abs(grp[FX]), "Coil and iron rows do not add up to the group");
+    near(grp[FX], amp.at("_GROUP:iron+coil")[FX], std::abs(grp[FX]) * .02, "Coil and iron group vs Amperian");
+    // copper's own mu_r is no iron: the coil keeps its Lorentz row
+    c.extra.clear();
+    c.materials.replace(c.materials.find("mu_r: 1, jz"), 7, "mu_r: 0.999991");
+    const auto copper = run(root / "slot_copper", c);
+    for (const int k : {FX, FY}) near(copper.at("coil")[k], ref[k], 1e-3 * scale, "Coil of mu_r 0.999991 in a slot vs its Lorentz force");
+}
+
+// Two materials of one colour: the pixels belong to the last one, as in the
+// field (its row was zero).
+void sharedColour(const fs::path& root) {
+    Case c;
+    c.paint = [](int x, int y) {
+        if (x >= 20 && x < 28 && y >= 20 && y < 44) return GREY;
+        return x >= 40 && x < 48 && y >= 26 && y < 38 ? RED : WHITE;
+    };
+    const std::string mats = "  body: {rgb: [128,128,128], mu_r: 1000, calc_force: true}\n  coil: {rgb: [255,0,0], mu_r: 1, jz: 1e6}\n";
+    c.materials = mats;
+    const auto one = run(root / "colour_one", c);
+    c.materials = "  old: {rgb: [128,128,128], mu_r: 1}\n" + mats;
+    const auto two = run(root / "colour_two", c);
+    check(std::abs(one.at("body")[FX]) > 0, "No force on the body");
+    for (const int k : {FX, FY, TQ}) near(two.at("body")[k], one.at("body")[k], 1e-9 * std::abs(one.at("body")[FX]), "A material sharing its colour");
+    // a magnet that lost its pixels leaves no magnetisation in them
+    c.materials = "  old: {rgb: [128,128,128], mu_r: 1.05, magnetization: {Br: 1, pattern: parallel, angle: 0}}\n" + mats;
+    const auto magnet = run(root / "colour_magnet", c);
+    for (const int k : {FX, FY, TQ}) near(magnet.at("body")[k], one.at("body")[k], 1e-9 * std::abs(one.at("body")[FX]), "A magnet sharing the colour of a later material");
+    // the Amperian rows too: the first material holds no pixel
+    c.materials = "  old: {rgb: [128,128,128], mu_r: 1, calc_force: true}\n" + mats;
+    c.extra = "solver: {fdm: {force_method: amperian}}\n";
+    const auto amp = run(root / "colour_amp", c);
+    check(std::abs(amp.at("body")[FX]) > 0, "No Amperian force on the body");
+    for (const int k : {FX, FY, TQ}) check(amp.at("old")[k] == 0, "The pixels of a shared colour were counted twice");
+}
+
+// A force method that is none is refused by the FDM; the FEM, which reads its
+// configuration through the same class, has no such key.
+void forceMethodKey(const fs::path& root) {
+    const auto dir = root / "method";
+    fs::create_directories(dir);
+    cv::imwrite((dir / "input.png").string(), cv::Mat(8, 8, CV_8UC3, cv::Scalar(255, 255, 255)));
+    auto accepted = [&](const std::string& engine) {
+        std::ofstream(dir / "input.yaml") << "coordinate_system: cartesian\nmesh: {dx: .001, dy: .001}\nsolver: {" << engine
+            << "fdm: {force_method: maxwell}}\nmaterials:\n  air: {rgb: [255,255,255], mu_r: 1}\n";
+        try { MagneticFieldAnalyzer a((dir / "input.yaml").string(), (dir / "input.png").string()); } catch (const std::exception&) { return false; }
+        return true;
+    };
+    check(!accepted("") && !accepted("engine: fdm, "), "An unknown FDM force method was accepted");
+    check(accepted("engine: fem, "), "The FEM's configuration was refused for an FDM key");
+}
+
+// A field that is not finite is an error, not a row of nan.
+void finiteField() {
+    using namespace openmagfdm::detail;
+    const int n = 8;
+    ContactGrid g;
+    ContactInput in;
+    in.az = Eigen::MatrixXd::Zero(n, n);
+    in.nu = Eigen::MatrixXd::Constant(n, n, 1 / mu0);
+    in.mx = in.my = in.b1 = in.b2 = in.jz = in.az;
+    in.material.assign(n * n, -1);
+    in.solid.assign(n * n, 0);
+    in.magnetic = in.solid;
+    in.calcForce = {1};
+    in.material[27] = 0;
+    in.solid[27] = 1;
+    in.jz(3, 3) = 1;
+    contactVirtualWork(in, g);
+    for (const double bad : {std::numeric_limits<double>::quiet_NaN(), std::numeric_limits<double>::infinity()}) {
+        in.az(5, 6) = bad;
+        bool refused = false;
+        try { contactVirtualWork(in, g); } catch (const std::invalid_argument&) { refused = true; }
+        check(refused, "A field that is not finite gave forces");
+    }
+}
+
 // Iron on an A = 0 side next to a wire: the half of a model mirrored about
 // that side, whose iron and wire carry the same force along the side.
 void wallMirror(const fs::path& root) {
@@ -279,6 +384,10 @@ int main(int argc, char** argv) {
         fs::create_directories(root);
         uniformField(root);
         magnetOnIron(root);
+        coilInSlot(root);
+        sharedColour(root);
+        forceMethodKey(root);
+        finiteField();
         wallMirror(root);
         const auto full = polar(root, 1, false, false), halfTurn = polar(root, 1, true, false);
         near(2 * halfTurn.torque, full.torque, 1e-9 * std::abs(full.torque), "Anti-periodic half vs full turn");

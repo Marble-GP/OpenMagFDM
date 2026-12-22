@@ -81,6 +81,9 @@ constexpr double kSideToleranceAbs = 1e-9;
 constexpr double kPeriodicMatchTolerance = 1e-6;
 // A relative permeability with |mu_r - 1| above this is magnetic.
 constexpr double kUnityMuTolerance = 1e-12;
+// With a current the material is a conductor up to this |mu_r - 1| (copper:
+// mu_r 0.999991): its force is its Lorentz force, as in the FDM.
+constexpr double kConductorMuTolerance = 1e-3;
 // A field magnitude [T] at or below this is zero (the B-H law's origin limit).
 constexpr double kZeroField = 1e-12;
 // Relative tolerance of "H-independent" for a sampled permeability law.
@@ -145,6 +148,10 @@ constexpr int kMaxGapLayers = 16;
 // between rounds stays near 2-3 %, so a tolerance below that never stops).
 constexpr int kDefaultForceRefinementRounds = 6;
 constexpr double kDefaultForceTolerance = 0.05;
+// The automatic one stops before a mesh of more nodes unless
+// solver.fem.mesh.max_nodes is set: it runs in every step and in every
+// parallel chunk (v1.8.0 stopped there by its max_nodes).
+constexpr int kAutoRefinementNodes = 200000;
 // Contact virtual work (FemEngine::contactForces): free nodes share the
 // motion by w(d) = d^-p of the graph distance d to each body. p = 4 keeps the
 // motion in the air between bodies; p = 1 (the former weight, kept for

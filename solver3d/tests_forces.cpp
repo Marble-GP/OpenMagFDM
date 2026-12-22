@@ -159,7 +159,11 @@ double loadedRows(const Bench& b, const std::shared_ptr<const BHCurve>& iron, do
     std::cout << label << ", synchronous currents " << je << " A/m^2\n";
     MachineModel model{&b.sm, benchMaterials(b, 1), {0, .005, .01}};
     model.virtualWork = true;
-    if (iron) model.materials[size_t(face(b, 0))].bh = model.materials[size_t(face(b, 2))].bh = iron;
+    if (iron) {
+        model.materials[size_t(face(b, 0))].bh = model.materials[size_t(face(b, 2))].bh = iron;
+        // copper's own mu_r: the coils' rows stay their Lorentz torque
+        for (int k = 0; k < kSlots; ++k) model.materials[size_t(face(b, 3 + k))].mur = .999991;
+    }
     assignBodies(b, model);
     MagnetoOptions opt;
     opt.tolerance = 1e-11;

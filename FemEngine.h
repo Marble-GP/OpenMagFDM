@@ -123,7 +123,7 @@ private:
         // Magnetically active (needs the reduced-potential source or a nonunit
         // permeability); air and pure conductors are not.
         bool isMagnetic() const {
-            return hasMagnetization || hasBH() || std::fabs(mu_r - 1.0) > kUnityMuTolerance;
+            return hasMagnetization || hasBH() || std::fabs(mu_r - 1.0) > (jzOfStep || jz != 0.0 ? kConductorMuTolerance : kUnityMuTolerance);
         }
         // A body of the force clusters and the gap mesh: a current (in any
         // step), a magnetization or a nonunit permeability.
@@ -225,6 +225,7 @@ private:
     double refineForceChange_ = -1.0;
     bool refineForceGoal_ = false; // the forces were measured at least once
     bool noForceBodiesWarned_ = false; // warned once per run: no body to measure
+    bool maxNodesGiven_ = false; // solver.fem.mesh.max_nodes is set
     std::vector<Point2D> extraInteriorPoints_;
     int lastIterations_ = 0;
     int lastFixedPointSteps_ = 0;

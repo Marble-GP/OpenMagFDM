@@ -503,6 +503,7 @@ bool FemEngine::parseConfig(std::string& err) {
 
     // mesh opts
     meshOpts_ = MeshBuildOptions();
+    maxNodesGiven_ = false;
     meshOpts_.gapLayers = kDefaultGapLayers;
     if (!setupPolar(err)) return false;
     if (config_["solver"] && config_["solver"]["fem"] && config_["solver"]["fem"]["mesh"]) {
@@ -511,7 +512,8 @@ bool FemEngine::parseConfig(std::string& err) {
         meshOpts_.minSpacing = configNumber(mm["min_spacing"], meshOpts_.minSpacing, "solver.fem.mesh.min_spacing");
         meshOpts_.maxSpacing = configNumber(mm["max_spacing"], meshOpts_.maxSpacing, "solver.fem.mesh.max_spacing");
         meshOpts_.minAngleDeg = configNumber(mm["min_angle_deg"], meshOpts_.minAngleDeg, "solver.fem.mesh.min_angle_deg");
-        if (mm["max_nodes"]) meshOpts_.maxNodes = mm["max_nodes"].as<int>();
+        maxNodesGiven_ = static_cast<bool>(mm["max_nodes"]);
+        if (maxNodesGiven_) meshOpts_.maxNodes = mm["max_nodes"].as<int>();
         if (mm["max_growth_ratio"]) {
             meshOpts_.maxGrowthRatio = configNumber(mm["max_growth_ratio"], 0.0, "solver.fem.mesh.max_growth_ratio");
             if (!(meshOpts_.maxGrowthRatio > 1.0)) {
@@ -2096,7 +2098,8 @@ FemEngine::ContactForces FemEngine::contactForces(const ForceClusters& fc) const
     const int nBase = (int)baseMaterials_;
     out.body.assign(nBase, BodyForce{});
     out.cluster.assign(nC, BodyForce{});
-    if (nC == 0) return out;
+    // Nothing to report: no distance fields to build.
+    if (std::none_of(fc.clusters.begin(), fc.clusters.end(), [](const ForceClusters::Cluster& cl) { return cl.force; })) return out;
     const std::vector<int>& root = fc.root;
     auto isBodyMat = [&](int mid) { return mid >= 0 && mid < (int)matData_.size() && matData_[mid].isBody(); };
     // Body of each solid triangle (-1 off the solids); nBase: the other solids.
@@ -2237,7 +2240,10 @@ FemEngine::ContactForces FemEngine::contactForces(const ForceClusters& fc) const
     {
         std::vector<int> others;
         for (int c = 0; c < nC; ++c) if (forceIndex[c] < 0) others.push_back(c);
-        const int batch = std::max(1, omp_get_max_threads());
+        int batch = 1;
+#ifdef _OPENMP
+        batch = std::max(1, omp_get_max_threads());
+#endif
         std::vector<std::vector<double>> field(batch);
         for (size_t first = 0; first < others.size(); first += batch) {
             const int n = (int)std::min<size_t>(batch, others.size() - first);
@@ -2378,7 +2384,9 @@ FemEngine::ContactForces FemEngine::contactForces(const ForceClusters& fc) const
             turn(B2); turn(H2);
             // Across an anti-periodic seam A, B and H of t2 are the negated
             // continuation of t1's side (T is quadratic and needs no sign).
-            const int s = fc.sign[a1] * fc.sign[a2];
+            // The sign comes from an end that lies on both sides of the seam:
+            // the polar axis is one node of both.
+            const int s = a1 != a2 ? fc.sign[a1] * fc.sign[a2] : fc.sign[b1] * fc.sign[b2];
             for (double* v : {B2, H2}) { v[0] *= s; v[1] *= s; }
             // T' = R T R^T
             const double r[4] = {c, -sn, sn, c};
@@ -3232,7 +3240,7 @@ int FemEngine::refine(const std::string& outDir, std::string& err) {
     records << "{\"rounds\":[";
     bool firstRecord = true;
     // refinement.status: rounds_exhausted | target_reached | force_converged |
-    // no_new_points | solve_failed | remesh_failed | rollback_failed
+    // no_new_points | node_limit | solve_failed | remesh_failed | rollback_failed
     std::string stopReason = "rounds_exhausted";
     std::string stopMessage;
     int rc = 0;
@@ -3551,6 +3559,21 @@ int FemEngine::refine(const std::string& outDir, std::string& err) {
             }
         }
         if (newPts.empty()) { stopReason = "no_new_points"; break; }
+        // The refinement nobody asked for has a smaller budget than the mesh:
+        // it runs in every step, and in every chunk at the same time.
+        const bool autoBudget = forceRefinementAuto_ && !maxNodesGiven_;
+        if (autoBudget && mesh_.vertices.size() + newPts.size() > (size_t)kAutoRefinementNodes) {
+            stopReason = "node_limit";
+            break;
+        }
+        // The mesher adds points of its own: the budget holds for its result too
+        // (and for the rebuild of a rollback, which stays below it).
+        struct NodeBudget {
+            int& value;
+            const int saved;
+            ~NodeBudget() { value = saved; }
+        } nodeBudget{meshOpts_.maxNodes, meshOpts_.maxNodes};
+        if (autoBudget) meshOpts_.maxNodes = std::min(meshOpts_.maxNodes, kAutoRefinementNodes);
         const std::vector<Point2D> prevExtra = extraInteriorPoints_;
         extra.insert(extra.end(), newPts.begin(), newPts.end());
         extraInteriorPoints_ = extra;
@@ -3569,7 +3592,9 @@ int FemEngine::refine(const std::string& outDir, std::string& err) {
             // consistently, instead of patching them piecemeal.
             std::cerr << "FEM refinement: remesh in round " << round << " failed (" << meshErr
                       << "); keeping the previous mesh" << std::endl;
-            stopReason = "remesh_failed";
+            // over the budget, whichever check of the rejected mesh_ failed first
+            const bool overBudget = mesh_.quality.tooLarge || mesh_.vertices.size() > (size_t)kAutoRefinementNodes;
+            stopReason = autoBudget && overBudget ? "node_limit" : "remesh_failed";
             stopMessage = meshErr;
             extraInteriorPoints_ = prevExtra;
             extra = prevExtra;
