@@ -146,6 +146,19 @@ limits set user_example results 100
 limits set user_example result-mib 10240
 ```
 
+### Parallel analyses
+
+```text
+solver show
+solver set-max-processes <1-64|default>
+solver set-max-per-workspace <1-64|default>
+solver set-threads <1-1024|default>
+```
+
+These set how many solver processes run at the same time, in all and in one
+workspace, and the OpenMP threads of each. In the resident console they apply at
+once. See [Operations](OPERATIONS.md#parallel-analyses).
+
 ## 7. Storage (stop before changes)
 
 ```text
@@ -205,9 +218,9 @@ These are OS-shell arguments, not console commands:
 | `--runtime-info` | Print embedded Node version, OS, architecture and packaging information |
 | `--mcp-admin-code` | Print the running installation's pairing code |
 | `--mcp-stdio --connection <id>` | Bridge to an existing MCP server |
-| `users`, `workspaces`, `limits`, `storage`, `network` | One-shot administration |
+| `users`, `workspaces`, `limits`, `solver`, `storage`, `network` | One-shot administration |
 
-One-shot storage/network/limit mutations require the server to be stopped.
+One-shot storage/network/limit/solver mutations require the server to be stopped.
 Use the resident console for live administration. `status`, `menu`, `jobs`,
 `start` and `stop` are console commands. One-shot success exits 0; errors exit nonzero.
 

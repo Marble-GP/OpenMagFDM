@@ -18,7 +18,7 @@ import {
 import {
     applyQuantizeFilter, closeQuantizeFilterModal, openQuantizeFilterModal, runAutoTune,
 } from '../run/quantize.js';
-import { runSolver, stopSolver } from '../run/solver.js';
+import { runSolver } from '../run/solver.js';
 import { insertCartesianTemplate } from '../run/yaml-templates.js';
 
 export const handlers = {
@@ -28,7 +28,7 @@ export const handlers = {
     insertCartesianTemplate, insertMaterialsSection, insertPolarYaml, loadSelectedImage,
     openImagePropertiesModal, openMagnetizationPreviewModal, openPolarPreprocessModal,
     openQuantizeFilterModal, renderMagnetizationFieldOverlay, rerunDetect, rerunPolarDetect,
-    runAutoTune, runSolver, savePolarImage, snapToDetectedPeriod, stopSolver, switchPolarView,
+    runAutoTune, runSolver, savePolarImage, snapToDetectedPeriod, switchPolarView,
     useAirGapAsInner,
 };
 

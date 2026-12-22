@@ -20,7 +20,7 @@ async function fixture(t) {
     await fs.mkdir(base);
     const submitted = [];
     const backend = {
-        jobs: new Map(), isChildRunning: p => p.running, terminateChildProcess: async p => { p.running = false; }, mergeLibraryIntoConfig: config => config,
+        jobs: new Map(), concurrency: () => ({ total: 2, perWorkspace: 1 }), isChildRunning: p => p.running, terminateChildProcess: async p => { p.running = false; }, mergeLibraryIntoConfig: config => config,
         async submitAnalysisJob(input, options) {
             submitted.push(options.prepared);
             const process = new EventEmitter(); process.running = true;

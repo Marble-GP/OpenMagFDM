@@ -24,6 +24,14 @@ function statements(file) {
     });
 }
 const moduleScript = file => statements(file).map(s => s.text).join('\n');
+// Evaluate modules in a vm context, each in a scope of its own; their exports become globals, where the
+// modules after them find their imports.
+function evaluate(context, ...names) {
+    for (const file of names) {
+        const exported = load(file).ast.program.body.filter(node => node.type === 'ExportNamedDeclaration').flatMap(node => namesOf(node.declaration));
+        require('node:vm').runInContext(`Object.assign(globalThis, (() => {\n${moduleScript(file)}\nreturn {${exported.join(', ')}};\n})());`, context, {filename:file});
+    }
+}
 function declarations(...names) {
     const all = files.flatMap(statements);
     return names.map(name => {
@@ -32,4 +40,4 @@ function declarations(...names) {
         return found[0].text;
     }).join('\n');
 }
-module.exports = {root, files, load, moduleScript, declarations, allText:() => files.map(file => load(file).text).join('\n')};
+module.exports = {root, files, load, moduleScript, evaluate, declarations, allText:() => files.map(file => load(file).text).join('\n')};

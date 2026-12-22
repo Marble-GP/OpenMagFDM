@@ -24,6 +24,13 @@ investigations remain under `docs/archive/research/`.
   `/files`, `/integrations`), so reload, bookmarks, the browser's back button
   and "open in new tab" work. A page loads its scripts and libraries on its
   first visit.
+- WebUI: the Jobs page shows running analyses with step, iteration, residual
+  and remaining time, the queue in its order (reorder, hold, cancel) with the
+  reason why a job waits, and the log of any job. The Run page and the header
+  show the same state.
+- The number of parallel solver processes, the limit per workspace and the
+  threads of each solver are settings: Jobs page or console `solver ...`
+  (`docs/OPERATIONS.md`). The environment variables still take precedence.
 - Experimental: a 3D magnetostatic solver `MagFEM3D` (rotating machines from
   sections, whole 3D models; `docs/CONFIGURATION_3D.md`) and 3D analyses
   through MCP. Not built by default (`OMFDM_BUILD_3D`).

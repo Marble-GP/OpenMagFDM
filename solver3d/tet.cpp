@@ -710,6 +710,7 @@ TetResult solveNewton(const TetModel& model, const MagnetoOptions& options, cons
     int k = 0;
     for (; !converged; ++k) {
         result.residualHistory.push_back(rn / scale);
+        if (newton.progress) newton.progress(k, rn / scale);
         if (rn <= newton.tolerance * scale) {
             converged = true;
             break;

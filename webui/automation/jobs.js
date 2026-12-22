@@ -6,6 +6,8 @@ const yaml = require('js-yaml');
 const { Workspace, fail, locked, noLinks, digest, userKey, roots } = require('./workspace');
 const { atomicJSON, hash } = require('./access');
 const { isFem3d, fileReferences, referencedFile, scrubber } = require('./fem3d');
+const ACTIVE = new Set(['preparing', 'queued', 'held', 'running', 'cancelling']);
+const WAITING = new Set(['queued', 'held']);
 // Files named by a 2D configuration, by key.
 const REFERENCE_KEYS = new Set(['initial_az_path', 'value_profile', 'gamma_profile']);
 class AnalysisJobs {
@@ -42,7 +44,7 @@ class AnalysisJobs {
     }
     current(record) {
         const live = this.backend.jobs.get(record.jobId);
-        return live ? { ...record, status: live.status, progress: live.progress, completed: live.completed, converged: live.converged, warning: live.warning, exitCode: live.exitCode, finished: live.finished, message: live.message } : record;
+        return live ? { ...record, status: live.status, progress: live.progress, completed: live.completed, converged: live.converged, warning: live.warning, exitCode: live.exitCode, finished: live.finished, message: live.message, activity: live.activity?.() } : record;
     }
     // The solver's texts for clients: the workspace's folders by their category, no other path of this computer.
     scrub(user, text) {
@@ -58,25 +60,28 @@ class AnalysisJobs {
         const j = this.current(record);
         return { jobId: j.jobId, workspace:j.user, source: j.source, dimension:j.dimension||2, ...(j.meshOnly?{meshOnly:true}:{}), configName:j.configName||null, imageName:j.imageName||null, modelName:j.modelName||null, resultId: j.resultId, status: j.status, progress: j.progress || 0,
             completed: !!j.completed, converged: !!j.converged, warning: !!j.warning, exitCode: j.exitCode ?? null,
-            resultPath: j.resultPath || null, created: j.created, finished: j.finished || null, message: j.message ? this.scrub(j.user, j.message) : null };
+            resultPath: j.resultPath || null, created: j.created, started: j.started || null, finished: j.finished || null, ...(j.activity && j.status==='running' ? {activity:j.activity} : {}), message: j.message ? this.scrub(j.user, j.message) : null };
     }
     list(user) { return this.records.filter(j => j.user === user).map(j => this.public(j)).reverse(); }
     page(user,{view='active',offset=0,limit=20}={}) {
         if(!['active','history','overview','all'].includes(view)||!Number.isInteger(offset)||offset<0||!Number.isInteger(limit)||limit<1||limit>100)fail('INVALID_INPUT','Expected job view and offset/limit (1..100)');
-        const all=this.list(user),active=j=>['preparing','queued','held','running','cancelling'].includes(j.status);
-        const running=all.filter(active),history=all.filter(j=>!active(j));
+        const all=this.list(user),active=j=>ACTIVE.has(j.status);
+        // Running jobs first, then the queue in the order in which it starts.
+        const oldest=all.filter(active).reverse(),waiting=oldest.filter(j=>WAITING.has(j.status)).map((j,i)=>({...j,position:i+1}));
+        const running=[...oldest.filter(j=>!WAITING.has(j.status)),...waiting],history=all.filter(j=>!active(j));
         // A held job may finish after many newer submissions. Include recent
         // completions in the overview so clients notice that transition.
         const recent=history.slice().sort((a,b)=>(b.finished||b.created||'').localeCompare(a.finished||a.created||''));
         const selected=view==='overview'?[...running.slice(0,50),...recent.slice(0,20)]:view==='active'?running:view==='history'?recent:all;
-        return {jobs:view==='overview'?selected:selected.slice(offset,offset+limit),counts:{active:running.length,history:history.length},total:selected.length,offset,limit,nextOffset:view!=='overview'&&offset+limit<selected.length?offset+limit:null};
+        return {jobs:view==='overview'?selected:selected.slice(offset,offset+limit),counts:{active:running.length,waiting:waiting.length,history:history.length},now:new Date().toISOString(),total:selected.length,offset,limit,nextOffset:view!=='overview'&&offset+limit<selected.length?offset+limit:null};
     }
-    get(user, jobId) {
+    // lines: how many of the last log lines
+    get(user, jobId, lines = 50) {
         const record = this.records.find(j => j.user === user && j.jobId === jobId);
         if (!record) fail('NOT_FOUND', 'Job not found', 404);
         const live = this.backend.jobs.get(jobId);
         const scrub = line => this.scrub(user, line);
-        return { ...this.public(record), logTail: (live?.log || record.logTail || []).slice(-50).map(scrub) };
+        return { ...this.public(record), logTail: (live?.log || record.logTail || []).slice(-lines).map(scrub) };
     }
     async deleteHistory(user, period) {
         user = userKey(user);
@@ -134,8 +139,32 @@ class AnalysisJobs {
         return this.get(user, jobId);
     }
     async resume(user) {
-        for (const record of this.records) if (record.user === user && record.status === 'held') record.status = 'queued';
+        for (const record of this.records) if (record.user === user && record.status === 'held') { record.status = 'queued'; delete record.message; }
         await this.save(); await this.pump(); return this.list(user);
+    }
+    // Keep the waiting jobs of a workspace from starting until resume.
+    async hold(user) {
+        for (const record of this.records) if (record.user === user && record.status === 'queued') { record.status = 'held'; record.message = 'Held by the user'; }
+        await this.save(); return this.list(user);
+    }
+    // Move a waiting job among the waiting jobs of its workspace: 'up', 'down' or 'first'.
+    async move(user, jobId, direction) {
+        this.get(user, jobId);
+        if (!['up', 'down', 'first'].includes(direction)) fail('INVALID_INPUT', 'direction: up, down or first');
+        const places = [...this.records.keys()].filter(i => this.records[i].user === user && WAITING.has(this.records[i].status));
+        const at = places.findIndex(i => this.records[i].jobId === jobId);
+        if (at < 0) fail('CONFLICT', 'This job is no longer waiting', 409);
+        const order = places.map(i => this.records[i]), [job] = order.splice(at, 1);
+        order.splice(direction === 'first' ? 0 : direction === 'up' ? Math.max(0, at - 1) : at + 1, 0, job);
+        places.forEach((place, k) => { this.records[place] = order[k]; });
+        await this.save(); return this.list(user);
+    }
+    // Cancel every waiting job of a workspace; running ones go on.
+    async cancelWaiting(user) {
+        const waiting = this.records.filter(j => j.user === user && WAITING.has(j.status)), finished = new Date().toISOString();
+        for (const record of waiting) { record.status = 'cancelled'; record.finished = finished; }
+        if (waiting.length) await this.save();
+        return { cancelled: waiting.length };
     }
     async pump() {
         if (this.stopping) return;
@@ -155,18 +184,22 @@ class AnalysisJobs {
     async dispatch() {
         while (!this.stopping) {
             const running = [...this.backend.jobs.values()].filter(j => ['running','cancelling'].includes(j.status));
-            if (running.length >= (this.backend.maxConcurrentJobs || 2)) break;
+            const {total, perWorkspace} = this.backend.concurrency();
+            if (running.length >= total) break;
             const candidates = [];
-            for(const j of this.records) if(j.status==='queued' && !running.some(r=>r.userId===j.user) && !this.backend.userHasActiveSolver?.(j.user) && (await this.backend.workspaceEnabled?.(j.user) ?? true)) candidates.push(j);
+            for(const j of this.records) if(j.status==='queued' && running.filter(r=>r.userId===j.user).length<perWorkspace && !this.backend.legacySolverActive?.(j.user) && (await this.backend.workspaceEnabled?.(j.user) ?? true)) candidates.push(j);
             // Least recently served workspace; stable ordering preserves FIFO within it.
             const record = candidates.sort((a,b)=>(this.served.get(a.user)||0)-(this.served.get(b.user)||0))[0];
             if (!record) break;
             const ws = new Workspace(this.base, record.user);
             // Resolve again after restart/storage migration; never trust persisted absolute paths.
             let out;
-            try {out=await ws.resolve(record.resultId);}catch(error){record.status='failed';record.message='Saved input directory unavailable';record.finished=new Date().toISOString();await this.save();continue;}
+            // The user may hold or cancel the job during the waits below: then its new state stays.
+            const waits=()=>record.status==='queued';
+            try {out=await ws.resolve(record.resultId);}catch(error){if(!waits())continue;record.status='failed';record.message='Saved input directory unavailable';record.finished=new Date().toISOString();await this.save();continue;}
             try {await require('./limits').checkResults(this.base,record.user,{starting:true});}
-            catch(error){if(error.code!=='QUOTA_EXCEEDED')throw error;record.status='held';record.message=error.message+' Adjust limits, then resume the queue.';await this.save();continue;}
+            catch(error){if(error.code!=='QUOTA_EXCEEDED')throw error;if(!waits())continue;record.status='held';record.message=error.message+' Adjust limits, then resume the queue.';await this.save();continue;}
+            if (!waits()) continue;
             const prepared = {outputPath:out, configPath:path.join(out,'.inputs','config.yaml'), imagePath:record.prepared.imagePath?path.join(out,'.inputs',path.basename(record.prepared.imagePath)):null, dimension:record.dimension||2, meshOnly:!!record.meshOnly};
             try {
                 record.status = 'preparing'; await this.save();
@@ -174,15 +207,16 @@ class AnalysisJobs {
                     jobId:record.jobId, source:record.source, prepared,
                     guard:()=>{if(record.cancelRequested)fail('CANCELLED','Cancelled before solver launch',409);},
                     onFinalized: async job => {
-                        Object.assign(record, {status:job.status,progress:job.progress,completed:job.completed,converged:job.converged,warning:job.warning,exitCode:job.exitCode,finished:job.finished,message:job.message,logTail:(job.log||[]).slice(-50)});
+                        Object.assign(record, {started:job.created,status:job.status,progress:job.progress,completed:job.completed,converged:job.converged,warning:job.warning,exitCode:job.exitCode,finished:job.finished,message:job.message,logTail:(job.log||[]).slice(-50)});
                         await this.save();
                         setImmediate(() => { void this.pump().catch(() => {}); });
                     }
                 });
-                Object.assign(record, this.public(record)); this.lastUser = record.user;
+                const {activity, ...state} = this.public(record);
+                Object.assign(record, state, {started: record.started || this.backend.jobs.get(record.jobId)?.created}); this.lastUser = record.user;
                 this.served.set(record.user,++this.sequence); await this.save();
             } catch (error) {
-                if (['JOB_LIMIT','USER_JOB_LIMIT','SOLVER_ALREADY_RUNNING','SOLVER_PROCESS_LIMIT','SOLVER_START_LIMIT'].includes(error.code)) { record.status='queued'; await this.save(); break; }
+                if (['JOB_LIMIT','USER_JOB_LIMIT','SOLVER_ALREADY_RUNNING','SOLVER_PROCESS_LIMIT','SOLVER_START_LIMIT','USER_SOLVER_START_LIMIT'].includes(error.code)) { record.status='queued'; await this.save(); break; }
                 record.status=record.cancelRequested?'cancelled':'failed'; record.message=error.message; record.finished=new Date().toISOString(); await this.save();
             }
         }

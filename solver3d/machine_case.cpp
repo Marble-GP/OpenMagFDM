@@ -1416,6 +1416,11 @@ int runMachineCase(const fs::path& yaml, const fs::path& output, const CaseHooks
     try {
         MachineCase c = prepared ? given : readMachineCase(snapshotInputs(given, output));
         report["warnings"] = c.warnings;
+        c.newton.progress = [&log](int iteration, double residual) {
+            std::ostringstream line; // the server reads these lines for the state of a run
+            line << "  newton " << iteration << ": residual " << residual << '\n';
+            log << line.str();
+        };
         for (const CaseMaterial& m : c.materials) report["materials"].push_back(m.name); // the field files' material numbers
         for (const auto& w : c.warnings) log << "warning: " << w << '\n';
         for (const CaseMaterial& m : c.materials)

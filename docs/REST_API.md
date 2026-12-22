@@ -118,6 +118,10 @@ establish physical validity, evaluated expressions, file resolution or convergen
 | `GET /api/jobs/:jobId` | query `userId` | State, progress, completion/convergence/warning, `logTail` |
 | `DELETE /api/jobs/:jobId` | query `userId` | 202; state after cancellation request |
 | `POST /api/jobs/resume` | JSON `userId` | `{success,jobs}` after releasing held jobs |
+| `POST /api/jobs/hold` | JSON `userId` | Hold every waiting job of the workspace |
+| `POST /api/jobs/cancel-waiting` | JSON `userId` | Cancel every waiting job; running ones go on |
+| `POST /api/jobs/:jobId/move` | JSON `userId,direction` (`up`, `down`, `first`) | Change the place of a waiting job |
+| `GET`, `PUT /api/jobs/settings` | PUT: JSON `maxProcesses,maxPerWorkspace,threads` (number or null) | Parallel analyses; PUT needs an administrator in shared mode |
 | `POST /api/jobs/history/delete` | JSON `userId,period` | Delete matching finished history and return `{success,deleted}` |
 
 History periods are `hour`, `day`, `week`, `month`, `older-month`, and `all`,
@@ -139,6 +143,9 @@ components are rejected rather than rewritten to another filename.
 
 In current source, `view=active|history|all` requests a page (`offset=0`,
 `limit=20`, maximum 100), returning `total,nextOffset,counts:{active,history}`.
+A page also has `slots:{total,perWorkspace,busy}`; running jobs carry
+`activity` (phase, step, iteration, residual, remaining time) and waiting ones
+their `position`. `GET /api/jobs/:jobId?lines=` returns up to 500 log lines.
 `view=overview` returns at most 50 active and 20 recent finished records for
 background status/result discovery. Finished history is ordered by completion
 time, including jobs resumed after newer submissions. Omitting `view` preserves the previous

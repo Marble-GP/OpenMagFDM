@@ -3096,6 +3096,12 @@ int FemEngine::solveField() {
         if (profileIters)
             std::fprintf(stderr, "FEM_PROFILE newton iter=%d rrel=%.3e fixed_point_steps=%d residual_s=%.3f\n",
                          iter, rrel, lastFixedPointSteps_, residualSec);
+        // The WebUI reads this for the state of a run; lines of parallel chunks would mix.
+        if (!chunked_) {
+            char line[64];
+            std::snprintf(line, sizeof line, "FEM iter %d: residual = %.3e", iter + 1, rrel);
+            std::cout << line << std::endl;
+        }
         if (rrel < nonlinearTol_) {
             lastIterations_ = iter + 1;
             lastResidual_ = rrel;

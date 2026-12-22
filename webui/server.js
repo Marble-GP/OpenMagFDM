@@ -47,6 +47,8 @@ const serverSettings = dataStorage.configure(BASE_DIR);
 const UPLOAD_DIR = dataStorage.root(BASE_DIR, 'uploads');
 // Explicit environment override > saved administrator setting > standard layouts.
 const solverLocation = require('./automation/solver-location');
+const concurrency = require('./automation/concurrency');
+const { Progress } = require('./automation/progress');
 const { groupOptions, markGroup, signal: signalChild } = require('./automation/process-group');
 let SOLVER_PATH = solverLocation.locate(BASE_DIR).path;
 const CONFIG_PATH = path.join(BASE_DIR, 'sample_config.yaml');
@@ -89,17 +91,13 @@ function positiveIntegerFromEnv(name, fallback) {
 
 // Solves are memory intensive; keep conservative defaults and allow explicit
 // deployment overrides for larger hosts.
-const MAX_SOLVER_PROCESSES = positiveIntegerFromEnv('MAX_SOLVER_PROCESSES', 2);
-const MAX_SOLVER_START_OPERATIONS = positiveIntegerFromEnv(
-    'MAX_SOLVER_START_OPERATIONS',
-    MAX_SOLVER_PROCESSES
-);
+// The process limits come from server-settings.json or the environment and can change while the server runs.
+const solverConcurrency = () => concurrency.effective(dataStorage.settings(BASE_DIR));
+const maxSolverStartOperations = () => positiveIntegerFromEnv('MAX_SOLVER_START_OPERATIONS', solverConcurrency().processes);
 const MAX_SOLVER_START_OPERATIONS_PER_USER = positiveIntegerFromEnv(
     'MAX_SOLVER_START_OPERATIONS_PER_USER',
     1
 );
-const MAX_CONCURRENT_JOBS = positiveIntegerFromEnv('MAX_CONCURRENT_JOBS', 2);
-const MAX_CONCURRENT_JOBS_PER_USER = positiveIntegerFromEnv('MAX_CONCURRENT_JOBS_PER_USER', 1);
 const MAX_JOB_RECORDS = positiveIntegerFromEnv('MAX_JOB_RECORDS', 200);
 const MAX_JOB_LOG_LINES = positiveIntegerFromEnv('MAX_JOB_LOG_LINES', 500);
 const MAX_JOB_LOG_CHARS = positiveIntegerFromEnv('MAX_JOB_LOG_CHARS', 256 * 1024);
@@ -114,10 +112,7 @@ const LEGACY_RESPONSE_LOG_CHARS = positiveIntegerFromEnv(
     'LEGACY_RESPONSE_LOG_CHARS',
     256 * 1024
 );
-const MAX_LEGACY_RESPONSES = positiveIntegerFromEnv(
-    'MAX_LEGACY_RESPONSES',
-    MAX_SOLVER_PROCESSES
-);
+const maxLegacyResponses = () => positiveIntegerFromEnv('MAX_LEGACY_RESPONSES', solverConcurrency().processes);
 const LEGACY_RESPONSE_DRAIN_TIMEOUT_MS = positiveIntegerFromEnv(
     'LEGACY_RESPONSE_DRAIN_TIMEOUT_MS',
     10000
@@ -302,10 +297,10 @@ function beginSolverStartOperation(userId = 'default') {
         throw makeProcessError('Server is shutting down', 'SERVER_SHUTTING_DOWN', 503);
     }
     if (trackedSolverProcesses.size + activeSolverStartOperations.size >=
-        MAX_SOLVER_PROCESSES ||
-        activeSolverStartOperations.size >= MAX_SOLVER_START_OPERATIONS) {
+        solverConcurrency().processes ||
+        activeSolverStartOperations.size >= maxSolverStartOperations()) {
         throw makeProcessError(
-            `Solver preparation limit reached (${MAX_SOLVER_START_OPERATIONS})`,
+            `Solver preparation limit reached (${maxSolverStartOperations()})`,
             'SOLVER_START_LIMIT',
             429
         );
@@ -340,9 +335,9 @@ function beginSolverStartOperation(userId = 'default') {
 }
 
 function claimLegacyResponsePermit(res) {
-    if (activeLegacyResponses.size >= MAX_LEGACY_RESPONSES) {
+    if (activeLegacyResponses.size >= maxLegacyResponses()) {
         throw makeProcessError(
-            `Legacy solver response limit reached (${MAX_LEGACY_RESPONSES})`,
+            `Legacy solver response limit reached (${maxLegacyResponses()})`,
             'LEGACY_RESPONSE_LIMIT',
             429
         );
@@ -404,9 +399,10 @@ function assertSolverCapacity() {
     if (shuttingDown) {
         throw makeProcessError('Server is shutting down', 'SERVER_SHUTTING_DOWN', 503);
     }
-    if (trackedSolverProcesses.size >= MAX_SOLVER_PROCESSES) {
+    const { processes } = solverConcurrency();
+    if (trackedSolverProcesses.size >= processes) {
         throw makeProcessError(
-            `Solver process limit reached (${MAX_SOLVER_PROCESSES})`,
+            `Solver process limit reached (${processes})`,
             'SOLVER_PROCESS_LIMIT',
             503
         );
@@ -434,8 +430,9 @@ function spawnTrackedSolver(args, metadata = {}, options = {}) {
     assertSolverCapacity();
     // options.executable: the 3D solver, which leads a process group of its own (it runs Gmsh)
     const { executable, ...spawnOptions } = options;
-    const child = executable ? markGroup(spawn(executable, args, { cwd: BASE_DIR, ...spawnOptions, ...groupOptions }))
-        : spawn(SOLVER_PATH, args, { cwd: BASE_DIR, ...spawnOptions });
+    const { threads } = solverConcurrency();
+    const common = { cwd: BASE_DIR, ...(threads ? { env: { ...process.env, OMP_NUM_THREADS: String(threads) } } : {}), ...spawnOptions };
+    const child = executable ? markGroup(spawn(executable, args, { ...common, ...groupOptions })) : spawn(SOLVER_PATH, args, common);
     registerTrackedSolverProcess(child, metadata);
     return child;
 }
@@ -3870,6 +3867,14 @@ app.get('/api/results/:resultFolder/field-at-point', async (req, res) => {
 // Async Job Queue API
 // ============================================================
 
+function assertJobCapacity(userIdKey) {
+    const { total, perWorkspace } = solverConcurrency();
+    if (activeJobs().length >= total) throw makeProcessError(`Concurrent job limit reached (${total})`, 'JOB_LIMIT', 429);
+    if (activeJobs(userIdKey).length >= perWorkspace) {
+        throw makeProcessError(`Concurrent job limit for this user reached (${perWorkspace})`, 'USER_JOB_LIMIT', 409);
+    }
+}
+
 // Submit async solve job (non-blocking, returns jobId immediately)
 async function submitAnalysisJob(input, options = {}) {
     const guard = options.guard || (() => {});
@@ -3892,16 +3897,7 @@ async function submitAnalysisJob(input, options = {}) {
         if (runningProcesses.has(userIdKey)) {
             throw makeProcessError('An interactive solver process is already running for this user', 'SOLVER_ALREADY_RUNNING', 409);
         }
-        if (activeJobs().length >= MAX_CONCURRENT_JOBS) {
-            throw makeProcessError(`Concurrent job limit reached (${MAX_CONCURRENT_JOBS})`, 'JOB_LIMIT', 429);
-        }
-        if (activeJobs(userIdKey).length >= MAX_CONCURRENT_JOBS_PER_USER) {
-            throw makeProcessError(
-                `Concurrent job limit for this user reached (${MAX_CONCURRENT_JOBS_PER_USER})`,
-                'USER_JOB_LIMIT',
-                409
-            );
-        }
+        assertJobCapacity(userIdKey);
         if (jobs.size >= MAX_JOB_RECORDS) {
             throw makeProcessError('Job history capacity is temporarily full', 'JOB_HISTORY_LIMIT', 503);
         }
@@ -3945,25 +3941,18 @@ async function submitAnalysisJob(input, options = {}) {
         if (runningProcesses.has(userIdKey)) {
             throw makeProcessError('An interactive solver process is already running for this user', 'SOLVER_ALREADY_RUNNING', 409);
         }
-        if (activeJobs().length >= MAX_CONCURRENT_JOBS) {
-            throw makeProcessError(`Concurrent job limit reached (${MAX_CONCURRENT_JOBS})`, 'JOB_LIMIT', 429);
-        }
-        if (activeJobs(userIdKey).length >= MAX_CONCURRENT_JOBS_PER_USER) {
-            throw makeProcessError(
-                `Concurrent job limit for this user reached (${MAX_CONCURRENT_JOBS_PER_USER})`,
-                'USER_JOB_LIMIT',
-                409
-            );
-        }
+        assertJobCapacity(userIdKey);
         if (jobs.size >= MAX_JOB_RECORDS) {
             throw makeProcessError('Job history capacity is temporarily full', 'JOB_HISTORY_LIMIT', 503);
         }
         guard();
 
+        const progress = new Progress(solver3d ? 3 : 2);
         const job = {
             jobId,
             userId: userIdKey,
             status: 'running',
+            activity: () => progress.summary(),
             progress: 0,
             log: [],
             resultPath: null,
@@ -4006,21 +3995,14 @@ async function submitAnalysisJob(input, options = {}) {
         const consumeStdoutLine = (line) => {
             if (!line.trim()) return;
             appendJobLine(line);
+            progress.line(line);
+            job.progress = progress.percent();
             if (solver3d) {
-                // "step k/n: ..." comes after each step, "error: ..." before a failed end.
-                const done = /^step (\d+)\/(\d+): /.exec(line);
-                if (done) job.progress = Math.min(99, Math.round(Number(done[1]) / Number(done[2]) * 100));
+                // "error: ..." comes before a failed end.
                 if (line.startsWith('error: ')) solver3dError = line.slice(7);
                 return;
             }
             if (line.startsWith('FEM mesh generated (mesh_only, no solve)')) job.femMeshOnly = true;
-            const stepMatch = line.match(/---\s*Step\s+(\d+)\s*\/\s*(\d+)\s*---/i);
-            if (stepMatch) {
-                const current = parseInt(stepMatch[1]);
-                const total = parseInt(stepMatch[2]);
-                job.progress = Math.round(((current - 1) / total) * 100);
-            }
-            if (line.includes('completed successfully')) job.progress = 100;
         };
         const consumeStderrLine = (line) => {
             if (!line.trim()) return;
@@ -4130,9 +4112,31 @@ app.post('/api/jobs/resume', async (req,res) => {
     try { res.json({success:true,jobs:await (await browserJobsReady()).resume(normalizeUserId(req.body.userId))}); }
     catch(error) { res.status(error.statusCode || 500).json({success:false,error:error.message}); }
 });
+// The number of analyses at the same time. On a shared server only an administrator changes it.
+app.get('/api/jobs/settings', (req,res) => {
+    const editable = !req.identity||req.identity.role==='admin';
+    res.json({success:true,...solverConcurrency(),editable,shared:!!req.identity,...(editable?{machine:concurrency.machine()}:{})});
+});
+app.put('/api/jobs/settings', async (req,res) => {
+    try {
+        if (req.identity && req.identity.role !== 'admin') throw makeProcessError('Administrator required','FORBIDDEN',403);
+        const service = await browserJobsReady();
+        const settings = await concurrency.save(BASE_DIR, req.body);
+        res.json({success:true,...settings});
+        void service.pump().catch(() => {});
+    } catch(error) { res.status(error.statusCode || 500).json({success:false,error:error.statusCode?error.message:'The setting could not be saved'}); }
+});
+const queueAction = run => async (req,res) => {
+    try { res.json({success:true,...await run(await browserJobsReady(),normalizeUserId(req.body.userId),req)}); }
+    catch(error) { res.status(error.statusCode || 500).json({success:false,error:error.message}); }
+};
+app.post('/api/jobs/hold', queueAction(async (service,user) => ({jobs:await service.hold(user)})));
+app.post('/api/jobs/cancel-waiting', queueAction((service,user) => service.cancelWaiting(user)));
+app.post('/api/jobs/:jobId/move', queueAction(async (service,user,req) => ({jobs:await service.move(user,req.params.jobId,req.body.direction)})));
 app.get('/api/jobs', async (req,res) => {
     try { const service=await browserJobsReady(),user=normalizeUserId(req.query.userId);
-        res.json({success:true,...(req.query.view?service.page(user,{view:req.query.view,offset:Number(req.query.offset||0),limit:Number(req.query.limit||20)}):{jobs:service.list(user)})}); }
+        const {total,perWorkspace} = solverConcurrency();
+        res.json({success:true,slots:{total,perWorkspace,busy:activeJobs().length},...(req.query.view?service.page(user,{view:req.query.view,offset:Number(req.query.offset||0),limit:Number(req.query.limit||20)}):{jobs:service.list(user)})}); }
     catch(error) { res.status(error.statusCode || 500).json({success:false,error:error.message}); }
 });
 app.post('/api/jobs/history/delete', async (req,res) => {
@@ -4140,7 +4144,7 @@ app.post('/api/jobs/history/delete', async (req,res) => {
     catch(error) { res.status(error.statusCode || 500).json({success:false,error:error.message}); }
 });
 app.get('/api/jobs/:jobId', async (req,res) => {
-    try { res.json({success:true,...(await browserJobsReady()).get(normalizeUserId(req.query.userId),req.params.jobId)}); }
+    try { res.json({success:true,...(await browserJobsReady()).get(normalizeUserId(req.query.userId),req.params.jobId,Math.min(500,Math.max(1,Number(req.query.lines)||50)))}); }
     catch(error) { res.status(error.statusCode || 500).json({success:false,error:error.message}); }
 });
 app.delete('/api/jobs/:jobId', async (req,res) => {
@@ -4885,7 +4889,7 @@ const automation = new AutomationRuntime(BASE_DIR, {
     configureSolver: saved => { SOLVER_PATH = solverLocation.locate(BASE_DIR,saved).path; },
     solverStatus: () => ({...solverLocation.locate(BASE_DIR,automation.access.state.solverPath),activePath:SOLVER_PATH}),
     locate3d: () => solverLocation.locate3d(BASE_DIR,SOLVER_PATH),
-    jobs, submitAnalysisJob, mergeLibraryIntoConfig, isChildRunning, terminateChildProcess, userHasActiveSolver, getSolverVersion, maxConcurrentJobs: MAX_CONCURRENT_JOBS, workspaceEnabled: user=>accounts.workspaceEnabled(user),
+    jobs, submitAnalysisJob, mergeLibraryIntoConfig, isChildRunning, terminateChildProcess, userHasActiveSolver, getSolverVersion, concurrency: solverConcurrency, workspaceEnabled: user=>accounts.workspaceEnabled(user),
     legacySolverActive:user=>runningProcesses.has(user),
     detectPolarGeometry, warpPolar, quantizeImage
 });

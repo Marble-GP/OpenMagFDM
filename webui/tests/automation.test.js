@@ -16,7 +16,7 @@ async function fixture(t) {
     const temp=await fs.mkdtemp(path.join(await fs.realpath(os.tmpdir()),'omfdm-mcp-'));
     const base=path.join(temp,'workspace'),directory=path.join(temp,'private');
     await fs.mkdir(base);let starts=0;
-    const backend={jobs:new Map(),isChildRunning:p=>p.running,terminateChildProcess:async p=>{p.running=false;},mergeLibraryIntoConfig:(a)=>a,
+    const backend={jobs:new Map(),concurrency:()=>({total:2,perWorkspace:1}),isChildRunning:p=>p.running,terminateChildProcess:async p=>{p.running=false;},mergeLibraryIntoConfig:(a)=>a,
         async submitAnalysisJob(input,options){
             starts++;const process=new EventEmitter();process.running=true;
             const job={jobId:options.jobId,userId:input.userId,status:'running',process,progress:0,log:[],...options.prepared};

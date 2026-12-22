@@ -5,7 +5,7 @@ import { showStatus } from '../core/ui.js';
 import { switchTab } from '../router.js';
 
 export const Workbench = (() => {
-    let mounted = false, refreshTimer, clock, startedAt = null;
+    let mounted = false, refreshTimer;
     const el = id => document.getElementById(id);
     const text = (id, value) => { if (el(id) && el(id).textContent !== value) el(id).textContent = value; };
     function dirty() { return WorkspaceCore.dirty(AppState.aceEditor?.getValue() ?? '', AppState.configData); }
@@ -17,10 +17,6 @@ export const Workbench = (() => {
         el('workspaceSaved').classList.toggle('dirty', dirty());
         text('workspaceImage', AppState.uploadedImageFilename || 'No image selected');
         text('workspaceResult', AppState.resultsData.currentResult ? `Result: ${AppState.resultsData.currentResult.split(/[\\/]/).pop()}` : 'No result loaded');
-        const running = !!el('solverBtn')?.disabled;
-        if (running && startedAt === null) { startedAt = performance.now(); clock = setInterval(refreshClock, 1000); }
-        if (!running && startedAt !== null) { clearInterval(clock); clock = null; startedAt = null; }
-        refreshClock();
         const report = inspect(AppState.aceEditor?.getValue() || '');
         const problems = el('workspaceProblems');
         problems.replaceChildren();
@@ -51,11 +47,6 @@ export const Workbench = (() => {
         }
         text('workspaceReviewNote', (dirty() ? 'DRAFT — changes are not saved. Run will ask which version to use. ' : 'Saved editor settings. ') +
             'Values shown before formula evaluation; this is not a complete physical validation.');
-    }
-    function refreshClock() {
-        const status = el('solverProgressContainer')?.style.display === 'none' ? 'Idle' : (el('solverProgressText')?.textContent || 'Idle');
-        const elapsed = startedAt === null ? '' : ` · ${Math.floor((performance.now() - startedAt) / 60000)}m ${Math.floor((performance.now() - startedAt) / 1000) % 60}s`;
-        text('workspaceRun', (startedAt === null && status === 'Initializing…' ? 'Idle' : status) + elapsed);
     }
     function schedule() { clearTimeout(refreshTimer); refreshTimer = setTimeout(refresh, 160); }
     function chooseRunVersion() {
@@ -104,7 +95,7 @@ export const Workbench = (() => {
             }
         });
         const observer = new MutationObserver(schedule);
-        for (const id of ['solverBtn','solverProgressContainer','solverProgressText','uploadedImage','activeLibraryBadge','resultSelectDisplay']) if (el(id)) observer.observe(el(id), {attributes:true, childList:true, subtree:true, characterData:true});
+        for (const id of ['uploadedImage','activeLibraryBadge','resultSelectDisplay']) if (el(id)) observer.observe(el(id), {attributes:true, childList:true, subtree:true, characterData:true});
         refresh();
     }
     return {mount, refresh, schedule, dirty, prepareRun};

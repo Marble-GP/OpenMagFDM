@@ -1165,7 +1165,7 @@
             <strong id="workspaceConfig">Loading configuration…</strong>
             <span id="workspaceSaved" role="status">Loading</span>
             <span id="workspaceImage">No image selected</span>
-            <span id="workspaceRun" role="status">Idle</span>
+            <a id="workspaceRun" href="/jobs" onclick="switchTab('jobs'); return false;">Connecting…</a>
             <span id="workspaceResult">No result loaded</span>
         </div>
 
@@ -1215,27 +1215,52 @@
             <section class="workspace-card"><h3>Workspace activity</h3><p>Saved-file changes are reported here. Your editor draft and current image are never replaced automatically. Reload a changed file explicitly; a stale save is rejected.</p><button id="mcpRefreshActivity" class="btn-secondary">Refresh activity</button><div id="mcpActivity" aria-live="polite"></div></section>
         </div>
         <div class="tab-content" id="tab-jobs">
-            <section class="workspace-card">
-                <h2>Analysis jobs</h2>
-                <p>Jobs belong to workspace <strong id="jobsWorkspace"></strong>. Browser and MCP submissions share this queue. Closing a page does not stop an analysis.</p>
-                <div class="button-group">
-                    <label for="jobsFilter">Show</label><select id="jobsFilter"><option value="active">Active queue</option><option value="history">Finished history</option></select>
-                    <button class="btn-secondary" onclick="JobsPanel.refresh()">Refresh jobs</button>
-                    <span id="jobsConnection" role="status"></span>
+            <p class="page-intro">Analyses of workspace <strong id="jobsWorkspace"></strong>, started here or by a connected agent. They go on when this page is closed. <span id="jobsConnection" role="status"></span></p>
+            <div id="jobsMessage" class="jobs-message" role="status"></div>
+            <div class="jobs-layout">
+                <div>
+                    <section class="workspace-card" aria-labelledby="jobsRunningHeading">
+                        <h2 id="jobsRunningHeading">Running <span id="jobsSlots" class="jobs-count"></span></h2>
+                        <div id="jobsRunning"></div>
+                        <p id="jobsRunningEmpty">No analysis is running.</p>
+                        <details id="jobsSettings">
+                            <summary>Analyses at the same time: <strong id="jobsSettingsSummary">…</strong></summary>
+                            <form id="jobsSettingsForm" class="jobs-settings">
+                                <label>At most <input id="jobsMaxProcesses" type="number" min="1" max="64"> solver processes</label>
+                                <label hidden>At most <input id="jobsMaxPerWorkspace" type="number" min="1" max="64"> per workspace</label>
+                                <label><input id="jobsThreads" type="number" min="1" max="1024"> threads per solver</label>
+                                <button type="submit" class="btn-primary">Save</button>
+                            </form>
+                            <p id="jobsSettingsHint"></p>
+                        </details>
+                    </section>
+                    <section class="workspace-card" aria-labelledby="jobsWaitingHeading">
+                        <div class="jobs-heading">
+                            <h2 id="jobsWaitingHeading">Queue <span id="jobsWaitingCount" class="jobs-count"></span></h2>
+                            <button class="btn-secondary" id="jobsHold" hidden title="Waiting jobs do not start until the queue is resumed">Hold queue</button>
+                            <button class="btn-primary" id="jobsResume" hidden>Resume queue</button>
+                            <button class="btn-secondary" id="jobsCancelWaiting" hidden>Cancel all waiting</button>
+                        </div>
+                        <ol id="jobsWaiting" class="jobs-waiting"></ol>
+                        <p id="jobsWaitingEmpty">Nothing is waiting. Start analyses in Model &amp; Run; those beyond the limit wait here.</p>
+                    </section>
+                    <section class="workspace-card" aria-labelledby="jobsFinishedHeading">
+                        <h2 id="jobsFinishedHeading">Finished</h2>
+                        <div class="jobs-table-wrap" id="jobsFinishedTable" hidden><table class="jobs-table"><thead><tr><th>Analysis</th><th>Outcome</th><th>Finished</th><th>Actions</th></tr></thead><tbody id="analysisJobs"></tbody></table></div>
+                        <p id="jobsFinishedEmpty">No finished jobs.</p>
+                        <div class="button-group" id="jobsPager" hidden><button class="btn-secondary" id="jobsPrevious">Previous</button><span id="jobsPage" role="status"></span><button class="btn-secondary" id="jobsNext">Next</button></div>
+                        <div class="button-group"><label for="jobsHistoryPeriod">Delete records of finished jobs:</label>
+                            <select id="jobsHistoryPeriod"><option value="hour">Last hour</option><option value="day">Last 24 hours</option><option value="week">Last 7 days</option><option value="month">Last 30 days</option><option value="older-month">Older than 30 days</option><option value="all">All time</option></select>
+                            <button class="btn-secondary" id="jobsClearHistory">Delete records…</button>
+                        </div>
+                    </section>
                 </div>
-                <p id="jobsCounts"></p>
-                <div class="button-group"><label for="jobsHistoryPeriod">Clear finished history:</label>
-                    <select id="jobsHistoryPeriod"><option value="hour">Last hour</option><option value="day">Last 24 hours</option><option value="week">Last 7 days</option><option value="month">Last 30 days</option><option value="older-month">Older than 30 days</option><option value="all">All time</option></select>
-                    <button class="btn-secondary" id="jobsClearHistory">Clear history…</button><span id="jobsHistoryStatus" role="status"></span>
-                </div>
-                <div class="jobs-table-wrap"><table class="jobs-table"><thead><tr><th>Job / configuration</th><th>Submitted by</th><th>Status</th><th>Progress</th><th>Created</th><th>Actions</th></tr></thead><tbody id="analysisJobs"></tbody></table></div>
-                <p id="jobsEmpty" hidden>No active jobs. Finished jobs are available in history.</p>
-                <div class="button-group"><button class="btn-secondary" id="jobsPrevious">Previous</button><span id="jobsPage" role="status"></span><button class="btn-secondary" id="jobsNext">Next</button></div>
-            </section>
-            <section class="workspace-card">
-                <h3>Job details</h3><p id="jobDetails">Select a job to inspect its status and log.</p>
-                <details id="jobLogDetails"><summary>Solver log</summary><pre id="solverOutput" class="job-log"></pre></details>
-            </section>
+                <section class="workspace-card jobs-log" id="jobLogPanel" aria-labelledby="jobLogTitle" hidden>
+                    <div class="jobs-heading"><h2 id="jobLogTitle">Log</h2><button class="btn-secondary" id="jobLogCopy">Copy</button><button class="btn-secondary" id="jobLogClose">Close</button></div>
+                    <p id="jobDetails" role="status"></p>
+                    <pre id="solverOutput" class="job-log" tabindex="0"></pre>
+                </section>
+            </div>
         </div>
         <div class="tab-content" id="tab-config">
             <div class="config-section">
@@ -1387,21 +1412,10 @@
 
                     <div class="button-group" style="margin-top: 15px;">
                         <button class="btn-primary" onclick="runSolver()" id="solverBtn">Run Solver</button>
-                        <button class="btn-danger" onclick="stopSolver()" id="stopBtn" style="display: none;">Stop Calculation</button>
                     </div>
                     <div id="solverStatus"></div>
-                    <!-- Progress Bar -->
-                    <div id="solverProgressContainer" style="display: none; margin-top: 15px;">
-                        <div style="margin-bottom: 5px; display: flex; justify-content: space-between; align-items: center;">
-                            <span id="solverProgressText" style="font-size: 0.9rem; color: #666;">Initializing...</span>
-                            <span id="solverProgressPercent" style="font-size: 0.9rem; font-weight: 600; color: #667eea;">0%</span>
-                        </div>
-                        <div style="background: #e0e0e0; border-radius: 10px; overflow: hidden; height: 20px;">
-                            <div id="solverProgressBar" style="background: linear-gradient(90deg, #667eea 0%, #764ba2 100%); height: 100%; width: 0%; transition: width 0.3s ease;"></div>
-                        </div>
-                    </div>
-                    <p id="jobsOverview" role="status">Connecting to the job service…</p>
-                    <button class="btn-secondary" onclick="switchTab('jobs')">Open job manager</button>
+                    <div id="runJobs"></div>
+                    <p><span id="jobsOverview" role="status">Connecting to the job service…</span> <a href="/jobs" onclick="switchTab('jobs'); return false;">Queue, logs and finished jobs</a></p>
                     <p id="jobsResultNotice" role="status"></p>
                 </div>
 

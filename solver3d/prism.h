@@ -160,6 +160,8 @@ struct NewtonOptions {
     // (IEEJ-D: 3.5 on the 27-layer end model, 5 on 2 layers); counted, not timed, so results do not depend on timings.
     bool reusePreconditioner = true;
     int rebuildIterations = 4;
+    // called with the iteration (0: the start) and |R| / |f|, for the run's log
+    std::function<void(int, double)> progress;
 };
 
 // Wall seconds of the parts of one solve (PrismResult::times).

@@ -5,7 +5,8 @@ const crypto = require('node:crypto');
 const {privateDirectory,atomicJSON,ensurePrivateDirectory} = require('./access');
 const {passwordHash} = require('./accounts');
 const {userKey,noLinks,digest,locked,roots} = require('./workspace');
-const {readSettings,root,configure} = require('./storage');
+const storage = require('./storage');
+const {readSettings,root,configure} = storage;
 const HELP = `OpenMagFDM server CLI
   help | --help | -h                 Show this help (also: <group> --help)
   --runtime-info                    Print embedded Node runtime without starting the server
@@ -24,14 +25,18 @@ const HELP = `OpenMagFDM server CLI
   limits show [workspace]
   limits set-default <configs|images|models|libraries|results|result-mib> <value|unlimited>
   limits set <workspace> <category> <value|unlimited|default>
+  solver show                        Show how many analyses run at the same time
+  solver set-max-processes <1-64|default>
+  solver set-max-per-workspace <1-64|default>
+  solver set-threads <1-1024|default>  OpenMP threads of each solver process
 
 With a terminal attached, starting the server opens an interactive console.
 Type help at OpenMagFDM> for commands, or use --no-console for service mode.
 For source installs, one-shot commands remain available with:
   node webui/launcher.js <command>
 For packaged installs, use: webui-server[.exe] <command>
-One-shot storage/network/limit changes require the server to be stopped.
-In the interactive console, account/owner/limit changes apply while running;
+One-shot storage/network/limit/solver changes require the server to be stopped.
+In the interactive console, account/owner/limit/solver changes apply while running;
 storage/network changes use stop, change settings, then start in that console.
 Workspace-root settings cover configs/uploads/models/user-libs/outputs; a separate
 results-root override takes precedence. migrate-workspaces consolidates all
@@ -41,6 +46,10 @@ Input counts include nested files. results counts result folders; result-mib
 limits stored result bytes in MiB. Result limits default to unlimited.
 Result storage is checked before admission/import/write and queued starts;
 a running solver can exceed it. No result is automatically deleted or cancelled.
+solver: default is 2 processes, one per workspace. Once set-max-processes is given,
+a local server lets one workspace use all of them. The environment variables
+MAX_SOLVER_PROCESSES, MAX_CONCURRENT_JOBS, MAX_CONCURRENT_JOBS_PER_USER and
+OMP_NUM_THREADS take precedence.
 Defaults: configs 20, images 20, models 20, libraries unlimited. 0 blocks new files.
 Existing files are retained; replacement remains possible at/above the limit.
 Start again after offline changes. 'default' removes a workspace override.
@@ -115,9 +124,10 @@ async function command(base,args,{password:askPassword=password,live=false}={}) 
         await atomicJSON(filename,data);console.log('Saved. No workspace files were deleted.');
     });
     const settings=readSettings(base);
-    if(group!=='limits')configure(base,settings);
-    if(group==='limits') {
-        const limits=require('./limits');
+    if(!['limits','solver'].includes(group))configure(base,settings);
+    // The WebUI writes the same file while the server runs: read and write under one lock.
+    if(group==='limits') return locked(settingsFile,async()=>{
+        const limits=require('./limits'),settings=readSettings(base);
         if(command==='show') {console.log(JSON.stringify({workspace:value?userKey(value):null,limits:limits.effective(settings,value?userKey(value):undefined),overrides:settings.fileLimits||{}},null,2));return;}
         settings.fileLimits ||= {defaults:{},workspaces:{}};
         settings.fileLimits.defaults ||= {};settings.fileLimits.workspaces ||= {};
@@ -131,7 +141,19 @@ async function command(base,args,{password:askPassword=password,live=false}={}) 
             else settings.fileLimits.workspaces[workspace][category]=limits.value(rest[1]);
         } else throw Error('Use limits show, set-default or set');
         await atomicJSON(settingsFile,settings);configure(base,settings);
-        console.log(live?'Saved and applied to the running server. Existing files were retained.':'Saved. Restart the server. Existing files were retained.');return;
+        console.log(live?'Saved and applied to the running server. Existing files were retained.':'Saved. Restart the server. Existing files were retained.');
+    });
+    if(group==='solver') {
+        const concurrency=require('./concurrency');
+        const keys={'set-max-processes':'maxProcesses','set-max-per-workspace':'maxPerWorkspace','set-threads':'threads'};
+        if(command!=='show') {
+            if(!Object.hasOwn(keys,command||'')||value===undefined)throw Error('Use solver show, set-max-processes, set-max-per-workspace or set-threads <number|default>');
+            await concurrency.save(base,{[keys[command]]:value});
+        }
+        const {total,perWorkspace,threads,fixed}=concurrency.effective(storage.settings(base));
+        console.log(JSON.stringify({maxProcesses:total,maxPerWorkspace:perWorkspace,threads:threads??'solver default',setByEnvironment:Object.values(fixed).filter(Boolean)},null,2));
+        if(command!=='show')console.log(live?'Saved and applied. Running analyses go on.':'Saved. Restart the server.');
+        return;
     }
     if(group==='storage') {
         const workspaceRoot=settings.workspaceRoot?path.resolve(settings.workspaceRoot):path.resolve(base);
@@ -173,16 +195,16 @@ async function command(base,args,{password:askPassword=password,live=false}={}) 
         }else throw Error('Use network local or network shared');
         await atomicJSON(settingsFile,settings);console.log('Saved. Restart the server.');return;
     }
-    throw Error('Commands: users, workspaces, storage, network');
+    throw Error('Commands: users, workspaces, limits, solver, storage, network');
 }
 async function run(base,args,options={}) {
     if(args.some(a=>['help','--help','-h'].includes(a))) {console.log(HELP);return;}
     const directory=privateDirectory(base);await ensurePrivateDirectory(directory);
-    const maintenance=args[0]==='network'||(['storage','limits'].includes(args[0])&&args[1]!=='show');
+    const maintenance=args[0]==='network'||(['storage','limits','solver'].includes(args[0])&&args[1]!=='show');
     if(options.live) {
         const lock=JSON.parse(await fs.readFile(path.join(directory,'server-lock.json'),'utf8'));
         if(lock.pid!==process.pid)throw Error('Live commands must run inside the owning server');
-        if(maintenance && args[0]!=='limits')throw Error('Use stop, change settings here, then start. Running analyses must finish first.');
+        if(maintenance && !['limits','solver'].includes(args[0]))throw Error('Use stop, change settings here, then start. Running analyses must finish first.');
         return command(base,args,options);
     }
     if(!maintenance)return command(base,args,options);

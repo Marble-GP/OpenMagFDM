@@ -91,10 +91,28 @@ async function browser(exe, label, url, base, root) {
             const j=data.jobs?.[0]; if(j && ['failed','interrupted','cancelled'].includes(j.status))throw Error(JSON.stringify(j));return j?.status==='completed'?j:false;
         }, `${label} native job after reload`,60000);
         await cdp.evaluate('JobsPanel.refresh()');
-        assert.equal(await cdp.evaluate("document.getElementById('analysisJobs').children.length"),0,'finished jobs stay out of the active queue');
+        assert.equal(await cdp.evaluate("document.getElementById('jobsRunning').children.length+document.getElementById('jobsWaiting').children.length"),0,'finished jobs stay out of the active queue');
         await until(()=>cdp.evaluate(`Array.from(document.getElementById('resultSelect').options).some(o=>o.value===${JSON.stringify(job.resultPath)})`),`${label} automatic completed-result discovery`);
-        await cdp.evaluate("switchTab('jobs'); document.getElementById('jobsFilter').value='history'; document.getElementById('jobsFilter').dispatchEvent(new Event('change'))");
-        await until(()=>cdp.evaluate(`document.getElementById('analysisJobs').textContent.includes(${JSON.stringify(job.jobId.slice(0,8))})`),`${label} explicit finished history`);
+        await cdp.evaluate("switchTab('jobs')");
+        await until(()=>cdp.evaluate(`Boolean(document.querySelector('#analysisJobs [title="${job.jobId}"]'))`),`${label} finished job on the Jobs page`);
+        // One analysis at a time in this workspace: one runs with its live state, the others wait and can be moved.
+        await cdp.evaluate("window.confirm=()=>true; JobsPanel.post('/settings',{maxProcesses:4,maxPerWorkspace:1},'PUT')");
+        await fs.writeFile(path.join(base,'configs',user,'long.yaml'),require('js-yaml').dump({...fixture.model,transient:{...fixture.model.transient,total_steps:20000,export_fields:['Az']}}));
+        for(let i=0;i<3;++i)await cdp.evaluate("JobsPanel.submit({userId:AppState.userId,configFile:'long.yaml',imageFile:'browser.png'}).then(j=>j.jobId)");
+        await until(()=>cdp.evaluate("/Step \\d+ of 20000/.test(document.getElementById('jobsRunning').textContent) && document.querySelectorAll('#jobsWaiting li').length===2 && document.getElementById('solverOutput').textContent.includes('Step')"),`${label} running job with its state`);
+        assert.match(await cdp.evaluate("document.getElementById('workspaceRun').textContent"),/^Running long\.yaml, step \d+ of 20000, .* 2 waiting$/);
+        const order=()=>cdp.evaluate("[...document.querySelectorAll('#jobsWaiting strong')].map(e=>e.title)");
+        const before=await order();
+        await cdp.evaluate("document.querySelector('#jobsWaiting li:last-child [aria-label^=\"Move up\"]').click()");
+        await until(async()=>JSON.stringify(await order())===JSON.stringify([...before].reverse()),`${label} changed order`);
+        await fs.writeFile(path.join(root,`${label}-queue.png`),Buffer.from((await cdp.send('Page.captureScreenshot',{format:'png'})).data,'base64'));
+        await cdp.evaluate("switchTab('run')");await until(()=>cdp.evaluate("document.getElementById('runJobs').offsetHeight>50"),`${label} state on the run page`);
+        await cdp.evaluate("document.getElementById('runJobs').scrollIntoView({block:'center'})");
+        await fs.writeFile(path.join(root,`${label}-run.png`),Buffer.from((await cdp.send('Page.captureScreenshot',{format:'png'})).data,'base64'));
+        await cdp.evaluate("switchTab('jobs').then(()=>document.getElementById('jobsCancelWaiting').click())");
+        await until(()=>cdp.evaluate("document.querySelectorAll('#jobsWaiting li').length===0"),`${label} emptied queue`);
+        await cdp.evaluate("[...document.querySelectorAll('#jobsRunning button')].find(b=>b.textContent==='Cancel').click()");
+        await until(()=>cdp.evaluate("document.getElementById('jobsRunning').children.length===0"),`${label} cancelled run`);
         const jobScreenshot=await cdp.send('Page.captureScreenshot',{format:'png'});
         await fs.writeFile(path.join(root,`${label}-jobs.png`),Buffer.from(jobScreenshot.data,'base64'));
         const loadJobResult = async () => {

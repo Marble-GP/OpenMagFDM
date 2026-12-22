@@ -47,7 +47,7 @@ test('shared sessions enforce workspace ownership, CSRF, disable and restart per
 test('queue freezes inputs, deduplicates, recovers held jobs and cancels without spawning',async t=>{
     const base=await temp(t),directory=path.join(base,'private');await fs.mkdir(directory);
     const jobs=new Map(),callbacks=new Map();let starts=0;
-    const backend={jobs,maxConcurrentJobs:1,async submitAnalysisJob(input,options){starts++;jobs.set(options.jobId,{jobId:options.jobId,userId:input.userId,status:'running',process:{},log:[]});callbacks.set(options.jobId,options.onFinalized);}};
+    const backend={jobs,concurrency:()=>({total:1,perWorkspace:1}),async submitAnalysisJob(input,options){starts++;jobs.set(options.jobId,{jobId:options.jobId,userId:input.userId,status:'running',process:{},log:[]});callbacks.set(options.jobId,options.onFinalized);}};
     const service=new AnalysisJobs(base,{directory},backend);await service.init();
     const ws=new Workspace(base,'wa');await ws.init();await fs.writeFile(await ws.resolve('configs/model.yaml',{create:true}),'coordinate_system: cartesian\n');await fs.writeFile(await ws.resolve('images/model.png',{create:true}),'image bytes');
     const input={config:{id:'configs/model.yaml',revision:(await ws.describe('configs/model.yaml')).revision},image:{id:'images/model.png',revision:(await ws.describe('images/model.png')).revision},idempotencyKey:'1'};
@@ -118,7 +118,7 @@ test('large result deletion is independent of the bounded archive walk limit',as
 test('queue rotates across three workspaces and retries after an account is enabled',async t=>{
     const base=await temp(t),directory=path.join(base,'private');await fs.mkdir(directory);
     const launched=[],callbacks=new Map();let enabled=false;
-    const backend={jobs:new Map(),maxConcurrentJobs:1,workspaceEnabled:user=>user!=='wb'||enabled,
+    const backend={jobs:new Map(),concurrency:()=>({total:1,perWorkspace:1}),workspaceEnabled:user=>user!=='wb'||enabled,
         async submitAnalysisJob(input,options){
             const live={jobId:options.jobId,userId:input.userId,status:'running',process:{},log:[]};
             backend.jobs.set(live.jobId,live);callbacks.set(live.jobId,options.onFinalized);launched.push(live);

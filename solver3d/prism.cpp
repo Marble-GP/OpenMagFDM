@@ -1379,6 +1379,7 @@ PrismResult solveNewton(const PrismModel& model, const MagnetoOptions& options, 
     int k = 0;
     for (; !converged; ++k) {
         result.residualHistory.push_back(rn / scale);
+        if (newton.progress) newton.progress(k, rn / scale);
         if (rn <= newton.tolerance * scale) {
             converged = true;
             break;

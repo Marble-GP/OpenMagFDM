@@ -29,8 +29,8 @@ WebUI-only archive.
 - [Documentation index](../docs/README.md)
 - [Historical investigations and acceptance records](../docs/archive/README.md)
 
-Account, owner and file-limit changes entered in the resident console apply
-while the server runs. Storage and network changes use `stop`, settings, `start`.
+Account, owner, file-limit and parallel-analysis changes entered in the resident
+console apply while the server runs. Storage and network changes use `stop`, settings, `start`.
 Browser reloads and MCP disconnects do not cancel durable analysis jobs.
 Existing one-shot administration commands remain available.
 
@@ -45,9 +45,9 @@ step:
 |---|---|
 | `main.js`, `router.js` | start, navigation, loading of pages |
 | `core/` | shared state, session, small helpers, on-demand libraries |
-| `shell/` | parts seen on every page: header context, jobs, result list, MCP activity |
+| `shell/` | parts seen on every page: header context, state of the jobs, result list, MCP activity |
 | `pages/` | one entry per page: `handlers`, `init()` (first visit), `enter()` (every visit) |
-| `config/`, `run/`, `results/`, `plots/`, `files/` | the features of the pages |
+| `config/`, `run/`, `jobs/`, `results/`, `plots/`, `files/` | the features of the pages |
 
 - A page is imported on its first visit. Code of another page is reached with
   `await switchTab(...)` or `ensurePage(...)` and a dynamic `import()`, not with a
