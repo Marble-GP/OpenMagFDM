@@ -64,6 +64,7 @@ jobs:
       run: cmake -B build -DCMAKE_BUILD_TYPE=${{env.BUILD_TYPE}} -DOMFDM_BUILD_3D=ON
 
     - name: Build
+      id: build
       run: cmake --build build -j$(nproc)
 
     - name: Test (2D and 3D)
@@ -71,18 +72,22 @@ jobs:
         OMFDM_REQUIRE_GMSH: 1
       run: ctest --test-dir build --output-on-failure
 
+    # The next steps say something of their own when a test has failed.
     - name: Build the 2D solver without OpenMP
+      if: ${{ !cancelled() && steps.build.outcome == 'success' }}
       run: |
         cmake -B build_serial -DCMAKE_BUILD_TYPE=${{env.BUILD_TYPE}} -DCMAKE_DISABLE_FIND_PACKAGE_OpenMP=ON
         cmake --build build_serial -j$(nproc) --target MagFDMsolver
 
     - uses: actions/setup-node@v6
+      if: ${{ !cancelled() && steps.build.outcome == 'success' }}
       with:
         node-version-file: '.node-version'
         cache: npm
         cache-dependency-path: webui/package-lock.json
 
     - name: 3D analyses through MCP (the WebUI server with these solvers)
+      if: ${{ !cancelled() && steps.build.outcome == 'success' }}
       env:
         OMFDM_REQUIRE_GMSH: 1
       run: |
