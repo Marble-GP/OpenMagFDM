@@ -1,5 +1,9 @@
-/* Results navigation and provenance only. Never owns field arrays or Plotly traces. */
-const ResultsWorkspace = (() => {
+// Results navigation and provenance only. Never owns field arrays or Plotly traces.
+import { AppState } from '../core/state.js';
+import { switchTab } from '../router.js';
+import { Workbench } from './workbench.js';
+
+export const ResultsWorkspace = (() => {
     let pending = null;
     let loadError = '';
     let listState = { loading: false, count: null, error: '' };
@@ -54,29 +58,14 @@ const ResultsWorkspace = (() => {
             : 'Choose a saved result above. No results yet? Run an analysis or import a backup.');
         hidden('resultsEmptyLoad', !!loaded || busy);
         hidden('resultsEmptyAdd', !loaded || busy);
-        if (typeof Workbench !== 'undefined') Workbench.schedule();
+        Workbench.schedule();
     }
 
-    function chooseResult() {
-        switchTab('dashboard');
+    async function chooseResult() {
+        if (!await switchTab('dashboard')) return;
         const trigger = byId('resultSelectTrigger');
         trigger?.scrollIntoView({ block: 'center', behavior: 'auto' });
         trigger?.focus();
-    }
-
-    async function reload() {
-        const loaded = AppState.resultsData.currentResult;
-        if (!loaded || pending) return;
-        const select = byId('resultSelect');
-        // A running result can temporarily disappear from a refreshed list.
-        if (!Array.from(select.options).some(option => option.value === loaded)) {
-            const option = document.createElement('option');
-            option.value = loaded; option.textContent = leaf(loaded);
-            select.appendChild(option);
-        }
-        select.value = loaded;
-        updateCustomSelectDisplay(loaded);
-        return loadSelectedResult({ refreshData: true, preserveStep: true });
     }
 
     function canAddPlot() {
@@ -128,10 +117,11 @@ const ResultsWorkspace = (() => {
     }
 
     return {
-        refresh, chooseResult, reload, canAddPlot, plotStatus, invalidatePlots, seriesSummary,
+        refresh, chooseResult, canAddPlot, plotStatus, invalidatePlots, seriesSummary,
         listLoading() { listState.loading = true; listState.error = ''; refresh(); },
         listReady(count) { listState = { loading: false, count, error: '' }; refresh(); },
         listFailed(error) { listState.loading = false; listState.error = error.message; refresh(); },
+        isLoading: () => !!pending,
         beginLoad(context) { pending = context; loadError = ''; refresh(); },
         loadFailed(context, error) {
             if (pending === context) loadError = `Could not load ${leaf(context.resultPath)}: ${error.message}.`;

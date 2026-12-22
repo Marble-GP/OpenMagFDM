@@ -1,4 +1,9 @@
-const NeighborPreload = (() => {
+// Preload the steps next to the current one.
+import { AppState } from '../core/state.js';
+import { cacheFieldPairAtomically } from './field-cache.js';
+import { getCurrentResultPath, loadFieldDataForPreload } from './field-data.js';
+
+export const NeighborPreload = (() => {
     let timer,controller;
     function cancel(){clearTimeout(timer);controller?.abort();controller=null;}
     function schedule(step){

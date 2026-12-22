@@ -4287,8 +4287,8 @@ app.put('/api/material-libraries/:filename', async (req, res) => {
 });
 
 // Delete a library file
-// ルートへのアクセス
-app.get('/', (req, res) => {
+// ルートと各ページのURLへのアクセス
+app.get(['/', ...require('./automation/pages')], (req, res) => {
     res.sendFile(path.join(PUBLIC_DIR, 'index.html'));
 });
 

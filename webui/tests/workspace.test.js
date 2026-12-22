@@ -5,8 +5,8 @@ const vm = require('node:vm');
 const yaml = require('js-yaml');
 const schema = require('../public/yaml-schema.json');
 const core = require('../public/workspace-core');
-const appSource = fs.readFileSync(require.resolve('../public/app.js'), 'utf8');
-const source = appSource.slice(appSource.indexOf('async function loadConfig()'), appSource.indexOf('// ===== Run & Preview (Tab 2)'));
+const {declarations, moduleScript} = require('./helpers/ui-source.cjs');
+const source = declarations('loadConfig', 'saveConfig', 'saveConfigAs');
 function fixture() {
     let content = 'saved';
     const select = {value: 'a.yaml'};
@@ -92,12 +92,10 @@ test('save-as establishes the new acknowledged baseline', async () => {
     assert.equal(f.state.loadedConfigFile,'b.yaml'); assert.equal(f.state.configData,'draft');
     assert.equal(f.select.value,'b.yaml'); assert.equal(f.state.configSaving,false);
 });
-test('workspace HTML has unique IDs and ordered dependencies', () => {
+test('workspace HTML has unique IDs', () => {
     const html=fs.readFileSync(require.resolve('../public/index.html'),'utf8');
     const ids=[...html.matchAll(/\bid="([^"]+)"/g)].map(m=>m[1]);
     assert.equal(ids.length,new Set(ids).size);
-    assert.ok(html.indexOf('src="workspace-core.js"') < html.indexOf('src="workspace.js"'));
-    assert.ok(html.indexOf('src="workspace.js"') < html.indexOf('src="app.js"'));
     for (const id of ['workspaceProblems','workspaceReview','fileManagerSearch','fileManagerSort']) assert.ok(ids.includes(id));
 });
 function runFixture(choice, saveWorks = true) {
@@ -117,7 +115,7 @@ function runFixture(choice, saveWorks = true) {
         document:{createElement:element,body:{append(){}},getElementById:()=>null},
         showStatus(){},confirm:()=>true, queueMicrotask,
         saveConfig:async()=>{saved++; if(saveWorks) state.configData=state.aceEditor.getValue(); return saveWorks;}});
-    vm.runInContext(fs.readFileSync(require.resolve('../public/workspace'),'utf8')+'\nthis.api=Workbench;',context);
+    vm.runInContext(moduleScript('shell/workbench.js')+'\nthis.api=Workbench;',context);
     return {api:context.api,state,saves:()=>saved};
 }
 test('run preflight cancels without writing or launching', async () => {

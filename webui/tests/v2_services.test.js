@@ -23,6 +23,12 @@ test('shared sessions enforce workspace ownership, CSRF, disable and restart per
     const server=app.listen(0,'127.0.0.1');await once(server,'listening');t.after(()=>new Promise(resolve=>server.close(resolve)));
     const url=`http://127.0.0.1:${server.address().port}`,origin=url.replace('http:','https:');
     assert.equal((await fetch(url+'/private/wa')).status,401);
+    // A page URL goes to the login page, which returns to it; the start page needs no return address.
+    for(const [page,target] of [['/','/login.html'],['/results','/login.html?next=%2Fresults'],['/results/','/login.html?next=%2Fresults']]) {
+        const response=await fetch(url+page,{redirect:'manual'});
+        assert.equal(response.status,302);assert.equal(response.headers.get('location'),target);
+    }
+    assert.equal((await fetch(url+'/js/main.js',{redirect:'manual'})).status,401);
     const login=await fetch(url+'/api/auth/login',{method:'POST',headers:{'Content-Type':'application/json',Origin:origin},body:JSON.stringify({name:'alice',password:'correct horse battery',remember:true})});
     assert.equal(login.status,200);assert.match(login.headers.get('set-cookie'),/HttpOnly; Secure; SameSite=Strict/);
     const cookie=login.headers.get('set-cookie').split(';')[0];

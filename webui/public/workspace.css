@@ -17,7 +17,7 @@ header p { font-size:12px; }
 .workspace-brand small { display:block; color:#a6c9d4; font-size:10px; text-transform:uppercase; letter-spacing:2px; margin-bottom:4px; }
 .workspace-user { text-align:right; color:#d6e5ec; font-size:12px; }
 .tabs { grid-column:1; grid-row:2/4; display:flex; flex-direction:column; gap:8px; padding:22px 12px; background:#f9fbfc; border:0; border-right:1px solid var(--line); }
-.tab { flex:0; text-align:left; padding:13px 14px; border:1px solid transparent; border-radius:8px; color:var(--muted); font-size:14px; background:transparent; }
+.tab { flex:0; text-align:left; text-decoration:none; user-select:none; line-height:normal; padding:13px 14px; border:1px solid transparent; border-radius:8px; color:var(--muted); font-size:14px; background:transparent; }
 .tab small { display:block; margin-top:5px; font-size:11px; font-weight:400; opacity:.85; }
 .tab:hover { background:#edf3f6; }
 .tab.active { background:var(--accent-soft); color:#066572; border-color:#b2d8dc; }
@@ -26,6 +26,10 @@ header p { font-size:12px; }
 .workspace-context span { color:var(--muted); }
 .workspace-context .dirty { color:#925719; }
 .tab-content { grid-column:2; grid-row:3; min-width:0; min-height:0; padding:24px; background:var(--canvas); }
+/* Shown while the scripts of a page load, and when they cannot be loaded. */
+.page-notice { grid-column:2; grid-row:3; align-self:start; justify-self:center; z-index:5; margin:16px; padding:8px 16px; background:white; border:1px solid var(--line); border-radius:8px; color:var(--muted); font-size:13px; }
+.page-notice[hidden] { display:none; }
+.page-notice[data-state=error] { background:#fff0f0; color:#9a2831; border-color:#c34450; }
 .config-section { max-width:1600px; }
 .config-section h2, .panel h3, .file-manager-panel h2, .file-preview-panel h3 { color:var(--ink); border-color:var(--line); font-size:19px; }
 .page-intro { color:var(--muted); font-size:13px; margin:-4px 0 18px; line-height:1.6; }
@@ -149,7 +153,7 @@ input, select { max-width:100%; color:var(--ink); }
  .tabs { grid-column:1; grid-row:2; flex-direction:row; padding:8px; gap:4px; border-bottom:1px solid var(--line); }
  .tab { flex:1; text-align:center; padding:10px 5px; font-size:12px; } .tab small { display:none; }
  .workspace-context { grid-column:1; grid-row:3; padding:0 14px; gap:12px; }
- .tab-content { grid-column:1; grid-row:4; padding:14px; }
+ .tab-content { grid-column:1; grid-row:4; padding:14px; } .page-notice { grid-column:1; grid-row:4; }
  .editor-workspace { grid-template-columns:minmax(0,1fr); } .problems-panel { border-left:0; border-top:1px solid var(--line); max-height:230px; }
  .yaml-editor { height:440px; } .review-grid { grid-template-columns:repeat(2,minmax(0,1fr)); }
  .run-section { grid-template-columns:minmax(0,1fr); } .user-file-item { flex-wrap:wrap; } .user-file-actions { margin-left:auto; }

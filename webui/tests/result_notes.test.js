@@ -1,5 +1,6 @@
 'use strict';
-const test=require('node:test'),assert=require('node:assert/strict'),fs=require('node:fs'),vm=require('node:vm');
+const test=require('node:test'),assert=require('node:assert/strict'),vm=require('node:vm');
+const {declarations,moduleScript}=require('./helpers/ui-source.cjs');
 function fixture() {
     const elements={};for(const id of ['resultMemoEditor','resultMemoTitle','resultOriginalInput','resultMemoText','resultMemoSave','resultMemoReload','resultMemoStatus','resultMemoBadge','resultMemoDiscard'])elements[id]={value:'',dataset:{},removeAttribute(k){delete this[k];},hasAttribute(k){return k in this;},focus(){}};
     const state={userId:'alice'},writes=[];
@@ -9,8 +10,7 @@ function fixture() {
         if(options?.method==='PUT'){writes.push(JSON.parse(options.body));return {ok:true,json:async()=>({success:true,revision:'r2'})};}
         return {ok:true,json:async()=>({success:true,description:'saved notes',revision:'r1'})};
     };
-    const source=fs.readFileSync(require.resolve('../public/result-improvements.js'),'utf8');
-    vm.runInContext(source.slice(0,source.indexOf('async function optionalMaterialCanvas'))+'\nthis.api=ResultImprovements;',context);
+    vm.runInContext(moduleScript('results/result-notes.js')+'\nthis.api=ResultImprovements;',context);
     return {context,elements,state,writes,api:context.api};
 }
 test('result notes track unsaved changes and save with the loaded revision',async()=>{
@@ -44,8 +44,7 @@ test('the actual result-finalization path preserves an unsaved description',asyn
     f.elements.resultMemoText.value='keep this draft';f.api.changed();
     f.state.resultsData={currentResult:'outputs/alice/run'};
     Object.assign(f.context,{assertResultLoadCurrent(){},loadQuickPreviewFromResult:async()=>{},loadResultLog:async()=>{},updateAllPlots:async()=>{}});
-    const app=fs.readFileSync(require.resolve('../public/app.js'),'utf8');
-    vm.runInContext(app.slice(app.indexOf('async function finalizeCommittedResult('),app.indexOf('async function restoreCommittedResultAfterValidationFailure(')),f.context);
+    vm.runInContext(declarations('finalizeCommittedResult'),f.context);
     await f.context.finalizeCommittedResult({resultPath:'outputs/alice/run'});
     assert.equal(f.elements.resultMemoText.value,'keep this draft');assert.equal(f.elements.resultMemoBadge.textContent,'Unsaved changes');
 });
@@ -74,10 +73,9 @@ test('the actual Files preview leaves the loaded result description and draft un
     f.elements.resultMemoText.value='loaded result draft';f.api.changed();
     f.elements.filePreviewPanel={};f.elements.previewDescription={};f.state.filePreviewGeneration=0;
     let previewed;
-    Object.assign(f.context,{AbortController,console:{log(){},warn(){},error(){}},clearFilePreview(){},
+    Object.assign(f.context,{AbortController,loadLibraries:async()=>{},console:{log(){},warn(){},error(){}},clearFilePreview(){},
         renderFileManagerPreview:async result=>{previewed=result;}});
-    const app=fs.readFileSync(require.resolve('../public/app.js'),'utf8');
-    vm.runInContext(app.slice(app.indexOf('async function showOutputPreview('),app.indexOf('async function renderFileManagerPreview(')),f.context);
+    vm.runInContext(declarations('showOutputPreview'),f.context);
     await f.context.showOutputPreview('other');
     assert.equal(previewed,'outputs/alice/other');assert.equal(f.elements.resultMemoTitle.textContent,'loaded');
     assert.equal(f.elements.resultMemoText.value,'loaded result draft');assert.equal(f.elements.resultMemoBadge.textContent,'Unsaved changes');

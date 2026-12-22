@@ -1,5 +1,10 @@
-/* DOM adapter for the shared workspace contract. No solver ownership here. */
-const Workbench = (() => {
+// Header context, editor problems, execution review and the checks before a run.
+import { saveConfig } from '../config/documents.js';
+import { AppState } from '../core/state.js';
+import { showStatus } from '../core/ui.js';
+import { switchTab } from '../router.js';
+
+export const Workbench = (() => {
     let mounted = false, refreshTimer, clock, startedAt = null;
     const el = id => document.getElementById(id);
     const text = (id, value) => { if (el(id) && el(id).textContent !== value) el(id).textContent = value; };
@@ -25,7 +30,7 @@ const Workbench = (() => {
             const button = document.createElement('button');
             button.className = `problem-item ${d.type}`;
             button.textContent = `${d.type === 'error' ? 'Error' : 'Warning'} · Line ${d.row + 1}\n${d.text}`;
-            button.onclick = () => { switchTab('config'); AppState.aceEditor.gotoLine(d.row + 1, d.column, true); AppState.aceEditor.focus(); };
+            button.onclick = async () => { if (!await switchTab('config')) return; AppState.aceEditor.gotoLine(d.row + 1, d.column, true); AppState.aceEditor.focus(); };
             problems.append(button);
         });
         const s = report.summary || {};
@@ -98,18 +103,8 @@ const Workbench = (() => {
                 e.preventDefault(); saveConfig();
             }
         });
-        document.querySelectorAll('.tab').forEach((tab, i, tabs) => {
-            tab.tabIndex = tab.classList.contains('active') ? 0 : -1;
-            tab.addEventListener('keydown', e => {
-                if (!['ArrowLeft','ArrowRight','ArrowUp','ArrowDown','Home','End'].includes(e.key)) return;
-                e.preventDefault();
-                const next = e.key === 'Home' ? 0 : e.key === 'End' ? tabs.length-1 : (i + (['ArrowLeft','ArrowUp'].includes(e.key) ? -1 : 1) + tabs.length) % tabs.length;
-                tabs[next].focus(); switchTab(tabs[next].dataset.tab);
-            });
-        });
-        document.querySelectorAll('.tab-content').forEach(panel => { panel.setAttribute('role','tabpanel'); panel.setAttribute('aria-labelledby', panel.id.replace('tab-','nav-')); });
         const observer = new MutationObserver(schedule);
-        for (const id of ['solverBtn','solverProgressText','uploadedImage','activeLibraryBadge','resultSelectDisplay']) if (el(id)) observer.observe(el(id), {attributes:true, childList:true, subtree:true, characterData:true});
+        for (const id of ['solverBtn','solverProgressContainer','solverProgressText','uploadedImage','activeLibraryBadge','resultSelectDisplay']) if (el(id)) observer.observe(el(id), {attributes:true, childList:true, subtree:true, characterData:true});
         refresh();
     }
     return {mount, refresh, schedule, dirty, prepareRun};

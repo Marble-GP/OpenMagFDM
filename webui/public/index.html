@@ -5,22 +5,10 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>OpenMagFDM - Integrated Environment</title>
 
-    <!-- External Libraries -->
-    <script src="vendor/plotly.js"></script>
-    <link rel="stylesheet" href="vendor/gridstack.min.css" />
-    <link rel="stylesheet" href="vendor/gridstack-extra.min.css" />
-
-    <!-- Ace Editor for YAML Editing with Syntax Highlighting and Autocomplete -->
-    <script src="vendor/ace/ace.js"></script>
-    <script src="vendor/ace/ext-language_tools.js"></script>
-
-    <!-- js-yaml for YAML parsing and validation -->
-    <script src="vendor/js-yaml.min.js"></script>
-
-    <!-- Vendored geotiff UMD bundle for client-side TIFF decoding. Served by
-         server.js as a static file so the standalone (pkg) build works
-         offline. Exposes window.GeoTIFF. -->
-    <script src="lib/geotiff.js"></script>
+    <!-- Scripts are ES modules: js/main.js starts the application, js/router.js loads the
+         modules and libraries of a page on its first visit. -->
+    <link rel="stylesheet" href="/vendor/gridstack.min.css" />
+    <link rel="stylesheet" href="/vendor/gridstack-extra.min.css" />
 
     <style>
         * {
@@ -1153,8 +1141,8 @@
         }
         .polar-dirty-badge.active { display: inline-block; }
     </style>
-    <link rel="stylesheet" href="workspace.css">
-    <link rel="stylesheet" href="mcp-panel.css">
+    <link rel="stylesheet" href="/workspace.css">
+    <link rel="stylesheet" href="/mcp-panel.css">
 </head>
 <body>
     <div class="container">
@@ -1166,12 +1154,12 @@
 
         <!-- Tabs Navigation -->
         <div class="tabs" role="tablist" aria-label="Analysis workflow">
-            <button class="tab active" role="tab" id="nav-config" aria-controls="tab-config" aria-selected="true" data-tab="config">01 · Configuration<small>YAML, materials & validation</small></button>
-            <button class="tab" role="tab" id="nav-run" aria-controls="tab-run" aria-selected="false" data-tab="run">02 · Model & Run<small>Prepare inputs & calculate</small></button>
-            <button class="tab" role="tab" id="nav-jobs" aria-controls="tab-jobs" aria-selected="false" data-tab="jobs">03 · Jobs<small>Queue, progress &amp; history</small></button>
-            <button class="tab" role="tab" id="nav-dashboard" aria-controls="tab-dashboard" aria-selected="false" data-tab="dashboard">04 · Results<small>Fields, waveforms & inspection</small></button>
-            <button class="tab" role="tab" id="nav-files" aria-controls="tab-files" aria-selected="false" data-tab="files">05 · Files<small>Manage, import & export</small></button>
-            <button class="tab" role="tab" id="nav-integrations" aria-controls="tab-integrations" aria-selected="false" data-tab="integrations">06 · Help &amp; Integrations<small>Local MCP connections &amp; activity</small></button>
+            <a class="tab" role="tab" id="nav-config" aria-controls="tab-config" aria-selected="false" data-tab="config" href="/config">01 · Configuration<small>YAML, materials & validation</small></a>
+            <a class="tab" role="tab" id="nav-run" aria-controls="tab-run" aria-selected="false" data-tab="run" href="/run">02 · Model & Run<small>Prepare inputs & calculate</small></a>
+            <a class="tab" role="tab" id="nav-jobs" aria-controls="tab-jobs" aria-selected="false" data-tab="jobs" href="/jobs">03 · Jobs<small>Queue, progress &amp; history</small></a>
+            <a class="tab" role="tab" id="nav-dashboard" aria-controls="tab-dashboard" aria-selected="false" data-tab="dashboard" href="/results">04 · Results<small>Fields, waveforms & inspection</small></a>
+            <a class="tab" role="tab" id="nav-files" aria-controls="tab-files" aria-selected="false" data-tab="files" href="/files">05 · Files<small>Manage, import & export</small></a>
+            <a class="tab" role="tab" id="nav-integrations" aria-controls="tab-integrations" aria-selected="false" data-tab="integrations" href="/integrations">06 · Help &amp; Integrations<small>Local MCP connections &amp; activity</small></a>
         </div>
         <div class="workspace-context" aria-label="Current workspace context">
             <strong id="workspaceConfig">Loading configuration…</strong>
@@ -1181,6 +1169,7 @@
             <span id="workspaceResult">No result loaded</span>
         </div>
 
+        <div id="pageNotice" class="page-notice" role="status">Loading…</div>
         <div id="mcpExternalChanges" class="mcp-external" role="status" hidden></div>
 
         <!-- Help and local agent connection management -->
@@ -1248,7 +1237,7 @@
                 <details id="jobLogDetails"><summary>Solver log</summary><pre id="solverOutput" class="job-log"></pre></details>
             </section>
         </div>
-        <div class="tab-content active" id="tab-config">
+        <div class="tab-content" id="tab-config">
             <div class="config-section">
                 <h2>YAML Configuration</h2>
                 <p class="page-intro">Define the model, review inline diagnostics, then prepare the image in Model &amp; Run. Ctrl/Cmd + S saves your changes.</p>
@@ -1455,7 +1444,7 @@
                     </div>
                     <button class="btn-primary" id="loadResultBtn" onclick="loadSelectedResult()" disabled>Load selected</button>
                     <button class="btn-secondary" id="refreshResultListBtn" onclick="refreshResultsList()">Refresh list</button>
-                    <button class="btn-secondary" id="reloadResultBtn" onclick="ResultsWorkspace.reload()" disabled>Reload loaded data</button>
+                    <button class="btn-secondary" id="reloadResultBtn" onclick="reloadLoadedResult()" disabled>Reload loaded data</button>
                 </div>
                 <p id="resultSelectionHint">Selecting a result does not change the plots until you load it.</p>
                 <p id="resultLoadStatus" role="status" aria-live="polite"></p>
@@ -1479,7 +1468,7 @@
                     <summary>Display options &amp; data format</summary>
                     <div id="resultMetaBadge"></div>
                     <div id="polarControls" style="display: none;">
-                        <label><input type="checkbox" id="polarAspectLocked" checked onchange="ResultImprovements.aspect(this.checked)"> Lock aspect ratio (XY)</label>
+                        <label><input type="checkbox" id="polarAspectLocked" checked onchange="togglePolarAspectLock(this.checked)"> Lock aspect ratio (XY)</label>
                         <label><input type="checkbox" id="polarCartesianTransform" onchange="toggleCartesianTransform()"> Cartesian Transform (Arc/Donut view)</label>
                         <label><input type="checkbox" id="polarFullModel" onchange="toggleFullModel()"> Full Model (×<span id="fullModelMultiplier">N</span>)</label>
                         <div id="polarInfo"></div>
@@ -2257,22 +2246,6 @@
         </div>
     </div>
 
-    <!-- GridStack.js -->
-    <script src="vendor/gridstack-all.js"></script>
-
-    <!-- Application JavaScript -->
-    <script src="yaml-intellisense.js"></script>
-    <script src="workspace-core.js"></script>
-    <script src="color-themes.js"></script>
-    <script src="workspace.js"></script>
-    <script src="results-workspace.js"></script>
-    <script src="mcp-panel.js"></script>
-    <script src="auth-client.js"></script>
-    <script src="flux-filter.js"></script>
-    <script src="app.js"></script>
-    <script src="result-improvements.js"></script>
-    <script src="jobs-panel.js"></script>
-    <script src="field-metrics.js"></script>
-    <script src="neighbor-preload.js"></script>
+    <script type="module" src="/js/main.js"></script>
 </body>
 </html>

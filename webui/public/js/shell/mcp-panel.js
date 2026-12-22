@@ -1,5 +1,9 @@
-'use strict';
-const MCPPanel=(()=>{
+// Local agent (MCP) connections and the workspace activity.
+import { loadConfig } from '../config/documents.js';
+import { AppState } from '../core/state.js';
+import { switchTab } from '../router.js';
+
+export const MCPPanel=(()=>{
     let csrf=null,busy=false,activityBusy=false,observing=false;
     const openedAt=Date.now();
     const labels={read:'Read files & results',edit:'Edit YAML & files',images:'Import & process images',run:'Start analysis',cancel:'Stop analysis',delete:'Permanently delete',replace:'Replace existing files'};
@@ -53,7 +57,7 @@ const MCPPanel=(()=>{
         finally{busy=false;await activity();}
     }
     async function activity() {
-        if(activityBusy||typeof AppState==='undefined'||!AppState.userId)return;activityBusy=true;
+        if(activityBusy||!AppState.userId)return;activityBusy=true;
         try{
             const data=await api(`/api/automation/activity?userId=${encodeURIComponent(AppState.userId)}`);
             const container=el('mcpActivity');container.replaceChildren();
@@ -71,8 +75,8 @@ const MCPPanel=(()=>{
         try {
             const changes=[];
             for(const [category,name,revision,reload] of [
-                ['configs',AppState.loadedConfigFile,AppState.configRevision,async()=>{el('configFileSelect').value=AppState.loadedConfigFile;switchTab('config');await loadConfig();}],
-                ['libraries',AppState.currentLibraryFile,AppState.libraryRevision,async()=>{switchTab('config');await selectLibraryFile(AppState.currentLibraryFile);}]
+                ['configs',AppState.loadedConfigFile,AppState.configRevision,async()=>{el('configFileSelect').value=AppState.loadedConfigFile;if(await switchTab('config'))await loadConfig();}],
+                ['libraries',AppState.currentLibraryFile,AppState.libraryRevision,async()=>{if(await switchTab('config'))await (await import('../config/material-library.js')).selectLibraryFile(AppState.currentLibraryFile);}]
             ]) {
                 if(!name||!revision)continue;
                 const result=await api(`/api/workspace/file?userId=${encodeURIComponent(AppState.userId)}&id=${encodeURIComponent(`${category}/${name}`)}`);
@@ -81,7 +85,7 @@ const MCPPanel=(()=>{
             const imageName=AppState.uploadedImageFilename;
             if(imageName&&events.some(e=>e.code==='OK'&&Date.parse(e.at)>Math.max(openedAt,AppState.imageSelectedAt||0)&&
                 (e.target===`images/${imageName}`||e.operation==='backup_import')&&!['files_read','files_stat','image_info'].includes(e.operation)))
-                changes.push({name:imageName,reload:async()=>{el('imageSelect').value=imageName;loadSelectedImage();}});
+                changes.push({name:imageName,reload:async()=>{el('imageSelect').value=imageName;(await import('../run/images.js')).loadSelectedImage();}});
             const banner=el('mcpExternalChanges');banner.replaceChildren();banner.hidden=!changes.length;
             if(changes.length)banner.append(node('strong','Saved files changed externally. Your current edits and image are unchanged.'));
             for(const change of changes) {
@@ -91,7 +95,7 @@ const MCPPanel=(()=>{
             }
         } finally {observing=false;}
     }
-    document.addEventListener('DOMContentLoaded',()=>{
+    function mount(){
         permissions(el('mcpPermissions'));
         el('mcpPairForm').addEventListener('submit',async e=>{e.preventDefault();try{const r=await api('/api/mcp/pair','POST',{code:el('mcpPairCode').value,remember:el('mcpRemember').checked});csrf=r.csrf;el('mcpPairCode').value='';message('Browser paired.');await refresh();}catch(e){message(e.message);}});
         el('mcpForgetBrowser').onclick=async()=>{try{await api('/api/mcp/forget-browser','POST',{});csrf=null;el('mcpToken').value='';el('mcpNewSecret').hidden=true;await refresh();message('Browser forgotten. Agent connections are unchanged.');}catch(e){message(e.message);}};
@@ -102,6 +106,6 @@ const MCPPanel=(()=>{
         el('mcpCopySetup').onclick=async()=>{try{await navigator.clipboard.writeText(el('mcpSetup').value);message('Settings copied.');}catch{message('Select the settings and copy them manually.');}};
         el('mcpRefreshActivity').onclick=activity;
         setInterval(()=>{if(!document.hidden)void activity();},15000);
-    });
-    return {refresh,activity};
+    }
+    return {mount,refresh,activity};
 })();

@@ -122,21 +122,15 @@ test('shipped analysis configs and benchmark formulas produce no diagnostics', (
     }
     assert.deepEqual(check('dx: 0.001\ndy: 0.001\ntransient:\n  slides:\n    - angle_rad: pi/720'), []);
 });
-test('browser entry is loaded before app and shares Node behavior', () => {
+test('browser entry shares Node behavior', () => {
     const source = fs.readFileSync(require.resolve('../public/yaml-intellisense'), 'utf8');
     const context = vm.createContext({});
     vm.runInContext(source, context);
     assert.equal(typeof context.OpenMagYaml.analyze, 'function');
     assert.equal(context.OpenMagYaml.analyze('mu_r: 1', schema, yaml)[0].type, 'warning');
-    const html = fs.readFileSync(require.resolve('../public/index.html'), 'utf8');
-    assert.ok(html.indexOf('src="yaml-intellisense.js"') < html.indexOf('src="app.js"'));
 });
 test('actual Ace adapter delegates completions and change diagnostics', async () => {
-    const source = fs.readFileSync(require.resolve('../public/app.js'), 'utf8');
-    const start = source.indexOf('async function initializeConfigEditor()');
-    const end = source.indexOf('// ============================================================', start);
-    const validateStart = source.indexOf('function validateYAML(editor)');
-    const validateEnd = source.indexOf('function getContextPathForLine', validateStart);
+    const {declarations} = require('./helpers/ui-source.cjs');
     let text = 'materials: {coil_U: {rgb: [1, 2, 3]}}\nflux_linkage:\n- material_a: ';
     const handlers = {};
     let annotations, swatches = false;
@@ -150,7 +144,7 @@ test('actual Ace adapter delegates completions and change diagnostics', async ()
         ace: {edit: () => editor, require() {}},
         addContextSnippets() {}, initMaterialSwatches: () => { swatches = true; },
     });
-    vm.runInContext(source.slice(start, end) + '\n' + source.slice(validateStart, validateEnd), context);
+    vm.runInContext(declarations('initializeConfigEditor', 'validateYAML'), context);
     await context.initializeConfigEditor();
     assert.ok(swatches);
     assert.equal(editor.completers.length, 1);

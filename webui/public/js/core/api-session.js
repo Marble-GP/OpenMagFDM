@@ -1,8 +1,12 @@
-const ApiSession = (() => {
+// Login session of a shared server: adds the CSRF header to fetch, shows the account bar.
+
+export const ApiSession = (() => {
     const originalFetch = window.fetch.bind(window);
     let identity = null;
+    // Come back to this page after the login.
+    const login = () => location.replace('/login.html?next=' + encodeURIComponent(location.pathname));
     const ready = originalFetch('/api/auth/me').then(async response=>{
-        if(response.status===401){location.replace('/login.html');throw Error('Login required');}
+        if(response.status===401){login();throw Error('Login required');}
         if(!response.ok)throw Error('Session unavailable');
         identity=await response.json();
         if(identity.mode==='shared'){
@@ -19,11 +23,11 @@ const ApiSession = (() => {
             const headers=new Headers(options.headers||input.headers);headers.set('X-CSRF-Token',session.csrf);options={...options,headers};
         }
         const response=await originalFetch(input,options);
-        if(response.status===401&&session.mode==='shared')location.replace('/login.html');
+        if(response.status===401&&session.mode==='shared')login();
         return response;
     };
-    document.addEventListener('DOMContentLoaded',async()=>{
-        const session=await ready;if(session.mode!=='shared')return;
+    function mount(){
+        const session=identity;if(session.mode!=='shared')return;
         const bar=document.createElement('div');bar.style.cssText='padding:8px;background:#e9f0f6';
         const label=document.createElement('span');label.textContent=`${session.name} (${session.role}) `;bar.append(label);
         const select=document.createElement('select');for(const workspace of session.workspaces){const option=document.createElement('option');option.value=workspace;option.textContent=workspace;select.append(option);}select.value=session.workspace;
@@ -50,6 +54,6 @@ const ApiSession = (() => {
         };
         if(!session.workspace){const info=document.createElement('strong');info.textContent=' No workspace assigned. Ask the administrator.';bar.append(info);}
         document.body.prepend(bar);
-    });
-    return {ready,get identity(){return identity;}};
+    }
+    return {ready,mount,get identity(){return identity;}};
 })();

@@ -1,5 +1,6 @@
 'use strict';
-const test=require('node:test'),assert=require('node:assert/strict'),fs=require('node:fs'),vm=require('node:vm');
+const test=require('node:test'),assert=require('node:assert/strict'),vm=require('node:vm');
+const {moduleScript}=require('./helpers/ui-source.cjs');
 class Element {
     constructor(){this.children=[];this.style={};this.value='';this.textContent='';}
     append(...nodes){this.children.push(...nodes);}
@@ -7,11 +8,11 @@ class Element {
 }
 function fixture(){
     const ids={};const el=id=>ids[id]||=(new Element());
-    let jobs=[],refreshes=0,failResults=false,ready;
+    let jobs=[],refreshes=0,failResults=false;
     const requests=[],state={userId:'wa',currentTab:'run'},calls=[];
     const context=vm.createContext({
         AppState:state,AbortSignal,URL,console,localStorage:{getItem(){},setItem(){},removeItem(){}},crypto:{randomUUID:()=> 'retry-key'},
-        document:{getElementById:el,createElement:()=>new Element(),addEventListener:(name,fn)=>{if(name==='DOMContentLoaded')ready=fn;},hidden:false},
+        document:{getElementById:el,createElement:()=>new Element(),hidden:false},
         window:{addEventListener(){}},setTimeout(){},clearTimeout(){},
         fetch:async(url,options)=>{requests.push(url);const parsed=new URL(url,'http://localhost');
             if(parsed.pathname!=='/api/jobs')return {ok:true,json:async()=>({success:true,...jobs.find(j=>j.jobId===parsed.pathname.split('/').pop()),logTail:[]})};
@@ -20,10 +21,10 @@ function fixture(){
             return {ok:true,json:async()=>({success:true,jobs:all.slice(offset,offset+20),counts:{active:jobs.filter(active).length,history:jobs.filter(j=>!active(j)).length},total:all.length,nextOffset:offset+20<all.length?offset+20:null})};
         },
         refreshResultsList:async()=>{refreshes++;if(failResults)throw Error('offline');},
-        showStatus:(...x)=>calls.push(x),switchTab:tab=>calls.push(tab),updateCustomSelectDisplay:value=>calls.push(value),loadSelectedResult:async()=>calls.push('loaded')
+        showStatus:(...x)=>calls.push(x),switchTab:async tab=>calls.push(tab),updateCustomSelectDisplay:value=>calls.push(value),importModule:async()=>({loadSelectedResult:async()=>calls.push('loaded')})
     });
-    vm.runInContext(fs.readFileSync(require.resolve('../public/jobs-panel.js'),'utf8')+'\nthis.panel=JobsPanel;',context);
-    return {context,ids,requests,state,calls,get refreshes(){return refreshes;},set jobs(v){jobs=v;},set failResults(v){failResults=v;},init:()=>ready()};
+    vm.runInContext(moduleScript('shell/jobs-panel.js')+'\nthis.panel=JobsPanel;',context);
+    return {context,ids,requests,state,calls,get refreshes(){return refreshes;},set jobs(v){jobs=v;},set failResults(v){failResults=v;},init:()=>context.panel.mount()};
 }
 const job=(status='running')=>({jobId:'example-job',configName:'motor.yaml',source:'MCP agent',created:'2026-10-24T00:00:00Z',status,progress:status==='completed'?100:20,resultId:'results/run',finished:status==='completed'?'2026-10-24T00:01:00Z':null});
 test('MCP job completion refreshes results without reload or replacing the loaded result',async()=>{

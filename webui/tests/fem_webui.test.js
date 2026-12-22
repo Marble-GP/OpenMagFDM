@@ -9,7 +9,8 @@ const yaml = require('js-yaml');
 const schema = require('../public/yaml-schema.json');
 const api = require('../public/yaml-intellisense');
 const core = require('../public/workspace-core');
-const app = fs.readFileSync(require.resolve('../public/app.js'), 'utf8');
+const {declarations, allText} = require('./helpers/ui-source.cjs');
+const app = allText();
 const server = fs.readFileSync(require.resolve('../server.js'), 'utf8');
 const html = fs.readFileSync(require.resolve('../public/index.html'), 'utf8');
 const check = text => api.analyze(text, schema, yaml);
@@ -57,7 +58,7 @@ test('execution review shows the engine and the FEM mesh settings', () => {
 
 test('FEM mesh summary reports status, quality and issues once', () => {
     const context = vm.createContext({});
-    vm.runInContext(app.slice(app.indexOf('function femMeshSummary'), app.indexOf('async function renderFemMesh')), context);
+    vm.runInContext(declarations('femMeshSummary'), context);
     const ok = context.femMeshSummary({nodes: 10, triangles: 12, issues: [],
         quality: {passed: true, min_angle_deg: 27.04, min_angle_gate_deg: 25}, checks: {flagged_triangles: 0}},
         {status: 'mesh_only', solver: undefined});
@@ -92,7 +93,7 @@ test('FEM mesh summary reports status, quality and issues once', () => {
 
 test('force rows: _GROUP rows are drawn dashed and stay out of the totals', () => {
     const context = vm.createContext({});
-    vm.runInContext(app.slice(app.indexOf('function parseForcesCsv'), app.indexOf('async function loadForceData')), context);
+    vm.runInContext(declarations('parseForcesCsv', 'forceRowStyle'), context);
     const csv = 'Material,RGB_R,RGB_G,RGB_B,Force_X[N/m],Force_Y[N/m],Force_Magnitude[N/m],Force_Radial[N/m],Torque_Origin[N*m/m],Torque_Center[N*m/m],Magnetic_Energy[J/m],Boundary_Pixels\r\n' +
         '# _GROUP:a+b: touching bodies\r\n' +
         'rotor,100,100,100,1,2,0,0,3,3,0,10\r\nmagnet,255,0,0,4,5,0,0,6,6,0,10\r\n' +
@@ -111,7 +112,7 @@ test('force rows: _GROUP rows are drawn dashed and stay out of the totals', () =
 
 test('polar and cartesian YAML templates carry the commented FEM switch', () => {
     const context = vm.createContext({});
-    vm.runInContext(app.slice(app.indexOf('function femSwitchCommentLines'), app.indexOf('// Build the polar coordinate_system')), context);
+    vm.runInContext(declarations('femSwitchCommentLines'), context);
     const lines = Array.from(context.femSwitchCommentLines());
     assert.ok(lines.every(l => l.startsWith('#')));
     for (const key of ['engine: fem', 'mesh_only: true', 'gap_layers: 2', 'force_tolerance: 0.05', 'max_growth_ratio: 1.3', 'fem_max_spacing'])
@@ -119,7 +120,7 @@ test('polar and cartesian YAML templates carry the commented FEM switch', () => 
     // Uncommented, the block is a valid FEM configuration.
     const block = lines.slice(1).map(l => l.replace(/^# ?/, '')).join('\n') + '\n';
     assert.deepEqual(check(block).filter(d => d.type === 'error'), []);
-    const polar = app.slice(app.indexOf('function buildPolarYamlBlock'), app.indexOf('function buildPolarYamlBlock') + 6000);
+    const polar = declarations('buildPolarYamlBlock');
     assert.match(polar, /lines\.push\(\.\.\.femSwitchCommentLines\(\)\)/);
     assert.equal((app.match(/lines\.push\(\.\.\.femSwitchCommentLines\(\)\)/g) || []).length, 2);
 });

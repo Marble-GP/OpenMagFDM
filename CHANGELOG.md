@@ -20,6 +20,10 @@ investigations remain under `docs/archive/research/`.
   200000 nodes unless `max_nodes` is set.
 - FDM: a magnet that shares its `rgb` with a later material no longer
   magnetises that material's pixels.
+- WebUI: every page has its own URL (`/config`, `/run`, `/jobs`, `/results`,
+  `/files`, `/integrations`), so reload, bookmarks, the browser's back button
+  and "open in new tab" work. A page loads its scripts and libraries on its
+  first visit.
 - Experimental: a 3D magnetostatic solver `MagFEM3D` (rotating machines from
   sections, whole 3D models; `docs/CONFIGURATION_3D.md`) and 3D analyses
   through MCP. Not built by default (`OMFDM_BUILD_3D`).

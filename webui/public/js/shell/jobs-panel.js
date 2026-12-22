@@ -1,5 +1,10 @@
-/* Server-owned jobs. Workspace changes and page closure never cancel a solve. */
-const JobsPanel = (() => {
+// Server-owned jobs. Workspace changes and page closure never cancel a solve.
+import { AppState } from '../core/state.js';
+import { showStatus } from '../core/ui.js';
+import { switchTab } from '../router.js';
+import { refreshResultsList, updateCustomSelectDisplay } from './result-list.js';
+
+export const JobsPanel = (() => {
     let timer, selected=null, busy=false, stopped=false, user=null, offset=0, view='active', next=null;
     let resultsFingerprint=null, detailKey=null, currentActive=null;
     const active=new Set(['queued','held','preparing','running','cancelling']);
@@ -60,7 +65,10 @@ const JobsPanel = (() => {
         const select=el('resultSelect'),folder=job.resultId.split('/')[1];
         const option=Array.from(select.options).find(o=>o.value.split('/').pop()===folder);
         if(!option)throw Error('No field output is available for this job yet.');
-        select.value=option.value;updateCustomSelectDisplay(option.value);switchTab('dashboard');await loadSelectedResult();
+        select.value=option.value;updateCustomSelectDisplay(option.value);
+        if(!await switchTab('dashboard'))return;
+        const {loadSelectedResult}=await import('../results/load-result.js');
+        await loadSelectedResult();
     }
     function renderPage(page) {
         const panel=el('analysisJobs');panel.replaceChildren();
@@ -132,14 +140,14 @@ const JobsPanel = (() => {
         finally{busy=false;}
     }
     async function poll(){await refresh();if(!stopped)timer=setTimeout(poll,document.hidden?8000:1500);}
-    document.addEventListener('DOMContentLoaded',()=>{
+    function mount(){
         el('jobsFilter').onchange=()=>{view=el('jobsFilter').value;offset=0;void refresh();};
         el('jobsPrevious').onclick=()=>{offset=Math.max(0,offset-20);void refresh();};
         el('jobsNext').onclick=()=>{if(next!==null){offset=next;void refresh();}};
         el('jobsClearHistory').onclick=()=>void clearHistory();
         void poll();
-    });
+    }
     window.addEventListener('pagehide',()=>{stopped=true;clearTimeout(timer);});
     window.addEventListener('pageshow',event=>{if(event.persisted){stopped=false;void poll();}});
-    return {submit,cancel,refresh,resume,openResult,clearHistory};
+    return {mount,submit,cancel,refresh,resume,openResult,clearHistory};
 })();
