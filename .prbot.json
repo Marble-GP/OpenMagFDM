@@ -4,8 +4,8 @@
   "secretName": "OPENCODE_API_KEY",
   "language": "ja",
   "skipDrafts": false,
-  "maxDiffChars": 200000,
-  "timeoutMinutes": 15,
+  "maxDiffChars": 150000,
+  "timeoutMinutes": 20,
   "excludePaths": [
     "package-lock.json",
     "yarn.lock",
@@ -18,7 +18,7 @@
     "webui/public/app.js"
   ],
   "workflowMode": "actions",
-  "maxChunks": 20,
+  "maxChunks": 30,
   "integrate": true,
   "fetchHeadFiles": true
 }

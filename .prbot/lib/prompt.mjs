@@ -93,15 +93,19 @@ export function buildInstructions({ language, meta, truncated, excludedFiles, ch
   const chunkLines = [];
   const skipped = chunk?.skippedFiles ?? [];
   const needed = Math.max(chunk?.needed ?? chunk?.total ?? 1, chunk?.total ?? 1);
-  if (chunk && (chunk.total > 1 || needed > chunk.total || skipped.length > 0)) {
+  if (chunk && (chunk.total > 1 || needed > chunk.total || skipped.length > 0 || chunk.partialPr)) {
     const inPart = chunk.entries.map((e) => `- ${formatPart(e, language)}`);
     const lead = en
       ? (chunk.total > 1
           ? [`This PR is too large for one pass, so it is reviewed in ${chunk.total} parts. This is part ${chunk.index} of ${chunk.total}.`]
-          : ["This PR is too large for one pass. Only part of it is reviewed."])
+          : [chunk.partialPr
+              ? "This run reviews only selected files of the PR."
+              : "This PR is too large for one pass. Only part of it is reviewed."])
       : (chunk.total > 1
           ? [`この PR は大きいため ${chunk.total} 回に分けてレビューしています。これは ${chunk.total} 回中 ${chunk.index} 回目です。`]
-          : ["この PR は大きいため、一部だけをレビューします。"]);
+          : [chunk.partialPr
+              ? "今回は、この PR のうち指定されたファイルだけをレビューします。"
+              : "この PR は大きいため、一部だけをレビューします。"]);
     const others = en
       ? (chunk.total > 1 ? ["Other parts are reviewed separately."] : [])
       : (chunk.total > 1 ? ["他のパートは別にレビューします。"] : []);
@@ -231,6 +235,7 @@ function crosscheckLines({ open = [] }, language) {
  */
 export function buildIntegrationInstructions({
   language, meta, parts, questions = [], skippedFiles = [], partialFiles = [], excludedFiles = 0, headFiles, deletedFiles = [],
+  selection,
 }) {
   const en = language === "en";
   const failed = parts.filter((p) => p.error).map((p) => p.index);
@@ -268,6 +273,11 @@ export function buildIntegrationInstructions({
       ? `Changes: +${meta.additions} -${meta.deletions} in ${meta.changedFiles} files / reviewed in ${parts.length} parts`
       : `変更量: +${meta.additions} -${meta.deletions}（${meta.changedFiles} ファイル）/ ${parts.length} パートでレビュー`,
   );
+  if (selection) {
+    lines.push(en
+      ? `This run reviews only ${selection.files} of the ${selection.total} changed files. Do not judge the rest as missing.`
+      : `今回の実行は、変更された ${selection.total} ファイルのうち ${selection.files} ファイルだけが対象です。残りがないことを指摘しないでください。`);
+  }
   if (failed.length > 0) {
     lines.push(en
       ? `Parts ${failed.join(", ")} failed; their files have no part review. Check them via the post-PR files if you can.`
@@ -285,11 +295,12 @@ export function buildIntegrationInstructions({
   return [...lines, ...headFilesLines(headFiles, en), ...deletedFilesLines(deletedFiles, en)].join("\n");
 }
 
-/** 統合パスに添付する parts.md の内容 */
-export function buildPartsDigest({ language, parts, questions = [] }) {
+/** 統合パスに添付する parts.md の内容。full なら省略しない（結果を保存するとき） */
+export function buildPartsDigest({ language, parts, questions = [], full = false }) {
   const en = language === "en";
   const out = [];
-  const perPart = Math.min(MAX_DIGEST_PART_CHARS, Math.floor(MAX_DIGEST_TOTAL_CHARS / Math.max(1, parts.length)));
+  const perPart = full ? Infinity
+    : Math.min(MAX_DIGEST_PART_CHARS, Math.floor(MAX_DIGEST_TOTAL_CHARS / Math.max(1, parts.length)));
   for (const p of parts) {
     out.push(`## ${en ? "Part" : "パート"} ${p.index}/${p.total}`, "");
     out.push(`${en ? "Files" : "対象"}: ${p.entries.map((e) => formatPart(e, language)).join(", ")}`, "");
@@ -345,10 +356,15 @@ function clip(text, max, language) {
  */
 export function buildReviewBody({
   model, review, parts, truncated, excludedFiles, language = "ja",
-  skippedFiles = [], partialFiles = [], integrated,
+  skippedFiles = [], partialFiles = [], integrated, selection,
 }) {
   const en = language === "en";
   const notes = [];
+  if (selection) {
+    notes.push(en
+      ? `Additional run on selected files only: ${selection.files} of ${selection.total}. The others were not reviewed in this run.`
+      : `指定したファイルだけを対象にした追加実行です（${selection.total} ファイル中 ${selection.files}）。他のファイルはこの実行ではレビューしていません。`);
+  }
   if (truncated) {
     notes.push(en
       ? "Part of the diff was omitted because it exceeded the size limit."
