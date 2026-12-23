@@ -5,7 +5,7 @@ const crypto = require('node:crypto');
 const yaml = require('js-yaml');
 const { Workspace, fail, locked, noLinks, digest, userKey, roots } = require('./workspace');
 const { atomicJSON, hash } = require('./access');
-const { isFem3d, fileReferences, referencedFile, scrubber } = require('./fem3d');
+const { isFem3d, fileReferences, referencedFile, scrubber, scrubDeep } = require('./fem3d');
 const ACTIVE = new Set(['preparing', 'queued', 'held', 'running', 'cancelling']);
 const WAITING = new Set(['queued', 'held']);
 // Files named by a 2D configuration, by key.
@@ -55,6 +55,11 @@ class AnalysisJobs {
                 [this.base, '[workspace]'], [gmsh, 'gmsh']]));
         }
         return this.scrubbers.get(key)(text);
+    }
+    // What a report of the solver holds, without the paths of this computer.
+    async scrubReport(user, report) {
+        await this.solver3d?.capabilities(); // where Gmsh is, which the server does not know after a start
+        return scrubDeep(report, text => this.scrub(user, text));
     }
     public(record) {
         const j = this.current(record);
@@ -244,13 +249,13 @@ class AnalysisJobs {
         return parsed;
     }
     // A 3D case as the solver reads it, without a run.
-    async check(actor, input) {
+    async check(actor, input, cancelled) {
         actor.guard('run');
         const ws = new Workspace(this.base, actor.user, { guard: actor.guard });
         const parsed = await locked(ws.lockKey, () => this.configuration(ws, input));
         if (!isFem3d(parsed)) fail('INVALID_INPUT', 'analysis_check reads 3D configurations (dimension: 3). Check a 2D one with yaml_inspect; for a FEM mesh start it with solver.fem.mesh_only.');
         if (!this.solver3d) fail('SOLVER_UNAVAILABLE', 'This server has no 3D solver', 503);
-        return this.solver3d.check(ws, parsed);
+        return this.solver3d.check(ws, parsed, cancelled);
     }
     async start(actor, input) {
         actor.guard('run');
@@ -274,6 +279,7 @@ class AnalysisJobs {
                 await locked(ws.lockKey, async () => {
                     actor.guard('run');
                     const parsed = await this.configuration(ws, input), three = isFem3d(parsed);
+                    if (three) { record.dimension = 3; record.meshOnly = input.meshOnly === true; } // also of a run that fails below
                     if (three && input.image) fail('INVALID_INPUT', 'A 3D analysis (dimension: 3) takes no image input: its YAML names the model files (section.image.file for an image)');
                     if (!three && !input.image) fail('INVALID_INPUT', 'A 2D analysis needs an image input');
                     if (!three && input.meshOnly !== undefined) fail('INVALID_INPUT', 'meshOnly is for 3D analyses; in 2D set solver.fem.mesh_only in the YAML');
@@ -337,7 +343,6 @@ class AnalysisJobs {
                     }
                     actor.guard('run');
                     record.prepared = {configPath, imagePath, outputPath:out};
-                    if (three) { record.dimension = 3; record.meshOnly = input.meshOnly === true; }
                     record.resultPath = `outputs/${record.user}/${path.basename(out)}`;
                     record.status = 'queued';
                     await this.save();

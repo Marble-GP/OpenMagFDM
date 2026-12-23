@@ -283,7 +283,7 @@ test('results and model files go to the browser as meshes and fields', async t =
     const triangles = { points: mesh.points, cells: 2, connectivity: Uint32Array.of(0, 1, 2, 1, 2, 3) };
     await run('section', { 'fem_report.json': JSON.stringify({ ...report, status: 'mesh_only' }), 'Mesh/section.vtu': vtu(triangles, [['region', 'Int32', 1, Int32Array.of(4, 9)]]), 'Mesh/mesh_check.json': JSON.stringify({ faces: [{ face: 4, material: null }, { face: 9, material: 'iron' }] }) });
     await run('broken', { 'fem_report.json': JSON.stringify({ ...report, status: 'error', error: 'no memory' }), 'Mesh/mesh.vtu': field.subarray(0, 900) });
-    await run('empty', { 'fem_report.json': JSON.stringify({ ...report, status: 'error', error: 'no part' }) });
+    await run('empty', { 'fem_report.json': JSON.stringify({ ...report, status: 'error', error: 'no part in /srv/app/models/a.step' }) });
     await run('flat', { 'fem_report.json': JSON.stringify({ engine: 'fem' }) });
     await fs.writeFile(await ws.resolve('models/a.step', { create: true }), 'step');
 
@@ -297,7 +297,8 @@ test('results and model files go to the browser as meshes and fields', async t =
         if (answer.ok) await fs.writeFile(output, vtu(triangles, [['part', 'Int32', 1, Int32Array.of(1, 1)]])); return answer;
     } };
     const app = express();
-    installView3dRoutes(app, base, async () => ({ solver3d }));
+    const jobs = { async scrubReport(user, report) { assert.equal(user, 'user_a'); return JSON.parse(JSON.stringify(report).replaceAll('/srv/app', '[workspace]')); } };
+    installView3dRoutes(app, base, async () => ({ solver3d, jobs }));
     const server = await new Promise(resolve => { const s = app.listen(0, '127.0.0.1', () => resolve(s)); });
     t.after(async () => { await new Promise(resolve => server.close(resolve)); await noLinks(temp); assert.ok(path.basename(temp).startsWith('omfdm-view3d-unit-')); await fs.rm(temp, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); await noLinks(privateDirectory(base), { missing: true }); await fs.rm(privateDirectory(base), { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); });
     const get = address => fetch(`http://127.0.0.1:${server.address().port}/api/view3d${address}${address.includes('?') ? '&' : '?'}userId=user_a`), { readMesh } = await module3d('mesh');
@@ -324,7 +325,8 @@ test('results and model files go to the browser as meshes and fields', async t =
 
     const section = readMesh(await (await get('/results/section/mesh')).arrayBuffer());
     assert.deepEqual([section.mesh.corners, [...section.mesh.group], (await (await get('/results/section')).json()).result.sectionOnly], [3, [-1, 0], true]);
-    assert.equal((await (await get('/results/empty')).json()).result.hasMesh, false);
+    const empty = (await (await get('/results/empty')).json()).result;
+    assert.deepEqual([empty.hasMesh, empty.report.error], [false, 'no part in [workspace]/models/a.step'], 'no paths of the server');
     assert.deepEqual(await problem('/results/full/mesh?step=1'), [404, 'NOT_FOUND']);
     assert.deepEqual(await problem('/results/full/mesh?step=-1'), [400, 'INVALID_INPUT']);
     assert.deepEqual(await problem('/results/full/field?step=0&field=secret'), [400, 'INVALID_INPUT']);

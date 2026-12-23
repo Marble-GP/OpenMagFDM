@@ -4749,8 +4749,17 @@ function logServerStarted() {
 function installShutdownHandlers() {
     if (shutdownHandlersInstalled) return;
     shutdownHandlersInstalled = true;
-    for (const signal of ['SIGINT', 'SIGTERM']) {
+    // The 3D solver has a process group of its own, which neither the terminal's signals nor the end of this process reach.
+    process.once('exit', () => {
+        for (const child of trackedSolverProcesses.keys()) forceKillChild(child);
+        automation.solver3d.kill();
+    });
+    // SIGHUP: the terminal or its SSH session was closed. It often comes twice (from the shell and from the system): with
+    // no listener left the second one would end this process at once, without the shutdown and the exit handler.
+    process.on('SIGHUP', () => {});
+    for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) {
         process.once(signal, () => {
+            if (signal === 'SIGHUP') for (const stream of [process.stdout, process.stderr]) stream.on('error', () => {}); // no terminal to write to
             void shutdownServer(signal).then(
                 (result) => {
                     if (!result.clean) {

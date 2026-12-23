@@ -208,7 +208,7 @@ class ServerConsole {
             }
         }finally{this.busy=false;if(!this.closing&&!this.rl)this.editor(this.history||[]);}
     }
-    removeSignals(){process.removeListener('SIGTERM',this.terminate);process.removeListener('SIGINT',this.terminate);process.removeListener('exit',this.lastResort);}
+    removeSignals(){for(const name of ['SIGTERM','SIGINT','SIGHUP'])process.removeListener(name,this.terminate);process.removeListener('SIGHUP',this.hungUp);process.removeListener('exit',this.lastResort);}
     async run() {
         // Own the native TTY for the console's lifetime. Editors share a stream
         // above it, so prompt transitions cannot stop an outstanding Windows
@@ -219,9 +219,12 @@ class ServerConsole {
             native.setRawMode(true);native.pipe(channel);native.resume();this.input=channel;
             this.releaseInput=()=>{native.unpipe(channel);native.setRawMode(wasRaw);native.pause();channel.destroy();};
         }
-        this.terminate=()=>{this.cancelPrompt?.();void this.stop(true).catch(e=>{this.print(e.message);process.exitCode=1;}).finally(()=>{this.closing=true;this.rl?.close();this.releaseInput?.();this.child?.kill();this.removeSignals();});};
+        this.terminate=signal=>{
+            if(signal==='SIGHUP')for(const stream of [process.stdin,process.stdout,process.stderr])stream.on('error',()=>{}); // the terminal is gone
+            this.cancelPrompt?.();void this.stop(true).catch(e=>{this.print(e.message);process.exitCode=1;}).finally(()=>{this.closing=true;this.rl?.close();this.releaseInput?.();this.child?.kill();this.removeSignals();});};
         this.lastResort=()=>this.child?.kill();
-        process.once('SIGTERM',this.terminate);process.once('SIGINT',this.terminate);process.once('exit',this.lastResort);
+        this.hungUp=()=>{};process.on('SIGHUP',this.hungUp); // a closed terminal often sends it twice: the second must not end the stop
+        for(const name of ['SIGTERM','SIGINT','SIGHUP'])process.once(name,this.terminate);process.once('exit',this.lastResort);
         this.print('OpenMagFDM interactive server console\nType help for commands. Tab: completion | Up/Down: history');
         // Read input immediately, but serialize it after server initialization.
         this.busy=true;this.chain=this.start().catch(e=>this.print(`Error: ${e.message}`)).finally(()=>{this.busy=false;this.rl?.prompt();});

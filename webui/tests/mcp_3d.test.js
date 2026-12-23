@@ -108,6 +108,8 @@ test('a 3D analysis runs from a snapshot with its model files and without an ima
     await assert.rejects(f.call('analysis_start', { config: flat, image, meshOnly: true, idempotencyKey: 'flat2' }), { code: 'INVALID_INPUT', message: /meshOnly is for 3D/ });
     await assert.rejects(f.call('analysis_check', { config: flat }), { code: 'INVALID_INPUT' });
     for (const call of [() => f.call('analysis_start', { config: lost, idempotencyKey: 'lost' }), () => f.call('analysis_check', { config: lost })]) await assert.rejects(call, { code: 'NOT_FOUND', message: 'mesh_3d.cad: models/none.step is not in this workspace' });
+    const failed = f.runtime.jobs.list('user_a').find(job => job.configName === 'lost.yaml');
+    assert.deepEqual([failed.status, failed.dimension], ['failed', 3], 'a 3D analysis that could not be prepared stays one');
     await assert.rejects(f.call('analysis_check', { config: broken }), { code: 'INVALID_CONFIG', message: /not valid YAML.*line/ });
     f.runtime.solver3d.require = () => new Solver3d(() => ({ available: false })).require();
     await assert.rejects(f.call('analysis_start', { config, idempotencyKey: 'none' }), { code: 'SOLVER_UNAVAILABLE' });
@@ -331,7 +333,35 @@ test('an executable that is not the 3D solver is reported, not trusted', async (
     assert.equal(available, false);
     assert.match(error, /gave no answer/);
     assert.deepEqual(await new Solver3d(() => ({ path: 'none', available: false })).capabilities(), { available: false });
-    const waiting = solver.query(['--inspect', 'none']);
-    solver.close();
-    await assert.rejects(waiting, { code: 'NOT_READY' }, 'a query still waiting at the shutdown starts nothing');
+    const running = solver.query(['-e', 'setInterval(() => {}, 1000)']), waiting = solver.query(['--inspect', 'none']);
+    const ended = Promise.all([assert.rejects(running), assert.rejects(waiting, { code: 'NOT_READY' }, 'a query still waiting at the shutdown starts nothing')]);
+    await solver.close();
+    await ended;
+});
+
+test('queries: two at the same time, one of each workspace, and none for a client that left', async () => {
+    const solver = new Solver3d(() => ({ path: 'solver', available: true })), started = [], ends = new Map();
+    solver.run = ([name]) => new Promise(resolve => { started.push(name); ends.set(name, resolve); });
+    const settle = () => new Promise(resolve => setImmediate(resolve)), stop = new AbortController();
+    const ask = (name, owner, cancelled) => solver.query([name], { owner, cancelled });
+    const a1 = ask('a1', 'a'), a2 = ask('a2', 'a'), b1 = ask('b1', 'b'), left = assert.rejects(ask('c1', 'c', stop.signal), { code: 'CANCELLED' }), d1 = ask('d1', 'd');
+    await settle(); assert.deepEqual(started, ['a1', 'b1'], 'the second query of a workspace lets another workspace pass');
+    stop.abort(); await left;
+    ends.get('b1')(); await b1; await settle(); assert.deepEqual(started, ['a1', 'b1', 'd1']);
+    ends.get('a1')(); await a1; await settle(); assert.deepEqual(started, ['a1', 'b1', 'd1', 'a2']);
+    ends.get('a2')(); ends.get('d1')(); await Promise.all([a2, d1]);
+    assert.deepEqual([solver.turns.busy.size, solver.turns.waiting.length], [0, 0]);
+});
+
+test('a query runs with the limits of the server, and its temporary folder goes also when it is killed', async t => {
+    const { environment } = require('../automation/concurrency'), f = await fixture(t);
+    const solver = new Solver3d(() => ({ path: process.execPath, available: true }), { timeout: 1500, environment: () => environment({ threads: 3, memoryGb: 2, elements: null }) });
+    assert.deepEqual(await solver.run(['-p', 'JSON.stringify([process.env.OMP_NUM_THREADS, process.env.OMFDM_MAX_MEMORY_GB])']), ['3', '2']);
+    let folder;
+    const run = solver.run.bind(solver);
+    solver.run = (args, options) => { folder = options.temporary; return run(['-e', 'require("fs").writeFileSync(require("path").join(process.env.TMPDIR, "left"), "x"); setInterval(() => {}, 1000)'], options); };
+    await f.put('models/a.step', 'x');
+    await assert.rejects(solver.inspect(f.ws, 'models/a.step'), { code: 'TIMEOUT' });
+    await assert.rejects(fs.access(folder), { code: 'ENOENT' });
+    assert.equal(solver.pending.size, 0);
 });

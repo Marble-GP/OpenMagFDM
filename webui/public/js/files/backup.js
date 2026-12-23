@@ -2,7 +2,7 @@
 import { refreshConfigList } from '../config/documents.js';
 import { ApiSession } from '../core/api-session.js';
 import { AppState } from '../core/state.js';
-import { fmtBytes } from '../core/ui.js';
+import { escapeHtml, fmtBytes } from '../core/ui.js';
 import {
     fileManagerStatus, fileOperationProgress, refreshUserFiles, updateUserFileSelectionControls,
 } from './file-manager.js';
@@ -34,7 +34,7 @@ export async function openBackupModal() {
         manifest = await fetch(`/api/backup-manifest?userId=${encodeURIComponent(AppState.userId)}`).then(r => r.json());
         if (!manifest.success) throw new Error(manifest.error || 'failed');
     } catch (err) {
-        list.innerHTML = `<div style="color:#c00; padding:12px;">Failed to list your content: ${err.message}</div>`;
+        list.innerHTML = `<div style="color:#c00; padding:12px;">Failed to list your content: ${escapeHtml(err.message)}</div>`;
         return;
     }
     // Build the flat model: ordered rows (category headers + items), a size map,
@@ -92,8 +92,8 @@ function backupRenderMore() {
             label.style.cssText = 'display:flex; align-items:center; gap:8px; font-size:0.82rem; padding:1px 0 1px 18px;';
             const shown = row.entry.slice(row.cat.length + 1);
             label.innerHTML =
-                `<input type="checkbox" data-entry="${row.entry.replace(/"/g, '&quot;')}" ${b.selected.has(row.entry) ? 'checked' : ''} onchange="backupToggleItem(this)"> ` +
-                `<span style="flex:1; word-break:break-all;">${shown}</span>` +
+                `<input type="checkbox" data-entry="${escapeHtml(row.entry)}" ${b.selected.has(row.entry) ? 'checked' : ''} onchange="backupToggleItem(this)"> ` +
+                `<span style="flex:1; word-break:break-all;">${escapeHtml(shown)}</span>` +
                 `<span style="color:#888; white-space:nowrap;">${fmtBytes(row.size)}</span>`;
             frag.appendChild(label);
         }
@@ -105,7 +105,7 @@ function backupRenderMore() {
 
 export function backupToggleItem(cb) {
     const b = AppState.backup; if (!b) return;
-    const entry = cb.getAttribute('data-entry').replace(/&quot;/g, '"');
+    const entry = cb.getAttribute('data-entry');
     if (cb.checked) b.selected.add(entry); else b.selected.delete(entry);
     backupSyncHeaderChecks();
     backupUpdateSummary();
@@ -116,7 +116,7 @@ export function backupToggleCategory(cat, on) {
     for (const e of b.catItems[cat]) { if (on) b.selected.add(e); else b.selected.delete(e); }
     // Update any rendered item checkboxes for this category.
     document.querySelectorAll(`#backupModalList input[data-entry]`).forEach(cb => {
-        const entry = cb.getAttribute('data-entry').replace(/&quot;/g, '"');
+        const entry = cb.getAttribute('data-entry');
         if (entry.startsWith(cat + '/')) cb.checked = on;
     });
     backupSyncHeaderChecks();
@@ -137,7 +137,7 @@ export function backupSelectAllExceptResults() {
     b.selected.clear();
     for (const row of b.rows) if (row.type === 'item' && row.cat !== 'results') b.selected.add(row.entry);
     document.querySelectorAll('#backupModalList input[data-entry]').forEach(cb => {
-        const entry = cb.getAttribute('data-entry').replace(/&quot;/g, '"');
+        const entry = cb.getAttribute('data-entry');
         cb.checked = !entry.startsWith('results/');
     });
     backupSyncHeaderChecks();

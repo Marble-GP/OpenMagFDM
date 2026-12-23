@@ -7,7 +7,6 @@ const {Workspace, WorkspaceError, fail} = require('./workspace');
 const core = require('../public/workspace-core');
 const schema = require('../public/yaml-schema.json');
 const {MODEL_ID, parseModelJSON} = require('./models');
-const {scrubDeep} = require('./fem3d');
 const {FIELDS, COMPONENTS} = require('./fields3d');
 const {isFem3dReport, torqueSummary, fem3dWarnings, fieldSteps, fieldSlice, fieldSample} = require('./results3d');
 const {configReference, machineTemplate, cadTemplate} = require('./reference');
@@ -183,7 +182,7 @@ async function execute(name,input,actor,services) {
             try {const data=await ws.read(`${input.id}/conditions.json`,{text:true,length:524288});if(data.nextOffset!==null)fail('LIMIT_EXCEEDED','Conditions exceed 512 KiB');conditions=JSON.parse(data.content);}
             catch(e){if(e.code!=='ENOENT')throw e;}
             const fem=await femSummary(ws,input.id),three=isFem3dReport(fem?.report)||state?.dimension===3;
-            if(three)return summary3d(ws,input,state,fem&&{...fem,report:scrubDeep(fem.report,text=>services.jobs.scrub(actor.user,text))});
+            if(three)return summary3d(ws,input,state,fem&&{...fem,report:await services.jobs.scrubReport(actor.user,fem.report)});
             const steps=new Set();let offset=0;
             do {
                 const list=await ws.list({prefix:`${input.id}/Az`,offset,limit:200});

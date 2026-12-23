@@ -38,7 +38,7 @@ function effective(settings = {}, env = process.env) {
 }
 // The environment of a solver process. A limit of 0 (or blank) is none: the 3D solver would refuse it and stop every run.
 function environment({ threads, memoryGb, elements }, env = process.env) {
-    const own = Object.entries({ OMP_NUM_THREADS: threads, OMFDM_MAX_MEMORY_GB: memoryGb, OMFDM_MAX_ELEMENTS: elements }).filter(([, value]) => value !== null);
+    const own = Object.entries({ OMP_NUM_THREADS: threads, OMFDM_MAX_MEMORY_GB: memoryGb, OMFDM_MAX_ELEMENTS: elements }).filter(([, value]) => value != null);
     const inherited = { ...env };
     for (const name of ['OMFDM_MAX_MEMORY_GB', 'OMFDM_MAX_ELEMENTS']) if (Number(inherited[name]) === 0) delete inherited[name];
     return { ...inherited, ...Object.fromEntries(own.map(([name, value]) => [name, String(value)])) };

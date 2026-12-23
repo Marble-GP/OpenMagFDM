@@ -3,6 +3,7 @@
 const { Readable } = require('node:stream');
 const { pipeline } = require('node:stream/promises');
 const { Workspace, fail } = require('./workspace');
+const { closed } = require('./closed');
 const { MODEL_ID } = require('./models');
 const { meshStream, sources, resultInfo, resultMesh, resultField, modelMesh } = require('./view3d');
 const stepOf = value => value === undefined ? undefined : /^\d{1,9}$/.test(value) ? Number(value) : fail('INVALID_INPUT', 'step: a number from 0');
@@ -19,7 +20,11 @@ function installView3dRoutes(app, base, runtime) {
     // with its length, so that the browser can tell how much is still to come
     const send = async (res, { length, stream }) => { res.type('application/octet-stream').set('Content-Length', String(length)); await pipeline(Readable.from(stream, { objectMode: false }), res); };
     app.get('/api/view3d', route(async (req, res, ws) => res.json({ success: true, ...await sources(ws) })));
-    app.get('/api/view3d/results/:name', route(async (req, res, ws) => res.json({ success: true, result: await resultInfo(ws, req.params.name) })));
+    app.get('/api/view3d/results/:name', route(async (req, res, ws) => {
+        const result = await resultInfo(ws, req.params.name);
+        if (result.report) result.report = await (await runtime()).jobs.scrubReport(ws.user, result.report);
+        res.json({ success: true, result });
+    }));
     app.get('/api/view3d/results/:name/mesh', route(async (req, res, ws) => {
         const mesh = await resultMesh(ws, req.params.name, stepOf(req.query.step));
         try { await send(res, meshStream(mesh.vtu, mesh)); } finally { await mesh.vtu.close(); }
@@ -31,10 +36,7 @@ function installView3dRoutes(app, base, runtime) {
     app.get('/api/view3d/models/:filename', route(async (req, res, ws) => {
         const id = `models/${req.params.filename}`;
         if (!MODEL_ID.test(id)) fail('INVALID_INPUT', 'Not a 3D model file');
-        const gone = new AbortController(); // a client that no longer waits ends Gmsh
-        if (res.destroyed) gone.abort(); // it left during the login check
-        else res.once('close', () => gone.abort());
-        const mesh = await modelMesh(ws, (await runtime()).solver3d, id, gone.signal);
+        const mesh = await modelMesh(ws, (await runtime()).solver3d, id, closed(res));
         try { await send(res, meshStream(mesh.vtu, mesh)); } finally { await mesh.vtu.close(); await mesh.done(); }
     }));
 }

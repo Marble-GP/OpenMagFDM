@@ -10,17 +10,12 @@ import {
     renderUserFiles, restoreFileOperations, saveFileEditor, toggleAllUserFiles, uploadModelFile,
     userFileSelectionChanged,
 } from '../files/file-manager.js';
-import {
-    deleteOutput, editDescription, renameOutput, selectOutput, updateSelectedCount,
-} from '../files/outputs.js';
 
 export const handlers = {
     backupSelectAll, backupSelectAllExceptResults, backupToggleCategory, backupToggleItem,
-    closeBackupModal, closeFileEditor, deleteOutput, deleteSelectedUserFiles, downloadBackup,
-    editDescription, fileEditorChanged, fileManagerDelete, fileManagerDownload, fileManagerEdit,
+    closeBackupModal, closeFileEditor, deleteSelectedUserFiles, downloadBackup, fileEditorChanged, fileManagerDelete, fileManagerDownload, fileManagerEdit,
     fileManagerOpen, importUserData, keepFileEditorChanges, openBackupModal, refreshUserFiles,
-    renameOutput, renderUserFiles, saveFileEditor, selectOutput, toggleAllUserFiles,
-    updateSelectedCount, uploadModelFile, userFileSelectionChanged,
+    renderUserFiles, saveFileEditor, toggleAllUserFiles, uploadModelFile, userFileSelectionChanged,
 };
 
 export async function init() {
