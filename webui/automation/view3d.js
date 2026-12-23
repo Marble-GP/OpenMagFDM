@@ -4,13 +4,15 @@
 //   float32 points (x, y, z) [m], uint32 connectivity, int32 group of each cell;
 // a field as float32 values, cell by cell; everything little-endian.
 const fs = require('node:fs/promises');
-const os = require('node:os');
 const path = require('node:path');
-const { fail } = require('./workspace');
+const { fail, locked } = require('./workspace');
 const { MODEL_ID } = require('./models');
+const { ModelCache } = require('./model-cache');
+const limits = require('./view3d-settings');
 const { Vtu } = require('./vtu');
 const { materialsOf, stepFile, fieldSteps, meshFile, torqueTable, folder, json } = require('./results3d');
-const MAX_CELLS = 8 * 1024 * 1024, PIECE = 262144;
+const PIECE = 262144;
+const CAD = /\.(step|stp|iges|igs|brep)$/i;
 // what a browser can show of the arrays per cell
 const FIELDS = new Set(['B', 'H', 'A', 'J', 'M', 'mu_r', 'energy_density', 'B_magnitude']);
 
@@ -18,11 +20,11 @@ const bytes = array => Buffer.from(array.buffer, array.byteOffset, array.byteLen
 async function* pieces(vtu, name, count, width, convert) {
     for (let first = 0; first < count; first += PIECE) yield bytes(convert(await vtu.items(name, first, Math.min(PIECE, count - first), width)));
 }
-async function open(filename) {
-    const vtu = await Vtu.open(filename);
-    if (vtu.cells <= MAX_CELLS) return vtu;
+async function open(ws, filename) {
+    const vtu = await Vtu.open(filename, { maxPoints: Infinity }), { maxElements } = limits.of(ws.base); // the nodes go out in pieces
+    if (vtu.cells <= maxElements) return vtu;
     await vtu.close();
-    return fail('LIMIT_EXCEEDED', `The mesh has ${vtu.cells} elements; this view shows up to ${MAX_CELLS}. Open the .vtu file in ParaView.`);
+    return fail('LIMIT_EXCEEDED', `The mesh has ${vtu.cells} elements; this server shows up to ${maxElements} (view3d set-max-elements in its console). ParaView opens the .vtu file.`);
 }
 // {length in bytes, stream}. groupOf: (value of the array) => group number; without an array every cell is of group -1
 function meshStream(vtu, { array, groups, groupOf = value => value }) {
@@ -54,7 +56,7 @@ async function sources(ws) {
         const configuration = (await json(ws, `${id}/run-inputs.json`))?.files?.map(file => String(file?.id)).find(file => file.startsWith('configs/'));
         results.push({ name, modified, steps: steps.size, status: report?.status ?? null, config: configuration ? configuration.slice(8) : null });
     }
-    return { results, models: (await all('models')).filter(({ id }) => MODEL_ID.test(id)).map(({ name, modified }) => ({ name, modified })) };
+    return { maxElements: limits.of(ws.base).maxElements, results, models: (await all('models')).filter(({ id }) => MODEL_ID.test(id)).map(({ name, modified }) => ({ name, modified })) };
 }
 // Nothing magnetic, no current: hidden at first.
 function isAir(name, material) {
@@ -84,18 +86,18 @@ async function resultInfo(ws, name) {
 async function resultMesh(ws, name, step) {
     const id = folder(`results/${name}`);
     if (step !== undefined) {
-        const vtu = await open(await ws.resolve((await stepFile(ws, id, step)).id));
+        const vtu = await open(ws, await ws.resolve((await stepFile(ws, id, step)).id));
         return { vtu, groups: await materialGroups(ws, id, (await materialsOf(ws, id)).materials), array: 'material' };
     }
     const mesh = await meshFile(ws, id);
     if (!mesh) fail('NOT_FOUND', 'This result has no mesh', 404);
-    const vtu = await open(await ws.resolve(mesh.id));
+    const vtu = await open(ws, await ws.resolve(mesh.id));
     return { vtu, groups: await materialGroups(ws, id, mesh.names), array: mesh.regions ? 'region' : 'material', groupOf: mesh.regions || undefined };
 }
 async function resultField(ws, name, step, field) {
     const id = folder(`results/${name}`);
     if (!FIELDS.has(field)) fail('INVALID_INPUT', `field: one of ${[...FIELDS].join(', ')}`);
-    const vtu = await open(await ws.resolve((await stepFile(ws, id, step)).id));
+    const vtu = await open(ws, await ws.resolve((await stepFile(ws, id, step)).id));
     if (vtu.arrays.has(field)) {
         const { components } = vtu.arrays.get(field);
         return { vtu, length: 4 * components * vtu.cells, stream: pieces(vtu, field, vtu.cells, components, values => Float32Array.from(values)) };
@@ -105,17 +107,35 @@ async function resultField(ws, name, step, field) {
 }
 
 // ---- model files ----
-// The solver's picture of a model in a temporary file; done() removes it. cancelled: an AbortSignal
+// The solver's picture of a model: {file, answer: {kind, parts}, done()}; done() lets go of the file. The surfaces of CAD
+// models, which take Gmsh long, are kept in the cache. cancelled: an AbortSignal
+async function picture(ws, solver3d, id, cancelled) {
+    const filename = await ws.resolve(id), cache = new ModelCache(ws.base), state = async () => { const { mtimeMs, size, ino } = await fs.stat(filename); return `${mtimeMs}:${size}:${ino}`; };
+    const before = await state(), tools = CAD.test(id) && cache.room ? await solver3d.tools() : null, key = tools && await cache.key(filename, tools);
+    const make = async () => {
+        const kept = key && await cache.take(key);
+        if (kept) return kept;
+        const { folder, done } = await cache.work();
+        try {
+            const file = path.join(folder, 'model.vtu'), { ok, error, kind, parts } = await solver3d.preview(ws, id, file, cancelled), answer = { kind, parts };
+            if (!ok) fail('INVALID_MODEL', error || 'The model could not be read');
+            // a file replaced meanwhile is not what the key says
+            const stored = key && await state() === before ? await cache.keep(key, folder, answer) : null;
+            if (!stored) return { file, answer, done };
+            // the surface is safe: a folder that cannot go now is left to trim()
+            await done().catch(error => console.error('A working folder of the 3D view could not be removed:', error.code || error.message));
+            return stored;
+        } catch (e) { await done(); throw e; }
+    };
+    return key ? locked(`${cache.directory}:${key}`, make) : make(); // a second request for the model waits for the first
+}
 async function modelMesh(ws, solver3d, id, cancelled) {
-    const directory = await fs.mkdtemp(path.join(await fs.realpath(os.tmpdir()), 'omfdm-view-'));
-    const done = () => fs.rm(directory, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); // Gmsh may still be ending
+    const { file, answer: { kind, parts }, done } = await picture(ws, solver3d, id, cancelled);
     try {
-        const { ok, error, kind, parts } = await solver3d.preview(ws, id, path.join(directory, 'model.vtu'), cancelled);
-        if (!ok) fail('INVALID_MODEL', error || 'The model could not be read');
         const groups = parts.map(part => ({ id: part.part, name: String(part.name), rgb: null, air: kind === 'msh' && isAir(String(part.name)) }));
         // of a .msh the elements of no named volume, which may be all of them
         groups.unshift(kind === 'msh' ? { id: -1, name: 'Unnamed volumes', rgb: [150, 162, 170], air: false } : { id: -1, name: 'Air between the parts', air: true });
-        return { vtu: await open(path.join(directory, 'model.vtu')), groups, array: 'part', kind, done };
+        return { vtu: await open(ws, file), groups, array: 'part', kind, done };
     } catch (e) { await done(); throw e; }
 }
-module.exports = { MAX_CELLS, isAir, meshStream, sources, resultInfo, resultMesh, resultField, modelMesh };
+module.exports = { isAir, meshStream, sources, resultInfo, resultMesh, resultField, modelMesh };

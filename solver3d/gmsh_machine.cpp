@@ -1,4 +1,5 @@
 #include "gmsh_machine.h"
+#include "sysinfo.h"
 #include <algorithm>
 #include <cstdlib>
 #include <fstream>
@@ -87,20 +88,6 @@ std::string geometryCommands(const GmshGeometry& g) {
     require(g.step.empty() != g.script.empty(), "The geometry needs exactly one of a STEP file and a script");
     if (!g.step.empty()) return "v() = ShapeFromFile(" + quoted(fs::absolute(g.step).generic_u8string()) + ");\n";
     return g.script + "\nv() = Volume{:};\n";
-}
-
-std::string environment(const char* name) {
-#ifdef _MSC_VER
-    char* value = nullptr;
-    size_t size = 0;
-    if (_dupenv_s(&value, &size, name) != 0 || !value) return {};
-    std::string out(value);
-    std::free(value);
-    return out;
-#else
-    const char* value = std::getenv(name);
-    return value ? value : "";
-#endif
 }
 
 std::string header() {

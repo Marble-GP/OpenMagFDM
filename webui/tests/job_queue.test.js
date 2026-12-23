@@ -80,6 +80,11 @@ test('the limits come from the settings, the environment takes precedence', () =
     assert.deepEqual(pick(fixed), [3, 3, 2, 8]); assert.equal(fixed.fixed.maxProcesses, 'MAX_SOLVER_PROCESSES');
     assert.deepEqual(pick(effective({ solver: { maxProcesses: 'many', threads: -1 } }, {})), [2, 2, 1, null]);
     assert.deepEqual(values({ maxProcesses: '4', threads: 'default', userId: 'wa' }), { maxProcesses: 4, threads: null });
+    const size = ({ memoryGb, elements, fixed: { maxMemoryGb, maxElements } }) => [memoryGb, elements, maxMemoryGb, maxElements];
+    assert.deepEqual(size(effective({}, {})), [null, null, null, null]);
+    assert.deepEqual(size(effective({ solver: { maxMemoryGb: 16, maxElements: 5000000 } }, { OMFDM_MAX_MEMORY_GB: '0.5' })), [.5, 5000000, 'OMFDM_MAX_MEMORY_GB', null]);
+    assert.deepEqual(concurrency.environment({ threads: null, memoryGb: 16, elements: 5000 }, { PATH: 'x', OMP_NUM_THREADS: '3' }), { PATH: 'x', OMP_NUM_THREADS: '3', OMFDM_MAX_MEMORY_GB: '16', OMFDM_MAX_ELEMENTS: '5000' });
+    assert.deepEqual(concurrency.environment({ threads: null, memoryGb: null, elements: null }, { OMFDM_MAX_MEMORY_GB: '0', OMFDM_MAX_ELEMENTS: 'many' }), { OMFDM_MAX_ELEMENTS: 'many' }, '0 is no limit; the solver names what is no number');
     for (const input of [{}, { maxProcesses: 0 }, { maxProcesses: 65 }, { maxProcesses: 1.5 }, { threads: 'x' }]) assert.throws(() => values(input), { code: 'INVALID_INPUT' });
 });
 test('the server CLI and the WebUI save the limits next to the other settings', async t => {
@@ -96,6 +101,10 @@ test('the server CLI and the WebUI save the limits next to the other settings', 
     assert.equal(concurrency.effective(storage.settings(base), {}).total, 5, 'in force without a restart');
     await run(base, ['solver', 'set-max-processes', 'default']);
     assert.deepEqual(storage.readSettings(base).solver, { threads: 2 });
+    await run(base, ['solver', 'set-max-memory-gb', '32']); await run(base, ['solver', 'set-max-elements', '4000000']);
+    assert.deepEqual(storage.readSettings(base).solver, { threads: 2, maxMemoryGb: 32, maxElements: 4000000 });
+    lines.length = 0; await run(base, ['solver', 'show']);
+    assert.deepEqual((({ maxMemoryGb, maxElements }) => [maxMemoryGb, maxElements])(JSON.parse(lines[0])), [32, 4000000]);
 });
 
 function read(dimension, lines) {

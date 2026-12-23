@@ -1284,6 +1284,16 @@ void writeSectionSvg(const fs::path& path, const Arrangement& arr, const Section
     require(bool(f), "Cannot write " + path.u8string());
 }
 
+// A limit that the caller of the solver (a server) sets for every case; 0: none.
+double limitOfEnvironment(const char* name) {
+    const std::string text = environment(name);
+    if (text.empty()) return 0;
+    std::istringstream in(text);
+    double value = 0;
+    require(bool(in >> value) && (in >> std::ws).eof() && value > 0 && std::isfinite(value), std::string(name) + ": a number above 0");
+    return value;
+}
+
 std::ofstream openCsv(const fs::path& path) {
     std::ofstream f(path, std::ios::binary);
     require(bool(f), "Cannot write " + path.u8string());
@@ -1297,18 +1307,29 @@ void checkMemory(const MachineCase& c, Json size, double high, double low, const
     // above the physical memory, and warns when the high end is above 80 % of it
     const double physical = double(physicalMemoryBytes()) / 1073741824.0;
     const bool given = c.memoryLimitGB >= 0;
+    // the caller's limits hold whatever the case says
+    const double most = limitOfEnvironment("OMFDM_MAX_MEMORY_GB"), mostElements = limitOfEnvironment("OMFDM_MAX_ELEMENTS");
+    const bool own = given && c.memoryLimitGB > 0 && !(most > 0 && most < c.memoryLimitGB);
+    const double limit = own ? c.memoryLimitGB : most;
+    const char* kind = size.contains("prisms") ? "prisms" : "tetrahedra";
+    const size_t elements = size[kind].get<size_t>();
     const auto gigabytes = [](double v) { std::ostringstream s; s << std::setprecision(3) << v << " GB"; return s.str(); };
     const std::string unknowns = std::to_string(size["unknowns"].get<size_t>()) + " unknowns",
                       what = "the estimated memory " + gigabytes(low) + " to " + gigabytes(high) + " (" + unknowns + ")";
     size["memory_gb"] = high;
     size["memory_low_gb"] = low;
-    size["memory_limit_gb"] = given && c.memoryLimitGB > 0 ? Json(c.memoryLimitGB) : Json(nullptr);
+    size["memory_limit_gb"] = limit > 0 ? Json(limit) : Json(nullptr);
+    size["element_limit"] = mostElements > 0 ? Json(mostElements) : Json(nullptr);
     size["physical_memory_gb"] = physical > 0 ? Json(physical) : Json(nullptr);
     report["estimate"] = size;
     log << "estimate: " << unknowns << ", " << gigabytes(low) << " to " << gigabytes(high) << " (limit "
-        << (given ? (c.memoryLimitGB > 0 ? gigabytes(c.memoryLimitGB) : "none") : "physical memory " + gigabytes(physical)) << ")\n";
+        << (limit > 0 ? gigabytes(limit) : given ? "none" : "physical memory " + gigabytes(physical)) << ")\n";
     std::string stop, warn;
-    if (given && c.memoryLimitGB > 0 && high > c.memoryLimitGB)
+    if (mostElements > 0 && double(elements) > mostElements)
+        stop = "the mesh has " + std::to_string(elements) + " " + kind + ", above the " + std::to_string(size_t(mostElements)) + " elements this server allows: " + coarsen;
+    else if (!own && limit > 0 && high > limit)
+        stop = what + " is above the " + gigabytes(limit) + " this server allows: " + coarsen;
+    else if (own && high > limit)
         stop = what + " is above solver_3d.memory_limit_gb " + gigabytes(c.memoryLimitGB) + ": " + coarsen + ", or raise the limit";
     else if (!given && physical > 0 && low > physical)
         stop = what + " is above the physical memory " + gigabytes(physical) + ": " + coarsen + " (solver_3d.memory_limit_gb: 0 runs it anyway)";

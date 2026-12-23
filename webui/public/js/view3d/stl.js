@@ -1,11 +1,13 @@
 // An STL file as a mesh of triangles; its closed or open shells are the groups.
-const MAX_TRIANGLES = 8 * 1024 * 1024;
-
-function binary(buffer) {
+// most: triangles this server lets the view show
+function checked(count, most) {
+    if (count > most) throw Error(`The file has ${count} triangles; this server shows up to ${most} (view3d set-max-elements in its console).`);
+    return count;
+}
+function binary(buffer, most) {
     const view = new DataView(buffer), count = buffer.byteLength >= 84 ? view.getUint32(80, true) : -1;
     if (buffer.byteLength !== 84 + 50 * count) return null;
-    if (count > MAX_TRIANGLES) throw Error(`The file has ${count} triangles; this view shows up to ${MAX_TRIANGLES}.`);
-    const out = new Float32Array(9 * count);
+    const out = new Float32Array(9 * checked(count, most));
     for (let t = 0; t < count; ++t) for (let k = 0; k < 9; ++k) out[9 * t + k] = view.getFloat32(84 + 50 * t + 12 + 4 * k, true);
     return out;
 }
@@ -15,8 +17,8 @@ function text(buffer) {
     return Float32Array.from(values);
 }
 // scale: metres per unit of the file
-export function readStl(buffer, scale = 1e-3) {
-    const vertices = binary(buffer) || text(buffer), count = vertices.length / 9;
+export function readStl(buffer, scale = 1e-3, most = Infinity) {
+    const vertices = binary(buffer, most) || text(buffer), count = checked(vertices.length / 9, most);
     if (!count || count % 1 || !vertices.every(Number.isFinite)) throw Error('This is not a readable STL file');
     // equal vertices become one node
     const words = new Uint32Array(vertices.buffer), size = 2 ** Math.ceil(Math.log2(6 * count + 2)), table = new Int32Array(size).fill(-1);

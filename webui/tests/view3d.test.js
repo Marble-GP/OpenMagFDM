@@ -10,6 +10,10 @@ const { Workspace, noLinks, fail } = require('../automation/workspace');
 const { installView3dRoutes } = require('../automation/gui-view3d');
 const { Solver3d } = require('../automation/fem3d');
 const { isAir } = require('../automation/view3d');
+const { ModelCache } = require('../automation/model-cache');
+const view3d = require('../automation/view3d-settings');
+const storage = require('../automation/storage');
+const { privateDirectory } = require('../automation/access');
 const near = (a, b, tolerance = 1e-6) => assert.ok(Math.abs(a - b) <= tolerance * Math.max(1, Math.abs(b)), `${a} instead of ${b}`);
 const module3d = name => import(`../public/js/view3d/${name}.js`);
 
@@ -133,6 +137,7 @@ test('STL files: binary and text, shells as parts, broken files', async () => {
     }
     assert.throws(() => readStl(new TextEncoder().encode('no solid at all').buffer), /not a readable STL/);
     assert.throws(() => readStl(binary.buffer.slice(0, 200)), /not a readable STL/);
+    for (const buffer of [binary.buffer, text.buffer]) assert.throws(() => readStl(buffer, 1, 7), /8 triangles; this server shows up to 7/);
 });
 
 test('the 3D solver ends when its caller cancels, and does not start for one that is gone', async () => {
@@ -145,21 +150,81 @@ test('the 3D solver ends when its caller cancels, and does not start for one tha
     assert.equal(await solver.query(['-e', 'console.log(1)']), 1);
 });
 
+// A folder of an application, with its private server folder
+async function temporary(t) {
+    const base = await fs.mkdtemp(path.join(await fs.realpath(os.tmpdir()), 'omfdm-view3d-base-')), directory = privateDirectory(base);
+    await fs.mkdir(directory, { recursive: true });
+    t.after(async () => { for (const folder of [base, directory]) { await noLinks(folder, { missing: true }); await fs.rm(folder, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); } });
+    return base;
+}
 test('a client that left before its model request was handled starts no solver', async t => {
-    const base = await fs.mkdtemp(path.join(os.tmpdir(), 'omfdm-view-gone-'));
-    t.after(() => fs.rm(base, { recursive: true, force: true }));
+    const base = await temporary(t);
+    const ws = new Workspace(base, 'user_a');
+    await ws.init(); await fs.writeFile(await ws.resolve('models/a.step', { create: true }), 'step');
     let arrived, handled;
     const came = new Promise(resolve => { arrived = resolve; }), asked = new Promise(resolve => { handled = resolve; });
     const app = express();
     // as the login check does, the handler comes later than the request; here after the client has gone
     app.use((req, res, next) => { res.once('close', () => setImmediate(next)); arrived(); });
-    installView3dRoutes(app, base, async () => ({ solver3d: { async preview(ws, id, output, cancelled) { handled(cancelled.aborted); fail('CANCELLED', 'cancelled', 499); } } }));
+    installView3dRoutes(app, base, async () => ({ solver3d: { tools: async () => null, async preview(ws, id, output, cancelled) { handled(cancelled.aborted); fail('CANCELLED', 'cancelled', 499); } } }));
     const server = await new Promise(resolve => { const s = app.listen(0, '127.0.0.1', () => resolve(s)); });
     t.after(() => server.close());
     const leave = new AbortController();
     const left = assert.rejects(fetch(`http://127.0.0.1:${server.address().port}/api/view3d/models/a.step?userId=user_a`, { signal: leave.signal }), { name: 'AbortError' });
     await came; leave.abort(); await left;
     assert.equal(await asked, true);
+});
+
+test('the cache keeps what was used last, within its room', async t => {
+    const base = await temporary(t), cache = new ModelCache(base);
+    const key = k => String(k).repeat(64), store = async k => {
+        const { folder, done } = await cache.work();
+        await fs.writeFile(path.join(folder, 'model.vtu'), Buffer.alloc(400 * 1024));
+        const kept = await cache.keep(key(k), folder, { kind: 'cad', parts: [] });
+        await done();
+        if (kept) { const at = new Date(Date.now() - (10 - k) * 60000); await fs.utimes(path.join(cache.directory, key(k), 'model.json'), at, at); }
+        return kept;
+    };
+    const held = async () => (await cache.entries()).map(({ folder }) => path.basename(folder)[0]).sort().join('');
+    await view3d.save(base, 'cacheMib', 1);
+    for (const k of [1, 2]) await (await store(k)).done();
+    const used = await cache.take(key(1)); // now the newest, and in use
+    await (await store(3)).done();
+    assert.equal(await held(), '13', 'the one not used for the longest time went');
+    assert.equal(await cache.trim(0), 1); assert.equal(await held(), '1', 'what is being read stays');
+    await used.done(); assert.equal(await cache.trim(0), 1); assert.equal(await held(), '');
+    await (await store(4)).done(); const old = new Date(Date.now() - 31 * 86400000);
+    await fs.utimes(path.join(cache.directory, key(4), 'model.json'), old, old);
+    await fs.mkdir(path.join(cache.directory, 'work-left')); // by a server that was killed
+    assert.equal(await cache.trim(), 2);
+    assert.equal(await cache.take(key(4)), null);
+    // an entry that cannot be read back is not lost: the caller still has the file
+    const { folder, done } = await cache.work(), file = path.join(folder, 'model.vtu'), log = console.error;
+    await fs.writeFile(file, 'surface'); cache.taken = async () => null; console.error = () => {};
+    try { assert.equal(await cache.keep(key(5), folder, {}), null); } finally { console.error = log; }
+    assert.equal(await fs.readFile(file, 'utf8'), 'surface');
+    await done();
+});
+
+test('the limits of the 3D view: settings, environment, server CLI', async t => {
+    const { effective } = view3d, pick = ({ maxElements, cacheMib }) => [maxElements, cacheMib];
+    assert.deepEqual(pick(effective({}, {})), [8388608, 1024]);
+    assert.deepEqual(pick(effective({ view3d: { maxElements: 5000, cacheMib: 0 } }, {})), [5000, 0]);
+    assert.deepEqual(pick(effective({ view3d: { maxElements: 'all', cacheMib: -1 } }, { OMFDM_MODEL_CACHE_MIB: 'x' })), [8388608, 1024]);
+    const fixed = effective({ view3d: { cacheMib: 5 } }, { OMFDM_MODEL_CACHE_MIB: '0', OMFDM_VIEW3D_MAX_ELEMENTS: '2000' });
+    assert.deepEqual([pick(fixed), fixed.fixed], [[2000, 0], { maxElements: 'OMFDM_VIEW3D_MAX_ELEMENTS', cacheMib: 'OMFDM_MODEL_CACHE_MIB' }]);
+    const base = await temporary(t), { run } = require('../automation/admin-cli'), log = console.log, lines = [];
+    t.after(() => { console.log = log; });
+    console.log = line => lines.push(line);
+    await run(base, ['view3d', 'set-max-elements', '20000000']);
+    await run(base, ['view3d', 'set-cache-mib', '64']);
+    for (const bad of [['set-max-elements', '10'], ['set-cache-mib', '-1'], ['set-cache-mib', '1.5'], ['set-cache-mib', '']]) await assert.rejects(run(base, ['view3d', ...bad]), /a whole number from/);
+    for (const bad of [['set-cache-mib'], ['bigger', '1'], []]) await assert.rejects(run(base, ['view3d', ...bad]), /Use view3d show/);
+    assert.deepEqual(storage.readSettings(base).view3d, { maxElements: 20000000, cacheMib: 64 });
+    await run(base, ['view3d', 'set-max-elements', 'default']);
+    lines.length = 0; await run(base, ['view3d', 'show']);
+    assert.deepEqual(JSON.parse(lines[0]), { maxElements: 8388608, cacheMib: 64, cached: { models: 0, mib: 0 }, setByEnvironment: [] });
+    await run(base, ['view3d', 'clear-cache']);
 });
 
 test('the progress of a download', async () => {
@@ -223,8 +288,10 @@ test('results and model files go to the browser as meshes and fields', async t =
     await fs.writeFile(await ws.resolve('models/a.step', { create: true }), 'step');
 
     let waiting = null; // called when the solver starts, for a preview that ends only when it is cancelled
+    let previews = 0, tools = null; // no tools: nothing is kept
     let folder = null, answer = { ok: true, kind: 'cad', cells: 'triangles', parts: [{ part: 1, name: '1' }] };
-    const solver3d = { async preview(at, id, output, cancelled) {
+    const solver3d = { tools: async () => tools, async preview(at, id, output, cancelled) {
+        ++previews;
         assert.equal(id, 'models/a.step'); folder = path.dirname(output);
         if (waiting) { waiting(); await new Promise(resolve => cancelled.addEventListener('abort', resolve)); fail('CANCELLED', 'cancelled', 499); }
         if (answer.ok) await fs.writeFile(output, vtu(triangles, [['part', 'Int32', 1, Int32Array.of(1, 1)]])); return answer;
@@ -232,7 +299,7 @@ test('results and model files go to the browser as meshes and fields', async t =
     const app = express();
     installView3dRoutes(app, base, async () => ({ solver3d }));
     const server = await new Promise(resolve => { const s = app.listen(0, '127.0.0.1', () => resolve(s)); });
-    t.after(async () => { await new Promise(resolve => server.close(resolve)); await noLinks(temp); assert.ok(path.basename(temp).startsWith('omfdm-view3d-unit-')); await fs.rm(temp, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); });
+    t.after(async () => { await new Promise(resolve => server.close(resolve)); await noLinks(temp); assert.ok(path.basename(temp).startsWith('omfdm-view3d-unit-')); await fs.rm(temp, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); await noLinks(privateDirectory(base), { missing: true }); await fs.rm(privateDirectory(base), { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); });
     const get = address => fetch(`http://127.0.0.1:${server.address().port}/api/view3d${address}${address.includes('?') ? '&' : '?'}userId=user_a`), { readMesh } = await module3d('mesh');
     const problem = async address => { const response = await get(address), { code, success } = await response.json(); assert.equal(success, false); return [response.status, code]; };
 
@@ -278,6 +345,36 @@ test('results and model files go to the browser as meshes and fields', async t =
     await started; waiting = null; leave.abort(); await left;
     for (let k = 0; k < 50 && await fs.stat(folder).catch(() => null); ++k) await new Promise(resolve => setTimeout(resolve, 20));
     await assert.rejects(fs.stat(folder), { code: 'ENOENT' });
+    // with a known solver the surface of a CAD model is made once, also for requests at the same time
+    tools = ['solver 1']; previews = 0;
+    const surfaces = async () => (await Promise.all([1, 2].map(() => get('/models/a.step')))).map(r => r.status);
+    assert.deepEqual([await surfaces(), await surfaces(), previews], [[200, 200], [200, 200], 1]);
+    assert.deepEqual([...readMesh(await (await get('/models/a.step')).arrayBuffer()).mesh.group], [1, 1]);
+    const cache = new ModelCache(base);
+    assert.equal((await cache.status()).models, 1);
+    // another file, or another solver, is another surface; a failed one is not kept
+    await fs.writeFile(await ws.resolve('models/a.step'), 'step 2'); await get('/models/a.step');
+    tools = ['solver 2']; await get('/models/a.step');
+    assert.deepEqual([previews, (await cache.status()).models], [3, 3]);
+    await fs.writeFile(await ws.resolve('models/a.step'), 'step 3'); answer = { ok: false, error: 'no solids' };
+    assert.deepEqual(await problem('/models/a.step'), [400, 'INVALID_MODEL']);
+    // the working folder goes after the answer
+    const folders = async count => { for (let k = 0; k < 50 && (await fs.readdir(cache.directory)).length !== count; ++k) await new Promise(resolve => setTimeout(resolve, 20)); assert.equal((await fs.readdir(cache.directory)).length, count); };
+    await folders(3);
+    answer = { ok: true, kind: 'cad', cells: 'triangles', parts: [{ part: 1, name: '1' }] };
+    // one that is not whole is made again
+    await get('/models/a.step'); const [newest] = await cache.entries(); await fs.rm(path.join(newest.folder, 'model.vtu')); previews = 0;
+    assert.deepEqual([(await get('/models/a.step')).status, (await get('/models/a.step')).status, previews], [200, 200, 1]);
+    // no room: nothing is kept
+    await view3d.save(base, 'cacheMib', '0'); await cache.trim(); await get('/models/a.step');
+    await folders(0); assert.equal(previews, 2);
+    // the limit of the server
+    await view3d.save(base, 'maxElements', 1000); assert.equal((await (await get('')).json()).maxElements, 1000);
+    storage.configure(base, { view3d: { maxElements: 1000 } });
+    const large = box(6, 25, 25, 1); await run('large', { 'fem_report.json': JSON.stringify(report), 'Fields/step_0000.vtu': vtu(large, [['material', 'Int32', 1, large.group]]) });
+    const refused = await (await get('/results/large/mesh?step=0')).json();
+    assert.equal(refused.code, 'LIMIT_EXCEEDED'); assert.match(refused.error, /1250 elements; this server shows up to 1000/);
+    tools = null;
     // a mesh without named volumes is shown; a volume called air is not at first
     answer = { ok: true, kind: 'msh', cells: 'tetrahedra', parts: [{ part: 0, name: 'Air' }, { part: 1, name: 'core' }] };
     assert.deepEqual(readMesh(await (await get('/models/a.step')).arrayBuffer()).header.groups.map(g => [g.name, g.air]), [['Unnamed volumes', false], ['Air', true], ['core', false]]);

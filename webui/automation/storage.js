@@ -14,4 +14,15 @@ function root(base, category) {
         : path.join(settings.workspaceRoot ? path.resolve(settings.workspaceRoot) : base, category);
 }
 function settings(base) { return configurations.get(path.resolve(base)) || readSettings(base); }
-module.exports = {configure, root, readSettings, settings};
+// Changes values of one part of the settings (null: back to the default), which take effect at once. Gives the settings in force.
+async function saveSection(base, section, changes) {
+    const { privateDirectory, atomicJSON } = require('./access'), filename = path.join(privateDirectory(base), 'server-settings.json');
+    return require('./workspace').locked(filename, async () => {
+        const saved = readSettings(base), values = { ...saved[section] };
+        for (const [key, value] of Object.entries(changes)) if (value === null) delete values[key]; else values[key] = value;
+        await atomicJSON(filename, { ...saved, [section]: values });
+        // only this part takes effect now: a storage or network change made meanwhile waits for the restart
+        return configure(base, { ...settings(base), [section]: values });
+    });
+}
+module.exports = {configure, root, readSettings, settings, saveSection};

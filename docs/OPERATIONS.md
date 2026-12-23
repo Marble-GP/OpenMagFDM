@@ -148,6 +148,44 @@ limit. In shared mode only administrators change it. The values are kept as
 next section takes precedence, and `solver show` names it. More processes than
 `cores / threads` slow each other down, and each needs its own memory.
 
+## Size of 3D analyses and the 3D View
+
+These limits are set in the console (also under `configure`) or, with the server
+stopped, on the command line. They apply at once to what starts afterwards:
+
+```text
+solver set-max-memory-gb 32
+solver set-max-elements 5000000
+view3d show
+view3d set-max-elements 20000000
+view3d set-cache-mib 4096
+view3d clear-cache
+```
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `solver` `maxMemoryGb` | none | upper memory estimate of one 3D analysis [GB] |
+| `solver` `maxElements` | none | prisms or tetrahedra of one 3D analysis |
+| `view3d` `maxElements` | 8388608 | elements of a mesh, or triangles of a model, that the 3D View shows (1000 to 67108864) |
+| `view3d` `cacheMib` | 1024 | room for the surfaces of CAD models [MiB]; 0 keeps none |
+
+A 3D analysis above a `solver` limit stops with `FEM3D_TOO_LARGE` before it
+solves, even when its YAML has a higher `solver_3d.memory_limit_gb` or 0. With
+*Mesh only* it gives a warning. The estimate does not contain Gmsh's own memory,
+and the elements are counted after meshing. The limits count per analysis: the
+memory in use can reach `maxProcesses` times `maxMemoryGb`. They do not apply to
+the 2D solvers, whose FEM mesh has `max_nodes` in the YAML.
+
+A mesh in the 3D View also needs memory in the browser: with a higher limit a
+large one can end there with an error.
+
+Gmsh meshes the surfaces of a CAD model (STEP, IGES, BREP) for the 3D View once.
+They are kept as `model-cache` in the private server folder, for the contents of
+the file: a changed or replaced file, another solver or another Gmsh is meshed
+again. When the room is full, those not used for the longest time go, and any
+after 30 days without use. A deleted model may stay there until then;
+`view3d clear-cache` removes everything.
+
 ## Environment and resources
 
 Set environment variables before startup; the console passes them to its server.
@@ -166,6 +204,8 @@ Set environment variables before startup; the console passes them to its server.
 | `MAX_JOB_LOG_LINES` / `MAX_JOB_LOG_CHARS` | 500 / 262144; bounded job logs |
 | `JOB_TTL_MS` | 86400000; in-memory finished-history retention |
 | `OMP_NUM_THREADS` | Solver OpenMP threads; overrides `threads` |
+| `OMFDM_MAX_MEMORY_GB` / `OMFDM_MAX_ELEMENTS` | Limits of a 3D analysis; override `maxMemoryGb` / `maxElements` of `solver` |
+| `OMFDM_VIEW3D_MAX_ELEMENTS` / `OMFDM_MODEL_CACHE_MIB` | Limits of the 3D View; override `maxElements` / `cacheMib` of `view3d` |
 
 The durable ledger and temporary backend history are different stores.
 `JOB_TTL_MS` does not expire durable jobs. Inputs/configurations are not deleted

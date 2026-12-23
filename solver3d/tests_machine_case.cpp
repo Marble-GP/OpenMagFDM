@@ -197,6 +197,20 @@ std::string machineStl(Json& partData) {
     return s.str();
 }
 
+// An environment variable for the time of a test
+struct Environment {
+    std::string name;
+    Environment(const std::string& n, const std::string& value) : name(n) { set(value); }
+    ~Environment() { set(""); }
+    void set(const std::string& value) {
+#ifdef _WIN32
+        _putenv_s(name.c_str(), value.c_str());
+#else
+        if (value.empty()) unsetenv(name.c_str());
+        else setenv(name.c_str(), value.c_str(), 1);
+#endif
+    }
+};
 int quietRun(const fs::path& yaml, const fs::path& out, const CaseHooks& hooks = {}, bool meshOnly = false) {
     std::ostringstream log;
     const int code = runMachineCase(yaml, out, hooks, meshOnly, log);
@@ -839,6 +853,33 @@ int main(int argc, char** argv) {
             check(quietRun(limit, dir / "out-limit-mesh", {}, true) == 0 &&
                       readJson(dir / "out-limit-mesh" / "fem_report.json")["warnings"].dump().find("FEM3D_TOO_LARGE") != std::string::npos,
                   "the same with --mesh-only: a warning");
+            // the limits of a server hold whatever the case says
+            const auto refused = [&](const char* name, const fs::path& yaml, const std::string& text) {
+                const Json r = (runMachineCase(yaml, dir / name, {}, false, log), readJson(dir / name / "fem_report.json"));
+                check(r["status"] == "error" && r["error"].get<std::string>().rfind("FEM3D_TOO_LARGE", 0) == 0 && r["error"].get<std::string>().find(text) != std::string::npos,
+                      std::string("a server's limit stops the run: ") + name);
+                return r["estimate"];
+            };
+            {
+                const fs::path loose = with("loose.yaml", "solver_3d: {linear: {tolerance: 1.0e-11}}", "solver_3d: {linear: {tolerance: 1.0e-11}, memory_limit_gb: 0}");
+                Environment most("OMFDM_MAX_MEMORY_GB", "0.002");
+                check(refused("out-server", loose, "this server allows")["memory_limit_gb"] == .002, "memory_limit_gb: 0 does not lift the server's limit");
+                check(refused("out-server-own", limit, "solver_3d.memory_limit_gb")["memory_limit_gb"] == .001, "a lower limit of the case stays");
+                most.set("1000");
+                check(quietRun(loose, dir / "out-server-wide", {}, true) == 0 && readJson(dir / "out-server-wide" / "fem_report.json")["estimate"]["memory_limit_gb"] == 1000,
+                      "a server's limit above the estimate");
+                most.set("much");
+                check(quietRun(loose, dir / "out-server-bad") == 1 &&
+                          readJson(dir / "out-server-bad" / "fem_report.json")["error"].get<std::string>().find("OMFDM_MAX_MEMORY_GB: a number above 0") != std::string::npos,
+                      "a limit that is no number stops the run");
+            }
+            {
+                Environment most("OMFDM_MAX_ELEMENTS", "1000");
+                check(refused("out-elements", dir / "case.yaml", "above the 1000 elements this server allows")["element_limit"] == 1000, "the element limit is in the report");
+                check(quietRun(dir / "case.yaml", dir / "out-elements-mesh", {}, true) == 0 &&
+                          readJson(dir / "out-elements-mesh" / "fem_report.json")["warnings"].dump().find("this server allows") != std::string::npos,
+                      "the same with --mesh-only: a warning");
+            }
             rejects([&] { readMachineCase(with("bad15.yaml", "solver_3d: {linear: {tolerance: 1.0e-11}}", "solver_3d: {memory_limit_gb: -1}")); },
                     "a negative memory limit", ">= 0");
         }

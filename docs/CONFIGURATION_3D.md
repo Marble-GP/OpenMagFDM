@@ -32,7 +32,10 @@ measured peaks were 1 to 1.6 times below it, down to `memory_low_gb` (with
 stops with `FEM3D_TOO_LARGE` when `memory_gb` is above
 `solver_3d.memory_limit_gb`. Without that key it stops only when even
 `memory_low_gb` is above the physical memory, and warns when `memory_gb` is
-above 80 % of it; `memory_limit_gb: 0` turns the check off. With `--mesh-only`
+above 80 % of it; `memory_limit_gb: 0` turns the check off. A server can set
+limits that hold whatever the YAML says: the environment variables
+`OMFDM_MAX_MEMORY_GB` and `OMFDM_MAX_ELEMENTS` (prisms or tetrahedra), or
+`solver set-max-memory-gb` / `set-max-elements` in its console. With `--mesh-only`
 it warns instead of stopping. The measured peak is `peak_memory_gb`. With
 `mesh_3d` the check comes after the mesh is made and before the first step.
 
@@ -764,7 +767,7 @@ and may not converge; the default 1e-8 is safe.
 
 | Path | Content |
 |------|---------|
-| `fem_report.json` | `dimension: 3`, `status` (`ok`, `not_converged`, `mesh_only`, `error`), `exit_code`, `warnings`, the section (source, faces, material areas, image fit), the band (`band`: sectors, air gap, error bound), the size estimate (`estimate`: `unknowns`, `nodes`, `prisms`, `memory_gb`, `memory_low_gb`, `memory_limit_gb`, `physical_memory_gb`) and the measured `peak_memory_gb`, the magnets read from demagnetisation curves (`demagnetisation_curves`: `Br_T`, `recoil_mu_r`, `Hcb_A_per_m`), the mesh check, the steps, the solver summary, the force bodies (`forces`) and the materials' names (`materials`: the field files number them in this order from 0) |
+| `fem_report.json` | `dimension: 3`, `status` (`ok`, `not_converged`, `mesh_only`, `error`), `exit_code`, `warnings`, the section (source, faces, material areas, image fit), the band (`band`: sectors, air gap, error bound), the size estimate (`estimate`: `unknowns`, `nodes`, `prisms`, `memory_gb`, `memory_low_gb`, `memory_limit_gb`, `element_limit`, `physical_memory_gb`) and the measured `peak_memory_gb`, the magnets read from demagnetisation curves (`demagnetisation_curves`: `Br_T`, `recoil_mu_r`, `Hcb_A_per_m`), the mesh check, the steps, the solver summary, the force bodies (`forces`) and the materials' names (`materials`: the field files number them in this order from 0) |
 | `Torque/torque.csv` | per step: `rotor_angle_deg`, `torque_Nm` (Arkkio, whole stack), `torque_Nm_per_m`, the spread over band layers, `puvw_torque_Nm` (when enabled), `coenergy_J`, `energy_J`, `gap_rms_Br_T`, `converged`, `newton_iterations`, `cg_iterations`, `residual`, `seconds` (every solve of the step), `step_splits` |
 | `Forces/forces.csv` | per step and `calc_force` body: `step`, `rotor_angle_deg`, `body`, `force_x_N`, `force_y_N`, `force_z_N`, `torque_x_Nm`, `torque_y_Nm`, `torque_z_Nm` (whole stack, about the origin), then `_other` |
 | `FluxLinkage/flux_linkage.csv` | `step` and one column per `flux_linkage` entry [Wb] (the 2D columns) |

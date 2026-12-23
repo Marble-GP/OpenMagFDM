@@ -30,11 +30,11 @@ async function download(url) {
     return whole ? whole.buffer : new Blob(chunks).arrayBuffer();
 }
 // picture: triangles that only draw a surface: without the sides between them
-async function load({ url, format, scale, picture }) {
+async function load({ url, format, scale, most, picture }) {
     mesh = beyond = sides = metrics = values = null; fields = new Map(); drawn = {}; // the old mesh goes before the new one comes
     const buffer = await download(url);
     report('prepare'); await pause();
-    const read = format === 'stl' ? readStl(buffer, scale) : readMesh(buffer);
+    const read = format === 'stl' ? readStl(buffer, scale, most) : readMesh(buffer);
     await pause();
     beyond = read.mesh.corners === 3 ? null : neighbours(read.mesh);
     sides = picture && read.mesh.corners === 3 ? outlines(read.mesh) : null;

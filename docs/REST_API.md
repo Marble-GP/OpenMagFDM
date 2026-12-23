@@ -100,11 +100,11 @@ retrieved revision. Use a fresh idempotency key per new analysis, reuse on retry
 | `GET /api/fem3d` | query `userId` | What the 3D solver can do: `available,version,imageSections,cadSections,gmsh` |
 | `GET /api/fem3d/template` | query `userId,kind` (`machine`, `cad`) | A starter configuration: `content`, and `model:{id,content}` when it needs one |
 | `POST /api/fem3d/check` | JSON `userId,configFile`, optional `materialLibraryFile` | `{success,check}`: the solver's reading of a 3D configuration, without a run |
-| `GET /api/view3d` | query `userId` | What the 3D view can show: `results:[{name,modified,steps,status,config}]`, `models:[{name,modified}]` |
+| `GET /api/view3d` | query `userId` | What the 3D view can show: `maxElements` (the server's limit), `results:[{name,modified,steps,status,config}]`, `models:[{name,modified}]` |
 | `GET /api/view3d/results/:name` | query `userId` | `{success,result}` of a 3D result: `steps` with fields, `hasMesh`, `report`, `torque` |
 | `GET /api/view3d/results/:name/mesh` | query `userId`, `step` of the field files (without it the mesh of a run without fields) | Binary mesh, see below |
 | `GET /api/view3d/results/:name/field` | query `userId,step,field` (`B,H,A,J,M,mu_r,energy_density,B_magnitude`) | float32 values, element by element |
-| `GET /api/view3d/models/:filename` | query `userId` | Binary mesh of a `.json`, `.msh` or CAD model by its parts (CAD runs Gmsh, which ends when the client disconnects) |
+| `GET /api/view3d/models/:filename` | query `userId` | Binary mesh of a `.json`, `.msh` or CAD model by its parts (CAD runs Gmsh, which ends when the client disconnects; the surfaces are kept, see [Operations](OPERATIONS.md)) |
 | `GET /api/user-files` | query `userId` | `{success,files}` across categories; `kind` is `result3d` for results of the 3D solver |
 | `GET /api/workspace/file` | query `userId,id` | `{success,file}`; absent target is `file:null` |
 | `PUT /api/user-files/rename` | JSON `userId,category,name,newName,revision` | Rename within a category; `{success,file,warning?}` |
@@ -137,7 +137,7 @@ establish physical validity, evaluated expressions, file resolution or convergen
 | `POST /api/jobs/hold` | JSON `userId` | Hold every waiting job of the workspace |
 | `POST /api/jobs/cancel-waiting` | JSON `userId` | Cancel every waiting job; running ones go on |
 | `POST /api/jobs/:jobId/move` | JSON `userId,direction` (`up`, `down`, `first`) | Change the place of a waiting job |
-| `GET`, `PUT /api/jobs/settings` | PUT: JSON `maxProcesses,maxPerWorkspace,threads` (number or null) | Parallel analyses; PUT needs an administrator in shared mode |
+| `GET`, `PUT /api/jobs/settings` | PUT: JSON `maxProcesses,maxPerWorkspace,threads,maxMemoryGb,maxElements` (number or null) | Parallel analyses and the size of a 3D analysis; PUT needs an administrator in shared mode |
 | `POST /api/jobs/history/delete` | JSON `userId,period` | Delete matching finished history and return `{success,deleted}` |
 
 History periods are `hour`, `day`, `week`, `month`, `older-month`, and `all`,

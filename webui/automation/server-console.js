@@ -2,7 +2,7 @@
 const readline=require('node:readline');
 const {spawn}=require('node:child_process');
 const {PassThrough}=require('node:stream');
-const commands=['help','menu','configure','status','start','stop','restart','exit','jobs list','jobs cancel','jobs resume','users list','users create','users disable','users enable','users reset-password','workspaces list','workspaces assign','limits show','limits set-default','limits set','solver show','solver set-max-processes','solver set-max-per-workspace','solver set-threads','storage show','storage set-workspace-root','storage migrate-workspaces','storage set-results-root','storage migrate-results','network local','network shared'];
+const commands=['help','menu','configure','status','start','stop','restart','exit','jobs list','jobs cancel','jobs resume','users list','users create','users disable','users enable','users reset-password','workspaces list','workspaces assign','limits show','limits set-default','limits set','solver show','solver set-max-processes','solver set-max-per-workspace','solver set-threads','solver set-max-memory-gb','solver set-max-elements','view3d show','view3d set-max-elements','view3d set-cache-mib','view3d clear-cache','storage show','storage set-workspace-root','storage migrate-workspaces','storage set-results-root','storage migrate-results','network local','network shared'];
 const help=`OpenMagFDM interactive server console
   help / /help / ?                Show commands
   menu                           Choose an action with arrow keys
@@ -17,9 +17,15 @@ const help=`OpenMagFDM interactive server console
   limits set-default <configs|images|models|libraries|results|result-mib> <value|unlimited>
   limits set <workspace> <category> <count|unlimited|default>
                                  Apply file limits immediately, without restarting
-  solver show                     How many analyses run at the same time
+  solver show                     How many analyses run at the same time, and their limits
   solver set-max-processes|set-max-per-workspace|set-threads <number|default>
                                  Apply immediately; running analyses go on
+  solver set-max-memory-gb|set-max-elements <number|default>
+                                 Largest 3D analysis: memory estimate, mesh elements
+  view3d show                     Limits of the 3D View and what its cache holds
+  view3d set-max-elements|set-cache-mib <number|default>
+                                 Largest mesh shown; room for the surfaces of CAD models
+  view3d clear-cache              Remove the kept surfaces
   storage                         Guided storage location / verified migration
   storage show                    Inspect all workspace storage paths
   storage set-workspace-root <absolute-directory>
@@ -32,8 +38,8 @@ const help=`OpenMagFDM interactive server console
 Tab completes commands; Up/Down recalls this session's history.
 Quoted paths are supported, e.g. storage set-results-root "D:\\Analysis Results".
 User passwords are requested privately and never added to command history.
-Use <group> --help for administration arguments. Account/owner/limit/solver
-changes apply while running. Storage/network changes require stop then start here.
+Use <group> --help for administration arguments. Account/owner/limit/solver/
+view3d changes apply while running. Storage/network changes require stop then start here.
 stop/restart/exit refuse active work; --force explicitly terminates analyses.
 Queued jobs are preserved and held after restart; use jobs resume <workspace>.
 Ctrl+C clears a partial line; on an empty line it requests exit. Ctrl+D closes
@@ -156,11 +162,15 @@ class ServerConsole {
         try {
             if(['help','?','--help','-h'].includes(args[0]))return this.print(help);
             if(args[0]==='menu') {
-                const action=await this.ask('select',{message:'Server action',choices:['status','configure','users list','workspaces list','jobs list','jobs list --all','limits show','solver show','storage',this.child?'stop':'start','exit'].map(value=>({name:value,value}))});
+                const action=await this.ask('select',{message:'Server action',choices:['status','configure','users list','workspaces list','jobs list','jobs list --all','limits show','solver show','view3d show','storage',this.child?'stop':'start','exit'].map(value=>({name:value,value}))});
                 return await this.execute(action);
             }
             if(args[0]==='configure') {
-                const scope=await this.ask('select',{message:'Limit scope',choices:[{name:'Default for all workspaces',value:'default'},{name:'One workspace',value:'workspace'}]});
+                const scope=await this.ask('select',{message:'Limit scope',choices:[{name:'Default for all workspaces',value:'default'},{name:'One workspace',value:'workspace'},{name:'3D analyses and 3D View',value:'3d'}]});
+                if(scope==='3d') {
+                    const command=await this.ask('select',{message:'Limit',choices:[{name:'Memory estimate of a 3D analysis [GB]',value:'solver set-max-memory-gb'},{name:'Mesh elements of a 3D analysis',value:'solver set-max-elements'},{name:'Mesh elements shown in the 3D View',value:'view3d set-max-elements'},{name:'Cache of CAD surfaces for the 3D View [MiB]; 0: none',value:'view3d set-cache-mib'}]});
+                    return await this.execute(`${command} ${await this.ask('input',{message:'Whole number, or default',validate:value=>/^(\d+|default)$/.test(value)||'Enter a whole number or default'})}`);
+                }
                 const workspace=scope==='workspace'?await this.ask('input',{message:'Workspace ID',validate:value=>/^[A-Za-z0-9_-]{1,128}$/.test(value)||'Enter a workspace ID'}):null;
                 const category=await this.ask('select',{message:'Resource to limit',choices:[{name:'Configuration YAML files',value:'configs'},{name:'Input images',value:'images'},{name:'3D model files',value:'models'},{name:'Material library files',value:'libraries'},{name:'Result folders (includes queued analyses)',value:'results'},{name:'Stored results (MiB; checked before new work)',value:'result-mib'}]});
                 const count=await this.ask('input',{message:`Maximum ${category==='result-mib'?'MiB':'count'} (0, unlimited${workspace?', or default':''})`,validate:value=>{if(workspace&&value==='default')return true;try{require('./limits').value(value);return true;}catch{return 'Enter a nonnegative integer or unlimited';}}});
@@ -190,7 +200,7 @@ class ServerConsole {
                 if(args[0]==='exit'||args[0]==='quit'){this.closing=true;this.rl?.close();this.releaseInput?.();this.removeSignals();this.print('Console closed.');}
                 return;
             }
-            if(!['users','workspaces','limits','solver','storage','network','jobs'].includes(args[0]))throw Error('Unknown command. Type help.');
+            if(!['users','workspaces','limits','solver','view3d','storage','network','jobs'].includes(args[0]))throw Error('Unknown command. Type help.');
             if(this.child)await this.rpc('command',args);
             else {
                 if(args[0]==='jobs')throw Error('Use start before managing jobs.');

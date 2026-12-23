@@ -14,7 +14,8 @@ const EDGES = {
 const attribute = (tag, name) => new RegExp(`\\b${name}="([^"]*)"`).exec(tag)?.[1];
 
 class Vtu {
-    static async open(filename) {
+    // maxPoints: for callers that hold all nodes
+    static async open(filename, { maxPoints = MAX_POINTS } = {}) {
         const handle = await fs.open(filename, 'r');
         try {
             const { size } = await handle.stat();
@@ -31,7 +32,7 @@ class Vtu {
                 if (BYTES[type]) vtu.arrays.set(attribute(tag, 'Name'), { type, components: Number(attribute(tag, 'NumberOfComponents') || 1), offset: Number(attribute(tag, 'offset')) });
             }
             if (!(vtu.cells > 0) || !(vtu.points > 0) || !vtu.arrays.has('Points') || !vtu.arrays.has('connectivity')) fail('INVALID_FIELD', 'The field file holds no mesh');
-            if (vtu.points > MAX_POINTS) fail('LIMIT_EXCEEDED', 'The mesh is too large to be read here; open the .vtu file in ParaView');
+            if (vtu.points > maxPoints) fail('LIMIT_EXCEEDED', 'The mesh is too large to be read here; open the .vtu file in ParaView');
             vtu.corners = (await vtu.byteLength('connectivity')) / 8 / vtu.cells;
             if (!EDGES[vtu.corners]) fail('INVALID_FIELD', 'Expected a mesh of tetrahedra, prisms or section triangles');
             return vtu;

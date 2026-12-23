@@ -34,9 +34,13 @@ investigations remain under `docs/archive/research/`.
   sections), meshes and fields: hide parts, cut, colour by material, field or
   element quality, find the worst elements, step through a run. While a model is
   read, the page shows the stage, the progress and the time, and can cancel it.
+  The surfaces of CAD models are kept, so that a model opens without Gmsh the next time.
 - The number of parallel solver processes, the limit per workspace and the
   threads of each solver are settings: Jobs page or console `solver ...`
   (`docs/OPERATIONS.md`). The environment variables still take precedence.
+- The server console limits the memory estimate and the mesh elements of a 3D
+  analysis (`solver set-max-memory-gb`, `solver set-max-elements`), the elements
+  the 3D View shows and the room of its cache (`view3d ...`).
 - Experimental: a 3D magnetostatic solver `MagFEM3D` (rotating machines from
   sections, whole 3D models; `docs/CONFIGURATION_3D.md`) and 3D analyses
   through MCP. Not built by default (`OMFDM_BUILD_3D`).

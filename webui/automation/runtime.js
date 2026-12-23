@@ -12,6 +12,7 @@ const {Transfers}=require('./transfers');
 const {Workspace,fail,locked,noLinks}=require('./workspace');
 const {serverFor}=require('./tools');
 const {Solver3d}=require('./fem3d');
+const {ModelCache}=require('./model-cache');
 class AutomationRuntime {
     constructor(base,backend,options={}) {
         this.base=base;this.backend=backend;this.access=new Access(base,options);
@@ -22,7 +23,7 @@ class AutomationRuntime {
     }
     async init() {
         this.initializing=(async()=>{
-            try {await this.access.init();this.backend.configureSolver?.(this.access.state.solverPath);await this.jobs.init();if(this.closed){this.access.ready=false;return;}this.ready=true;await this.reconfigure();}
+            try {await this.access.init();this.backend.configureSolver?.(this.access.state.solverPath);await this.jobs.init();void new ModelCache(this.base).trim().catch(()=>{});if(this.closed){this.access.ready=false;return;}this.ready=true;await this.reconfigure();}
             catch(e){this.error=`MCP unavailable (${e.code||'INITIALIZATION_FAILED'})`;this.access.ready=false;this.ready=false;}
         })();
         return this.initializing;

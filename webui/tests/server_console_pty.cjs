@@ -32,11 +32,14 @@ async function main(){
         const settings=JSON.parse(await fs.readFile(path.join(privateDir,'server-settings.json'),'utf8'));assert.equal(settings.fileLimits.defaults.configs,4);
         console.log('PTY: Inquirer menu and settings passed');
         await send('configure\r','Limit scope');await send('\x1b[B\r','Workspace ID');await send('quota_demo\r','Resource to limit');
-        await send('\x1b[B\x1b[B\x1b[B\r','Maximum count');await send('2\r','Saved and applied');
+        await send('\x1b[B\x1b[B\x1b[B\x1b[B\r','Maximum count');await send('2\r','Saved and applied');
         assert.equal(JSON.parse(await fs.readFile(path.join(privateDir,'server-settings.json'),'utf8')).fileLimits.workspaces.quota_demo.results,2);
         await send('configure\r','Limit scope');await send('\r','Resource to limit');
-        await send('\x1b[B\x1b[B\x1b[B\x1b[B\r','Maximum MiB');await send('64\r','Saved and applied');
+        await send('\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B\r','Maximum MiB');await send('64\r','Saved and applied');
         assert.equal(JSON.parse(await fs.readFile(path.join(privateDir,'server-settings.json'),'utf8')).fileLimits.defaults['result-mib'],64);
+        await send('configure\r','Limit scope');await send('\x1b[B\x1b[B\r','Memory estimate of a 3D analysis');await send('\r','Whole number, or default');await send('32\r','Saved and applied');
+        await send('view3d set-cache-mib 64\r','Saved and applied');
+        {const {solver,view3d}=JSON.parse(await fs.readFile(path.join(privateDir,'server-settings.json'),'utf8'));assert.deepEqual([solver,view3d],[{maxMemoryGb:32},{cacheMib:64}]);}
         const moved=path.join(root,'relocated workspace');
         await send('storage\r','Storage action');await send('\x1b[B\r','Absolute destination');await send(moved+'\r','Stop the idle server');await send('y\r','Server ready:');
         assert.equal(JSON.parse(await fs.readFile(path.join(privateDir,'server-settings.json'),'utf8')).workspaceRoot,moved);

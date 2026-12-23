@@ -20,6 +20,8 @@ let step;           // of the field files; undefined without any
 let box = null;     // extent of the parts shown
 let cutAt = null;   // position of the cut [mm] or its angle [deg]
 let modelTimes = new Map(); // of the model files in the last list
+let maxElements = null; // what this server lets the view show
+let painted = null; // the colours of the last picture, which the worker's value of an element belongs to
 const visible = new Map(); // by the name of a part: the user's choice, kept from step to step
 
 // Runs `work` again after a call that came meanwhile, never twice at once. Gives false when it failed.
@@ -47,7 +49,7 @@ const isMesh = () => source.type === 'result' || loaded.volumes;
 
 // ---- what can be shown ----
 async function listSources() {
-    const { results, models } = await request(url('/api/view3d')), select = el('Source'), chosen = source ? `${source.type}:${source.name}` : '';
+    const answer = await request(url('/api/view3d')), { results, models } = answer, select = el('Source'), chosen = source ? `${source.type}:${source.name}` : '';
     const group = (label, items) => { const root = node('optgroup'); root.label = label; root.append(...items); return root; };
     const option = (value, text) => { const item = node('option', '', text); item.value = value; return item; };
     const time = text => new Date(text).toLocaleString('en-US', { dateStyle: 'medium', timeStyle: 'short' });
@@ -56,11 +58,11 @@ async function listSources() {
     if (models.length) select.append(group('Model files', models.map(m => option(`model:${m.name}`, m.name))));
     if (chosen && ![...select.options].some(o => o.value === chosen)) select.append(option(chosen, source.name));
     select.value = chosen;
-    modelTimes = new Map(models.map(m => [m.name, m.modified]));
+    modelTimes = new Map(models.map(m => [m.name, m.modified])); maxElements = answer.maxElements;
 }
 
 function forget() {
-    source = info = loaded = box = null; step = undefined;
+    source = info = loaded = box = painted = null; step = undefined;
     el('Details').hidden = el('Steps').hidden = el('Legend').hidden = el('Element').hidden = true;
     el('Parts').replaceChildren(); el('Note').hidden = true; el('Hint').hidden = false;
     if (viewer) { viewer.shown = false; viewer.mark(null); viewer.canvas.style.visibility = 'hidden'; }
@@ -68,7 +70,7 @@ function forget() {
 function meshAddress() {
     const name = encodeURIComponent(source.name);
     if (source.type === 'result') return { url: url(`/api/view3d/results/${name}/mesh`, step === undefined ? {} : { step }) };
-    return /\.stl$/i.test(source.name) ? { url: url(`/api/models/${name}`), format: 'stl', scale: 1e-3, picture: true } : { url: url(`/api/view3d/models/${name}`), picture: true };
+    return /\.stl$/i.test(source.name) ? { url: url(`/api/models/${name}`), format: 'stl', scale: 1e-3, most: maxElements, picture: true } : { url: url(`/api/view3d/models/${name}`), picture: true };
 }
 // What a request to the worker is at, for the notice over the picture. waiting: what the server does before it answers
 const follow = (task, what, waiting) => ({ phase, done, total }) => {
@@ -102,10 +104,12 @@ async function loadWanted(task) {
                 if (!info.hasMesh) { showRun(); el('Details').hidden = false; el('Quality').hidden = true; throw Error('This analysis has written no mesh. Its messages are below.'); }
             }
         }
+        if (/\.stl$/i.test(next.name) && maxElements === null) await listSources(); // the server checks the others
+        if (wanted?.source !== next) return;
         step = info?.steps.length ? info.steps.includes(at) ? at : info.steps[0] : undefined;
         if (wanted?.source === next && wanted.step === at) wanted.step = step;
         loaded = null;
-        const mesh = await viewer.ask('load', meshAddress(), follow(task, isMeshFile(next) ? 'the mesh' : 'the model', isCad ? 'Gmsh is meshing the surfaces of the solids. A model with many solids takes up to a minute.' : 'Waiting for the server…'));
+        const mesh = await viewer.ask('load', meshAddress(), follow(task, isMeshFile(next) ? 'the mesh' : 'the model', isCad ? 'Gmsh is meshing the surfaces of the solids. A model with many solids takes up to a minute the first time.' : 'Waiting for the server…'));
         if (wanted?.source !== next) return;
         loaded = mesh;
     } catch (error) { if (wanted?.source !== next) return; throw error; } // another choice, or none, came meanwhile
@@ -224,6 +228,7 @@ const draw = latest(async () => {
     again = false;
     const { range, elements } = await viewer.show({ groups: shownGroups(), plane: cutting, filter: only, colour: paint, fresh }, { plane: cutting && !cutting.whole ? cutting : null, edges: el('Edges').checked, box: Boolean(only) }, follow(task, `the ${paint.title}`, 'Waiting for the server…')).catch(error => { again = true; throw error; }).finally(task.end);
     if (mesh !== loaded) return;
+    painted = paint;
     el('FilterCount').textContent = only ? `${elements} element${elements === 1 ? '' : 's'}` : '';
     const legend = el('Legend'), [title, bar, low, high] = legend.children;
     el('Component').hidden = !paint.vector;
@@ -278,9 +283,9 @@ function data(target, rows) { target.replaceChildren(...rows.filter(([, text]) =
 function describe(element) {
     el('Element').hidden = !element;
     if (!element || !loaded) return;
-    const paint = colour(), [x, y, z] = element.centre;
+    const field = painted?.kind === 'field' && element.value !== null ? painted : null, [x, y, z] = element.centre;
     data(el('ElementData'), [
-        [source.type === 'result' ? 'Material' : 'Part', loaded.groups.find(group => group.id === element.group)?.name], [paint.kind === 'field' ? paint.title : '', paint.kind === 'field' ? `${digits(element.value)} ${paint.unit}` : null],
+        [source.type === 'result' ? 'Material' : 'Part', loaded.groups.find(group => group.id === element.group)?.name], [field?.title, field && `${digits(element.value)} ${field.unit}`],
         ['Centre', `${[x, y, z].map(mm).join(', ')} mm`], ['r, θ', `${mm(Math.hypot(x, y))} mm, ${digits(Math.atan2(y, x) * 180 / Math.PI)}°`],
         ...(isMesh() ? [['Element', element.cell], ['Shape', digits(element.shape)], ['Edge ratio', digits(element.aspect)], ['Size', `${mm(element.size)} mm`]] : []),
     ]);

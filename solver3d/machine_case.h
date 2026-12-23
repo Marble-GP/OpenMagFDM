@@ -152,7 +152,9 @@ int bandSectorMultiple(const MachineCase& c);
 
 // The size check before a solve: writes report's estimate (`size`, which holds "unknowns", with the memory between low
 // and high [GB], the limit and the physical memory) and throws FEM3D_TOO_LARGE when it does not fit
-// (solver_3d.memory_limit_gb, else the physical memory); with meshOnly, or when it only may swap, it warns.
+// (solver_3d.memory_limit_gb, else the physical memory); with meshOnly, or when it only may swap, it warns. The
+// environment variables OMFDM_MAX_MEMORY_GB and OMFDM_MAX_ELEMENTS (prisms or tetrahedra) limit every case, whatever
+// its YAML says. `size` also holds "prisms" or "tetrahedra".
 void checkMemory(const MachineCase& c, Json size, double high, double low, const std::string& coarsen, bool meshOnly, Json& report, std::ostream& log);
 
 struct CaseHooks {

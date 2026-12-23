@@ -139,6 +139,11 @@ class Solver3d {
         const filename = await ws.resolve(id);
         return scrubDeep(await this.query(['--inspect', filename]), scrubber([[filename, id], [os.tmpdir(), '[temporary]'], [this.gmsh, 'gmsh']]));
     }
+    // What decides the picture of a model besides its file: the solver and Gmsh; null without a solver.
+    async tools() {
+        if (!(await this.capabilities()).available) return null;
+        return Promise.all([this.locate().path, this.gmsh].filter(Boolean).map(async file => { const { mtimeMs, size } = await fs.stat(file).catch(() => ({})); return [file, mtimeMs, size]; }));
+    }
     // The model as triangles or tetrahedra by part, written to the file `output`, in a folder of its own.
     async preview(ws, id, output, cancelled) {
         const filename = await ws.resolve(id);

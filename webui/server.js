@@ -430,8 +430,7 @@ function spawnTrackedSolver(args, metadata = {}, options = {}) {
     assertSolverCapacity();
     // options.executable: the 3D solver, which leads a process group of its own (it runs Gmsh)
     const { executable, ...spawnOptions } = options;
-    const { threads } = solverConcurrency();
-    const common = { cwd: BASE_DIR, ...(threads ? { env: { ...process.env, OMP_NUM_THREADS: String(threads) } } : {}), ...spawnOptions };
+    const common = { cwd: BASE_DIR, env: concurrency.environment(solverConcurrency()), ...spawnOptions };
     const child = executable ? markGroup(spawn(executable, args, { ...common, ...groupOptions })) : spawn(SOLVER_PATH, args, common);
     registerTrackedSolverProcess(child, metadata);
     return child;

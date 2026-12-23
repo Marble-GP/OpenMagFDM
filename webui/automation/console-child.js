@@ -58,7 +58,7 @@ async function start(base) {
                     }
                     else throw Error('Use jobs [list [workspace] [--all]], jobs cancel <workspace> <jobId>, or jobs resume <workspace>');
                 } else {
-                    if(!['users','workspaces','limits','solver','storage','network'].includes(args[0]))throw Error('Unknown command. Type help.');
+                    if(!['users','workspaces','limits','solver','view3d','storage','network'].includes(args[0]))throw Error('Unknown command. Type help.');
                     await require('./admin-cli').run(base,args,{live:true,password:readPassword});
                     if(args[0]==='solver')void server.automation.jobs.pump().catch(()=>{});
                 }
