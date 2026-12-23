@@ -3,10 +3,12 @@
 // solids, meshed by Gmsh at two sliding steps, its sliding surface read back and the cogging torque converging to the
 // prism path's.
 #include "gmsh_machine.h"
+#include "sysinfo.h"
 #include "tet_machine.h"
 #include "test_gmsh.h"
 #include "test_machine_model.h"
 #include <cmath>
+#include <fstream>
 #include <iostream>
 
 using namespace omfdm::d3;
@@ -127,6 +129,29 @@ int main(int argc, char** argv) {
             check(contains(geo, "S = 360;") && contains(geo, "Transfinite Surface{sf(i)};") && contains(geo, "Field[2] = Constant;"),
                   "structured sliding faces and the part's size rule");
         }
+        {
+            // the element count the sizes ask for: a uniform size gives the volume's, half the size eight times as many
+            GmshMachineSpec s = spec;
+            s.parts[2].size = 0;
+            s.airRadius = .03;
+            s.airZ0 = -.01;
+            s.airZ1 = .02;
+            s.gapSize = s.maxSize = .001;
+            const double uniform = expectedTetrahedra(s, solids), count = pi * .03 * .03 * .03 * 6 * std::sqrt(2.) / 1e-9;
+            check(std::abs(uniform / count - 1) < 1e-9, "expected tetrahedra: a uniform size", uniform / count);
+            s.gapSize = s.maxSize = .0005;
+            check(std::abs(expectedTetrahedra(s, solids) / count - 8) < 1e-8, "expected tetrahedra: half the size", expectedTetrahedra(s, solids) / count);
+            s.gapSize = s.maxSize = .001;
+            s.axialSize = 1e-7;
+            check(std::abs(expectedTetrahedra(s, solids) / (4. * s.sectors * .03 / 1e-7) - 1) < 1e-9, "expected tetrahedra: a fine sliding surface", expectedTetrahedra(s, solids));
+            s.axialSize = 0;
+            s.parts[1].size = .00001;
+            std::vector<GmshSolid> sized = solids;
+            sized[1].volume = 1e-6;
+            const double part = 1e-6 * 6 * std::sqrt(2.) / 1e-15;
+            check(std::abs(expectedTetrahedra(s, sized) / part - 1) < 1e-9, "expected tetrahedra: a part's own size", expectedTetrahedra(s, sized) / part);
+        }
+        check(runCommand("exit 3", 0) == 3 && runCommand("exit 3", 1) == 3 && runCommand("exit 0", 1) == 0, "a command's exit code, with and without a memory limit");
         refuses("a solid in no part", "is in no part", [&] {
             GmshMachineSpec s = spec;
             s.parts.pop_back();
@@ -181,6 +206,15 @@ int main(int argc, char** argv) {
             const std::vector<GmshSolid> probed = probeGmsh(gmsh, m.geometry, work);
             check(probed.size() == 10, "the script's solids", double(probed.size()));
 
+#ifndef __APPLE__
+            {
+                // about 6 million tetrahedra, some GB: a limit of 200 MB ends Gmsh, and the message names it
+                std::ofstream(work / "large.geo") << "SetFactory(\"OpenCASCADE\");\nBox(1) = {0, 0, 0, 1, 1, 1};\nMesh.MeshSizeMax = 0.011;\n";
+                const ScopedEnvironment limit("OMFDM_MAX_MEMORY_GB", "0.2");
+                refuses("Gmsh within the server's memory limit", "this server allows it 0.2 GB", [&] { runGmsh(gmsh, work, {"large.geo", "-3", "-o", "large.msh"}, "large.log"); });
+            }
+#endif
+
             // the prism path at 360 sectors (cogging at 20 deg, near the peak)
             BandSpec band;
             band.rInner = 10e-3;
@@ -211,6 +245,8 @@ int main(int argc, char** argv) {
                 int its0 = 0, its20 = 0;
                 const double t0 = cogging(mm, 0, &its0), t20 = cogging(mm, m.sectors / 18, &its20);
                 err[level] = t20 / reference - 1;
+                const double expected = expectedTetrahedra(m, probed) / double(mesh.tetrahedra());
+                check(expected > .7 && expected < 2.5, "about as many tetrahedra as the sizes ask for", expected);
                 std::cout << "  " << m.sectors << " sectors, " << mesh.tetrahedra() << " tetrahedra: 0 deg " << t0 << ", 20 deg " << t20
                           << " N*m (" << its0 << ", " << its20 << " iterations)\n";
                 check(its0 > 0 && its20 > 0, "converged");

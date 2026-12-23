@@ -37,7 +37,10 @@ limits that hold whatever the YAML says: the environment variables
 `OMFDM_MAX_MEMORY_GB` and `OMFDM_MAX_ELEMENTS` (prisms or tetrahedra), or
 `solver set-max-memory-gb` / `set-max-elements` in its console. With `--mesh-only`
 it warns instead of stopping. The measured peak is `peak_memory_gb`. With
-`mesh_3d` the check comes after the mesh is made and before the first step.
+`mesh_3d` the check comes after the mesh is made and before the first step. With
+`cad` there is also one before meshing: the run stops when the element sizes ask
+for a mesh several times above a limit (with `--mesh-only` only for a server's
+limits). `OMFDM_MAX_MEMORY_GB` also limits Gmsh's own memory on Windows and Linux.
 
 Four queries print one JSON object with `ok` (exit code 0 when it is true, else
 1; an error is `{"ok": false, "error": ...}`) and write no results:

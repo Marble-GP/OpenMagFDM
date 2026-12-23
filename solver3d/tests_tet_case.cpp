@@ -384,6 +384,17 @@ int main(int argc, char** argv) {
               << "transient: {enabled: true, total_steps: 1, slides: [{angle_deg: 2, initial_angle_deg: 20}]}\n"
               << "solver_3d: {linear: {tolerance: 1.0e-9}}\n";
             write(dir / "cad.yaml", y.str());
+            {
+                // far above a server's limits: refused before the mesh is made, also by --mesh-only
+                std::string log;
+                const auto stopped = [&](const char* name, const char* value, const char* out, bool meshOnly, const char* expect) {
+                    const ScopedEnvironment limit(name, value);
+                    return run(dir / "cad.yaml", dir / out, meshOnly, &log) == 1 && log.find("FEM3D_TOO_LARGE: the element sizes ask for") != std::string::npos &&
+                           log.find(expect) != std::string::npos && !fs::exists(dir / out / "Mesh" / "machine.msh");
+                };
+                check(stopped("OMFDM_MAX_ELEMENTS", "10000", "out-cad-elements", true, "10000 elements this server allows"), "cad: far too many elements stop before meshing");
+                check(stopped("OMFDM_MAX_MEMORY_GB", "0.1", "out-cad-memory", false, "0.1 GB this server allows"), "cad: far too much memory stops before meshing");
+            }
             check(run(dir / "cad.yaml", dir / "out-cad") == 0, "the cad case runs");
             MagnetoOptions opt;
             opt.tolerance = 1e-11;

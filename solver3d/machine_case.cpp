@@ -1284,16 +1284,6 @@ void writeSectionSvg(const fs::path& path, const Arrangement& arr, const Section
     require(bool(f), "Cannot write " + path.u8string());
 }
 
-// A limit that the caller of the solver (a server) sets for every case; 0: none.
-double limitOfEnvironment(const char* name) {
-    const std::string text = environment(name);
-    if (text.empty()) return 0;
-    std::istringstream in(text);
-    double value = 0;
-    require(bool(in >> value) && (in >> std::ws).eof() && value > 0 && std::isfinite(value), std::string(name) + ": a number above 0");
-    return value;
-}
-
 std::ofstream openCsv(const fs::path& path) {
     std::ofstream f(path, std::ios::binary);
     require(bool(f), "Cannot write " + path.u8string());

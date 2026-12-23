@@ -1,5 +1,10 @@
 #include "sysinfo.h"
+#include <cmath>
+#include <cstdio>
 #include <cstdlib>
+#include <filesystem>
+#include <sstream>
+#include <stdexcept>
 #ifdef _WIN32
 #define NOMINMAX
 #include <windows.h>
@@ -7,6 +12,7 @@
 #pragma comment(lib, "psapi.lib")
 #else
 #include <sys/resource.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #ifdef __APPLE__
 #include <sys/sysctl.h>
@@ -41,6 +47,83 @@ void endChildrenWithProcess() {
     if (!SetInformationJobObject(job, JobObjectExtendedLimitInformation, &info, sizeof info) || !AssignProcessToJobObject(job, GetCurrentProcess()))
         CloseHandle(job);
 #endif
+}
+
+int runCommand(const std::string& command, double memoryGB) {
+#ifdef _WIN32
+    // as _wsystem does, but the shell starts suspended, inside a job of its own when there is a limit
+    wchar_t* comspec = nullptr;
+    size_t length = 0;
+    std::wstring shell;
+    if (_wdupenv_s(&comspec, &length, L"COMSPEC") == 0 && comspec) shell = comspec;
+    std::free(comspec);
+    if (shell.empty()) { // a caller with a reduced environment
+        wchar_t system[MAX_PATH];
+        const UINT n = GetSystemDirectoryW(system, MAX_PATH);
+        if (n == 0 || n >= MAX_PATH) throw std::runtime_error("The system's shell was not found");
+        shell = std::wstring(system, n) + L"\\cmd.exe";
+    }
+    std::wstring line = L"\"" + shell + L"\" /c \"" + std::filesystem::u8path(command).wstring() + L"\""; // /c strips the outer quotes
+    HANDLE job = nullptr;
+    if (memoryGB > 0) {
+        job = CreateJobObjectW(nullptr, nullptr);
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION info{};
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_JOB_MEMORY;
+        info.JobMemoryLimit = SIZE_T(memoryGB * 1073741824.0);
+        if (!job || !SetInformationJobObject(job, JobObjectExtendedLimitInformation, &info, sizeof info)) {
+            if (job) CloseHandle(job);
+            throw std::runtime_error("The memory of a program could not be limited (error " + std::to_string(GetLastError()) + ")");
+        }
+    }
+    STARTUPINFOW start{};
+    start.cb = sizeof start;
+    PROCESS_INFORMATION process{};
+    if (!CreateProcessW(shell.c_str(), line.data(), nullptr, nullptr, TRUE, CREATE_SUSPENDED, nullptr, nullptr, &start, &process)) {
+        const DWORD error = GetLastError();
+        if (job) CloseHandle(job);
+        throw std::runtime_error("The system's shell could not be started (error " + std::to_string(error) + ")");
+    }
+    DWORD code = 1;
+    if (job && !AssignProcessToJobObject(job, process.hProcess)) {
+        const DWORD error = GetLastError();
+        TerminateProcess(process.hProcess, 1);
+        CloseHandle(process.hThread);
+        CloseHandle(process.hProcess);
+        CloseHandle(job);
+        throw std::runtime_error("The memory of a program could not be limited (error " + std::to_string(error) + ")");
+    }
+    ResumeThread(process.hThread);
+    WaitForSingleObject(process.hProcess, INFINITE);
+    GetExitCodeProcess(process.hProcess, &code);
+    CloseHandle(process.hThread);
+    CloseHandle(process.hProcess);
+    if (job) CloseHandle(job);
+    return int(code);
+#else
+    std::string line = command;
+#ifdef __linux__
+    // the data segment counts what a program really allocates, unlike its address space; a lower limit in force stays
+    rlimit now{};
+    if (memoryGB > 0 && getrlimit(RLIMIT_DATA, &now) == 0 && (now.rlim_cur == RLIM_INFINITY || double(now.rlim_cur) > memoryGB * 1073741824.0)) {
+        char limit[64];
+        std::snprintf(limit, sizeof limit, "ulimit -d %.0f && ", std::ceil(memoryGB * 1048576.0));
+        line = limit + line;
+    }
+#else
+    (void)memoryGB;
+#endif
+    const int status = std::system(line.c_str());
+    return status != -1 && WIFEXITED(status) ? WEXITSTATUS(status) : status;
+#endif
+}
+
+double limitOfEnvironment(const char* name) {
+    const std::string text = environment(name);
+    if (text.empty()) return 0;
+    std::istringstream in(text);
+    double value = 0;
+    if (!(in >> value) || !(in >> std::ws).eof() || !(value > 0) || !std::isfinite(value)) throw std::runtime_error(std::string(name) + ": a number above 0");
+    return value;
 }
 
 std::string environment(const char* name) {

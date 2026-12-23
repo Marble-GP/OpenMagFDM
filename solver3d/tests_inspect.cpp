@@ -177,6 +177,12 @@ void cad(const fs::path& dir) {
     check(near(s[0]["volume_m3"], kPi * 39e-8, 1e-12) && near(s[0]["centroid"][2], .005, 1e-9) && near(s[0]["max"][0], .008, 1e-6), "the tube's volume, centroid and extent");
     check(near(s[0]["vertex_r_min"], .005, 1e-9) && near(s[0]["vertex_r_max"], .008, 1e-9), "the tube's radii");
     check(near(s[1]["volume_m3"], 16e-9, 1e-14) && near(s[1]["centroid"][0], .01, 1e-9), "the block");
+    // an extension in mixed case: Gmsh alone does not know the format
+    std::error_code none;
+    fs::permissions(dir / "Mixed.Step", fs::perms::owner_write, fs::perm_options::add, none); // an earlier run's
+    fs::copy_file(dir / "parts.step", dir / "Mixed.Step", fs::copy_options::overwrite_existing);
+    fs::permissions(dir / "Mixed.Step", fs::perms::owner_write | fs::perms::group_write | fs::perms::others_write, fs::perm_options::remove);
+    check(inspectModel(dir / "Mixed.Step")["solids"].size() == 2 && previewModel(dir / "Mixed.Step", dir / "mixed.vtu")["parts"].size() == 2, "a read-only file named .Step");
     const Json shown = previewModel(dir / "parts.step", dir / "parts.vtu");
     check(shown["cells"] == "triangles" && shown["parts"].size() == 2 && shown["parts"][1]["solid"] == 2, "its preview: a part per solid");
     const auto area = partAreas(dir / "parts.vtu");

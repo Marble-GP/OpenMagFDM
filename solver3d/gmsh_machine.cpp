@@ -8,9 +8,6 @@
 #include <set>
 #include <sstream>
 #include <stdexcept>
-#ifndef _WIN32
-#include <sys/wait.h>
-#endif
 
 namespace omfdm::d3 {
 namespace {
@@ -90,6 +87,22 @@ std::string geometryCommands(const GmshGeometry& g) {
     return g.script + "\nv() = Volume{:};\n";
 }
 
+// Gmsh tells the format by the extension, in lower or upper case only (.step, .STEP): another spelling (.Step) gets a
+// copy in workDir that it knows.
+GmshGeometry readable(GmshGeometry g, const fs::path& workDir) {
+    const std::string extension = g.step.extension().u8string();
+    const auto any = [&](char a, char b) { return std::any_of(extension.begin(), extension.end(), [=](char c) { return c >= a && c <= b; }); };
+    if (!any('a', 'z') || !any('A', 'Z')) return g;
+    std::string lower = extension;
+    for (char& c : lower)
+        if (c >= 'A' && c <= 'Z') c = char(c - 'A' + 'a');
+    const fs::path copy = workDir / ("model" + lower);
+    fs::copy_file(g.step, copy, fs::copy_options::overwrite_existing);
+    fs::permissions(copy, fs::perms::owner_write, fs::perm_options::add); // of a read-only file: the next step copies again
+    g.step = copy;
+    return g;
+}
+
 std::string header() {
     return "SetFactory(\"OpenCASCADE\");\n"
            "Geometry.OCCTargetUnit = \"M\";\n"
@@ -123,6 +136,30 @@ std::vector<double> slidingRings(const GmshMachineSpec& spec, const std::vector<
         for (int i = 1; i <= n; ++i) rings.push_back(i == n ? b : a + (b - a) * i / n);
     }
     return rings;
+}
+
+double expectedTetrahedra(const GmshMachineSpec& spec, const std::vector<GmshSolid>& solids) {
+    const Air air = airOf(spec, solids);
+    const double hg = gapSizeOf(spec), hmax = spec.maxSize > 0 ? spec.maxSize : 16 * hg;
+    const auto inverseVolume = [](double h) { return 6 * std::sqrt(2.) / (h * h * h); };
+    // the field: the size grows with the distance from the sliding surface. Steps of h / 4, at most 1/200 of the radius
+    double field = 0;
+    for (double r = 0; r < air.radius;) {
+        const auto size = [&](double at) { return std::min(hmax, hg + (spec.growth - 1) * std::abs(at - spec.slidingRadius)); };
+        const double dr = std::min({std::max(size(r) / 4, air.radius * 1e-5), air.radius / 200, air.radius - r});
+        field += 2 * kPi * (r + dr / 2) * dr * (air.z1 - air.z0) * inverseVolume(size(r + dr / 2));
+        if (r + dr <= r) break;
+        r += dr;
+    }
+    double parts = 0;
+    for (const auto& p : spec.parts)
+        if (p.size > 0)
+            for (const auto& s : solids)
+                if (std::find(p.solids.begin(), p.solids.end(), s.tag) != p.solids.end()) parts += s.volume * inverseVolume(std::min(p.size, hmax));
+    // the structured sliding surface: two triangles per sector and ring step, a tetrahedron on each side of them
+    const double hz = spec.axialSize > 0 ? spec.axialSize : 2 * hg;
+    const double sliding = 4. * spec.sectors * (air.z1 - air.z0) / hz;
+    return std::max({field, parts, sliding});
 }
 
 std::string machineGeo(const GmshMachineSpec& spec, const std::vector<GmshSolid>& solids) {
@@ -345,22 +382,20 @@ void runGmsh(const fs::path& gmsh, const fs::path& dir, const std::vector<std::s
     for (const auto& a : args) cmd += " " + shellQuote(a);
     cmd += " > " + shellQuote(logName) + " 2>&1";
     const fs::path log = dir / logName;
-#ifdef _WIN32
-    cmd = "\"" + cmd + "\""; // cmd.exe strips the outer quotes
-    // the paths are UTF-8: pass the command as UTF-16 (std::system would read it in the ANSI code page)
-    int status = _wsystem(fs::u8path(cmd).wstring().c_str());
-#else
-    int status = std::system(cmd.c_str());
-#endif
-#ifndef _WIN32
-    if (status != -1 && WIFEXITED(status)) status = WEXITSTATUS(status);
-#endif
+    const double memoryGB = limitOfEnvironment("OMFDM_MAX_MEMORY_GB");
+    const int status = runCommand(cmd, memoryGB);
     if (status == 0) return;
     std::ifstream in(log);
     std::string line, errors;
     int n = 0;
     while (std::getline(in, line))
         if (line.find("Error") != std::string::npos && n++ < 8) errors += "\n  " + line;
+    // out of memory, Gmsh says so or just ends
+    if (memoryGB > 0 && (errors.empty() || errors.find("memory") != std::string::npos || errors.find("alloc") != std::string::npos)) {
+        std::ostringstream limit;
+        limit << "; this server allows it " << memoryGB << " GB of memory: coarsen the mesh if it needs more";
+        errors = limit.str() + errors;
+    }
     throw std::runtime_error("gmsh failed (exit " + std::to_string(status) + ", log " + log.u8string() + ")" + errors);
 }
 
@@ -369,7 +404,7 @@ std::vector<GmshSolid> probeGmsh(const fs::path& gmsh, const GmshGeometry& geome
     const fs::path geo = workDir / "probe.geo", log = workDir / "probe.log";
     {
         std::ofstream out(geo);
-        out << header() << geometryCommands(geometry)
+        out << header() << geometryCommands(readable(geometry, workDir))
             << "For k In {0:#v()-1}\n"
                "  bb() = BoundingBox Volume{v(k)};\n"
                "  Printf(\"OMFDM solid %g %.17g %.17g %.17g %.17g %.17g %.17g\", v(k), bb(0), bb(1), bb(2), bb(3), bb(4), bb(5));\n";
@@ -425,7 +460,7 @@ void writeSurfaceMesh(const fs::path& gmsh, const GmshGeometry& geometry, const 
     const double diagonal = std::hypot(hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]);
     {
         std::ofstream out(workDir / "surface.geo");
-        out << header() << geometryCommands(geometry);
+        out << header() << geometryCommands(readable(geometry, workDir));
         for (size_t k = 0; k < solids.size(); ++k)
             out << "b() = Abs(Boundary{ Volume{" << solids[k].tag << "}; });\nPhysical Surface(" << k + 1 << ") = {b()};\n";
         out << "Mesh.MeshSizeFromPoints = 0;\nMesh.MeshSizeFromCurvature = 36;\nMesh.MeshSizeMax = " << num(diagonal / 10)
@@ -448,6 +483,7 @@ bool meshMachine(const fs::path& gmsh, GmshMachineSpec spec, const std::vector<G
                  const fs::path& msh) {
     fs::create_directories(workDir);
     spec.optimizeNetgen = spec.optimizeNetgen && gmshHasNetgen(gmsh, workDir);
+    spec.geometry = readable(spec.geometry, workDir);
     const fs::path geo = workDir / "machine.geo";
     {
         std::ofstream out(geo);

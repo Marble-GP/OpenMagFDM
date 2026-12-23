@@ -1,4 +1,5 @@
 #include "tet_case.h"
+#include "sysinfo.h"
 #include "tet_machine.h"
 #include <algorithm>
 #include <chrono>
@@ -22,6 +23,9 @@ using Clock = std::chrono::steady_clock;
 // the memory estimate [bytes]: a base and a size per edge; measured peaks (0.16 to 2.4 million edges, with and without
 // coils) were 1.15 to 1.65 times below it
 constexpr double kMemoryBase = 60e6, kMemoryPerEdge = 1350, kMemoryPerEdgeNonlinear = 1600, kMemoryOverestimate = 1.7;
+// before meshing the elements are only known from the sizes asked for (0.8 to 2.3 times the test machine's meshes): only
+// sizes whose mesh is too large even at a third of that count stop the run
+constexpr double kExpectedOverestimate = 3, kEdgesPerTetrahedron = 1.2;
 // the torque scale of steps without torque, as a part of the gap's pressure torque (a loaded machine's shear is a few %)
 constexpr double kIdleTorque = .01;
 // warnings of a coarse mesh, from the test machine and IEEJ-D against prisms: elements round the sliding surface up to
@@ -49,6 +53,24 @@ struct CaseCoil {
     Conductor conductor;
     bool rotor = false;
 };
+
+// Stops before Gmsh makes a mesh that is clearly too large: checkMemory comes after it, when the memory and the time are
+// spent. The caller's limits (a server's) also stop a mesh-only run.
+void checkBeforeMeshing(const MachineCase& c, double expected, const std::string& coarsen, bool meshOnly) {
+    const double fewest = expected / kExpectedOverestimate, GB = 1073741824.0;
+    const double memory = (kMemoryBase + kMemoryPerEdge * kEdgesPerTetrahedron * fewest) / GB;
+    const double most = limitOfEnvironment("OMFDM_MAX_MEMORY_GB"), mostElements = limitOfEnvironment("OMFDM_MAX_ELEMENTS");
+    const double physical = double(physicalMemoryBytes()) / GB;
+    std::ostringstream what;
+    what << std::setprecision(3) << "FEM3D_TOO_LARGE: the element sizes ask for about " << expected << " tetrahedra, ";
+    if (mostElements > 0 && fewest > mostElements) what << "far above the " << std::setprecision(12) << mostElements << " elements this server allows";
+    else if (most > 0 && memory > most) what << "which need more than the " << most << " GB this server allows";
+    else if (!meshOnly && c.memoryLimitGB > 0 && memory > c.memoryLimitGB) what << "which need more than solver_3d.memory_limit_gb " << c.memoryLimitGB << " GB";
+    else if (!meshOnly && c.memoryLimitGB < 0 && physical > 0 && memory / kMemoryOverestimate > physical)
+        what << "which need more than the physical memory " << physical << " GB (solver_3d.memory_limit_gb: 0 runs it anyway)";
+    else return;
+    throw std::runtime_error(what.str() + ": " + coarsen);
+}
 } // namespace
 
 CaseGroups caseGroups(const MachineCase& c, const TetMesh& mesh) {
@@ -84,20 +106,28 @@ int runTetCase(const MachineCase& c, const fs::path& output, bool meshOnly, Json
 
     // the mesh: Gmsh's from the CAD file, or the given one
     TetMesh mesh;
+    const std::string coarsen = ts.cad.empty() ? "coarsen the mesh" : "coarsen the mesh (mesh_3d.sizes, mesh_3d.sliding_surface, the parts' max_size)";
     bool netgenMissing = false;
     auto t0 = Clock::now();
     if (!ts.cad.empty()) {
         const fs::path gmsh = findGmsh(ts.gmsh);
         require(!gmsh.empty(), "gmsh was not found: give mesh_3d.gmsh, set OMFDM_GMSH, or put gmsh on the PATH");
         GmshMachineSpec spec = ts.mesher;
-        if (ts.cad.extension() == ".geo") { // .geo commands (OpenCASCADE factory, metres) that make the solids
+        std::string extension = ts.cad.extension().u8string();
+        for (char& ch : extension)
+            if (ch >= 'A' && ch <= 'Z') ch = char(ch - 'A' + 'a');
+        if (extension == ".geo") { // .geo commands (OpenCASCADE factory, metres) that make the solids
             std::ifstream in(ts.cad, std::ios::binary);
             require(bool(in), "Cannot read " + ts.cad.u8string());
             spec.geometry.script.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
         } else {
             spec.geometry.step = ts.cad;
         }
-        const std::vector<GmshSolid> solids = probeGmsh(gmsh, spec.geometry, meshDir);
+        const bool sized = std::any_of(spec.parts.begin(), spec.parts.end(), [](const GmshPart& p) { return p.size > 0; });
+        const std::vector<GmshSolid> solids = probeGmsh(gmsh, spec.geometry, meshDir, sized); // sized parts: with their volumes
+        const double expected = expectedTetrahedra(spec, solids);
+        log << "the element sizes ask for about " << std::setprecision(3) << expected << std::setprecision(6) << " tetrahedra\n";
+        checkBeforeMeshing(c, expected, coarsen, meshOnly);
         const std::vector<double> rings = slidingRings(spec, solids);
         log << "gmsh " << gmsh.u8string() << ": " << solids.size() << " solids; sliding surface r " << spec.slidingRadius << " m, " << spec.sectors
             << " sectors, " << rings.size() << " rings\n";
@@ -224,7 +254,7 @@ int runTetCase(const MachineCase& c, const fs::path& output, bool meshOnly, Json
         for (size_t i = 0; i < c.materials.size(); ++i) curves = curves || (used[i] && c.materials[i].bh);
         const double high = (kMemoryBase + (curves ? kMemoryPerEdgeNonlinear : kMemoryPerEdge) * double(m.edges.size())) / 1073741824.0;
         checkMemory(c, {{"unknowns", m.edges.size()}, {"nodes", N}, {"tetrahedra", T}}, high, high / kMemoryOverestimate,
-                    ts.cad.empty() ? "coarsen the mesh" : "coarsen the mesh (mesh_3d.sizes, mesh_3d.sliding_surface, the parts' max_size)", meshOnly, report, log);
+                    coarsen, meshOnly, report, log);
     }
     if (meshOnly) return 0;
 

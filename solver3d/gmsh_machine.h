@@ -63,6 +63,12 @@ struct GmshMachineSpec {
 // about axialSize.
 std::vector<double> slidingRings(const GmshMachineSpec& spec, const std::vector<GmshSolid>& solids);
 
+// About how many tetrahedra the element sizes ask for: the volume over that of a regular tetrahedron of the local size,
+// for the sizes of the gap's field or of the parts (solids with their volumes: probeGmsh's `details`), or the tetrahedra at
+// the sliding surface's sectors and rings, whichever is most.
+// Gmsh's meshes had 0.4 to 1.3 times as many.
+double expectedTetrahedra(const GmshMachineSpec& spec, const std::vector<GmshSolid>& solids);
+
 // The .geo script for the spec (solids from probeGmsh). Checks the parts against the solids and the sliding radius
 // against the air; the script itself stops Gmsh with an error when a solid is cut (by the sliding surface or another
 // solid) or the sliding surface is not found after the fragmentation.
@@ -72,7 +78,7 @@ std::string machineGeo(const GmshMachineSpec& spec, const std::vector<GmshSolid>
 // installation's copy. Empty when none is found.
 fs::path findGmsh(const std::string& hint = {});
 // Runs gmsh inside `dir` with these arguments (plain ASCII, names relative to dir), its output into dir/logName; throws
-// with the log's errors when it fails.
+// with the log's errors when it fails. OMFDM_MAX_MEMORY_GB limits its memory (runCommand of sysinfo.h).
 void runGmsh(const fs::path& gmsh, const fs::path& dir, const std::vector<std::string>& args, const std::string& logName);
 // The geometry's solids (writes probe.geo and probe.log into workDir); with `details` also their volumes, centroids and vertex radii.
 std::vector<GmshSolid> probeGmsh(const fs::path& gmsh, const GmshGeometry& geometry, const fs::path& workDir, bool details = false);

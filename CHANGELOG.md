@@ -40,7 +40,11 @@ investigations remain under `docs/archive/research/`.
   (`docs/OPERATIONS.md`). The environment variables still take precedence.
 - The server console limits the memory estimate and the mesh elements of a 3D
   analysis (`solver set-max-memory-gb`, `solver set-max-elements`), the elements
-  the 3D View shows and the room of its cache (`view3d ...`).
+  the 3D View shows and the room of its cache (`view3d ...`). The limits also
+  hold for Gmsh: sizes that ask for a far larger mesh stop before meshing, and its
+  memory is limited on Windows and Linux.
+- Closing the terminal or SSH session of the server on Linux and macOS also ends
+  its running analyses.
 - Experimental: a 3D magnetostatic solver `MagFEM3D` (rotating machines from
   sections, whole 3D models; `docs/CONFIGURATION_3D.md`) and 3D analyses
   through MCP. Not built by default (`OMFDM_BUILD_3D`).
