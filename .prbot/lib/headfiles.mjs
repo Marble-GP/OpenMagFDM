@@ -15,7 +15,7 @@ export const MAX_HEAD_FILE_BYTES = 1_000_000;
 export const MAX_HEAD_TOTAL_BYTES = 20_000_000;
 // 指示文に列挙できる件数（prompt.mjs の MAX_LISTED_FILES）と揃える。
 // 列挙されない取得済みファイルがあると、エージェントが PR 適用前の内容を読んでしまうため
-export const MAX_HEAD_FILES = 200;
+export const MAX_HEAD_FILES = 400;
 // 1 ファイルの取得にかける時間の上限
 const FETCH_TIMEOUT_MS = 30 * 1000;
 

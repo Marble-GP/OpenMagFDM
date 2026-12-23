@@ -1,5 +1,7 @@
 import { basename } from "node:path";
 
+import { isDeletedFile } from "./headfiles.mjs";
+
 export function globToRegExp(glob) {
   let re = "";
   for (let i = 0; i < glob.length; i++) {
@@ -78,13 +80,18 @@ export function splitDiff(diff) {
     .map((text) => ({ path: diffPath(text), text }));
 }
 
-export function filterDiff(diff, excludePaths) {
+/** excludeDeletedPaths は、差分上で削除されたファイルにだけ適用する */
+export function filterDiff(diff, excludePaths, excludeDeletedPaths = []) {
   const files = splitDiff(diff);
-  const kept = files.filter((file) => !isExcluded(file.path, excludePaths));
+  const deleted = new Set(files.filter((file) => isDeletedFile(splitHunks(file.text).header)).map((file) => file.path));
+  const kept = files.filter((file) => !isExcluded(file.path, excludePaths) &&
+    !(deleted.has(file.path) && isExcluded(file.path, excludeDeletedPaths)));
   return {
     text: kept.map((file) => file.text).join(""),
     total: files.length,
     excluded: files.length - kept.length,
+    // PR で削除されるファイル（除外したものも含む）
+    deletedFiles: [...deleted],
   };
 }
 

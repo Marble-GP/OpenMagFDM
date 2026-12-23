@@ -4,7 +4,7 @@
   "secretName": "OPENCODE_API_KEY",
   "language": "ja",
   "skipDrafts": false,
-  "maxDiffChars": 120000,
+  "maxDiffChars": 200000,
   "timeoutMinutes": 15,
   "excludePaths": [
     "package-lock.json",
@@ -14,8 +14,11 @@
     "*.map",
     "**/third_party/**"
   ],
+  "excludeDeletedPaths": [
+    "webui/public/app.js"
+  ],
   "workflowMode": "actions",
-  "maxChunks": 5,
+  "maxChunks": 20,
   "integrate": true,
   "fetchHeadFiles": true
 }
