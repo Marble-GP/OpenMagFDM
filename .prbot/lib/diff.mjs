@@ -95,6 +95,18 @@ export function filterDiff(diff, excludePaths, excludeDeletedPaths = []) {
   };
 }
 
+/**
+ * レビューする範囲を、パスの指定で絞る。paths があれば一致するファイルだけ、skip に一致するファイルは除く。
+ * ルート直下のファイル名が別のディレクトリの同名ファイルに一致しないよう、常にパス全体で比べる。
+ */
+export function selectFiles(diff, { paths = [], skip = [] } = {}) {
+  const match = (patterns, path) => patterns.some((pattern) => globToRegExp(pattern).test(path));
+  const files = splitDiff(diff);
+  const kept = files.filter((file) => (paths.length === 0 || match(paths, file.path)) && !match(skip, file.path));
+  const unmatched = [...paths, ...skip].filter((pattern) => !files.some((file) => match([pattern], file.path)));
+  return { text: kept.map((file) => file.text).join(""), files: kept.length, total: files.length, unmatched };
+}
+
 export function truncateText(text, maxChars) {
   if (text.length <= maxChars) return { text, truncated: false };
   return { text: `${text.slice(0, maxChars)}\n\n... (差分は上限のため切り捨てました)\n`, truncated: true };

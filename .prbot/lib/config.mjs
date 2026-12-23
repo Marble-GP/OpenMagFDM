@@ -3,7 +3,7 @@ import { resolve } from "node:path";
 
 export const REPO_PATTERN = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 export const MODEL_PATTERN = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_./:-]+(#\w+)?$/;
-export const MAX_CHUNKS_LIMIT = 20;
+export const MAX_CHUNKS_LIMIT = 40;
 
 /** OpenCode の最大実行回数（分割レビュー + 統合パス） */
 export function maxOpencodeRuns({ maxChunks = 5, integrate = true } = {}) {

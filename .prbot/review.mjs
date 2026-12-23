@@ -6,7 +6,7 @@ import { parseArgs } from "node:util";
 
 import { loadConfig } from "./lib/config.mjs";
 import { CrosscheckBoard, parseCrosscheck } from "./lib/crosscheck.mjs";
-import { buildChunks, filterDiff, splitDiff } from "./lib/diff.mjs";
+import { buildChunks, filterDiff, selectFiles, splitDiff } from "./lib/diff.mjs";
 import { fetchHeadFiles } from "./lib/headfiles.mjs";
 import { buildInstructions, buildIntegrationInstructions, buildPartsDigest, buildReviewBody } from "./lib/prompt.mjs";
 import { fetchPrDiff } from "./lib/prdiff.mjs";
@@ -54,6 +54,8 @@ const HEAD_FETCH_BUDGET_MS = 5 * 60 * 1000;
 const MIN_INTEGRATION_MS = 3 * 60 * 1000;
 // ジョブのタイムアウトから差し引く余裕（セットアップ、取得、投稿の時間）
 const JOB_MARGIN_MS = 10 * 60 * 1000;
+// ジョブサマリーは 1 ステップ 1 MiB まで（超えると全体が表示されない）
+const MAX_SUMMARY_BYTES = 1_000_000;
 
 /**
  * GitHub Actions 上で、チェックアウトしたワークフローの timeout-minutes から使える時間を求める。
@@ -68,6 +70,17 @@ export function jobBudgetMs({ env = process.env, cwd = process.cwd() } = {}) {
   return Math.max(60 * 1000, Number(m[1]) * 60 * 1000 - JOB_MARGIN_MS);
 }
 
+// モデル側の利用上限に達したか。続けて呼んでも失敗するだけなので、残りは実行しない。
+// レビュー対象のコードにも同じ語句があり得るため、OpenCode のエラー行だけを見る
+export function isUsageLimit(stderr) {
+  return /^Error:.*usage limit reached/im.test(String(stderr ?? "").replace(/\x1b\[[0-9;]*m/g, ""));
+}
+
+// "a,b c" や改行区切りの指定をパスの一覧にする
+export function parsePathList(text) {
+  return String(text ?? "").split(/[\s,]+/).filter(Boolean);
+}
+
 // OpenCode を 1 回実行する。失敗の詳細（stderr）はジョブログにだけ出し、呼び出し側には短い理由を返す
 function runOpencode({ config, files, timeoutMs, log, label }) {
   const run = sh("opencode", [
@@ -80,6 +93,7 @@ function runOpencode({ config, files, timeoutMs, log, label }) {
     const timedOut = run.error?.code === "ETIMEDOUT" || run.status === null;
     const detail = `opencode run が失敗しました (${timedOut ? "タイムアウト" : `exit ${run.status}`}): ${run.stderr.trim().slice(-2000)}`;
     log(`${label}: ${detail}`);
+    if (isUsageLimit(run.stderr)) return { error: en ? "usage limit reached" : "利用上限に達しました", detail, stop: true };
     return { error: timedOut ? (en ? "timed out" : "タイムアウト") : `exit ${run.status}`, detail };
   }
   if (!run.stdout.trim()) {
@@ -102,12 +116,18 @@ export async function runReview(options) {
 
   const meta = JSON.parse(
     must("gh", ["pr", "view", String(pr), "--repo", config.repo, "--json",
-      "number,title,body,author,isDraft,baseRefName,headRefName,headRefOid,additions,deletions,changedFiles"], { env: ghEnv }).stdout,
+      "number,title,body,author,isDraft,isCrossRepository,baseRefName,headRefName,headRefOid,additions,deletions,changedFiles"], { env: ghEnv }).stdout,
   );
 
   if (meta.isDraft && config.skipDrafts) {
     log(`PR #${meta.number} はドラフトのためスキップします`);
     return { skipped: true, reason: "draft" };
+  }
+
+  // 手動実行では番号を指定できるため、フォークの PR はここでも断る（Secrets を使うジョブで扱わない）
+  if (meta.isCrossRepository && process.env.GITHUB_ACTIONS === "true") {
+    log(`PR #${meta.number} はフォークからの PR のためスキップします`);
+    return { skipped: true, reason: "fork" };
   }
 
   const { text: rawDiff, local } = fetchPrDiff({
@@ -121,11 +141,29 @@ export async function runReview(options) {
   }
   // 差分が maxDiffChars を超える場合は、ファイル（必要ならハンク）単位で分割し、
   // 最大 maxChunks 回に分けてレビューする。先頭だけを切り出して残りを捨てることはしない。
-  const plan = buildChunks(filtered.text, { maxChars: config.maxDiffChars, maxChunks: config.maxChunks });
+  const paths = options.paths ?? [];
+  const skip = options.skip ?? [];
+  let target = filtered.text;
+  let selection;
+  if (paths.length > 0 || skip.length > 0) {
+    const picked = selectFiles(filtered.text, { paths, skip });
+    if (!picked.text.trim()) throw new Error("paths / skip の指定に一致するレビュー対象のファイルがありません");
+    target = picked.text;
+    selection = { files: picked.files, total: picked.total };
+    if (picked.unmatched.length > 0) log(`どのファイルにも一致しない指定があります: ${picked.unmatched.join(", ")}`);
+    log(`指定により ${picked.total} ファイル中 ${picked.files} ファイルをレビューします`);
+  }
+  const plan = buildChunks(target, { maxChars: config.maxDiffChars, maxChunks: config.maxChunks });
   const total = plan.chunks.length;
   const split = total > 1 || plan.totalChunks > total || plan.skippedFiles.length > 0;
+  // 大きな PR は push のたびに全体を読み直さない（利用枠を使い切る）。必要なときは手動で実行する
+  if (options.eventAction === "synchronize" && plan.totalChunks > 1) {
+    log(`PR #${meta.number} は ${plan.totalChunks} パートの大きな PR のため、push ではレビューしません。` +
+      "Actions の「Run workflow」で実行してください（paths / skip で範囲を指定できます）");
+    return { skipped: true, reason: "large-push" };
+  }
   if (split) {
-    log(`差分 ${filtered.text.length} 文字を ${total} 回に分けてレビューします` +
+    log(`差分 ${target.length} 文字を ${total} 回に分けてレビューします` +
       (plan.totalChunks > total ? `（必要回数 ${plan.totalChunks} 回のうち上限 maxChunks=${config.maxChunks} 回まで）` : ""));
   }
   if (plan.skippedFiles.length > 0) log(`上限を超えたためレビューしないファイル: ${plan.skippedFiles.join(", ")}`);
@@ -157,7 +195,10 @@ export async function runReview(options) {
     const startedAt = Date.now();
     const jobLimitMs = jobBudgetMs();
     const deadline = startedAt + Math.min(perRunMs * (config.maxChunks + (integrate ? 1 : 0)), jobLimitMs ?? Infinity);
-    const partsDeadline = Math.min(startedAt + perRunMs * config.maxChunks, deadline);
+    // 統合パスを実行する場合は、その 1 回分の時間をパートに使い切らせない
+    // 持ち時間が短いときは予約を 4 分の 1 までにして、パートの時間がなくならないようにする
+    const reserveMs = integrate ? Math.min(perRunMs, (deadline - startedAt) / 4) : 0;
+    const partsDeadline = Math.min(startedAt + perRunMs * config.maxChunks, deadline - reserveMs);
     if (jobLimitMs !== null) log(`ジョブの残り時間から、持ち時間を ${Math.round((deadline - startedAt) / 60000)} 分とします`);
 
     // PR 適用後の変更ファイルを置き、各パートと統合パスが他の実装を読めるようにする。
@@ -166,7 +207,9 @@ export async function runReview(options) {
     if (config.fetchHeadFiles) {
       const headDir = join(workDir, "pr-head");
       const res = fetchHeadFiles({
-        repo: config.repo, sha: meta.headRefOid, files: splitDiff(filtered.text), destDir: headDir, env: ghEnv,
+        repo: config.repo, sha: meta.headRefOid, destDir: headDir, env: ghEnv,
+        // 件数・容量・時間の上限があるため、今回レビューするファイルを先に取得する
+        files: [...new Map([...splitDiff(target), ...splitDiff(filtered.text)].map((f) => [f.path, f])).values()],
         deadline: Math.min(startedAt + HEAD_FETCH_BUDGET_MS, partsDeadline - 60 * 1000),
       });
       const rel = relative(process.cwd(), headDir).split(sep).join("/");
@@ -178,10 +221,24 @@ export async function runReview(options) {
     const board = new CrosscheckBoard();
     const parts = [];
     let lastFailure = "";
+    let stopReason = "";
+    const resultsFile = process.env.PRBOT_RESULTS_FILE;
+    const fullResults = () => buildPartsDigest({ language: config.language, parts, questions: board.all(), full: true });
+    // 途中でジョブが打ち切られても残るよう、パートごとに書き直す
+    const saveResults = () => {
+      if (!resultsFile) return;
+      try {
+        writeFileSync(resultsFile, fullResults(), "utf8");
+      } catch (e) {
+        log(`結果ファイルに書き込めませんでした: ${e.message}`);
+      }
+    };
     for (let i = 0; i < total; i++) {
       const chunk = plan.chunks[i];
       const part = { index: i + 1, total, entries: chunk.entries };
+      saveResults();
       parts.push(part);
+      if (stopReason) { part.error = stopReason; continue; }
       const remaining = partsDeadline - Date.now();
       if (remaining < 60 * 1000) {
         part.error = en ? "skipped because the overall time limit was reached" : "全体の制限時間に達したため実行しませんでした";
@@ -197,7 +254,8 @@ export async function runReview(options) {
         language: config.language, meta, truncated: false, excludedFiles: filtered.excluded,
         chunk: {
           index: part.index, total, needed: plan.totalChunks, entries: chunk.entries,
-          allFiles: plan.files, skippedFiles: plan.skippedFiles,
+          allFiles: selection ? splitDiff(filtered.text).map((f) => f.path) : plan.files,
+          skippedFiles: plan.skippedFiles, partialPr: !!selection,
         },
         headFiles, deletedFiles: filtered.deletedFiles,
         crosscheck: total > 1 ? { open: board.openFor(part.index) } : undefined,
@@ -213,7 +271,12 @@ export async function runReview(options) {
         config, files: [instructionsPath, diffPath], timeoutMs: Math.min(perRunMs, remaining),
         log, label: `パート ${part.index}/${total}`,
       });
-      if (r.error) { part.error = r.error; lastFailure = r.detail; continue; }
+      if (r.error) {
+        part.error = r.error;
+        lastFailure = r.detail;
+        if (r.stop) stopReason = r.error;
+        continue;
+      }
       if (total > 1) {
         const cc = parseCrosscheck(r.output);
         board.record(part.index, cc);
@@ -224,6 +287,13 @@ export async function runReview(options) {
         part.review = r.output;
       }
     }
+    saveResults();
+    // レビューできなかったファイル。paths にそのまま指定して、続きだけを実行できる
+    const entries = plan.chunks.flatMap((c) => c.entries);
+    // 回数の上限で一部の断片だけが残ったファイルも含める
+    const truncatedPaths = entries.filter((e) => entries.filter((o) => o.path === e.path).length < e.parts).map((e) => e.path);
+    const unreviewed = [...new Set([...parts.filter((p) => p.error).flatMap((p) => p.entries.map((e) => e.path)), ...truncatedPaths, ...plan.skippedFiles])];
+    if (unreviewed.length > 0) log(`未レビューのファイル（paths に指定して実行できます）: ${unreviewed.join(",")}`);
     // 1 パートも成功しなかった場合は投稿せずに失敗させる（従来どおり）
     if (parts.every((p) => p.error)) throw new Error(lastFailure || "すべてのパートのレビューに失敗しました");
 
@@ -231,7 +301,10 @@ export async function runReview(options) {
     let integrated;
     if (integrate) {
       const remaining = deadline - Date.now();
-      if (remaining < MIN_INTEGRATION_MS) {
+      if (stopReason) {
+        integrated = { error: stopReason };
+        log(`統合パス: ${stopReason}`);
+      } else if (remaining < MIN_INTEGRATION_MS) {
         integrated = { error: en ? "time limit reached" : "制限時間に達したため" };
         log(`統合パス: ${integrated.error}`);
       } else {
@@ -242,7 +315,7 @@ export async function runReview(options) {
         writeFileSync(instructionsPath, buildIntegrationInstructions({
           language: config.language, meta, parts, questions: board.all(),
           skippedFiles: plan.skippedFiles, partialFiles: plan.partialFiles, excludedFiles: filtered.excluded, headFiles,
-          deletedFiles: filtered.deletedFiles,
+          deletedFiles: filtered.deletedFiles, selection,
         }), "utf8");
         writeFileSync(digestPath, buildPartsDigest({ language: config.language, parts, questions: board.all() }), "utf8");
         log(`統合パスを実行中（パート ${total} 件、確認事項 ${board.all().length} 件）`);
@@ -263,8 +336,12 @@ export async function runReview(options) {
     // 投稿する本文ではパート別の結果が大きく省略されることがあるため、Actions ではジョブサマリーにも残す
     if (total > 1 && process.env.GITHUB_STEP_SUMMARY) {
       try {
-        appendFileSync(process.env.GITHUB_STEP_SUMMARY,
-          buildPartsDigest({ language: config.language, parts, questions: board.all() }), "utf8");
+        let summary = fullResults();
+        // 上限を超える場合は省略版にする（全文は結果ファイルに残る）
+        if (Buffer.byteLength(summary, "utf8") > MAX_SUMMARY_BYTES) {
+          summary = buildPartsDigest({ language: config.language, parts, questions: board.all() });
+        }
+        appendFileSync(process.env.GITHUB_STEP_SUMMARY, summary, "utf8");
       } catch (e) {
         log(`ジョブサマリーに書き込めませんでした: ${e.message}`);
       }
@@ -272,7 +349,7 @@ export async function runReview(options) {
 
     const body = buildReviewBody({
       model: config.model, parts, truncated: false, excludedFiles: filtered.excluded, language: config.language,
-      skippedFiles: plan.skippedFiles, partialFiles: plan.partialFiles, integrated,
+      skippedFiles: plan.skippedFiles, partialFiles: plan.partialFiles, integrated, selection,
     });
 
     if (options.dryRun) {
@@ -298,9 +375,17 @@ export async function main(argv) {
       pr: { type: "string" },
       config: { type: "string", default: ".prbot.json" },
       "dry-run": { type: "boolean", default: false },
+      paths: { type: "string" },
+      skip: { type: "string" },
     },
   });
-  await runReview({ pr: values.pr, config: values.config, dryRun: values["dry-run"] });
+  // Actions からは、入力値を引数に埋め込まず環境変数で受け取る
+  await runReview({
+    pr: values.pr, config: values.config, dryRun: values["dry-run"],
+    paths: parsePathList(values.paths ?? process.env.PRBOT_PATHS),
+    skip: parsePathList(values.skip ?? process.env.PRBOT_SKIP),
+    eventAction: process.env.PRBOT_EVENT_ACTION,
+  });
 }
 
 const isEntry = process.argv[1] && /[\\/]review\.mjs$/.test(process.argv[1]);
