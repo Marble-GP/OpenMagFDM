@@ -349,6 +349,7 @@ Vec laminateReluctivity(double nuA, double nuB, double f, const Vec& normal) {
 }
 
 void faceReluctanceFromSampler(MagnetoModel& model, const std::function<double(double, double, double)>& mu, int slices, int samples) {
+    require(bool(mu) && slices >= 1 && samples >= 1, "Face reluctance: a permeability and at least one slice and one sample are required");
     const GridGeometry g = model.geometry();
     CubicalComplex cx;
     cx.cells = model.cells;
@@ -373,6 +374,7 @@ void faceReluctanceFromSampler(MagnetoModel& model, const std::function<double(d
                         x[u] = u0 + (i + .5) / samples * du;
                         x[w] = w0 + (j + .5) / samples * dw;
                         const double m = mu(x[0], x[1], x[2]);
+                        require(m > 0 && std::isfinite(m), "Face reluctance: the permeability must be a number above 0");
                         if (first < 0) first = m;
                         else if (m != first) mixed = true;
                         meanMu += m;
@@ -445,6 +447,7 @@ EdgeField edgeCurrentFromCellDensity(const GridGeometry& g, const std::vector<Ve
 
 NonlinearResult solveNonlinear(MagnetoModel model, const NonlinearOptions& options) {
     require(bool(options.nu), "Nonlinear reluctivity law missing");
+    require(options.damping > 0 && options.damping <= 1 && options.tolerance > 0, "Nonlinear solve: damping in (0, 1] and a tolerance above 0 are required");
     require(model.nuAxis.empty() && model.nuOffDiagonal.empty(), "Nonlinear solve with a reluctivity tensor is not supported yet");
     for (int a = 0; a < 3; ++a) require(model.faceReluctance[a].empty(), "Nonlinear solve with face reluctance overrides is not supported yet");
     NonlinearResult out;
@@ -457,6 +460,7 @@ NonlinearResult solveNonlinear(MagnetoModel model, const NonlinearOptions& optio
         for (size_t c = 0; c < cells; ++c) {
             const Vec& B = out.field.cellB[c];
             const double target = options.nu(c, B[0] * B[0] + B[1] * B[1] + B[2] * B[2]);
+            require(target > 0 && std::isfinite(target), "Nonlinear solve: the material law gave no reluctivity above 0");
             const double next = (1 - options.damping) * model.nu[c] + options.damping * target;
             change = std::max(change, std::abs(next - model.nu[c]) / model.nu[c]);
             model.nu[c] = next;
@@ -471,6 +475,8 @@ NonlinearResult solveNonlinear(MagnetoModel model, const NonlinearOptions& optio
 
 Vec maxwellForce(const MagnetoModel& model, const MagnetoResult& r, const Index& lo, const Index& hi, double nuAir, double* absoluteScale) {
     Layout L(model.cells);
+    for (int a = 0; a < 3; ++a)
+        require(0 < lo[a] && lo[a] < hi[a] && hi[a] < model.cells[a], "Maxwell force: the box must lie inside the grid, a cell or more from its sides");
     const GridGeometry geo = model.geometry();
     Vec force{};
     double scale = 0;

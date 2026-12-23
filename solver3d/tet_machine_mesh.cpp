@@ -14,6 +14,7 @@
 #include <fstream>
 #include <iostream>
 #include <map>
+#include <set>
 #include <sstream>
 
 using namespace omfdm::d3;
@@ -54,6 +55,13 @@ int main(int argc, char** argv) {
                          "       [sectors=360] [hz=m] [hgap=m] [hmax=m] [growth=1.25] [air=R,z0,z1] [pad=m] [curv=12] [netgen=0|1] [gmsh=EXE] [rotor=NAME,..]\n";
             return 2;
         }
+        static const std::set<std::string> known{"step", "script", "out", "probe", "rs", "sectors", "hz", "hgap", "hmax", "growth", "air", "pad", "curv", "netgen", "gmsh", "rotor"};
+        for (const auto& [k, v] : kv) {
+            if (!known.count(k) && k.rfind("part.", 0) != 0 && k.rfind("size.", 0) != 0) throw std::runtime_error("unknown key " + k);
+            if (k.rfind("size.", 0) == 0 && !kv.count("part." + k.substr(5))) throw std::runtime_error(k + ": there is no part." + k.substr(5));
+            if ((k == "probe" || k == "netgen") && v != "0" && v != "1") throw std::runtime_error(k + "=0 or 1");
+        }
+        if (kv.count("step") && kv.count("script")) throw std::runtime_error("give step= or script=, not both");
         const fs::path gmsh = findGmsh(kv.count("gmsh") ? kv["gmsh"] : "");
         if (gmsh.empty()) throw std::runtime_error("gmsh not found (give gmsh=EXE or set OMFDM_GMSH)");
         std::cout << "gmsh: " << gmsh.u8string() << "\n";
@@ -72,7 +80,7 @@ int main(int argc, char** argv) {
         std::cout << solids.size() << " solids (" << seconds(t0) << " s)\n";
         bool anyPart = false;
         for (const auto& [k, v] : kv) anyPart = anyPart || k.rfind("part.", 0) == 0;
-        if (!anyPart || kv.count("probe")) {
+        if (!anyPart || kv["probe"] == "1") {
             for (const auto& s : solids)
                 std::cout << "  solid " << s.tag << ": x " << s.lo[0] << " .. " << s.hi[0] << ", y " << s.lo[1] << " .. " << s.hi[1] << ", z "
                           << s.lo[2] << " .. " << s.hi[2] << "\n";

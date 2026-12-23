@@ -203,6 +203,19 @@ int main(int argc, char** argv) {
         const auto flux = csv(dir / "out" / "FluxLinkage" / "flux_linkage.csv");
         check(rows.size() == 3 && flux.size() == 3, "three steps in torque.csv and flux_linkage.csv", double(rows.size()));
         const Json report = readJson(dir / "out" / "fem_report.json");
+        {
+            // the outer part as the rotor: the reaction of the same field
+            std::string y = caseYaml(kMsh, 1);
+            const std::string inner = "rotor: [rotor_iron, magnet]";
+            y.replace(y.find(inner), inner.size(), "rotor: [iron, coil_A_pos, coil_A_neg, coil_B_pos, coil_B_neg, coil_C_pos, coil_C_neg]");
+            write(dir / "outer.yaml", y);
+            check(run(dir / "outer.yaml", dir / "out-outer") == 0 && readJson(dir / "out-outer" / "fem_report.json")["torque"]["outer_rotor"] == true, "an outer rotor runs");
+            const auto outer = csv(dir / "out-outer" / "Torque" / "torque.csv");
+            const size_t last = outer.at(0).size() - 1; // gap_inside_Nm, gap_outside_Nm
+            double d = 0;
+            for (size_t k : {size_t(2), last - 1, last}) d = std::max(d, std::abs(outer[0][k] + rows.at(0)[k]) / std::abs(rows[0][k]));
+            check(d < 1e-6, "outer rotor: the inner rotor's torque with the other sign, also inside and outside the sliding surface", d, 1e-6);
+        }
         if (rows.size() == 3 && flux.size() == 3) {
             MagnetoOptions opt;
             opt.tolerance = 1e-11;

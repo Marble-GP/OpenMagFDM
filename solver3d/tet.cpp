@@ -4,6 +4,7 @@
 #include <chrono>
 #include <climits>
 #include <cmath>
+#include <exception>
 #include <limits>
 #include <memory>
 #include <sstream>
@@ -239,6 +240,16 @@ struct Context {
         Vector f = Vector::Zero(num.ne);
         const bool hasM = !model.magnetization.empty(), hasJ = !model.current.empty(), hasField = bool(model.currentField);
         if (!hasM && !hasJ && !hasField) return f;
+        std::exception_ptr error; // of currentField: it must not leave the parallel region (std::terminate)
+        const auto field = [&](const Vec& x) {
+            try {
+                return model.currentField(x);
+            } catch (...) {
+#pragma omp critical(omfdm_tet_source)
+                if (!error) error = std::current_exception();
+                return Vec{0, 0, 0};
+            }
+        };
 #pragma omp parallel for schedule(dynamic, 1024)
         for (int r = 0; r < num.ne; ++r) {
             const size_t e = size_t(num.rowEdge[size_t(r)]);
@@ -257,12 +268,13 @@ struct Context {
                         Vec x{0, 0, 0};
                         for (size_t p = 0; p < 4; ++p)
                             for (int c = 0; c < 3; ++c) x[size_t(c)] += l[p] * G.x[p][size_t(c)];
-                        v += G.volume / 4 * dot(model.currentField(x), basis(G, a, l));
+                        v += G.volume / 4 * dot(field(x), basis(G, a, l));
                     }
                 s += G.sign[a] * v;
             }
             f[r] = s;
         }
+        if (error) std::rethrow_exception(error);
         return f;
     }
     // G (edges x nodes) and Pi (edges x 3 nodes): the nodal vector interpolation, half the edge vector at each end.

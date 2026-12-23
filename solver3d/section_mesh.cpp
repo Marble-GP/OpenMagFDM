@@ -576,7 +576,7 @@ SectionMesh buildSectionMesh(const Arrangement& arr, const BandSpec& band, const
             for (const auto& e : arr.edges)
                 for (const P2& q : e.points) extend(q);
             const double rMax = std::max({std::hypot(x0, y0), std::hypot(x1, y0), std::hypot(x0, y1), std::hypot(x1, y1)});
-            const SegmentGrid grid(pts, cons, 2 * gap);
+            const SegmentGrid grid(pts, cons, std::max(2 * gap, std::hypot(x1 - x0, y1 - y0) / 1024)); // at most about 10^6 bins
             auto ring = [&](double r, int k) {
                 const double h = size({r, 0});
                 const int n = std::max(6, int(std::lround(2 * kPi * r / h)));

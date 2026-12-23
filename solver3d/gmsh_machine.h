@@ -71,7 +71,7 @@ double expectedTetrahedra(const GmshMachineSpec& spec, const std::vector<GmshSol
 
 // The .geo script for the spec (solids from probeGmsh). Checks the parts against the solids and the sliding radius
 // against the air; the script itself stops Gmsh with an error when a solid is cut (by the sliding surface or another
-// solid) or the sliding surface is not found after the fragmentation.
+// solid) or lies outside the air, or the sliding surface is not found after the fragmentation.
 std::string machineGeo(const GmshMachineSpec& spec, const std::vector<GmshSolid>& solids);
 
 // The gmsh executable: `hint` if given, else the OMFDM_GMSH environment variable, gmsh on the PATH, or a FreeCAD

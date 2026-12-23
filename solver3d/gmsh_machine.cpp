@@ -36,6 +36,13 @@ Air airOf(const GmshMachineSpec& spec, const std::vector<GmshSolid>& solids) {
     a.z0 = std::isnan(spec.airZ0) ? zlo - pad : spec.airZ0;
     a.z1 = std::isnan(spec.airZ1) ? zhi + pad : spec.airZ1;
     require(a.z1 > a.z0, "The air's top must lie above its bottom");
+    // a solid that lies wholly outside is not cut by the air's cylinder: machineGeo's check of the cuts would not see it.
+    // Boxes tell only some of them (not a ring round the air): the script looks at the solids themselves
+    for (const auto& s : solids) {
+        const auto nearest = [&](size_t c) { return s.lo[c] > 0 ? s.lo[c] : s.hi[c] < 0 ? -s.hi[c] : 0.0; };
+        require(std::hypot(nearest(0), nearest(1)) < a.radius && s.lo[2] < a.z1 && s.hi[2] > a.z0,
+                "Solid " + std::to_string(s.tag) + " lies outside the air: enlarge the air");
+    }
     return a;
 }
 
@@ -220,6 +227,7 @@ std::string machineGeo(const GmshMachineSpec& spec, const std::vector<GmshSolid>
     // a solid's bounding box moves by its OpenCASCADE tolerance when fragmentation glues it to its neighbours; a cut
     // moves it far more
     g << "Rs = " << num(Rs) << ";\nS = " << spec.sectors << ";\ntol = " << num(tol) << ";\ncutTol = " << num(100 * tol) << ";\n";
+    for (const auto& s : solids) g << "volume" << s.tag << " = Mass Volume{" << s.tag << "};\n";
     g << "zs() = {" << list(zs) << "};\nns() = {" << list(ns) << "};\n";
     g << "air = newv;\nCylinder(air) = {0, 0, " << num(air.z0) << ", 0, 0, " << num(air.z1 - air.z0) << ", " << num(air.radius) << "};\n";
     g << "pts() = {};\n"
@@ -240,17 +248,26 @@ std::string machineGeo(const GmshMachineSpec& spec, const std::vector<GmshSolid>
          "  EndFor\n"
          "EndFor\n"
          "f() = BooleanFragments{ Volume{air}; Delete; }{ Volume{v()}; Surface{sl()}; Delete; };\n";
-    // every solid unchanged: its tag kept, its bounding box the same
+    // every solid unchanged: its tag kept, its bounding box the same and no volume lost (of a ring cut along its length the
+    // outer piece keeps the tag and the box). OpenCASCADE's volume of a solid with free-form faces changes when neighbours
+    // divide its faces (3e-4 seen), so smaller changes count only for a solid with a vertex on the sliding surface or the air's
+    // side, where these cut off a thin layer. A solid in the air has no vertex outside it.
     g << "av() = Volume{:};\n";
     for (const auto& s : solids) {
         g << "found = 0;\nFor j In {0:#av()-1}\n  If (av(j) == " << s.tag << ")\n    found = 1;\n  EndIf\nEndFor\n";
         g << "If (found == 1)\n  bb() = BoundingBox Volume{" << s.tag << "};\n  d = 0;\n";
         for (int c = 0; c < 3; ++c)
             g << "  d = Max(d, Max(Fabs(bb(" << c << ") - (" << num(s.lo[size_t(c)]) << ")), Fabs(bb(" << c + 3 << ") - (" << num(s.hi[size_t(c)]) << "))));\n";
-        g << "  If (d > cutTol)\n    found = 0;\n  EndIf\nEndIf\n";
+        g << "  limit = 1e-3;\n  pp() = PointsOf{ Volume{" << s.tag << "}; };\n  For j In {0:#pp()-1}\n    xyz() = Point{pp(j)};\n"
+             "    rp = Sqrt(xyz(0)^2 + xyz(1)^2);\n    If (Fabs(rp - Rs) < tol || Fabs(rp - " << num(air.radius) << ") < tol)\n      limit = 1e-6;\n    EndIf\n  EndFor\n"
+          << "  m = Mass Volume{" << s.tag << "};\n"
+          << "  If (d > cutTol || Fabs(m - volume" << s.tag << ") > limit * Fabs(volume" << s.tag << "))\n    found = 0;\n  EndIf\nEndIf\n";
         g << "If (found == 0)\n  Error(\"OMFDM: solid " << s.tag
-          << " was cut (by the sliding surface or another solid): the sliding surface must lie in air and the solids must not "
-             "overlap\");\n  Exit;\nEndIf\n";
+          << " was cut (by the sliding surface, another solid or the end of the air): the sliding surface must lie in air, the "
+             "solids must not overlap and must lie within the air\");\n  Exit;\nEndIf\n";
+        g << "outside = 0;\npp() = PointsOf{ Volume{" << s.tag << "}; };\nFor j In {0:#pp()-1}\n  xyz() = Point{pp(j)};\n"
+          << "  If (Sqrt(xyz(0)^2 + xyz(1)^2) > " << num(air.radius) << " + cutTol)\n    outside = 1;\n  EndIf\nEndFor\n"
+          << "If (outside == 1)\n  Error(\"OMFDM: solid " << s.tag << " lies outside the air: enlarge the air\");\n  Exit;\nEndIf\n";
     }
     // the sliding faces: every vertex on r = Rs, vertical extent, centre of mass at 2 sqrt(2) / pi Rs (a quarter turn)
     g << "sf() = {};\n"

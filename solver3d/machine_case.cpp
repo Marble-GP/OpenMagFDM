@@ -174,12 +174,18 @@ std::function<P2(const P2&)> magnetizationPattern(const YAML::Node& n, double mu
         };
         prepare(s->px, "Mx");
         prepare(s->py, "My");
-        return [s](const P2& x) {
+        return [s, where](const P2& x) {
             s->x = x[0];
             s->y = x[1];
             s->r = std::hypot(x[0], x[1]);
             s->theta = std::atan2(x[1], x[0]);
-            return P2{s->px.evaluate(), s->py.evaluate()};
+            const P2 M{s->px.evaluate(), s->py.evaluate()};
+            if (!std::isfinite(M[0]) || !std::isfinite(M[1])) {
+                std::ostringstream at;
+                at << where << ": " << (std::isfinite(M[0]) ? "My" : "Mx") << " is not a number at x = " << x[0] << " m, y = " << x[1] << " m";
+                throw std::runtime_error(at.str());
+            }
+            return M;
         };
     }
     throw std::runtime_error(where + ".pattern: unknown pattern " + pattern +
@@ -1723,7 +1729,10 @@ int runMachineCase(const fs::path& yaml, const fs::path& output, const CaseHooks
                     }
                     if (a < 0) continue;
                     const CaseMaterial &ma = c.materials[size_t(a)], &mb = c.materials[size_t(b)];
-                    if (ma.mur != mb.mur || bool(ma.bh) != bool(mb.bh) || ma.stackingFactor != mb.stackingFactor || ma.winding != mb.winding ||
+                    const bool sameCurve = ma.bh == mb.bh || (ma.bh && mb.bh && ma.bh->tableH() == mb.bh->tableH() && ma.bh->tableB() == mb.bh->tableB() &&
+                                                              ma.bh->interpolation() == mb.bh->interpolation());
+                    if (ma.mur != mb.mur || !sameCurve || ma.stackingFactor != mb.stackingFactor ||
+                        (ma.stackingFactor < 1 && ma.laminateInPlane != mb.laminateInPlane) || ma.winding != mb.winding ||
                         bool(ma.magnetization) != bool(mb.magnetization))
                         periodicIssues.insert(pair + " (a different material law or source)");
                     if (ma.magnetization && mb.magnetization) {
@@ -1743,6 +1752,11 @@ int runMachineCase(const fs::path& yaml, const fs::path& output, const CaseHooks
                 const auto& v = sm.mesh.triangles[t];
                 require(!(sm.rotorSide[size_t(v[0])] && sm.rotorSide[size_t(v[1])] && sm.rotorSide[size_t(v[2])]),
                         "section.sector: rotor windings are not supported in a sector model");
+            }
+            for (const auto& issue : periodicIssues) {
+                const std::string text = std::string("section.sector: the section is not ") + (c.sector.anti ? "anti-periodic" : "periodic") + " as stated: " + issue;
+                report["warnings"].push_back(text);
+                log << "warning: " << text << '\n';
             }
         }
         const std::vector<double> levels = zLevels(c);
@@ -1929,11 +1943,6 @@ int runMachineCase(const fs::path& yaml, const fs::path& output, const CaseHooks
                     if (faceMaterial[f] >= 0 && faceSide[f] >= 0) model.faceBody[f] = bodyOf[size_t(faceMaterial[f])][size_t(faceSide[f])];
                 model.bodies = int(bodyName.size());
             }
-        }
-        for (const auto& issue : periodicIssues) {
-            const std::string text = std::string("section.sector: the section is not ") + (c.sector.anti ? "anti-periodic" : "periodic") + " as stated: " + issue;
-            report["warnings"].push_back(text);
-            log << "warning: " << text << '\n';
         }
         QuasiStaticMachine machine(model, c.linear, c.newton);
         const bool nonlinear = std::any_of(c.materials.begin(), c.materials.end(), [](const CaseMaterial& m) { return m.bh != nullptr; });

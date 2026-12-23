@@ -524,6 +524,34 @@ int main(int argc, char** argv) {
         std::cout << "    n=8: " << e8 << "  n=16: " << e16 << "  n=32: " << e32 << '\n';
         check(std::log2(e8 / e16) > 1.8 && std::log2(e16 / e32) > 1.9, "second-order convergence", std::log2(e16 / e32), 1.9);
 
+        std::cout << "Refused inputs of the voxel path\n";
+        {
+            const auto refused = [](const char* expect, auto&& f) {
+                try {
+                    f();
+                } catch (const std::exception& e) {
+                    return std::string(e.what()).find(expect) != std::string::npos;
+                }
+                return false;
+            };
+            auto m = uniform({4, 4, 4}, {1e-3, 1e-3, 1e-3}, 1 / mu0);
+            m.magnetization.assign(m.nu.size(), Vec{0, 0, 1e5});
+            NonlinearOptions o;
+            o.nu = [](size_t, double) { return NAN; };
+            check(refused("material law", [&] { solveNonlinear(m, o); }), "a material law that gives no number");
+            o.nu = [](size_t, double) { return 1 / mu0; };
+            o.damping = 0;
+            check(refused("damping", [&] { solveNonlinear(m, o); }), "damping 0, which would never change the material");
+            const auto r = solveMagnetostatic(m, {});
+            check(refused("inside the grid", [&] { maxwellForce(m, r, {0, 1, 1}, {3, 3, 3}, 1 / mu0); }) &&
+                      refused("inside the grid", [&] { maxwellForce(m, r, {1, 1, 1}, {3, 3, 4}, 1 / mu0); }),
+                  "a Maxwell box on the sides of the grid");
+            const auto air = [](double, double, double) { return mu0; };
+            check(refused("one sample", [&] { faceReluctanceFromSampler(m, air, 0, 8); }) && refused("one sample", [&] { faceReluctanceFromSampler(m, air, 8, 0); }) &&
+                      refused("above 0", [&] { faceReluctanceFromSampler(m, [](double, double, double) { return 0.0; }); }),
+                  "a sampler without samples, or of permeability 0");
+        }
+
         std::cout << "Non-finite right-hand sides\n";
         {
             krylov::Sparse I(3, 3);

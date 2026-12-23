@@ -263,6 +263,20 @@ void reader(const fs::path& dir) {
                      "second-order"),
           "second-order tetrahedra refused");
     check(throwsWith([&] { readGmsh(writeText("v3.msh", "$MeshFormat\n3.0 0 8\n$EndMeshFormat\n")); }, "not supported"), "format 3.0 refused");
+    // counts far beyond the file: refused before memory is taken for them
+    const std::string v41 = "$MeshFormat\n4.1 0 8\n$EndMeshFormat\n$Nodes\n", v22 = "$MeshFormat\n2.2 0 8\n$EndMeshFormat\n$Nodes\n";
+    check(throwsWith([&] { readGmsh(writeText("huge1.msh", v41 + "1 2000000000 1 2000000000\n")); }, "too short") &&
+              throwsWith([&] { readGmsh(writeText("huge2.msh", v41 + "1 1 1 1\n3 1 0 900000000000\n")); }, "too short") &&
+              throwsWith([&] { readGmsh(writeText("huge3.msh", v22 + "2000000000\n1 0 0 0\n")); }, "too short") &&
+              throwsWith([&] { readGmsh(writeText("huge4.msh", v22 + "-5\n")); }, "too short"),
+          "node counts beyond the file refused");
+    {
+        std::string binary = "$MeshFormat\n4.1 1 8\n";
+        const int32_t one = 1;
+        const uint64_t head41[4] = {1, 2000000000, 1, 2000000000};
+        binary.append(reinterpret_cast<const char*>(&one), 4).append("\n$EndMeshFormat\n$Nodes\n").append(reinterpret_cast<const char*>(head41), 32);
+        check(throwsWith([&] { readGmsh(writeText("huge5.msh", binary)); }, "too short"), "the same in a binary file");
+    }
     check(throwsWith([&] { readGmsh(writeText("flat.msh", head + "$Elements\n1 1 1 1\n2 1 2 1\n1 1 2 3\n$EndElements\n")); }, "no tetrahedra"),
           "a surface mesh refused");
     check(throwsWith([&] { readGmsh(writeText("deg.msh",
@@ -387,6 +401,14 @@ void manufactured() {
                      sz = std::sin(pi * x[2]), cz = std::cos(pi * x[2]);
         return Vec{pi * sx * cy, pi * sy * (cz - cx), -pi * cy * sz};
     };
+    {
+        const TetMesh m = cube(4, 0);
+        TetModel model;
+        model.mesh = &m;
+        model.nu.assign(m.tets.size(), 1.0);
+        model.currentField = [](const Vec& x) -> Vec { if (x[0] > .5) throw std::runtime_error("no current here"); return {0, 0, 0}; };
+        check(throwsWith([&] { solveTet(model, {}); }, "no current here"), "an exception of currentField reaches the caller");
+    }
     std::vector<double> errors;
     for (int n : {4, 8, 16}) {
         const TetMesh m = cube(n, 0.15);

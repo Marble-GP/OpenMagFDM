@@ -215,6 +215,57 @@ int main(int argc, char** argv) {
             }
 #endif
 
+            {
+                // solids that the sliding surface or the end of the air cuts, although the piece with the solid's tag keeps
+                // its bounding box: a ring cut along its length, a square with its corners outside
+                GmshMachineSpec cut;
+                const std::string rotor = "Cylinder(1) = {0, 0, 0, 0, 0, 0.01, 0.005};\n", bore = "Cylinder(3) = {0, 0, 0, 0, 0, 0.01, 0.01};\n",
+                                  ring = "BooleanDifference(4) = { Volume{2}; Delete; }{ Volume{3}; Delete; };\n";
+                cut.parts = {{"rotor", {1}, 0}, {"stator", {4}, 0}};
+                cut.sectors = 48;
+                cut.slidingRadius = .015;
+                cut.geometry.script = rotor + "Cylinder(2) = {0, 0, 0, 0, 0, 0.01, 0.02};\n" + bore + ring;
+                const std::vector<GmshSolid> rings = probeGmsh(gmsh, cut.geometry, work / "cut");
+                refuses("a ring the sliding surface runs through", "solid 4 was cut", [&] { meshMachine(gmsh, cut, rings, work / "cut", work / "cut" / "m.msh"); });
+                cut.slidingRadius = .0075;
+                cut.airRadius = .024;
+                cut.geometry.script = rotor + "Box(2) = {-0.02, -0.02, 0, 0.04, 0.04, 0.01};\n" + bore + ring;
+                const std::vector<GmshSolid> square = probeGmsh(gmsh, cut.geometry, work / "square");
+                refuses("a square with its corners outside the air", "solid 4 was cut", [&] { meshMachine(gmsh, cut, square, work / "square", work / "square" / "m.msh"); });
+                cut.airZ0 = .02;
+                cut.airZ1 = .03;
+                refuses("solids outside the air", "lies outside the air", [&] { slidingRings(cut, square); });
+                // a ring round the air: its bounding box holds the air, and nothing cuts it
+                cut.airZ0 = cut.airZ1 = NAN;
+                cut.airRadius = .0095;
+                refuses("a ring round the air", "solid 4 lies outside the air", [&] { meshMachine(gmsh, cut, square, work / "square", work / "square" / "m.msh"); });
+                // the sliding surface 10 um inside the stator's bore: a layer of 0.04 % of its volume
+                GmshMachineSpec thin;
+                thin.parts = {{"rotor", {1}, 0}, {"stator", {4}, 0}};
+                thin.sectors = 360;
+                thin.slidingRadius = .0075;
+                thin.geometry.script = rotor + "Cylinder(2) = {0, 0, 0, 0, 0, 0.01, 0.02};\nCylinder(3) = {0, 0, 0, 0, 0, 0.01, 0.00749};\n" + ring;
+                const std::vector<GmshSolid> bored = probeGmsh(gmsh, thin.geometry, work / "thin");
+                refuses("a thin layer cut off a bore", "solid 4 was cut", [&] { meshMachine(gmsh, thin, bored, work / "thin", work / "thin" / "m.msh"); });
+                // free-form faces divided by a neighbour: OpenCASCADE's volume changes by 2.5e-4, but nothing is cut
+                GmshMachineSpec touching;
+                touching.parts = {{"rotor", {22}, 0}, {"wire", {1}, 0}, {"pin", {21}, 0}};
+                touching.sectors = 48;
+                touching.slidingRadius = .0075;
+                touching.maxSize = .004;
+                touching.optimizeNetgen = false;
+                touching.geometry.script =
+                    "Point(1) = {0.02, 0, 0}; Point(2) = {0.022, 0.003, 0}; Point(3) = {0.025, 0.001, 0}; Point(4) = {0.024, -0.003, 0};\n"
+                    "Point(5) = {0.021, -0.002, 0}; Spline(1) = {1, 2, 3, 4, 5, 1}; Curve Loop(1) = {1}; Plane Surface(1) = {1};\n"
+                    "o() = Extrude {0, 0, 0.02} { Surface{1}; };\n"
+                    "Sphere(20) = {0.023, 0.002, 0.01, 0.0025};\n"
+                    "BooleanDifference(21) = { Volume{20}; Delete; }{ Volume{1}; };\n"
+                    "Cylinder(22) = {0, 0, 0, 0, 0, 0.02, 0.005};\n";
+                const std::vector<GmshSolid> wire = probeGmsh(gmsh, touching.geometry, work / "touching");
+                meshMachine(gmsh, touching, wire, work / "touching", work / "touching" / "m.msh");
+                check(fs::exists(work / "touching" / "m.msh"), "a solid whose free-form faces a neighbour divides is not taken for cut");
+            }
+
             // the prism path at 360 sectors (cogging at 20 deg, near the peak)
             BandSpec band;
             band.rInner = 10e-3;

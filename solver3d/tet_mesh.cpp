@@ -96,6 +96,11 @@ struct Reader {
         at += sizeof(T);
         return v;
     }
+    // A count the file states, before memory is taken for it: `binaryBytes` / `asciiBytes` is the least that each one needs
+    void expect(long long n, size_t binaryBytes, size_t asciiBytes, const char* what) const {
+        if (n < 0 || size_t(n) > (data.size() - at) / (binary ? binaryBytes : asciiBytes))
+            fail("the file states " + std::to_string(n) + " " + what + ", but is too short for them");
+    }
     // binary: int / size_t / double, else the next ASCII number
     long long readInt() { return binary ? raw<int32_t>() : integer(); }
     long long readSize() { return binary ? (long long)raw<uint64_t>() : integer(); }
@@ -198,7 +203,8 @@ void entities41(Reader& r, Raw& out) {
 void nodes41(Reader& r, Raw& out) {
     const long long blocks = r.readSize(), total = r.readSize(), minTag = r.readSize(), maxTag = r.readSize();
     (void)minTag;
-    if (total < 0 || total > std::numeric_limits<int>::max()) r.fail("too many nodes");
+    r.expect(total, 32, 8, "nodes");
+    if (total > std::numeric_limits<int>::max()) r.fail("too many nodes");
     out.nodes.reserve(size_t(total));
     out.index.reserve(maxTag, total);
     std::vector<long long> tags;
@@ -207,6 +213,7 @@ void nodes41(Reader& r, Raw& out) {
         r.readInt(); // entity
         const int parametric = int(r.readInt());
         const long long n = r.readSize();
+        r.expect(n, 32, 8, "nodes");
         tags.resize(size_t(n));
         for (auto& t : tags) t = r.readSize();
         const int extra = parametric ? dim : 0;
@@ -260,6 +267,8 @@ void elements41(Reader& r, Raw& out) {
 // format 2.2 (ASCII): physical and elementary tags on every element; one copy per physical group
 void nodes22(Reader& r, Raw& out) {
     const long long n = r.integer();
+    r.expect(n, 8, 8, "nodes");
+    if (n > std::numeric_limits<int>::max()) r.fail("too many nodes");
     out.nodes.reserve(size_t(n));
     std::vector<std::pair<long long, Vec>> list;
     list.reserve(size_t(n));

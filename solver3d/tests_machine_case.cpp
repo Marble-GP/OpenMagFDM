@@ -639,6 +639,11 @@ int main(int argc, char** argv) {
 
         std::cout << "materials in the 2D format\n";
         {
+            write(dir / "custom.yaml", machineYaml(kPolygons, 1, "{Hc: 1.0e5, pattern: custom, Mx: \"Hc*sqrt(x)\", My: \"0\"}"));
+            std::ostringstream quiet;
+            const int code = runMachineCase(dir / "custom.yaml", dir / "out-custom", {}, false, quiet);
+            check(code == 1 && quiet.str().find("materials.magnet.magnetization: Mx is not a number at x = -") != std::string::npos,
+                  "a custom magnetisation that is no number at a point of the magnet is told with the point");
             std::string y = machineYaml(kPolygons, 1, "{Br: 1.0}",
                                         "material_presets:\n  pure_iron_model:\n    B-H: \"($H/(40 + 0.52*$H) + 4*pi*1e-7*$H) * "
                                         "(1.0/(1.0 + exp(-0.1*($H - 40))))\"\n");
@@ -920,6 +925,26 @@ int main(int argc, char** argv) {
             check(quietRun(dir / "sector-full.yaml", dir / "out-sector-full") == 0 && quietRun(dir / "sector-half.yaml", dir / "out-sector-half") == 0 &&
                       quietRun(dir / "sector-wrong.yaml", dir / "out-sector-wrong") == 0,
                   "full, sector and wrongly periodic cases run");
+            // copies of a face with other iron, and the warnings of a mesh-only run
+            {
+                std::string y = sector("{count: 2, anti_periodic: true, start_deg: 0}");
+                for (const auto& [key, law] : {std::pair<const char*, const char*>{"coil_A_pos: {rgb: [255, 0, 0]", ", B-H: \"$H*4*pi*1e-7*2000\""},
+                                               {"coil_A_neg: {rgb: [128, 0, 0]", ", B-H: \"$H*4*pi*1e-7*20\""}})
+                    y.insert(y.find(key) + std::string(key).size(), law);
+                write(dir / "sector-curves.yaml", y);
+                std::string same = y;
+                same.replace(same.find("1e-7*20\""), 8, "1e-7*2000\"");
+                write(dir / "sector-curves-same.yaml", same);
+                std::ostringstream quiet;
+                const auto warnings = [&](const char* yaml, const char* out) {
+                    return runMachineCase(dir / yaml, dir / out, {}, true, quiet) == 0 ? readJson(dir / out / "fem_report.json")["warnings"].dump() : std::string("failed");
+                };
+                check(warnings("sector-curves.yaml", "out-sector-curves").find("coil_A_neg in sector 1 (a different material law") != std::string::npos ||
+                          readJson(dir / "out-sector-curves" / "fem_report.json")["warnings"].dump().find("coil_A_pos in sector 1 (a different material law") != std::string::npos,
+                      "--mesh-only: a sector copy with another B-H curve is told");
+                check(warnings("sector-curves-same.yaml", "out-sector-curves-same") == "[]", "equal curves of two materials are not");
+                check(warnings("sector-wrong.yaml", "out-sector-wrong-mesh").find("not periodic") != std::string::npos, "--mesh-only: a wrongly periodic section is told");
+            }
             const auto tf = csv(dir / "out-sector-full" / "Torque" / "torque.csv"), th = csv(dir / "out-sector-half" / "Torque" / "torque.csv");
             const auto ff = csv(dir / "out-sector-full" / "FluxLinkage" / "flux_linkage.csv"), fh = csv(dir / "out-sector-half" / "FluxLinkage" / "flux_linkage.csv");
             const auto wf = csv(dir / "out-sector-full" / "FluxLinkage" / "winding_linkage.csv"),
