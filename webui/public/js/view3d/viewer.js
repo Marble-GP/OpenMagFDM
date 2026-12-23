@@ -2,6 +2,9 @@
 import { Camera } from './camera.js';
 import { Renderer } from './renderer.js';
 
+// The error of a request that the page itself dropped
+export class Stopped extends Error {}
+
 export class Viewer {
     // onpick(element or null), onlost(): the picture has to be sent again; axes: the <svg> of the directions
     constructor(canvas, { axes, onpick, onlost, onerror }) {
@@ -10,10 +13,12 @@ export class Viewer {
         this.look = { plane: null, edges: true, box: false }; this.box = null; this.chosen = null; this.shown = false;
         this.pending = new Map(); this.number = 0;
         this.worker = new Worker('/js/view3d/worker.js', { type: 'module' });
-        this.worker.onmessage = ({ data: { id, result, error } }) => {
-            const { resolve, reject } = this.pending.get(id);
+        this.worker.onmessage = ({ data: { id, result, error, progress } }) => {
+            const request = this.pending.get(id);
+            if (!request) return; // stopped
+            if (progress) return void request.onprogress?.(progress);
             this.pending.delete(id);
-            if (error === undefined) resolve(result); else reject(Error(error));
+            if (error === undefined) request.resolve(result); else request.reject(Error(error));
         };
         this.worker.onerror = event => {
             for (const { reject } of this.pending.values()) reject(Error(`The 3D view's worker stopped${event.message ? `: ${event.message}` : ''}. Reload the browser page.`));
@@ -22,15 +27,22 @@ export class Viewer {
         this.listen();
         new ResizeObserver(() => this.redraw()).observe(canvas);
     }
-    ask(operation, input = {}) {
+    // onprogress({phase, done, total}): see the worker's `report`
+    ask(operation, input = {}, onprogress) {
         return new Promise((resolve, reject) => {
-            this.pending.set(++this.number, { resolve, reject });
+            this.pending.set(++this.number, { resolve, reject, onprogress });
             this.worker.postMessage({ id: this.number, operation, input });
         });
     }
+    // Drops everything asked so far, a download or a running CAD program included.
+    stop() {
+        this.worker.postMessage({ stop: true });
+        for (const { reject } of this.pending.values()) reject(new Stopped('Stopped'));
+        this.pending.clear();
+    }
     // Draws what the worker answers to `input`; look: {plane, edges, box: draw the extent} belongs to the same picture.
-    async show(input, look) {
-        const answer = await this.ask('show', input), { renderer } = this;
+    async show(input, look, onprogress) {
+        const answer = await this.ask('show', input, onprogress), { renderer } = this;
         for (const [name, part] of [['surface', answer.surface], ['section', answer.section]])
             if (part) { renderer.set(name, 'position', part.positions); renderer.set(name, 'side', part.sides); }
         renderer.set('surface', 'colour', answer.surfaceColours); renderer.set('section', 'colour', answer.sectionColours);
@@ -80,7 +92,7 @@ export class Viewer {
     }
     async pick(x, y) {
         if (!this.shown) return;
-        try { this.onpick(await this.ask('pick', this.camera.ray(x, y))); } catch (error) { this.onerror(error); }
+        try { this.onpick(await this.ask('pick', this.camera.ray(x, y))); } catch (error) { if (!(error instanceof Stopped)) this.onerror(error); }
     }
     listen() {
         const { canvas, camera } = this, pointers = new Map();

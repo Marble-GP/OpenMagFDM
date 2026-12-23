@@ -32,7 +32,8 @@ investigations remain under `docs/archive/research/`.
   meshed and run from the Configuration and Model & Run pages.
 - WebUI: the page 3D View draws 3D models (STEP, IGES, BREP, STL, Gmsh meshes,
   sections), meshes and fields: hide parts, cut, colour by material, field or
-  element quality, find the worst elements, step through a run.
+  element quality, find the worst elements, step through a run. While a model is
+  read, the page shows the stage, the progress and the time, and can cancel it.
 - The number of parallel solver processes, the limit per workspace and the
   threads of each solver are settings: Jobs page or console `solver ...`
   (`docs/OPERATIONS.md`). The environment variables still take precedence.

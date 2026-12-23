@@ -34,7 +34,7 @@ function row({ key, id }, file) {
 
 async function showContents(id) {
     const box = el('model3dContents');
-    box.replaceChildren(node('p', '', `Reading ${id}…`));
+    box.replaceChildren(node('p', 'busy-text', `Reading ${id}…`));
     try {
         const { contents } = await request(url(`/api/models/${encodeURIComponent(id.split('/').pop())}/contents`));
         box.replaceChildren(node('h4', '', `Contents of ${id}`), contentsView(contents));
@@ -123,7 +123,7 @@ export async function checkModel3d() {
     try {
         const input = await Workbench.prepareRun({ action: 'check' });
         if (!input) return;
-        box.replaceChildren(node('p', '', 'Checking…'));
+        box.replaceChildren(node('p', 'busy-text', 'Checking…'));
         const { check } = await post('/api/fem3d/check', { configFile: input.configFile, materialLibraryFile: input.materialLibraryFile });
         box.replaceChildren(node('h4', '', `Check of ${input.configFile}`), checkView(check));
     } catch (error) { box.replaceChildren(list('The check failed:', [error.message], 'bad')); }

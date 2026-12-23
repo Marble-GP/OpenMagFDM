@@ -128,6 +128,18 @@ async function viewer({ evaluate, wait, picture, click, text, cdp }, mesh, field
     assert.equal(await evaluate("document.querySelectorAll('#view3dParts li').length"), 11); // ten parts and the air
     assert.equal(await evaluate("document.getElementById('view3dQualityBody').hidden"), true);
     await picture('model');
+    // the notice while it is read; Cancel leaves an empty view, choosing the model again shows it
+    const choose = "(s => { s.value = [...s.options].find(o => o.value.startsWith('model:')).value; s.dispatchEvent(new Event('change')); })(document.getElementById('view3dSource'))";
+    const state = "[document.getElementById('view3dLoading').offsetHeight > 300, document.getElementById('view3dHint').hidden, document.querySelector('#view3dLoading strong').textContent, location.search]";
+    assert.deepEqual(await evaluate(`${choose}; ${state}`), [true, true, 'Loading example_machine.json', '?model=example_machine.json']);
+    await evaluate("document.getElementById('view3dCancel').click()");
+    await wait("document.getElementById('view3dLoading').hidden && !document.getElementById('view3dHint').hidden", 'the empty view');
+    await evaluate("window.told = []; new MutationObserver(() => told.push(document.querySelector('#view3dLoading span').textContent)).observe(document.querySelector('#view3dLoading span'), { childList: true })");
+    // the second choice replaces the first one
+    await evaluate(`${choose}; ${choose}`);
+    await ready('the model after a cancelled one');
+    assert.equal(await evaluate("document.getElementById('view3dLoading').hidden"), true);
+    assert.deepEqual(await evaluate("[/^Waiting/, /^Receiving the model: \\d+ kB of \\d+ kB$/, /^Preparing/].map(text => told.some(t => text.test(t)))"), [true, true, true]);
     await cdp.send('Page.reload');
     await wait("typeof AppState !== 'undefined' && document.getElementById('tab-view3d').classList.contains('active')", 'the page again');
     await ready('the model of the address');

@@ -72,8 +72,10 @@ class Solver3d {
         if (!solver.available) fail('SOLVER_UNAVAILABLE', 'This server has no 3D solver (MagFEM3D): put it next to MagFDMsolver or set SOLVER3D_PATH', 503);
         return solver.path;
     }
-    // temporary: a folder of the caller for the solver's own temporary files, which stay behind when it is killed
-    run(args, temporary) {
+    // temporary: a folder of the caller for the solver's own temporary files, which stay behind when it is killed;
+    // cancelled: an AbortSignal of the caller, which ends the solver
+    run(args, { temporary, cancelled } = {}) {
+        if (cancelled?.aborted) fail('CANCELLED', 'The request was cancelled', 499);
         if (this.closed) fail('NOT_READY', 'The server is stopping', 503); // a query that waited for its turn
         const executable = this.require();
         return new Promise((resolve, reject) => {
@@ -81,13 +83,15 @@ class Solver3d {
             this.children.add(child);
             const chunks = []; let size = 0, stopped = null;
             const stop = reason => { stopped ||= reason; try { signal(child, 'SIGKILL'); } catch {} };
-            const timer = setTimeout(() => stop('TIMEOUT'), this.timeout);
+            const timer = setTimeout(() => stop('TIMEOUT'), this.timeout), cancel = () => stop('CANCELLED');
+            cancelled?.addEventListener('abort', cancel, { once: true });
             child.stdout.on('data', chunk => { size += chunk.length; if (size > MAX_QUERY_BYTES) stop('SIZE'); else chunks.push(chunk); });
             child.stderr.resume();
-            const done = action => { clearTimeout(timer); this.children.delete(child); action(); };
+            const done = action => { clearTimeout(timer); cancelled?.removeEventListener('abort', cancel); this.children.delete(child); action(); };
             child.once('error', () => done(() => { try { fail('SOLVER_FAILED', 'The 3D solver could not be started', 502); } catch (e) { reject(e); } }));
             child.once('close', code => done(() => {
                 try {
+                    if (stopped === 'CANCELLED') fail('CANCELLED', 'The request was cancelled', 499);
                     if (stopped === 'TIMEOUT') fail('TIMEOUT', `The 3D solver did not answer within ${Math.round(this.timeout / 1000)} s`, 504);
                     if (stopped === 'SIZE') fail('LIMIT_EXCEEDED', 'The 3D solver\'s answer is too large');
                     let answer;
@@ -98,7 +102,7 @@ class Solver3d {
             }));
         });
     }
-    query(args, temporary) { return locked('fem3d-query', () => this.run(args, temporary)); }
+    query(args, options) { return locked('fem3d-query', () => this.run(args, options)); }
     close() { this.closed = true; for (const child of this.children) try { signal(child, 'SIGKILL'); } catch {} }
     // {available, version, imageSections, cadSections, gmsh}; asked again when the executable changes. this.gmsh: where
     // Gmsh is, for the texts to leave out.
@@ -136,10 +140,10 @@ class Solver3d {
         return scrubDeep(await this.query(['--inspect', filename]), scrubber([[filename, id], [os.tmpdir(), '[temporary]'], [this.gmsh, 'gmsh']]));
     }
     // The model as triangles or tetrahedra by part, written to the file `output`, in a folder of its own.
-    async preview(ws, id, output) {
+    async preview(ws, id, output, cancelled) {
         const filename = await ws.resolve(id);
         await fs.access(filename);
-        return scrubDeep(await this.query(['--preview', filename, '--output', output], path.dirname(output)), scrubber([[filename, id], [path.dirname(output), '[temporary]'], [os.tmpdir(), '[temporary]'], [this.gmsh, 'gmsh']]));
+        return scrubDeep(await this.query(['--preview', filename, '--output', output], { temporary: path.dirname(output), cancelled }), scrubber([[filename, id], [path.dirname(output), '[temporary]'], [os.tmpdir(), '[temporary]'], [this.gmsh, 'gmsh']]));
     }
 }
 

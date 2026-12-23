@@ -49,7 +49,7 @@ step:
 | `pages/` | one entry per page: `handlers`, `init()` (first visit), `enter()` (every visit) |
 | `fem3d/` | what the 3D parts of several pages share |
 | `config/`, `run/`, `jobs/`, `results/`, `plots/`, `files/` | the features of the pages |
-| `view3d/` | the page 3D View: `page.js` (controls), `viewer.js`, `renderer.js` (WebGL 2), `camera.js`; `worker.js` with `mesh.js` and `stl.js` does the geometry in a module worker |
+| `view3d/` | the page 3D View: `page.js` (controls), `loading.js` (the notice while it reads), `viewer.js`, `renderer.js` (WebGL 2), `camera.js`; `worker.js` with `mesh.js` and `stl.js` does the geometry in a module worker |
 
 - A page is imported on its first visit. Code of another page is reached with
   `await switchTab(...)` or `ensurePage(...)` and a dynamic `import()`, not with a

@@ -24,14 +24,18 @@ async function open(filename) {
     await vtu.close();
     return fail('LIMIT_EXCEEDED', `The mesh has ${vtu.cells} elements; this view shows up to ${MAX_CELLS}. Open the .vtu file in ParaView.`);
 }
-// groupOf: (value of the array) => group number; without an array every cell is of group -1
-async function* meshStream(vtu, { array, groups, groupOf = value => value }) {
+// {length in bytes, stream}. groupOf: (value of the array) => group number; without an array every cell is of group -1
+function meshStream(vtu, { array, groups, groupOf = value => value }) {
     const arrays = [...vtu.arrays].filter(([name]) => FIELDS.has(name)).map(([name, { components }]) => ({ name, components }));
     let header = JSON.stringify({ points: vtu.points, cells: vtu.cells, corners: vtu.corners, arrays, groups });
     header += ' '.repeat((4 - Buffer.byteLength(header) % 4) % 4);
-    const length = Buffer.alloc(4);
-    length.writeUInt32LE(Buffer.byteLength(header));
-    yield Buffer.concat([length, Buffer.from(header)]);
+    const start = Buffer.alloc(4);
+    start.writeUInt32LE(Buffer.byteLength(header));
+    const head = Buffer.concat([start, Buffer.from(header)]);
+    return { length: head.length + 4 * (3 * vtu.points + (vtu.corners + 1) * vtu.cells), stream: meshBytes(vtu, head, array, groupOf) };
+}
+async function* meshBytes(vtu, head, array, groupOf) {
+    yield head;
     yield* pieces(vtu, 'Points', vtu.points, 3, values => Float32Array.from(values));
     yield* pieces(vtu, 'connectivity', vtu.cells, vtu.corners, values => values);
     if (vtu.arrays.has(array)) yield* pieces(vtu, array, vtu.cells, 1, values => Int32Array.from(values, groupOf));
@@ -92,18 +96,21 @@ async function resultField(ws, name, step, field) {
     const id = folder(`results/${name}`);
     if (!FIELDS.has(field)) fail('INVALID_INPUT', `field: one of ${[...FIELDS].join(', ')}`);
     const vtu = await open(await ws.resolve((await stepFile(ws, id, step)).id));
-    if (vtu.arrays.has(field)) return { vtu, stream: pieces(vtu, field, vtu.cells, vtu.arrays.get(field).components, values => Float32Array.from(values)), components: vtu.arrays.get(field).components };
+    if (vtu.arrays.has(field)) {
+        const { components } = vtu.arrays.get(field);
+        return { vtu, length: 4 * components * vtu.cells, stream: pieces(vtu, field, vtu.cells, components, values => Float32Array.from(values)) };
+    }
     await vtu.close();
     return fail('NOT_FOUND', `The field files of this result hold no ${field}`, 404);
 }
 
 // ---- model files ----
-// The solver's picture of a model in a temporary file; done() removes it.
-async function modelMesh(ws, solver3d, id) {
+// The solver's picture of a model in a temporary file; done() removes it. cancelled: an AbortSignal
+async function modelMesh(ws, solver3d, id, cancelled) {
     const directory = await fs.mkdtemp(path.join(await fs.realpath(os.tmpdir()), 'omfdm-view-'));
     const done = () => fs.rm(directory, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); // Gmsh may still be ending
     try {
-        const { ok, error, kind, parts } = await solver3d.preview(ws, id, path.join(directory, 'model.vtu'));
+        const { ok, error, kind, parts } = await solver3d.preview(ws, id, path.join(directory, 'model.vtu'), cancelled);
         if (!ok) fail('INVALID_MODEL', error || 'The model could not be read');
         const groups = parts.map(part => ({ id: part.part, name: String(part.name), rgb: null, air: kind === 'msh' && isAir(String(part.name)) }));
         // of a .msh the elements of no named volume, which may be all of them

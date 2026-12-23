@@ -7,19 +7,40 @@ let mesh = null, header = null, beyond = null, sides = null, metrics = null, fie
 let drawn = {}; // {key, visible, faces, cells} of the surface, {sectionKey, section} of the cut
 let values = null; // what the elements are coloured by, if it is a number
 
+let current = null; // the request being answered: {id, signal}
+// Tells the page how far the request is: phase 'wait' (for the server), 'receive' (done, total in bytes) or 'prepare'.
+const report = (phase, done, total) => self.postMessage({ id: current.id, progress: { phase, done, total } });
+// Lets a message in that stops this request.
+async function pause() { await new Promise(resolve => setTimeout(resolve)); current.signal.throwIfAborted(); }
+
 async function download(url) {
-    const response = await fetch(url);
+    report('wait');
+    const response = await fetch(url, { signal: current.signal });
     if (!response.ok) throw Error((await response.json().catch(() => ({}))).error || `HTTP ${response.status}`);
-    return response.arrayBuffer();
+    // the length of a compressed answer is not that of its content
+    const total = response.headers.has('Content-Encoding') ? 0 : Number(response.headers.get('Content-Length')) || 0;
+    const whole = total ? new Uint8Array(total) : null, chunks = [], reader = response.body.getReader();
+    let done = 0, told = 0;
+    for (let next; !(next = await reader.read()).done;) {
+        if (whole) whole.set(next.value, done); else chunks.push(next.value);
+        done += next.value.length;
+        if (performance.now() - told > 100) { told = performance.now(); report('receive', done, total); }
+    }
+    if (whole && done !== total) throw Error('The answer of the server broke off');
+    return whole ? whole.buffer : new Blob(chunks).arrayBuffer();
 }
 // picture: triangles that only draw a surface: without the sides between them
 async function load({ url, format, scale, picture }) {
     mesh = beyond = sides = metrics = values = null; fields = new Map(); drawn = {}; // the old mesh goes before the new one comes
     const buffer = await download(url);
-    ({ mesh, header } = format === 'stl' ? readStl(buffer, scale) : readMesh(buffer));
-    beyond = mesh.corners === 3 ? null : neighbours(mesh);
-    sides = picture && mesh.corners === 3 ? outlines(mesh) : null;
-    metrics = quality(mesh);
+    report('prepare'); await pause();
+    const read = format === 'stl' ? readStl(buffer, scale) : readMesh(buffer);
+    await pause();
+    beyond = read.mesh.corners === 3 ? null : neighbours(read.mesh);
+    sides = picture && read.mesh.corners === 3 ? outlines(read.mesh) : null;
+    await pause();
+    metrics = quality(read.mesh);
+    ({ mesh, header } = read);
     const counts = new Map();
     for (const group of mesh.group) counts.set(group, (counts.get(group) || 0) + 1);
     return {
@@ -109,10 +130,14 @@ const operations = {
     },
 };
 
-// One request after another, in the order they came.
-let queue = Promise.resolve();
-self.onmessage = ({ data: { id, operation, input } }) => {
+// One request after another, in the order they came. {stop: true} drops those that came before it: the page expects no answer.
+let queue = Promise.resolve(), stopper = new AbortController();
+self.onmessage = ({ data: { id, operation, input, stop } }) => {
+    if (stop) { stopper.abort(); stopper = new AbortController(); return; }
+    const { signal } = stopper;
     queue = queue.then(async () => {
+        if (signal.aborted) return;
+        current = { id, signal };
         try {
             if (!mesh && operation !== 'load') throw Error('No mesh is loaded');
             const result = await operations[operation](input), transfer = result?.transfer || [];

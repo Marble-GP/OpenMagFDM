@@ -298,6 +298,24 @@ body[data-dimension="3"] .only-2d:not(.opened), body:not([data-dimension="3"]) .
 .view3d-legend strong, .view3d-legend i { grid-column:1/-1; }
 .view3d-legend i { height:10px; border-radius:3px; }
 .view3d-hint { position:absolute; inset:0; margin:auto; width:min(420px,80%); height:fit-content; text-align:center; color:var(--muted); font-size:14px; line-height:1.7; pointer-events:none; }
+.view3d-status[data-state=busy] { position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%); }
+.view3d-loading { position:absolute; inset:0; display:grid; place-items:center; background:rgba(255,255,255,.75); }
+.view3d-loading[hidden] { display:none; }
+.view3d-loading > div { display:grid; grid-template-columns:auto minmax(0,1fr) auto; align-items:center; gap:10px 12px; width:min(420px,84%); box-sizing:border-box; padding:18px 20px; background:white; border:1px solid var(--line); border-radius:9px; box-shadow:0 4px 18px rgba(24,44,61,.12); font-size:13px; color:var(--ink); }
+.view3d-loading strong { font-size:14px; overflow-wrap:anywhere; }
+.view3d-loading small { color:var(--muted); font-variant-numeric:tabular-nums; }
+.view3d-loading span { grid-column:1/-1; min-height:2.9em; line-height:1.45; color:var(--muted); font-variant-numeric:tabular-nums; }
+.view3d-loading progress { grid-column:1/-1; width:100%; height:8px; accent-color:var(--accent); }
+.view3d-loading button { grid-column:1/-1; justify-self:end; padding:6px 14px; }
+.view3d-loading[data-cover=false] { inset:10px auto auto 10px; background:none; pointer-events:none; animation:view3d-appear .15s .3s both; }
+.view3d-loading[data-cover=false] > div { width:290px; padding:10px 14px; }
+.view3d-loading[data-cover=false] span { min-height:0; }
+.view3d-loading[data-cover=false] span:empty, .view3d-loading[data-cover=false] button { display:none; }
+@keyframes view3d-appear { from { opacity:0; } }
+.spinner, .busy-text::before { content:""; display:inline-block; box-sizing:border-box; width:18px; height:18px; border:3px solid var(--accent-soft); border-top-color:var(--accent); border-radius:50%; animation:spin .9s linear infinite; }
+.busy-text::before { width:14px; height:14px; margin-right:8px; vertical-align:-2px; }
+@keyframes spin { to { transform:rotate(1turn); } }
+@media (prefers-reduced-motion:reduce) { .spinner, .busy-text::before { animation-duration:4s; } }
 .view3d-details { grid-column:1/-1; display:grid; grid-template-columns:minmax(0,1.3fr) minmax(0,1fr); gap:0 14px; align-items:start; }
 .view3d-details[hidden] { display:none; }
 .view3d-details:has(> #view3dRun[hidden]) { grid-template-columns:minmax(0,1fr); }

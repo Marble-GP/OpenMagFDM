@@ -3,7 +3,8 @@ import { AppState } from '../core/state.js';
 import { digits, mm, node, request, table, url } from '../fem3d/api.js';
 import { histogram, torqueChart } from './charts.js';
 import { css, gradient, partColour } from './colours.js';
-import { Viewer } from './viewer.js';
+import { arrived, Loading } from './loading.js';
+import { Stopped, Viewer } from './viewer.js';
 
 const el = id => document.getElementById(`view3d${id}`);
 const UNITS = { B: 'T', B_magnitude: 'T', H: 'A/m', A: 'Wb/m', J: 'A/m²', M: 'A/m', mu_r: '', energy_density: 'J/m³' };
@@ -11,7 +12,7 @@ const NAMES = { B: 'flux density B', B_magnitude: 'flux density |B|', H: 'field 
 const METRICS = { shape: ['element shape', 'shape below', .2, ''], aspect: ['longest / shortest edge', 'edge ratio above', 10, ''], size: ['element size', 'size below', null, 'mm'] };
 const AIR = [214, 224, 230];
 
-let viewer = null, workspace = null;
+let viewer = null, loading = null, workspace = null;
 let source = null;  // {type: 'result' | 'model', name}
 let info = null;    // of a result: its steps, report and torque
 let loaded = null;  // the mesh in the worker: {cells, nodes, corners, arrays, groups, volumes}
@@ -30,13 +31,14 @@ function latest(work) {
         running = true;
         do {
             again = false; done = true;
-            try { await work(); } catch (error) { done = false; status(error.message, true); }
+            try { await work(); } catch (error) { done = false; if (!(error instanceof Stopped)) status(error.message, true); }
         } while (again);
         running = false;
         return done;
     };
 }
-function status(text = '', error = false) { el('Status').textContent = text; el('Status').dataset.state = error ? 'error' : ''; }
+// 'busy' is for screen readers: the notice over the picture shows it
+function status(text = '', state = '') { el('Status').textContent = text; el('Status').dataset.state = state === true ? 'error' : state; }
 const isVisible = group => visible.get(group.name) ?? !group.air;
 const shownGroups = () => loaded.groups.filter(isVisible).map(group => group.id);
 const colourOf = group => group.rgb || (group.air ? AIR : partColour(Math.max(0, group.id)));
@@ -68,29 +70,46 @@ function meshAddress() {
     if (source.type === 'result') return { url: url(`/api/view3d/results/${name}/mesh`, step === undefined ? {} : { step }) };
     return /\.stl$/i.test(source.name) ? { url: url(`/api/models/${name}`), format: 'stl', scale: 1e-3, picture: true } : { url: url(`/api/view3d/models/${name}`), picture: true };
 }
+// What a request to the worker is at, for the notice over the picture. waiting: what the server does before it answers
+const follow = (task, what, waiting) => ({ phase, done, total }) => {
+    if (phase === 'wait') task.report(waiting);
+    else if (phase === 'receive') task.report(arrived(what, done, total), total ? done / total : undefined);
+    else task.report('Preparing the picture…');
+};
 // Reads the chosen source and step, and shows it; the camera stays from step to step.
-let wanted = null; // {source, step, fresh}
+let wanted = null; // {source, step, fresh}; null: nothing
+let asking = null; // ends the page's own request for what a result holds
+function stop() { viewer.stop(); asking?.abort(); }
 const load = latest(async () => {
-    const { source: next, step: at, fresh } = wanted;
-    status(next.type === 'result' ? 'Reading the mesh…' : /\.(stl|json|msh)$/i.test(next.name) ? `Reading ${next.name}…` : `Reading ${next.name}: a CAD model with many solids takes up to a minute…`);
+    if (!wanted) return;
+    const { source: next, fresh } = wanted, title = `Loading ${next.name}`, task = loading.start(fresh ? title : 'Loading the step', fresh);
+    status(`${title}…`, 'busy');
+    el('Canvas').setAttribute('aria-busy', 'true'); // not the page: that would silence its status
+    try { await loadWanted(task); }
+    finally { task.end(); el('Canvas').removeAttribute('aria-busy'); if (fresh) el('Hint').hidden = Boolean(loaded); }
+});
+async function loadWanted(task) {
+    const { source: next, step: at, fresh } = wanted, isCad = next.type === 'model' && !/\.(stl|json|msh)$/i.test(next.name);
     try {
         if (fresh) {
             forget();
-            source = next;
+            source = next; el('Hint').hidden = true;
             if (next.type === 'result') {
-                const { result } = await request(url(`/api/view3d/results/${encodeURIComponent(next.name)}`));
-                if (wanted.source !== next) return;
+                asking = new AbortController();
+                const { result } = await request(url(`/api/view3d/results/${encodeURIComponent(next.name)}`), { signal: asking.signal });
+                if (wanted?.source !== next) return;
                 info = result;
                 if (!info.hasMesh) { showRun(); el('Details').hidden = false; el('Quality').hidden = true; throw Error('This analysis has written no mesh. Its messages are below.'); }
             }
         }
         step = info?.steps.length ? info.steps.includes(at) ? at : info.steps[0] : undefined;
-        if (wanted.source === next && wanted.step === at) wanted.step = step;
+        if (wanted?.source === next && wanted.step === at) wanted.step = step;
         loaded = null;
-        loaded = await viewer.ask('load', meshAddress());
-    } catch (error) { if (wanted.source !== next) return; throw error; } // another choice came meanwhile
-    if (wanted.source !== next) return;
-    viewer.canvas.style.visibility = ''; el('Hint').hidden = true;
+        const mesh = await viewer.ask('load', meshAddress(), follow(task, isMeshFile(next) ? 'the mesh' : 'the model', isCad ? 'Gmsh is meshing the surfaces of the solids. A model with many solids takes up to a minute.' : 'Waiting for the server…'));
+        if (wanted?.source !== next) return;
+        loaded = mesh;
+    } catch (error) { if (wanted?.source !== next) return; throw error; } // another choice, or none, came meanwhile
+    viewer.canvas.style.visibility = '';
     viewer.mark(null); el('Element').hidden = true;
     showSteps(); showParts(); colourChoices(); showRun();
     el('Quality').hidden = el('Details').hidden = false;
@@ -98,12 +117,20 @@ const load = latest(async () => {
     const drawn = await draw();
     void count();
     if (drawn) status(); // else it says why
-});
+}
+const isMeshFile = ({ type, name }) => type === 'result' || /\.msh$/i.test(name);
 async function open(next, at) {
+    stop(); // what was chosen before
     wanted = { source: next, step: at, fresh: true };
     visible.clear(); cutAt = null; el('Cut').value = ''; el('Filter').checked = false;
     history.replaceState(null, '', `/view3d?${new URLSearchParams({ [next.type]: next.name })}`);
     await load();
+}
+// Back to an empty view, whatever it is at.
+function clear() { stop(); wanted = null; forget(); status(); }
+function cancel() {
+    clear();
+    el('Source').value = ''; history.replaceState(null, '', '/view3d'); el('Source').focus();
 }
 async function goTo(at) {
     // another source, or a later step, may still wait for its turn
@@ -193,9 +220,9 @@ function filter() {
 let again = false; // the graphics memory was lost or the last picture failed: send everything
 const draw = latest(async () => {
     if (!loaded) return;
-    const mesh = loaded, paint = colour(), cutting = plane(), only = filter(), fresh = again;
+    const mesh = loaded, paint = colour(), cutting = plane(), only = filter(), fresh = again, task = loading.start('Updating the picture');
     again = false;
-    const { range, elements } = await viewer.show({ groups: shownGroups(), plane: cutting, filter: only, colour: paint, fresh }, { plane: cutting && !cutting.whole ? cutting : null, edges: el('Edges').checked, box: Boolean(only) }).catch(error => { again = true; throw error; });
+    const { range, elements } = await viewer.show({ groups: shownGroups(), plane: cutting, filter: only, colour: paint, fresh }, { plane: cutting && !cutting.whole ? cutting : null, edges: el('Edges').checked, box: Boolean(only) }, follow(task, `the ${paint.title}`, 'Waiting for the server…')).catch(error => { again = true; throw error; }).finally(task.end);
     if (mesh !== loaded) return;
     el('FilterCount').textContent = only ? `${elements} element${elements === 1 ? '' : 's'}` : '';
     const legend = el('Legend'), [title, bar, low, high] = legend.children;
@@ -245,7 +272,7 @@ async function showElement(cell) {
         const element = await viewer.ask('element', { cell });
         viewer.mark(element, true); describe(element);
         el('Canvas').scrollIntoView({ block: 'nearest' });
-    } catch (error) { status(error.message, true); }
+    } catch (error) { if (!(error instanceof Stopped)) status(error.message, true); }
 }
 function data(target, rows) { target.replaceChildren(...rows.filter(([, text]) => text !== null && text !== undefined && text !== '').flatMap(([term, text]) => [node('dt', '', term), node('dd', '', String(text))])); }
 function describe(element) {
@@ -282,6 +309,8 @@ export function mount() {
         viewer = new Viewer(el('Canvas'), { axes: el('Axes'), onpick: element => { viewer.mark(element); describe(element); }, onlost: () => { again = true; void draw(); }, onerror: error => status(error.message, true) });
     } catch (error) { el('Hint').textContent = error.message; el('Source').disabled = true; return; }
     viewer.canvas.style.visibility = 'hidden';
+    loading = new Loading(el('Loading'));
+    on('Cancel', 'click', cancel);
     on('Source', 'change', () => { const [, type, name] = /^(\w+):(.*)$/.exec(el('Source').value) || []; if (name) void open({ type, name }); });
     on('Reload', 'click', () => { void refresh(); reload(); });
     on('Step', 'input', () => void goTo(info.steps[el('Step').value]));
@@ -301,12 +330,12 @@ export function mount() {
     for (const button of document.querySelectorAll('.view3d-views button')) button.addEventListener('click', () => viewer.view(button.dataset.view));
     metricChanged();
 }
-function reload() { if (source) { wanted = { source: { ...source }, step, fresh: true }; void load(); } }
+function reload() { if (source) { stop(); wanted = { source: { ...source }, step, fresh: true }; void load(); } }
 async function refresh() { try { await listSources(); } catch (error) { status(error.message, true); } }
 // Shows what the address names: /view3d?result=NAME or ?model=NAME
 export async function enter() {
     if (!viewer) return;
-    if (workspace !== AppState.userId) { workspace = AppState.userId; if (source) forget(); }
+    if (workspace !== AppState.userId) { workspace = AppState.userId; if (wanted) clear(); }
     const query = new URLSearchParams(location.search), type = query.has('result') ? 'result' : query.has('model') ? 'model' : null, name = type && query.get(type);
     const other = name && !(source?.type === type && source.name === name), before = !other && source?.type === 'model' ? modelTimes.get(source.name) : undefined;
     if (other) void open({ type, name });

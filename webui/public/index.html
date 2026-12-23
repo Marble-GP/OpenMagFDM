@@ -1273,6 +1273,9 @@
                         <button type="button" data-view="fit" title="Show everything">Fit</button><button type="button" data-view="iso" title="Oblique view">Iso</button><button type="button" data-view="z" title="From above, along z">Z</button><button type="button" data-view="x" title="Along x">X</button><button type="button" data-view="y" title="Along y">Y</button>
                     </div>
                     <div id="view3dLegend" class="view3d-legend" hidden><strong></strong><i></i><span></span><span></span></div>
+                    <div id="view3dLoading" class="view3d-loading" hidden>
+                        <div><i class="spinner" aria-hidden="true"></i><strong></strong><small></small><span></span><progress max="1" aria-label="Progress"></progress><button type="button" class="btn-secondary" id="view3dCancel">Cancel</button></div>
+                    </div>
                     <p id="view3dHint" class="view3d-hint">Choose a 3D result or a model file above. A finished 3D analysis is also opened by “Show in 3D” on the Jobs page.</p>
                 </div>
                 <div class="view3d-details" id="view3dDetails" hidden>

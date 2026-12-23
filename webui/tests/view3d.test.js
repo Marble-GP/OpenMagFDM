@@ -6,8 +6,9 @@ const fs = require('node:fs/promises');
 const os = require('node:os');
 const path = require('node:path');
 const express = require('express');
-const { Workspace, noLinks } = require('../automation/workspace');
+const { Workspace, noLinks, fail } = require('../automation/workspace');
 const { installView3dRoutes } = require('../automation/gui-view3d');
+const { Solver3d } = require('../automation/fem3d');
 const { isAir } = require('../automation/view3d');
 const near = (a, b, tolerance = 1e-6) => assert.ok(Math.abs(a - b) <= tolerance * Math.max(1, Math.abs(b)), `${a} instead of ${b}`);
 const module3d = name => import(`../public/js/view3d/${name}.js`);
@@ -134,6 +135,54 @@ test('STL files: binary and text, shells as parts, broken files', async () => {
     assert.throws(() => readStl(binary.buffer.slice(0, 200)), /not a readable STL/);
 });
 
+test('the 3D solver ends when its caller cancels, and does not start for one that is gone', async () => {
+    const solver = new Solver3d(() => ({ available: true, path: process.execPath })), stop = new AbortController(), begun = Date.now();
+    const endless = solver.query(['-e', 'setInterval(() => {}, 1000)'], { cancelled: stop.signal }), next = solver.query(['-e', 'console.log(1)'], { cancelled: stop.signal });
+    const both = Promise.all([assert.rejects(endless, { code: 'CANCELLED' }), assert.rejects(next, { code: 'CANCELLED' })]);
+    setTimeout(() => stop.abort(), 200);
+    await both;
+    assert.ok(Date.now() - begun < 20000 && !solver.children.size);
+    assert.equal(await solver.query(['-e', 'console.log(1)']), 1);
+});
+
+test('a client that left before its model request was handled starts no solver', async t => {
+    const base = await fs.mkdtemp(path.join(os.tmpdir(), 'omfdm-view-gone-'));
+    t.after(() => fs.rm(base, { recursive: true, force: true }));
+    let arrived, handled;
+    const came = new Promise(resolve => { arrived = resolve; }), asked = new Promise(resolve => { handled = resolve; });
+    const app = express();
+    // as the login check does, the handler comes later than the request; here after the client has gone
+    app.use((req, res, next) => { res.once('close', () => setImmediate(next)); arrived(); });
+    installView3dRoutes(app, base, async () => ({ solver3d: { async preview(ws, id, output, cancelled) { handled(cancelled.aborted); fail('CANCELLED', 'cancelled', 499); } } }));
+    const server = await new Promise(resolve => { const s = app.listen(0, '127.0.0.1', () => resolve(s)); });
+    t.after(() => server.close());
+    const leave = new AbortController();
+    const left = assert.rejects(fetch(`http://127.0.0.1:${server.address().port}/api/view3d/models/a.step?userId=user_a`, { signal: leave.signal }), { name: 'AbortError' });
+    await came; leave.abort(); await left;
+    assert.equal(await asked, true);
+});
+
+test('the progress of a download', async () => {
+    const { arrived } = await module3d('loading');
+    assert.deepEqual([arrived('the mesh', 2.51e6, 28e6), arrived('the mesh', 1200)], ['Receiving the mesh: 2.5 MB of 28 MB', 'Receiving the mesh: 1 kB']);
+});
+
+test('the notice while loading: overlapping tasks keep their own text', async () => {
+    const { Loading } = await module3d('loading');
+    const parts = Object.fromEntries(['strong', 'span', 'progress', 'small'].map(tag => [tag, { textContent: '', removeAttribute() { this.value = undefined; } }]));
+    const root = { dataset: {}, hidden: true, querySelector: tag => parts[tag] }, loading = new Loading(root), seen = () => [root.hidden, parts.strong.textContent, parts.span.textContent, parts.progress.value];
+    const load = loading.start('Loading a', true);
+    load.report('Preparing');
+    const draw = loading.start('Updating');
+    assert.deepEqual(seen(), [false, 'Loading a', 'Preparing', undefined]);
+    draw.report('Receiving', .5);
+    assert.deepEqual(seen(), [false, 'Loading a', 'Receiving', .5]);
+    draw.end();
+    assert.deepEqual(seen(), [false, 'Loading a', 'Preparing', undefined]);
+    load.end();
+    assert.equal(root.hidden, true);
+});
+
 test('colour tables', async () => {
     const { lookup, partColour } = await module3d('colours');
     for (const name of ['magnitude', 'signed', 'badHigh', 'badLow']) assert.ok(lookup(name).length === 256 && lookup(name).flat().every(v => Number.isInteger(v) && v >= 0 && v <= 255));
@@ -173,8 +222,13 @@ test('results and model files go to the browser as meshes and fields', async t =
     await run('flat', { 'fem_report.json': JSON.stringify({ engine: 'fem' }) });
     await fs.writeFile(await ws.resolve('models/a.step', { create: true }), 'step');
 
+    let waiting = null; // called when the solver starts, for a preview that ends only when it is cancelled
     let folder = null, answer = { ok: true, kind: 'cad', cells: 'triangles', parts: [{ part: 1, name: '1' }] };
-    const solver3d = { async preview(at, id, output) { assert.equal(id, 'models/a.step'); folder = path.dirname(output); if (answer.ok) await fs.writeFile(output, vtu(triangles, [['part', 'Int32', 1, Int32Array.of(1, 1)]])); return answer; } };
+    const solver3d = { async preview(at, id, output, cancelled) {
+        assert.equal(id, 'models/a.step'); folder = path.dirname(output);
+        if (waiting) { waiting(); await new Promise(resolve => cancelled.addEventListener('abort', resolve)); fail('CANCELLED', 'cancelled', 499); }
+        if (answer.ok) await fs.writeFile(output, vtu(triangles, [['part', 'Int32', 1, Int32Array.of(1, 1)]])); return answer;
+    } };
     const app = express();
     installView3dRoutes(app, base, async () => ({ solver3d }));
     const server = await new Promise(resolve => { const s = app.listen(0, '127.0.0.1', () => resolve(s)); });
@@ -188,7 +242,10 @@ test('results and model files go to the browser as meshes and fields', async t =
 
     const { result } = await (await get('/results/full')).json();
     assert.deepEqual([result.steps, result.hasMesh, result.sectionOnly, result.report.warnings, result.torque], [[0, 2], true, false, ['careful'], [{ step: 0, angle: 0, torque: 1.5, converged: true }, { step: 1, angle: 5, torque: 2.5, converged: false }]]);
-    const read = readMesh(await (await get('/results/full/mesh?step=2')).arrayBuffer());
+    // the length is known beforehand, for the progress in the browser
+    const answered = await get('/results/full/mesh?step=2'), whole = await answered.arrayBuffer(), read = readMesh(whole);
+    assert.equal(answered.headers.get('Content-Length'), String(whole.byteLength));
+    assert.equal((await get('/results/full/field?step=2&field=B')).headers.get('Content-Length'), String(4 * 3 * n));
     assert.deepEqual([read.header.cells, read.header.arrays, read.header.groups.map(g => [g.id, g.rgb ?? null, g.air])], [n, [{ name: 'B', components: 3 }], [[-1, null, true], [0, [1, 2, 3], false]]]);
     assert.deepEqual([...read.mesh.points], [...mesh.points]); assert.deepEqual([...read.mesh.connectivity], [...mesh.connectivity]); assert.deepEqual([...read.mesh.group], [...mesh.group].map(k => k - 1));
     assert.deepEqual([...new Float32Array(await (await get('/results/full/field?step=2&field=B')).arrayBuffer())], [...Float32Array.from(B)]);
@@ -213,6 +270,12 @@ test('results and model files go to the browser as meshes and fields', async t =
     const model = readMesh(await (await get('/models/a.step')).arrayBuffer());
     assert.deepEqual([[...model.mesh.group], model.header.groups.map(g => g.id)], [[1, 1], [-1, 1]]);
     // the temporary file goes after the answer
+    for (let k = 0; k < 50 && await fs.stat(folder).catch(() => null); ++k) await new Promise(resolve => setTimeout(resolve, 20));
+    await assert.rejects(fs.stat(folder), { code: 'ENOENT' });
+    // a client that goes away ends the solver, and the temporary files go
+    const leave = new AbortController(), started = new Promise(resolve => { waiting = resolve; });
+    const left = assert.rejects(fetch(`http://127.0.0.1:${server.address().port}/api/view3d/models/a.step?userId=user_a`, { signal: leave.signal }), { name: 'AbortError' });
+    await started; waiting = null; leave.abort(); await left;
     for (let k = 0; k < 50 && await fs.stat(folder).catch(() => null); ++k) await new Promise(resolve => setTimeout(resolve, 20));
     await assert.rejects(fs.stat(folder), { code: 'ENOENT' });
     // a mesh without named volumes is shown; a volume called air is not at first
