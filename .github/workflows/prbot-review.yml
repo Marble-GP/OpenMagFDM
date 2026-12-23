@@ -8,7 +8,8 @@
 #   github.event.pull_request.base.sha は PR 作成時のベースのまま更新されないため使わない
 #   （使うと、main で prbot を更新しても既存 PR では古いランナーが動き続ける）。
 # - PR のコードはチェックアウトも実行もしない。差分は gh pr diff、PR 適用後のファイルは
-#   GitHub API でテキストとして取得するだけ。
+#   GitHub API でテキストとして取得するだけ。GitHub が差分を返さない大きな PR では、
+#   使い捨ての bare リポジトリにコミットを取得して git diff で作る（作業ツリーには展開しない）。
 # - フォークからの PR には Secrets と書き込みトークンを与えないため、既定でスキップする。
 #   （フォーク PR もレビューしたい場合は if 条件を外す前に必ず脅威モデルを確認すること）
 name: prbot PR Review
@@ -27,7 +28,7 @@ jobs:
       github.event.pull_request.draft == false &&
       github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
-    timeout-minutes: 105
+    timeout-minutes: 330
     steps:
       - name: Checkout trusted default-branch commit
         uses: actions/checkout@v4

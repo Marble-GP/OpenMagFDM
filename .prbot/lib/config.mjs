@@ -22,6 +22,8 @@ export function defaultConfig() {
     skipDrafts: true,
     maxDiffChars: 120000,
     excludePaths: [],
+    // PR で削除されたときだけレビュー対象外にするパス（変更されたときはレビューする）
+    excludeDeletedPaths: [],
     timeoutMinutes: 15,
     // 差分が maxDiffChars を超えたときに分割してレビューする最大回数（OpenCode の実行回数）
     maxChunks: 5,
@@ -42,6 +44,9 @@ export function validateConfig(config) {
   const merged = { ...defaultConfig(), ...config };
   if (!Array.isArray(merged.excludePaths) || !merged.excludePaths.every((p) => typeof p === "string")) {
     throw new Error("設定の excludePaths は文字列の配列で指定してください");
+  }
+  if (!Array.isArray(merged.excludeDeletedPaths) || !merged.excludeDeletedPaths.every((p) => typeof p === "string")) {
+    throw new Error("設定の excludeDeletedPaths は文字列の配列で指定してください");
   }
   if (!Number.isInteger(merged.maxDiffChars) || merged.maxDiffChars < 1000) {
     throw new Error("設定の maxDiffChars は 1000 以上の整数で指定してください");

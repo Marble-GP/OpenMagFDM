@@ -5,9 +5,11 @@ export const MARKER = "<!-- prbot:review -->";
 // GitHub のコメント本文の上限は 65536 文字。余裕を持たせる
 export const MAX_BODY_CHARS = 60000;
 // 指示文に載せるファイル一覧の上限（巨大 PR で指示文が膨らまないように）
-const MAX_LISTED_FILES = 200;
+const MAX_LISTED_FILES = 400;
 // 統合パスに渡す parts.md の、1 パートあたりのレビュー本文の上限
 const MAX_DIGEST_PART_CHARS = 30000;
+// 同じく、全パートのレビュー本文の合計の上限（パート数が多くてもモデルの入力に収まるように）
+const MAX_DIGEST_TOTAL_CHARS = 200000;
 
 function formatPart(e, language) {
   if (e.parts <= 1) return e.path;
@@ -27,7 +29,7 @@ function listFiles(paths) {
  * headFiles: { dir, paths } PR 適用後のファイルの置き場所（読めるファイル）
  * crosscheck: { open: [question] } パート間の共有ボード（分割時のみ）
  */
-export function buildInstructions({ language, meta, truncated, excludedFiles, chunk, headFiles, crosscheck }) {
+export function buildInstructions({ language, meta, truncated, excludedFiles, chunk, headFiles, crosscheck, deletedFiles = [] }) {
   const body = (meta.body ?? "").slice(0, 4000);
   const en = language === "en";
   const notes = [];
@@ -142,6 +144,7 @@ export function buildInstructions({ language, meta, truncated, excludedFiles, ch
   return [
     ...header, ...metaLines, ...chunkLines,
     ...headFilesLines(headFiles, en),
+    ...deletedFilesLines(deletedFiles, en),
     ...(crosscheck ? crosscheckLines(crosscheck, language) : []),
   ].join("\n");
 }
@@ -175,6 +178,15 @@ function headFilesLines(headFiles, en) {
         ]),
     ...listFiles(headFiles.paths.map((p) => `${dir}${p}`)),
   ];
+}
+
+/** PR で削除されるファイル。ベースのチェックアウトには残っているため、現存すると誤解しないように伝える */
+function deletedFilesLines(deletedFiles, en) {
+  if (deletedFiles.length === 0) return [];
+  return ["", en
+    ? "This PR DELETES the following files. They still exist at their normal paths only because the pre-PR version is checked out: treat them as gone."
+    : "次のファイルはこの PR で削除されます。通常のパスに残っているのは PR 適用前の内容なので、適用後は存在しないものとして扱ってください:",
+  ...listFiles(deletedFiles)];
 }
 
 /** 共有ボード（パート間の確認事項）の書き方と、これまでの未回答の質問 */
@@ -218,7 +230,7 @@ function crosscheckLines({ open = [] }, language) {
  * 各パートの結果は別ファイル（parts.md）として添付する。
  */
 export function buildIntegrationInstructions({
-  language, meta, parts, questions = [], skippedFiles = [], partialFiles = [], excludedFiles = 0, headFiles,
+  language, meta, parts, questions = [], skippedFiles = [], partialFiles = [], excludedFiles = 0, headFiles, deletedFiles = [],
 }) {
   const en = language === "en";
   const failed = parts.filter((p) => p.error).map((p) => p.index);
@@ -270,19 +282,20 @@ export function buildIntegrationInstructions({
   if (excludedFiles > 0) {
     lines.push(en ? `${excludedFiles} file(s) were excluded from review by configuration.` : `${excludedFiles} 件のファイルは設定によりレビュー対象外です。`);
   }
-  return [...lines, ...headFilesLines(headFiles, en)].join("\n");
+  return [...lines, ...headFilesLines(headFiles, en), ...deletedFilesLines(deletedFiles, en)].join("\n");
 }
 
 /** 統合パスに添付する parts.md の内容 */
 export function buildPartsDigest({ language, parts, questions = [] }) {
   const en = language === "en";
   const out = [];
+  const perPart = Math.min(MAX_DIGEST_PART_CHARS, Math.floor(MAX_DIGEST_TOTAL_CHARS / Math.max(1, parts.length)));
   for (const p of parts) {
     out.push(`## ${en ? "Part" : "パート"} ${p.index}/${p.total}`, "");
     out.push(`${en ? "Files" : "対象"}: ${p.entries.map((e) => formatPart(e, language)).join(", ")}`, "");
     out.push(p.error
       ? (en ? `(review failed: ${p.error})` : `（レビュー失敗: ${p.error}）`)
-      : clip(String(p.review ?? "").trim(), MAX_DIGEST_PART_CHARS, language), "");
+      : clip(String(p.review ?? "").trim(), perPart, language), "");
   }
   out.push(`## ${en ? "Cross-part questions" : "パート間の確認事項"}`, "");
   out.push(questions.length > 0 ? formatQuestions(questions, language) : (en ? "(none)" : "（なし）"));

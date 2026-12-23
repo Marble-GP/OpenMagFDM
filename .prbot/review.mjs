@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // prbot review runner
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join, relative, resolve, sep } from "node:path";
 import { parseArgs } from "node:util";
 
@@ -9,6 +9,7 @@ import { CrosscheckBoard, parseCrosscheck } from "./lib/crosscheck.mjs";
 import { buildChunks, filterDiff, splitDiff } from "./lib/diff.mjs";
 import { fetchHeadFiles } from "./lib/headfiles.mjs";
 import { buildInstructions, buildIntegrationInstructions, buildPartsDigest, buildReviewBody } from "./lib/prompt.mjs";
+import { fetchPrDiff } from "./lib/prdiff.mjs";
 import { must, sh } from "./lib/shell.mjs";
 
 // OpenCode 子プロセスへ渡してよい環境変数の許可リスト。
@@ -109,8 +110,11 @@ export async function runReview(options) {
     return { skipped: true, reason: "draft" };
   }
 
-  const rawDiff = must("gh", ["pr", "diff", String(pr), "--repo", config.repo], { env: ghEnv }).stdout;
-  const filtered = filterDiff(rawDiff, config.excludePaths);
+  const { text: rawDiff, local } = fetchPrDiff({
+    repo: config.repo, pr, baseRefName: meta.baseRefName, headSha: meta.headRefOid, env: ghEnv,
+  });
+  if (local) log("GitHub が差分を返せない大きさのため、マージベースと head のコミットから差分を作りました");
+  const filtered = filterDiff(rawDiff, config.excludePaths, config.excludeDeletedPaths);
   if (!filtered.text.trim()) {
     log(`PR #${meta.number} にレビュー対象の差分がないためスキップします`);
     return { skipped: true, reason: "no-diff" };
@@ -195,7 +199,7 @@ export async function runReview(options) {
           index: part.index, total, needed: plan.totalChunks, entries: chunk.entries,
           allFiles: plan.files, skippedFiles: plan.skippedFiles,
         },
-        headFiles,
+        headFiles, deletedFiles: filtered.deletedFiles,
         crosscheck: total > 1 ? { open: board.openFor(part.index) } : undefined,
       }), "utf8");
       writeFileSync(diffPath, chunk.text, "utf8");
@@ -238,6 +242,7 @@ export async function runReview(options) {
         writeFileSync(instructionsPath, buildIntegrationInstructions({
           language: config.language, meta, parts, questions: board.all(),
           skippedFiles: plan.skippedFiles, partialFiles: plan.partialFiles, excludedFiles: filtered.excluded, headFiles,
+          deletedFiles: filtered.deletedFiles,
         }), "utf8");
         writeFileSync(digestPath, buildPartsDigest({ language: config.language, parts, questions: board.all() }), "utf8");
         log(`統合パスを実行中（パート ${total} 件、確認事項 ${board.all().length} 件）`);
@@ -252,6 +257,16 @@ export async function runReview(options) {
           integrated = review ? { review } : { error: en ? "empty output" : "出力が空でした" };
         }
         if (integrated.error) log(`統合パス: ${integrated.error}（パート別の結果を投稿します）`);
+      }
+    }
+
+    // 投稿する本文ではパート別の結果が大きく省略されることがあるため、Actions ではジョブサマリーにも残す
+    if (total > 1 && process.env.GITHUB_STEP_SUMMARY) {
+      try {
+        appendFileSync(process.env.GITHUB_STEP_SUMMARY,
+          buildPartsDigest({ language: config.language, parts, questions: board.all() }), "utf8");
+      } catch (e) {
+        log(`ジョブサマリーに書き込めませんでした: ${e.message}`);
       }
     }
 
