@@ -1158,8 +1158,9 @@
             <a class="tab" role="tab" id="nav-run" aria-controls="tab-run" aria-selected="false" data-tab="run" href="/run">02 · Model & Run<small>Prepare inputs & calculate</small></a>
             <a class="tab" role="tab" id="nav-jobs" aria-controls="tab-jobs" aria-selected="false" data-tab="jobs" href="/jobs">03 · Jobs<small>Queue, progress &amp; history</small></a>
             <a class="tab" role="tab" id="nav-dashboard" aria-controls="tab-dashboard" aria-selected="false" data-tab="dashboard" href="/results">04 · Results<small>Fields, waveforms & inspection</small></a>
-            <a class="tab" role="tab" id="nav-files" aria-controls="tab-files" aria-selected="false" data-tab="files" href="/files">05 · Files<small>Manage, import & export</small></a>
-            <a class="tab" role="tab" id="nav-integrations" aria-controls="tab-integrations" aria-selected="false" data-tab="integrations" href="/integrations">06 · Help &amp; Integrations<small>Local MCP connections &amp; activity</small></a>
+            <a class="tab" role="tab" id="nav-view3d" aria-controls="tab-view3d" aria-selected="false" data-tab="view3d" href="/view3d">05 · 3D View<small>Models, meshes &amp; 3D fields</small></a>
+            <a class="tab" role="tab" id="nav-files" aria-controls="tab-files" aria-selected="false" data-tab="files" href="/files">06 · Files<small>Manage, import & export</small></a>
+            <a class="tab" role="tab" id="nav-integrations" aria-controls="tab-integrations" aria-selected="false" data-tab="integrations" href="/integrations">07 · Help &amp; Integrations<small>Local MCP connections &amp; activity</small></a>
         </div>
         <div class="workspace-context" aria-label="Current workspace context">
             <strong id="workspaceConfig">Loading configuration…</strong>
@@ -1213,6 +1214,92 @@
                 </section>
             </div>
             <section class="workspace-card"><h3>Workspace activity</h3><p>Saved-file changes are reported here. Your editor draft and current image are never replaced automatically. Reload a changed file explicitly; a stale save is rejected.</p><button id="mcpRefreshActivity" class="btn-secondary">Refresh activity</button><div id="mcpActivity" aria-live="polite"></div></section>
+        </div>
+        <div class="tab-content" id="tab-view3d">
+            <div class="view3d">
+                <div class="view3d-bar">
+                    <label for="view3dSource">Show</label>
+                    <select id="view3dSource"><option value="">Choose a 3D result or model…</option></select>
+                    <button type="button" class="btn-secondary" id="view3dReload" title="Read the list and what is shown again">Reload</button>
+                    <span id="view3dSteps" class="view3d-steps" hidden>
+                        <button type="button" class="btn-secondary" id="view3dPrevious" aria-label="Previous step">◀</button>
+                        <input type="range" id="view3dStep" min="0" max="0" step="1" aria-label="Step">
+                        <button type="button" class="btn-secondary" id="view3dNext" aria-label="Next step">▶</button>
+                        <output id="view3dStepText" for="view3dStep"></output>
+                    </span>
+                    <span id="view3dStatus" class="view3d-status" role="status"></span>
+                </div>
+                <aside class="view3d-side" aria-label="What is drawn">
+                    <section>
+                        <h3>Parts <button type="button" class="view3d-link" id="view3dAll">all</button> <button type="button" class="view3d-link" id="view3dNone">none</button> <button type="button" class="view3d-link" id="view3dSolid">without air</button></h3>
+                        <ul id="view3dParts" class="view3d-parts"></ul>
+                        <p id="view3dNote" class="view3d-note" hidden></p>
+                    </section>
+                    <section>
+                        <h3>Colour</h3>
+                        <select id="view3dColour" aria-label="Colour by"></select>
+                        <select id="view3dComponent" aria-label="Component" hidden>
+                            <option value="magnitude">magnitude</option><option value="x">x</option><option value="y">y</option><option value="z">z</option>
+                            <option value="r">radial</option><option value="t">tangential</option>
+                        </select>
+                        <div id="view3dRange" class="view3d-range" hidden>
+                            <label><input type="checkbox" id="view3dAuto" checked> automatic range</label>
+                            <label>from <input type="number" step="any" id="view3dLow"></label><label>to <input type="number" step="any" id="view3dHigh"></label>
+                        </div>
+                        <label><input type="checkbox" id="view3dEdges" checked> edges</label>
+                    </section>
+                    <section>
+                        <h3>Cut</h3>
+                        <select id="view3dCut" aria-label="Cutting plane">
+                            <option value="">no cut</option><option value="x">across x</option><option value="y">across y</option><option value="z">across z</option>
+                            <option value="axis">through the z axis</option>
+                        </select>
+                        <div id="view3dCutOptions" hidden>
+                            <input type="range" id="view3dCutAt" min="0" max="1000" value="500" aria-label="Position of the cut">
+                            <label><span id="view3dCutUnit">at</span> <input type="number" step="any" id="view3dCutValue" aria-label="Position of the cut as a number"> <span id="view3dCutSuffix">mm</span></label>
+                            <label><input type="checkbox" id="view3dFlip"> keep the other side</label>
+                            <label><input type="checkbox" id="view3dWhole"> whole elements</label>
+                        </div>
+                    </section>
+                    <section id="view3dElement" hidden>
+                        <h3>Element <button type="button" class="view3d-link" id="view3dElementClose">clear</button></h3>
+                        <dl id="view3dElementData" class="view3d-data"></dl>
+                    </section>
+                </aside>
+                <div class="view3d-stage">
+                    <canvas id="view3dCanvas" tabindex="0" aria-label="3D view. Drag to turn, Shift and drag to move, wheel to zoom, click an element for its data."></canvas>
+                    <svg id="view3dAxes" class="view3d-axes" viewBox="-40 -40 80 80" aria-hidden="true"></svg>
+                    <div class="view3d-views" role="group" aria-label="View from">
+                        <button type="button" data-view="fit" title="Show everything">Fit</button><button type="button" data-view="iso" title="Oblique view">Iso</button><button type="button" data-view="z" title="From above, along z">Z</button><button type="button" data-view="x" title="Along x">X</button><button type="button" data-view="y" title="Along y">Y</button>
+                    </div>
+                    <div id="view3dLegend" class="view3d-legend" hidden><strong></strong><i></i><span></span><span></span></div>
+                    <p id="view3dHint" class="view3d-hint">Choose a 3D result or a model file above. A finished 3D analysis is also opened by “Show in 3D” on the Jobs page.</p>
+                </div>
+                <div class="view3d-details" id="view3dDetails" hidden>
+                    <section class="workspace-card" id="view3dQuality" aria-labelledby="view3dQualityHeading">
+                        <h2 id="view3dQualityHeading">Mesh</h2>
+                        <p id="view3dMeshText" class="page-intro"></p>
+                        <div id="view3dQualityBody">
+                            <div class="view3d-filter">
+                                <label for="view3dMetric">Quality</label>
+                                <select id="view3dMetric"><option value="shape">shape (1 = regular, 0 = flat)</option><option value="aspect">longest / shortest edge</option><option value="size">element size</option></select>
+                                <label><input type="checkbox" id="view3dFilter"> show only elements with <span id="view3dFilterText">shape below</span></label>
+                                <input type="number" step="any" id="view3dLimit" aria-label="Limit of the filter"> <span id="view3dLimitUnit"></span> <strong id="view3dFilterCount" role="status"></strong>
+                            </div>
+                            <div id="view3dHistogram"></div>
+                            <div id="view3dGroups"></div>
+                            <h3>Worst elements</h3>
+                            <div id="view3dWorst"></div>
+                        </div>
+                    </section>
+                    <section class="workspace-card" id="view3dRun" aria-labelledby="view3dRunHeading">
+                        <h2 id="view3dRunHeading">Analysis</h2>
+                        <dl id="view3dRunData" class="view3d-data"></dl>
+                        <ul id="view3dWarnings" class="view3d-warnings"></ul>
+                        <div id="view3dTorque"></div>
+                    </section>
+                </div>
+            </div>
         </div>
         <div class="tab-content" id="tab-jobs">
             <p class="page-intro">Analyses of workspace <strong id="jobsWorkspace"></strong>, started here or by a connected agent. They go on when this page is closed. <span id="jobsConnection" role="status"></span></p>
@@ -1436,6 +1523,7 @@
                     </div>
                     <div id="solverStatus"></div>
                     <div id="runJobs"></div>
+                    <p id="model3dResult" class="only-3d"></p>
                     <div id="model3dCheck" class="only-3d"></div>
                     <p><span id="jobsOverview" role="status">Connecting to the job service…</span> <a href="/jobs" onclick="switchTab('jobs'); return false;">Queue, logs and finished jobs</a></p>
                     <p id="jobsResultNotice" role="status"></p>

@@ -9,6 +9,7 @@ import { clearFilePreview, showOutputPreview } from './preview.js';
 import { ResultImprovements } from '../results/result-notes.js';
 import { ensurePage, switchTab } from '../router.js';
 import { refreshImageList } from '../run/image-list.js';
+import { openView3d } from '../shell/open-view3d.js';
 import { refreshResultsList, updateCustomSelectDisplay } from '../shell/result-list.js';
 import { Workbench } from '../shell/workbench.js';
 
@@ -125,9 +126,8 @@ function userFileHtml(file) {
     const detail = file.category === 'results'
         ? `${file.kind === 'result3d' ? '3D, ' : ''}${file.steps || 0} step(s) · ${size} · ${date}`
         : `${size} · ${date}`;
-    // 3D models and 3D results have no view here (automation clients and ParaView read them).
-    const open = file.category === 'models' || file.kind === 'result3d' ? ''
-        : `<button class="btn-secondary btn-small" onclick="fileManagerOpen(this)">${file.category === 'results' ? 'Preview' : 'Open'}</button>`;
+    const in3d = file.category === 'models' || file.kind === 'result3d';
+    const open = `<button class="btn-secondary btn-small" onclick="fileManagerOpen(this)">${in3d ? 'Show in 3D' : file.category === 'results' ? 'Preview' : 'Open'}</button>`;
     const download = file.category === 'results' ? ''
         : `<button class="btn-secondary btn-small" onclick="fileManagerDownload(this)">Download</button>`;
     const checked = AppState.userFileSelection.has(userFileKey(file)) ? ' checked' : '';
@@ -219,6 +219,8 @@ export async function fileManagerOpen(button) {
             const library = await import('../config/material-library.js');
             await library.openLibraryManager();
             await library.selectLibraryFile(file.name);
+        } else if (file.category === 'models' || AppState.userFiles.some(f => f.kind === 'result3d' && f.name === file.name)) {
+            await openView3d(`${file.category}/${file.name}`);
         } else if (file.category === 'results') {
             await showOutputPreview(file.name);
         }

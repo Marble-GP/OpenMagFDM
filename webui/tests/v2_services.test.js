@@ -24,7 +24,7 @@ test('shared sessions enforce workspace ownership, CSRF, disable and restart per
     const url=`http://127.0.0.1:${server.address().port}`,origin=url.replace('http:','https:');
     assert.equal((await fetch(url+'/private/wa')).status,401);
     // A page URL goes to the login page, which returns to it; the start page needs no return address.
-    for(const [page,target] of [['/','/login.html'],['/results','/login.html?next=%2Fresults'],['/results/','/login.html?next=%2Fresults']]) {
+    for(const [page,target] of [['/','/login.html'],['/results','/login.html?next=%2Fresults'],['/results/','/login.html?next=%2Fresults'],['/view3d?result=a%20b','/login.html?next=%2Fview3d%3Fresult%3Da%2520b']]) {
         const response=await fetch(url+page,{redirect:'manual'});
         assert.equal(response.status,302);assert.equal(response.headers.get('location'),target);
     }
@@ -164,4 +164,11 @@ test('result backup round trip retains frozen inputs at an external results root
     assert.equal((await target.read('results/run/.inputs/model.png',{text:true})).content,'original input bytes');
     await assert.rejects(()=>target.resolve('results/.mcp-transfers/private'),{code:'INVALID_PATH'});
     await assert.rejects(()=>target.resolve('configs/run/.inputs/private'),{code:'INVALID_PATH'});
+});
+
+test('the login returns to every page and what it shows, and to nothing else',async()=>{
+    const source=await fs.readFile(path.join(__dirname,'../public/login.js'),'utf8'),pattern=/location\.replace\(\/(.+)\/\.test\(next\)/.exec(source)[1],accepts=next=>new RegExp(pattern).test(next);
+    for(const page of require('../automation/pages'))assert.ok(accepts(page),page);
+    assert.ok(accepts('/view3d?'+new URLSearchParams({result:'run 1 (ä)~*'})));
+    for(const next of ['//evil.example','/\\evil.example','https://evil.example','/view3d?//<x>','/a/b',''])assert.equal(accepts(next),false,next);
 });

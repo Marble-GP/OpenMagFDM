@@ -36,7 +36,7 @@ export function table(columns, rows) {
 }
 export { node };
 
-const digits = value => Number(value.toPrecision(4)).toString();
+export const digits = value => Number(value.toPrecision(4)).toString();
 // lengths in millimetres
 export const mm = metres => digits(metres * 1000);
 export const range = (low, high) => `${mm(low)} to ${mm(high)}`;

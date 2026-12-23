@@ -4,7 +4,7 @@ export const ApiSession = (() => {
     const originalFetch = window.fetch.bind(window);
     let identity = null;
     // Come back to this page after the login.
-    const login = () => location.replace('/login.html?next=' + encodeURIComponent(location.pathname));
+    const login = () => location.replace('/login.html?next=' + encodeURIComponent(location.pathname + location.search));
     const ready = originalFetch('/api/auth/me').then(async response=>{
         if(response.status===401){login();throw Error('Login required');}
         if(!response.ok)throw Error('Session unavailable');

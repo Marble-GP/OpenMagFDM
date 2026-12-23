@@ -49,6 +49,7 @@ step:
 | `pages/` | one entry per page: `handlers`, `init()` (first visit), `enter()` (every visit) |
 | `fem3d/` | what the 3D parts of several pages share |
 | `config/`, `run/`, `jobs/`, `results/`, `plots/`, `files/` | the features of the pages |
+| `view3d/` | the page 3D View: `page.js` (controls), `viewer.js`, `renderer.js` (WebGL 2), `camera.js`; `worker.js` with `mesh.js` and `stl.js` does the geometry in a module worker |
 
 - A page is imported on its first visit. Code of another page is reached with
   `await switchTab(...)` or `ensurePage(...)` and a dynamic `import()`, not with a
@@ -60,7 +61,8 @@ step:
 
 `tests/ui_modules.test.js` checks these rules. Unit tests run single functions with
 stubs through `tests/helpers/ui-source.cjs`. With Chrome and Edge installed,
-`tests/browser_release_smoke.cjs` drives the real pages.
+`tests/browser_release_smoke.cjs` drives the real pages and
+`tests/browser_3d_smoke.cjs` 3D analyses and their view with the real `MagFEM3D`.
 
 ## Development checks
 

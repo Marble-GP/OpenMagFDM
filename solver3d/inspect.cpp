@@ -2,10 +2,14 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <fstream>
 #include <random>
+#include <sstream>
 #include "gmsh_machine.h"
 #include "section_geometry.h"
+#include "section_mesh.h"
 #include "tet_mesh.h"
+#include "vtu.h"
 
 namespace omfdm::d3 {
 namespace {
@@ -156,9 +160,14 @@ struct TemporaryFolder {
     TemporaryFolder& operator=(const TemporaryFolder&) = delete;
 };
 
-Json inspectCad(const fs::path& file, const std::string& hint) {
+fs::path needGmsh(const std::string& hint) {
     const fs::path gmsh = findGmsh(hint);
     require(!gmsh.empty(), "gmsh was not found: set OMFDM_GMSH, or put gmsh on the PATH");
+    return gmsh;
+}
+
+Json inspectCad(const fs::path& file, const std::string& hint) {
+    const fs::path gmsh = needGmsh(hint);
     GmshGeometry geometry;
     geometry.step = file;
     TemporaryFolder work;
@@ -168,16 +177,144 @@ Json inspectCad(const fs::path& file, const std::string& hint) {
                           {"vertex_r_min", s.vertexR0}, {"vertex_r_max", s.vertexR1}});
     return {{"kind", "cad"}, {"solids", solids}};
 }
-} // namespace
 
-Json inspectModel(const fs::path& file, const std::string& gmsh) {
+// ---- pictures ----
+struct Triangles {
+    std::vector<double> points;
+    std::vector<int64_t> corners;
+    std::vector<int32_t> part;
+    void write(const fs::path& vtu) const {
+        const size_t n = part.size();
+        require(n > 0, "The model has no faces to show");
+        std::vector<int64_t> offsets(n);
+        for (size_t t = 0; t < n; ++t) offsets[t] = int64_t(3 * (t + 1));
+        writeVtu(vtu, points, n, corners, offsets, std::vector<uint8_t>(n, 5), {vtuArray("part", "Int32", 1, part)});
+    }
+};
+
+Json previewPolygons(const fs::path& file, const fs::path& vtu) {
+    const SectionOutline outline = polygonSection(readJson(file));
+    Extent domain;
+    for (const auto& c : outline.domain) addCurve(domain, c);
+    ArrangementOptions options;
+    options.deflection = 2e-5 * std::hypot(domain.hi[0] - domain.lo[0], domain.hi[1] - domain.lo[1]);
+    const Arrangement arr = buildArrangement(outline, nullptr, options);
+    const TriMesh2D m = plainSection(arr);
+    Triangles out;
+    for (const auto& p : m.nodes) out.points.insert(out.points.end(), {p[0], p[1], 0.0});
+    for (size_t t = 0; t < m.triangles.size(); ++t) {
+        for (int v : m.triangles[t]) out.corners.push_back(v);
+        out.part.push_back(arr.faces[size_t(m.region[t])].part);
+    }
+    out.write(vtu);
+    Json parts = Json::array();
+    for (size_t k = 0; k < outline.parts.size(); ++k) {
+        const Json& data = outline.parts[k].data;
+        std::string name = std::to_string(k);
+        for (const char* own : {"name", "role", "winding", "phase", "pole"})
+            if (data.is_object() && data.contains(own)) name += " " + (data[own].is_string() ? data[own].get<std::string>() : data[own].dump());
+        parts.push_back({{"part", k}, {"name", name}});
+    }
+    return {{"kind", "polygons"}, {"cells", "triangles"}, {"parts", parts}};
+}
+
+Json previewMesh(const fs::path& file, const fs::path& vtu) {
+    const TetMesh m = readGmsh(file);
+    Json parts = Json::array();
+    std::map<int, int> number; // group -> part
+    for (const auto& [g, name] : m.volumeNames) {
+        number[g] = int(parts.size());
+        parts.push_back({{"part", number[g]}, {"name", name}});
+    }
+    std::vector<double> part(m.tetrahedra(), -1);
+    for (size_t t = 0; t < part.size(); ++t)
+        for (int g : m.groupsOfTet(t))
+            if (number.count(g)) {
+                part[t] = number[g];
+                break;
+            }
+    writeTetVtu(vtu, m, {}, {{"part", &part}});
+    return {{"kind", "msh"}, {"cells", "tetrahedra"}, {"parts", parts}};
+}
+
+// Every solid's faces as Gmsh triangulates them: a physical surface per solid, read back from the ASCII format 2.2, which
+// lists a triangle once for each of its physical groups.
+Json previewCad(const fs::path& file, const fs::path& vtu, const std::string& hint) {
+    const fs::path gmsh = needGmsh(hint);
+    TemporaryFolder work;
+    GmshGeometry geometry;
+    geometry.step = file;
+    const std::vector<GmshSolid> solids = probeGmsh(gmsh, geometry, work.path);
+    writeSurfaceMesh(gmsh, geometry, solids, work.path);
+    std::ifstream in(work.path / "surface.msh");
+    const auto seek = [&](const std::string& section) {
+        std::string line;
+        while (std::getline(in, line))
+            if (line.rfind(section, 0) == 0) return;
+        throw std::runtime_error("Gmsh gave no surface mesh of the model");
+    };
+    Triangles out;
+    std::map<long long, int64_t> node;
+    size_t n = 0;
+    seek("$Nodes");
+    in >> n;
+    for (size_t k = 0; k < n; ++k) {
+        long long tag;
+        double x[3];
+        in >> tag >> x[0] >> x[1] >> x[2];
+        node[tag] = int64_t(k);
+        out.points.insert(out.points.end(), x, x + 3);
+    }
+    seek("$Elements");
+    in >> n;
+    for (size_t k = 0; k < n; ++k) {
+        long long tag, v[3];
+        int type = 0, tags = 0, group = 0, other = 0;
+        in >> tag >> type >> tags >> group;
+        require(bool(in) && tags >= 1, "Cannot read Gmsh's surface mesh");
+        for (int i = 1; i < tags; ++i) in >> other;
+        std::string rest;
+        if (type != 2) {
+            std::getline(in, rest);
+            continue;
+        }
+        in >> v[0] >> v[1] >> v[2];
+        require(bool(in) && node.count(v[0]) && node.count(v[1]) && node.count(v[2]), "Cannot read Gmsh's surface mesh");
+        for (long long i : v) out.corners.push_back(node[i]);
+        out.part.push_back(group - 1);
+    }
+    out.write(vtu);
+    Json parts = Json::array();
+    for (size_t k = 0; k < solids.size(); ++k) parts.push_back({{"part", k}, {"name", "solid " + std::to_string(solids[k].tag)}, {"solid", solids[k].tag}});
+    return {{"kind", "cad"}, {"cells", "triangles"}, {"parts", parts}};
+}
+
+enum class ModelKind { Polygons, Mesh, Cad };
+ModelKind modelKind(const fs::path& file, const std::string& verb) {
     require(fs::is_regular_file(file), "No such file: " + file.u8string());
     std::string ext = file.extension().u8string();
     std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return char(std::tolower(c)); });
-    if (ext == ".json") return inspectPolygons(file);
-    if (ext == ".msh") return inspectMesh(file);
+    if (ext == ".json") return ModelKind::Polygons;
+    if (ext == ".msh") return ModelKind::Mesh;
     for (const char* cad : {".step", ".stp", ".iges", ".igs", ".brep"})
-        if (ext == cad) return inspectCad(file, gmsh);
-    throw std::runtime_error("Cannot inspect " + file.filename().u8string() + ": expected a polygon section (.json), a CAD file (.step, .stp, .iges, .igs, .brep) or a Gmsh mesh (.msh)");
+        if (ext == cad) return ModelKind::Cad;
+    throw std::runtime_error("Cannot " + verb + " " + file.filename().u8string() + ": expected a polygon section (.json), a CAD file (.step, .stp, .iges, .igs, .brep) or a Gmsh mesh (.msh)");
+}
+} // namespace
+
+Json inspectModel(const fs::path& file, const std::string& gmsh) {
+    switch (modelKind(file, "inspect")) {
+    case ModelKind::Polygons: return inspectPolygons(file);
+    case ModelKind::Mesh: return inspectMesh(file);
+    default: return inspectCad(file, gmsh);
+    }
+}
+
+Json previewModel(const fs::path& file, const fs::path& vtu, const std::string& gmsh) {
+    switch (modelKind(file, "show")) {
+    case ModelKind::Polygons: return previewPolygons(file, vtu);
+    case ModelKind::Mesh: return previewMesh(file, vtu);
+    default: return previewCad(file, vtu, gmsh);
+    }
 }
 } // namespace omfdm::d3

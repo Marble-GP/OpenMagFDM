@@ -15,4 +15,10 @@ namespace omfdm::d3 {
 //          "r_max"}], "surfaces": [{"name", "triangles", "min", "max", "r_min", "r_max"}]}: the named physical groups.
 // Throws for anything else, .geo scripts included (they are programs, not data).
 Json inspectModel(const fs::path& file, const std::string& gmsh = {});
+
+// The model as a picture (MagFEM3D --preview): writes `vtu` with the cell array `part` and returns {"kind", "cells":
+// "triangles" | "tetrahedra", "parts": [{"part", "name"}]}. A polygon section gives its triangles in the plane z = 0
+// (part -1: air), a CAD file the triangulated surface of every solid (Gmsh; a face between two solids comes twice), a
+// .msh its tetrahedra by their first named volume.
+Json previewModel(const fs::path& file, const fs::path& vtu, const std::string& gmsh = {});
 } // namespace omfdm::d3

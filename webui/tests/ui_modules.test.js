@@ -12,7 +12,7 @@ const publicDir = path.join(__dirname, '../public');
 const html = fs.readFileSync(path.join(publicDir, 'index.html'), 'utf8');
 
 const modules = new Map(files.map(file => {
-    const info = {imports: [], dynamic: [], exports: new Set(), globals: new Set(), handlers: new Set(), libraries: new Set()};
+    const info = {imports: [], dynamic: [], workers: [], exports: new Set(), globals: new Set(), handlers: new Set(), libraries: new Set()};
     const resolve = source => path.posix.join(path.posix.dirname(file), source);
     traverse(load(file).ast, {
         Program(p) { for (const name of Object.keys(p.scope.globals)) info.globals.add(name); },
@@ -22,6 +22,8 @@ const modules = new Map(files.map(file => {
             if (node.callee.type === 'Import') info.dynamic.push(resolve(node.arguments[0].value));
             if (node.callee.name === 'loadLibraries') for (const a of node.arguments) if (a.type === 'StringLiteral') info.libraries.add(a.value);
         },
+        // a module worker: public/js is served at /js
+        NewExpression({node}) { if (node.callee.name === 'Worker' && node.arguments[0].value?.startsWith('/js/')) info.workers.push(node.arguments[0].value.slice(4)); },
         ExportNamedDeclaration({node: {declaration: d, specifiers}}) { for (const s of specifiers) info.exports.add(s.exported.name); if (d) for (const n of d.id ? [d.id] : d.declarations.map(x => x.id)) info.exports.add(n.name); },
         VariableDeclarator({node, scope}) {
             if (node.id.name === 'handlers' && scope.path.isProgram()) for (const p of node.init.properties) info.handlers.add(p.key.name);
@@ -52,7 +54,7 @@ function handlerNames(text) {
 test('every import exists in the module it names', () => {
     for (const [file, info] of modules) {
         for (const [from, name] of info.imports) assert.ok(modules.get(from)?.exports.has(name), `${file}: ${name} from ${from}`);
-        for (const from of info.dynamic) assert.ok(modules.has(from), `${file}: import('${from}')`);
+        for (const from of [...info.dynamic, ...info.workers]) assert.ok(modules.has(from), `${file}: import('${from}')`);
     }
 });
 
@@ -60,8 +62,8 @@ test('modules use no undeclared names', () => {
     const browser = `AbortController AbortSignal ArrayBuffer Blob CSS DOMException Event File FileReader FormData Headers Image
         ImageData MutationObserver ResizeObserver URL URLSearchParams Worker XMLHttpRequest alert cancelAnimationFrame clearInterval
         clearTimeout confirm console crypto devicePixelRatio document fetch getComputedStyle history innerHeight innerWidth
-        localStorage location navigator performance prompt queueMicrotask requestAnimationFrame sessionStorage setInterval
-        setTimeout window`.split(/\s+/);
+        localStorage location navigator performance prompt queueMicrotask requestAnimationFrame self sessionStorage setInterval
+        setTimeout TextDecoder window`.split(/\s+/);
     // Classic scripts of core/libraries.js; FieldGPU is optional and tested with typeof.
     const libraries = 'FieldGPU FluxFilter GeoTIFF GridStack OpenMagYaml PlotColorThemes Plotly WorkspaceCore ace jsyaml'.split(' ');
     const language = vm.runInNewContext('Object.getOwnPropertyNames(globalThis)');
@@ -76,10 +78,10 @@ test('every inline event handler is exposed by its page', () => {
     // The configuration page is always loaded; the run page starts after it.
     const available = {
         config: exposed('config'), run: new Set([...exposed('config'), ...exposed('run')]), jobs: shell,
-        dashboard: exposed('results'), files: exposed('files'), integrations: shell,
+        dashboard: exposed('results'), view3d: shell, files: exposed('files'), integrations: shell,
     };
     const sections = html.split(/(?=<div class="tab-content" id="tab-)/).slice(1);
-    assert.equal(sections.length, 6);
+    assert.equal(sections.length, 7);
     // The dialogs follow the last page and belong to different pages.
     const last = sections.pop(), dialogs = last.indexOf('class="modal');
     assert.ok(dialogs > 0);
@@ -104,8 +106,9 @@ test('a page does not pull in the scripts of another page', () => {
     assert.deepEqual(outside('pages/results.js', /^(run|files)\/|^config\/(?!documents)/), []);
     assert.deepEqual(outside('pages/files.js', /^run\/(?!image-list)|^config\/(?!documents)|dashboard|load-result|playback/), []);
     // Everything is reachable: no module is left behind.
-    const pages = files.filter(file => file.startsWith('pages/'));
-    assert.deepEqual(files.filter(file => !closure('main.js', ...pages).includes(file)), []);
+    const pages = files.filter(file => file.startsWith('pages/')), workers = [...modules.values()].flatMap(info => info.workers);
+    assert.deepEqual(files.filter(file => !closure('main.js', ...pages, ...workers).includes(file)), []);
+    assert.deepEqual(outside('pages/view3d.js', /^(config\/(?!documents)|run|results|plots|files)\//), []);
 });
 
 test('library files exist and are only loaded on demand', () => {
@@ -123,11 +126,11 @@ function routerFixture(pathname = '/') {
     const element = data => ({hidden: false, textContent: '', dataset: {}, attributes: {}, listeners: {}, classes: new Set(), ...data,
         classList: {toggle(name, on) { on ? this.owner.classes.add(name) : this.owner.classes.delete(name); }},
         setAttribute(k, v) { this.attributes[k] = v; }, addEventListener(k, fn) { this.listeners[k] = fn; }, focus() { this.focused = true; }});
-    const names = ['config', 'run', 'jobs', 'dashboard', 'files', 'integrations'];
+    const names = ['config', 'run', 'jobs', 'dashboard', 'view3d', 'files', 'integrations'];
     const tabs = names.map(tab => element({dataset: {tab}})), panels = names.map(name => element({id: `tab-${name}`}));
     for (const e of [...tabs, ...panels]) e.classList.owner = e;
     const notice = element(), listeners = {}, urls = [], log = [], state = {}, location = {pathname};
-    const go = (kind, url) => { urls.push(`${kind} ${url}`); location.pathname = url; };
+    const go = (kind, url) => { urls.push(`${kind} ${url}`); location.pathname = url.split('?')[0]; };
     const window = {addEventListener(k, fn) { listeners[k] = fn; }};
     const page = name => ({handlers: {[`${name}Handler`]: name}, init: async () => { log.push(`init ${name}`); }, enter: () => log.push(`enter ${name}`)});
     const context = vm.createContext({AppState: state, Workbench: {schedule() {}}, window, location, console: {error() {}},
@@ -149,6 +152,17 @@ test('a page URL shows its page and brings the page it depends on', async () => 
     assert.equal(f.notice.hidden, true);
     assert.equal(f.context.document.title, 'Model & Run - OpenMagFDM');
     for (const [url, name] of [['/', 'config'], ['/results/', 'dashboard'], ['/nothing', 'config']]) assert.equal(f.context.pageFromPath(url), name);
+});
+
+test('a link may tell the page what to show, and that part of the address is kept', async () => {
+    const f = routerFixture('/view3d'); f.location.search = '?result=run';
+    await f.context.startRouter();
+    await f.context.switchTab('view3d', {query: '?result=run'});
+    await f.context.switchTab('view3d', {query: '?model=a.step'});
+    f.location.search = '?model=a.step';
+    await f.context.switchTab('files');
+    assert.deepEqual(f.urls, ['replace /view3d?result=run', 'push /view3d?model=a.step', 'push /files']);
+    assert.equal(f.log.filter(x => x === 'enter view3d').length, 3);
 });
 
 test('links add to the history once, back does not, and a loaded page is shown at once', async () => {

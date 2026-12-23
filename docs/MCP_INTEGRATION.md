@@ -93,7 +93,7 @@ picture and the memory estimate. Wait for my approval before the full run.
 ```
 
 The WebUI's File Manager lists, uploads, downloads, renames and deletes the files of
-`models/` (**3D models**). It lists 3D results too, but has no view for them yet.
+`models/` (**3D models**) and 3D results; "Show in 3D" draws them on the page *3D View*.
 
 Disconnecting, revoking or turning MCP OFF does not cancel running analyses.
 Server shutdown terminates solvers. The server stores its queue/state in local

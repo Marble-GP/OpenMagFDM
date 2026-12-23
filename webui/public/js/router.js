@@ -15,6 +15,7 @@ const pages = {
     run: { path: '/run', title: 'Model & Run', requires: 'config', load: () => import('./pages/run.js') },
     jobs: { path: '/jobs', title: 'Jobs', load: () => import('./pages/jobs.js') },
     dashboard: { path: '/results', title: 'Results', load: () => import('./pages/results.js') },
+    view3d: { path: '/view3d', title: '3D View', load: () => import('./pages/view3d.js') },
     files: { path: '/files', title: 'Files', load: () => import('./pages/files.js') },
     integrations: { path: '/integrations', title: 'Help & Integrations', load: () => import('./pages/integrations.js') },
 };
@@ -66,10 +67,11 @@ function show(name) {
 /**
  * Show a page. A page that is already loaded is shown before this returns its promise.
  * @param {string} name - Page name (data-tab of its link)
- * @param {{url?: 'push'|'replace'|'keep'}} options - What to do with the address bar
+ * @param {{url?: 'push'|'replace'|'keep', query?: string}} options - What to do with the address bar; the query (?…) tells
+ *     the page what to show
  * @returns {Promise<boolean>} - false when the page failed to load or the user went elsewhere
  */
-export async function switchTab(name, { url = 'push' } = {}) {
+export async function switchTab(name, { url = 'push', query = '' } = {}) {
     const page = pages[name], token = ++navigation;
     if (!page.module) {
         notice('Loading…');
@@ -83,8 +85,8 @@ export async function switchTab(name, { url = 'push' } = {}) {
         if (token !== navigation) return false;
     }
     notice('');
-    if (url === 'replace') history.replaceState(null, '', page.path);
-    else if (url === 'push' && location.pathname !== page.path) history.pushState(null, '', page.path);
+    if (url === 'replace') history.replaceState(null, '', page.path + (pageFromPath(location.pathname) === name && location.search || ''));
+    else if (url === 'push' && (location.pathname !== page.path || (query && location.search !== query))) history.pushState(null, '', page.path + query);
     show(name);
     page.module.enter?.();
     return true;

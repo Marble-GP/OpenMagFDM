@@ -29,8 +29,10 @@ const char* kUsage =
     "  MagFEM3D --check CONFIG.yaml      read the case and its files, no run\n"
     "  MagFEM3D --inspect MODEL          the parts of a polygon section (.json), the solids of a CAD file (.step, .iges,\n"
     "                                    .brep; needs Gmsh) or the groups of a Gmsh mesh (.msh)\n"
+    "  MagFEM3D --preview MODEL --output FILE.vtu\n"
+    "                                    the same files as triangles or tetrahedra by part, for a picture\n"
     "  MagFEM3D --capabilities           the version and what this build reads\n"
-    "  these three print JSON with \"ok\"; exit code 0 when it is true, else 1\n";
+    "  these print JSON with \"ok\"; exit code 0 when it is true, else 1\n";
 
 // Prints a query's JSON; an error is {"ok": false, "error"}.
 int printQuery(const std::function<Json()>& query) {
@@ -110,6 +112,8 @@ int run(const std::vector<std::string>& args) {
         if (args.size() == 1 && args[0] == "--capabilities") return printQuery([] { return capabilities(hooks()); });
         if (args.size() == 2 && args[0] == "--check") return printQuery([&] { return checkMachineCase(fs::u8path(args[1]), hooks()); });
         if (args.size() == 2 && args[0] == "--inspect") return printQuery([&] { return inspectModel(fs::u8path(args[1])); });
+        if (args.size() == 4 && args[0] == "--preview" && args[2] == "--output")
+            return printQuery([&] { return previewModel(fs::u8path(args[1]), fs::u8path(args[3])); });
         fs::path config, output;
         bool meshOnly = false;
         for (size_t i = 0; i < args.size(); ++i) {

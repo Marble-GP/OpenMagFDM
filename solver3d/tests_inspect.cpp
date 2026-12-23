@@ -2,8 +2,11 @@
 // the groups of a Gmsh mesh against known extents, areas and volumes, the refused files, and the case check's problems.
 // With a gmsh executable also the solids of a CAD file.
 #include <cmath>
+#include <cstring>
 #include <fstream>
 #include <iostream>
+#include <iterator>
+#include <map>
 #include "inspect.h"
 #include "machine_case.h"
 #include "test_gmsh.h"
@@ -52,11 +55,50 @@ Json section() {
     return {{"units", "mm"}, {"domain", {{"circle", {{"center", {0, 0}}, {"radius", 30}}}}}, {"parts", {ring, shaft, magnet, shoe}}};
 }
 
+// The areas of a preview's triangles by part, from the raw arrays of its file.
+std::map<int, double> partAreas(const fs::path& vtu) {
+    std::ifstream in(vtu, std::ios::binary);
+    std::string data((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    size_t at = data.find('_', data.find("<AppendedData")) + 1;
+    const auto block = [&] {
+        uint64_t n = 0;
+        std::memcpy(&n, &data.at(at), 8);
+        const std::string bytes = data.substr(at + 8, size_t(n));
+        at += 8 + size_t(n);
+        return bytes;
+    };
+    const std::string points = block(), corners = block();
+    block();
+    block();
+    const std::string part = block();
+    std::map<int, double> area;
+    for (size_t t = 0; t < part.size() / 4; ++t) {
+        int32_t p = 0;
+        std::memcpy(&p, &part[4 * t], 4);
+        double x[3][3];
+        for (size_t k = 0; k < 3; ++k) {
+            int64_t node = 0;
+            std::memcpy(&node, &corners[8 * (3 * t + k)], 8);
+            std::memcpy(x[k], &points.at(24 * size_t(node)), 24);
+        }
+        double u[3], v[3];
+        for (size_t i = 0; i < 3; ++i) u[i] = x[1][i] - x[0][i], v[i] = x[2][i] - x[0][i];
+        area[p] += .5 * std::hypot(u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]);
+    }
+    return area;
+}
+
 void polygons(const fs::path& dir) {
     std::cout << "polygon section\n";
     writeJson(dir / "section.json", section());
     const Json j = inspectModel(dir / "section.json");
     const Json& p = j["parts"];
+    const Json shown = previewModel(dir / "section.json", dir / "section.vtu");
+    const auto area = partAreas(dir / "section.vtu");
+    check(shown["cells"] == "triangles" && shown["parts"][2]["name"] == "2 magnet 1" && area.size() == 5, "the preview: four parts and the air");
+    double sum = 0;
+    for (const auto& [part, value] : area) sum += value;
+    check(near(area.at(0), kPi * 279e-6, 1e-6) && near(area.at(2), p[2]["area_m2"].get<double>(), 1e-12) && near(sum, kPi * 900e-6, 1e-6), "their areas");
     check(j["kind"] == "polygons" && p.size() == 4 && p[2]["role"] == "magnet" && p[2]["pole"] == 1 && !p[2].contains("loops"), "the parts with their data");
     check(near(p[0]["r_min"], .011) && near(p[0]["r_max"], .02) && near(p[0]["area_m2"], kPi * (4e-4 - 1.21e-4), 1e-14), "a ring: radii and area");
     check(near(p[1]["r_min"], 0) && near(p[1]["r_max"], .005), "a disk round the axis starts at r = 0");
@@ -81,6 +123,8 @@ void mesh(const fs::path& dir) {
           "a volume round the axis: r from 0 although no vertex is there");
     check(side["name"] == "side" && near(side["volume_m3"], 2.5) && near(side["max"][0], 3) && side["tetrahedra"] == 1, "the other volume");
     check(face["name"] == "face" && face["triangles"] == 1 && near(face["r_max"], std::sqrt(5.)), "the named surface");
+    const Json shown = previewModel(dir / "two.msh", dir / "two.vtu");
+    check(shown["cells"] == "tetrahedra" && shown["parts"].size() == 2 && shown["parts"][0]["name"] == "core" && fs::file_size(dir / "two.vtu") > 0, "its preview");
 }
 
 void cad(const fs::path& dir) {
@@ -100,10 +144,15 @@ void cad(const fs::path& dir) {
     check(near(s[0]["volume_m3"], kPi * 39e-8, 1e-12) && near(s[0]["centroid"][2], .005, 1e-9) && near(s[0]["max"][0], .008, 1e-6), "the tube's volume, centroid and extent");
     check(near(s[0]["vertex_r_min"], .005, 1e-9) && near(s[0]["vertex_r_max"], .008, 1e-9), "the tube's radii");
     check(near(s[1]["volume_m3"], 16e-9, 1e-14) && near(s[1]["centroid"][0], .01, 1e-9), "the block");
+    const Json shown = previewModel(dir / "parts.step", dir / "parts.vtu");
+    check(shown["cells"] == "triangles" && shown["parts"].size() == 2 && shown["parts"][1]["solid"] == 2, "its preview: a part per solid");
+    const auto area = partAreas(dir / "parts.vtu");
+    check(area.size() == 2 && near(area.at(0), 2 * kPi * (13e-3 * 10e-3 + 39e-6), 5e-6) && near(area.at(1), 40e-6, 1e-12), "the areas of the solids' surfaces");
 }
 
 void refused(const fs::path& dir) {
     std::cout << "refused files\n";
+    refuses([&] { previewModel(dir / "script.stl", dir / "no.vtu"); }, "No such file", "a preview of a missing file");
     refuses([&] { inspectModel(dir / "none.json"); }, "No such file", "a missing file");
     write(dir / "script.geo", "SystemCall \"echo no\";\n");
     refuses([&] { inspectModel(dir / "script.geo"); }, "Cannot inspect script.geo", "a .geo script");

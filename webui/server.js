@@ -1169,6 +1169,7 @@ require('./automation/gui-backup').installBackupRoutes(app, BASE_DIR, () => auto
 require('./automation/gui-models').installModelRoutes(app, BASE_DIR, (user, id) => automation.jobs.busy(user, id),
     multer({storage, limits:{fileSize:require('./automation/models').MAX_MODEL_BYTES, files:1, fields:16}}));
 require('./automation/gui-fem3d').installFem3dRoutes(app, BASE_DIR, async () => { await browserJobsReady(); return automation; });
+require('./automation/gui-view3d').installView3dRoutes(app, BASE_DIR, async () => { await browserJobsReady(); return automation; });
 
 // Validate YAML configuration without saving
 // Side-effect-free versioned inspection, shared with the GUI. Text only;

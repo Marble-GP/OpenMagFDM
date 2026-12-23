@@ -36,12 +36,13 @@ above 80 % of it; `memory_limit_gb: 0` turns the check off. With `--mesh-only`
 it warns instead of stopping. The measured peak is `peak_memory_gb`. With
 `mesh_3d` the check comes after the mesh is made and before the first step.
 
-Three queries print one JSON object with `ok` (exit code 0 when it is true, else
+Four queries print one JSON object with `ok` (exit code 0 when it is true, else
 1; an error is `{"ok": false, "error": ...}`) and write no results:
 
 ```text
 MagFEM3D --check CONFIG.yaml
 MagFEM3D --inspect MODEL
+MagFEM3D --preview MODEL --output FILE.vtu
 MagFEM3D --capabilities
 ```
 
@@ -55,6 +56,9 @@ MagFEM3D --capabilities
   lie), the numbered solids of a CAD file (`.step`,
   `.iges`, `.brep`, read by Gmsh: extents, volume, centroid, the radii of their
   corners) or the named volumes and surfaces of a `.msh`. Lengths are metres.
+- `--preview` writes the same files as a picture: the parts of a section or the
+  surfaces of the solids as triangles, a `.msh` as its tetrahedra. The cell array
+  `part` numbers the `parts` of the answer.
 - `--capabilities` gives the version, whether image and CAD sections can be read
   and where Gmsh is.
 
@@ -76,6 +80,23 @@ Exit codes: `0` done, `2` a step did not converge (the results are written),
 3. "Check configuration" is `--check`, "Mesh only" is `--mesh-only`, and
    "Run Solver" the run. All of them read the saved configuration; the last two
    are jobs of the queue.
+4. "Show in 3D" on *Jobs*, *Model & Run* and *Files*, or the page *3D View*, draws
+   a model file, the mesh of a mesh-only run or the fields of a run:
+   - Parts can be hidden; air is hidden at first. A plane across x, y or z or
+     through the z axis cuts the model, through the elements or along them.
+   - Colours show the materials, the element quality or a field of the chosen
+     step (magnitude or x, y, z, radial, tangential component; the automatic range
+     leaves out half a percent of the elements at either end).
+   - *Mesh* lists elements, quality, sizes and volumes by material and the worst
+     elements; one click leads to such an element, and the filter shows only the
+     elements worse than a limit. `shape` is 1 for a regular tetrahedron or an
+     equilateral triangle and falls to 0 for a flat one (of a prism its triangle
+     counts, as layers are thin on purpose).
+   - Drag turns, Shift and drag moves, the wheel zooms, a click gives the values
+     of an element. The address of the page can be bookmarked.
+
+   It needs WebGL 2 and shows up to 8 million elements; larger files open in
+   ParaView. CAD files need Gmsh.
 
 ## Compatibility with the 2D YAML
 
@@ -750,6 +771,7 @@ and may not converge; the default 1e-8 is safe.
 | `FluxLinkage/winding_linkage.csv` | per winding group: its current density and psi = integral of A . j over the group per unit current density [Wb m^2] |
 | `Fields/step_NNNN.vtu` | prisms with B, H, A, J, M (vectors), `B_magnitude`, `H_magnitude`, `mu_r`, `energy_density` and `material` (its number in the report's `materials`, -1 for faces of no material; see Field output) |
 | `Mesh/section.vtu` | the section triangles with their region |
+| `Mesh/mesh.vtu` | the whole prism mesh with its `material`, of runs without field files (`--mesh-only`, `export.fields: false`) |
 | `Mesh/mesh_check.json` | per face: the exact area, the mesh area and their difference; smallest angle; the band |
 | `Mesh/section_check.svg` | the section painted by material, face numbers, and a table of areas and mesh errors |
 | `Mesh/section_polygons.json` | CAD route: the section, in the polygon format |

@@ -76,6 +76,9 @@ fs::path findGmsh(const std::string& hint = {});
 void runGmsh(const fs::path& gmsh, const fs::path& dir, const std::vector<std::string>& args, const std::string& logName);
 // The geometry's solids (writes probe.geo and probe.log into workDir); with `details` also their volumes, centroids and vertex radii.
 std::vector<GmshSolid> probeGmsh(const fs::path& gmsh, const GmshGeometry& geometry, const fs::path& workDir, bool details = false);
+// The solids' surfaces as triangles, for pictures: workDir/surface.msh (format 2.2, ASCII, metres), where physical surface
+// k + 1 holds the faces of solids[k].
+void writeSurfaceMesh(const fs::path& gmsh, const GmshGeometry& geometry, const std::vector<GmshSolid>& solids, const fs::path& workDir);
 // Whether this gmsh was built with the Netgen optimiser (Debian's and Ubuntu's packages are not: Mesh.OptimizeNetgen is
 // an error there). Its answer is kept in workDir/gmsh_info.log.
 bool gmshHasNetgen(const fs::path& gmsh, const fs::path& workDir);

@@ -504,8 +504,8 @@ int main(int argc, char** argv) {
             check(worst < 1e-9, "parallel_array (2 poles, offset -90) is the parallel magnetisation", worst, 1e-9);
         }
         check(quietRun(dir / "case.yaml", dir / "out-mesh", {}, true) == 0 && readJson(dir / "out-mesh" / "fem_report.json")["status"] == "mesh_only" &&
-                  !fs::exists(dir / "out-mesh" / "Torque"),
-              "mesh only: report, no solve");
+                  !fs::exists(dir / "out-mesh" / "Torque") && fs::exists(dir / "out-mesh" / "Mesh" / "mesh.vtu"),
+              "mesh only: report and mesh, no solve");
 
         std::cout << "image route (a label image of the test machine, 0.05 mm pixels)\n";
         {

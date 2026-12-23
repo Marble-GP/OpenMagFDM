@@ -24,6 +24,7 @@ async function drive(exe, label, { url }, root) {
         await evaluate("switchTab('run')");
         await wait("document.querySelectorAll('#model3dFiles button').length > 0 && /^3D solver /.test(document.getElementById('model3dSolver').textContent)", 'the model files');
         assert.equal(await evaluate("document.getElementById('uploadedImage').closest('.panel').offsetHeight + document.getElementById('previewGrid').offsetHeight"), 0, 'no 2D parts');
+        assert.equal(await evaluate("[...document.querySelectorAll('#model3dFiles button')].map(b => b.textContent).join()"), 'Parts,Show in 3D');
         await click('#model3dFiles', 'Parts');
         await wait("document.querySelectorAll('#model3dContents tbody tr').length === 10", 'the parts of the section');
         assert.match(await text('model3dContents'), /air-gap band can lie: .*10 to 10\.5 mm/);
@@ -46,6 +47,7 @@ async function drive(exe, label, { url }, root) {
         assert.deepEqual([mesh.dimension, mesh.meshOnly, mesh.modelName], [3, true, 'example_machine.json']);
         const fields = await run('runSolver');
         assert.deepEqual([fields.dimension, Boolean(fields.meshOnly), fields.converged], [3, false, true]);
+        await viewer({ evaluate, wait, picture, click, text, cdp }, mesh, fields);
         assert.deepEqual(cdp.errors, [], `${label}: uncaught errors`);
         return (await cdp.send('Browser.getVersion')).product;
     } catch (error) {
@@ -57,6 +59,78 @@ async function drive(exe, label, { url }, root) {
         cdp.close();
         await stop(child);
     }
+}
+
+// The 3D view: the mesh of a run without fields, the fields, a model file.
+async function viewer({ evaluate, wait, picture, click, text, cdp }, mesh, fields) {
+    const ready = what => wait("document.getElementById('view3dHint').hidden && document.getElementById('view3dStatus').textContent === '' && document.querySelectorAll('#view3dParts li').length > 0", what);
+    const set = (id, value, event = 'change') => evaluate(`(e => { if (e.type === 'checkbox') e.checked = ${JSON.stringify(value)}; else e.value = ${JSON.stringify(value)}; e.dispatchEvent(new Event('${event}')); })(document.getElementById('view3d${id}'))`);
+    // the share of the picture that is not background, and how many colours it has
+    const seen = async () => {
+        await evaluate("document.getElementById('view3dCanvas').scrollIntoView({ block: 'nearest' })");
+        const clip = await evaluate("(b => ({ x: b.left + 4, y: b.top + 4, width: b.width - 260, height: b.height - 120, scale: .25 }))(document.getElementById('view3dCanvas').getBoundingClientRect())");
+        const { data } = await cdp.send('Page.captureScreenshot', { format: 'png', clip });
+        return evaluate(`(async () => {
+            const image = await createImageBitmap(await (await fetch('data:image/png;base64,${data}')).blob()), at = Object.assign(document.createElement('canvas'), { width: image.width, height: image.height }).getContext('2d');
+            at.drawImage(image, 0, 0);
+            const { data } = at.getImageData(0, 0, image.width, image.height), colours = new Set(); let drawn = 0;
+            for (let k = 0; k < data.length; k += 4) if (Math.min(data[k], data[k + 1], data[k + 2]) < 235) { ++drawn; colours.add(data[k] >> 5 << 6 | data[k + 1] >> 5 << 3 | data[k + 2] >> 5); }
+            return [drawn / (data.length / 4), colours.size];
+        })()`);
+    };
+
+    await wait("/Show in 3D/.test(document.getElementById('model3dResult').textContent)", 'the link of the run page');
+    await evaluate("switchTab('jobs')");
+    await wait("document.querySelectorAll('#analysisJobs tr').length === 2", 'the finished jobs');
+    await evaluate("[...document.querySelectorAll('#analysisJobs tr')].find(r => /mesh only/.test(r.textContent)).querySelector('button').click()");
+    await ready('the mesh');
+    assert.equal(await evaluate('location.pathname + location.search'), `/view3d?result=${mesh.resultId.split('/')[1]}`);
+    assert.match(await text('view3dMeshText'), /nodes, \d+ prisms/);
+    await wait("document.querySelectorAll('#view3dWorst tbody tr').length === 10", 'the worst elements');
+    assert.equal(await evaluate("document.querySelectorAll('#view3dHistogram .bar').length"), 20);
+    const [share, colours] = await seen();
+    assert.ok(share > .1 && colours > 3, `the model is drawn: ${share}, ${colours} colours`);
+    await picture('mesh');
+    await set('Colour', 'metric:shape'); await set('Filter', true); await set('Limit', '0.7');
+    await wait("!document.getElementById('view3dLegend').hidden", 'the legend');
+    await wait("/^[1-9]\\d* elements?$/.test(document.getElementById('view3dFilterCount').textContent)", 'only the poor elements');
+    await until(async () => (await seen())[0] < share * .92, 'the others are gone');
+    await picture('quality');
+    await set('Filter', false);
+    await evaluate("document.querySelector('#view3dWorst button').click()");
+    await wait("!document.getElementById('view3dElement').hidden && /Shape/.test(document.getElementById('view3dElementData').textContent)", 'the worst element');
+
+    // the fields of the run: steps, colours, a cut, an element under the pointer
+    await evaluate(`(s => { s.value = 'result:${fields.resultId.split('/')[1]}'; s.dispatchEvent(new Event('change')); })(document.getElementById('view3dSource'))`);
+    await wait("!document.getElementById('view3dSteps').hidden && document.getElementById('view3dStatus').textContent === ''", 'the fields');
+    await set('Colour', 'field:B');
+    await wait("/flux density B \\[T\\]/.test(document.getElementById('view3dLegend').textContent)", 'the flux density');
+    // grey, the middle of the colours of a component, is zero
+    await set('Component', 'x');
+    await wait("(([, , low, high]) => high.textContent !== '' && low.textContent === '-' + high.textContent && /, x \\[T\\]/.test(document.getElementById('view3dLegend').textContent))([...document.getElementById('view3dLegend').children])", 'the x component');
+    await set('Component', 'magnitude');
+    await set('Cut', 'z');
+    await click('.view3d-views', 'Z');
+    await click('.view3d-bar', '▶');
+    await wait("/^step 1, 5°$/.test(document.getElementById('view3dStepText').textContent) && document.getElementById('view3dStatus').textContent === ''", 'the next step');
+    const [x, y] = await evaluate("(b => [b.left + b.width / 2, b.top + b.height / 2])(document.getElementById('view3dCanvas').getBoundingClientRect())");
+    for (const type of ['mousePressed', 'mouseReleased']) await cdp.send('Input.dispatchMouseEvent', { type, x, y, button: 'left', clickCount: 1 });
+    await wait("/flux density B.* T/.test(document.getElementById('view3dElementData').textContent)", 'the element under the pointer');
+    await until(async () => (await seen())[1] > 5, 'field colours');
+    assert.equal(await evaluate("document.querySelectorAll('#view3dTorque path').length"), 1);
+    await picture('field');
+
+    // a model file, from Files; the address leads back to it
+    await evaluate("switchTab('files')");
+    await wait("[...document.querySelectorAll('.user-file-item[data-category=models] button')].some(b => b.textContent === 'Show in 3D')", 'the model in Files');
+    await evaluate("[...document.querySelectorAll('.user-file-item[data-category=models] button')].find(b => b.textContent === 'Show in 3D').click()");
+    await ready('the model');
+    assert.equal(await evaluate("document.querySelectorAll('#view3dParts li').length"), 11); // ten parts and the air
+    assert.equal(await evaluate("document.getElementById('view3dQualityBody').hidden"), true);
+    await picture('model');
+    await cdp.send('Page.reload');
+    await wait("typeof AppState !== 'undefined' && document.getElementById('tab-view3d').classList.contains('active')", 'the page again');
+    await ready('the model of the address');
 }
 
 async function main() {

@@ -72,11 +72,12 @@ class Solver3d {
         if (!solver.available) fail('SOLVER_UNAVAILABLE', 'This server has no 3D solver (MagFEM3D): put it next to MagFDMsolver or set SOLVER3D_PATH', 503);
         return solver.path;
     }
-    run(args) {
+    // temporary: a folder of the caller for the solver's own temporary files, which stay behind when it is killed
+    run(args, temporary) {
         if (this.closed) fail('NOT_READY', 'The server is stopping', 503); // a query that waited for its turn
         const executable = this.require();
         return new Promise((resolve, reject) => {
-            const child = markGroup(spawn(executable, args, { cwd: os.tmpdir(), windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'], ...groupOptions }));
+            const child = markGroup(spawn(executable, args, { cwd: os.tmpdir(), windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'], ...(temporary ? { env: { ...process.env, TMP: temporary, TEMP: temporary, TMPDIR: temporary } } : {}), ...groupOptions }));
             this.children.add(child);
             const chunks = []; let size = 0, stopped = null;
             const stop = reason => { stopped ||= reason; try { signal(child, 'SIGKILL'); } catch {} };
@@ -97,7 +98,7 @@ class Solver3d {
             }));
         });
     }
-    query(args) { return locked('fem3d-query', () => this.run(args)); }
+    query(args, temporary) { return locked('fem3d-query', () => this.run(args, temporary)); }
     close() { this.closed = true; for (const child of this.children) try { signal(child, 'SIGKILL'); } catch {} }
     // {available, version, imageSections, cadSections, gmsh}; asked again when the executable changes. this.gmsh: where
     // Gmsh is, for the texts to leave out.
@@ -133,6 +134,12 @@ class Solver3d {
     async inspect(ws, id) {
         const filename = await ws.resolve(id);
         return scrubDeep(await this.query(['--inspect', filename]), scrubber([[filename, id], [os.tmpdir(), '[temporary]'], [this.gmsh, 'gmsh']]));
+    }
+    // The model as triangles or tetrahedra by part, written to the file `output`, in a folder of its own.
+    async preview(ws, id, output) {
+        const filename = await ws.resolve(id);
+        await fs.access(filename);
+        return scrubDeep(await this.query(['--preview', filename, '--output', output], path.dirname(output)), scrubber([[filename, id], [path.dirname(output), '[temporary]'], [os.tmpdir(), '[temporary]'], [this.gmsh, 'gmsh']]));
     }
 }
 

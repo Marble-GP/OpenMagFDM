@@ -77,6 +77,9 @@ struct SectionMesh {
     double minAngleDeg = 0;               // smallest triangle angle outside the band
     size_t cdtTriangles = 0, bandTriangles = 0;
 };
+// The arrangement triangulated on its own points alone, for pictures (region = face index).
+TriMesh2D plainSection(const Arrangement& arrangement);
+
 SectionMesh buildSectionMesh(const Arrangement& arrangement, const BandSpec& band, const SectionMeshOptions& options);
 
 // The band's sector count from the air gap (gap_band.sectors: auto). The relative error of the Arkkio torque from the

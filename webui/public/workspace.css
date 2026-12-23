@@ -253,3 +253,67 @@ body[data-dimension="3"] .only-2d:not(.opened), body:not([data-dimension="3"]) .
 .fem3d-notes[data-tone=ok] { background:#eef8f0; border-color:#bfe0c8; }
 .fem3d-notes[data-tone=warn] { background:#fff5df; border-color:#e9d39a; }
 .fem3d-notes[data-tone=bad] { background:#fff0f0; border-color:#e3b1b5; }
+/* 3D view */
+.view3d { display:grid; grid-template-columns:250px minmax(0,1fr); gap:14px; }
+.view3d-bar { grid-column:1/-1; display:flex; align-items:center; gap:10px; flex-wrap:wrap; font-size:13px; }
+.view3d-bar > select { flex:0 1 430px; min-width:0; padding:8px; }
+.view3d select, .view3d input[type=number] { border:1px solid #b8c8d1; border-radius:5px; background:white; color:var(--ink); font-size:13px; padding:6px; }
+.view3d input[type=number] { width:88px; }
+.view3d-steps { display:inline-flex; align-items:center; gap:6px; }
+.view3d-steps[hidden] { display:none; }
+.view3d-steps button { padding:5px 9px; }
+.view3d-steps output { font-variant-numeric:tabular-nums; color:var(--muted); }
+.view3d-status { color:var(--muted); }
+.view3d-status[data-state=error] { color:#9a2831; }
+.view3d-side { background:white; border:1px solid var(--line); border-radius:9px; padding:4px 14px 12px; font-size:13px; height:min(72dvh,820px); overflow:auto; box-sizing:border-box; }
+.view3d-side section { padding:10px 0; border-bottom:1px solid var(--line); }
+.view3d-side section:last-child { border-bottom:0; }
+.view3d-side h3 { font-size:14px; margin:0 0 8px; color:var(--ink); }
+.view3d-side select { width:100%; margin-bottom:6px; }
+.view3d-side label { display:flex; align-items:center; gap:6px; margin:5px 0; }
+.view3d-side input[type=range] { width:100%; }
+.view3d-range { display:flex; flex-wrap:wrap; gap:0 10px; }
+.view3d-range[hidden] { display:none; }
+.view3d-range label:first-child { flex:1 0 100%; }
+.view3d-range input[type=number] { width:0; flex:1; min-width:0; }
+.view3d-range label:not(:first-child) { flex:1 1 90px; min-width:0; }
+.view3d-link { border:0; background:none; padding:0 4px; color:#066572; font-size:12px; cursor:pointer; text-decoration:underline; }
+.view3d-parts { list-style:none; margin:0; padding:0; max-height:32dvh; overflow:auto; }
+.view3d-parts label { margin:3px 0; }
+.view3d-parts i { flex:none; width:13px; height:13px; border-radius:3px; border:1px solid rgba(24,44,61,.25); }
+.view3d-parts span { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.view3d-note { color:var(--muted); font-size:12px; line-height:1.5; margin:8px 0 0; }
+.view3d-stage { position:relative; height:min(72dvh,820px); background:white; border:1px solid var(--line); border-radius:9px; overflow:hidden; }
+.view3d-stage canvas { display:block; width:100%; height:100%; touch-action:none; cursor:grab; }
+.view3d-stage canvas:focus-visible { outline:2px solid var(--accent); outline-offset:-2px; }
+.view3d-stage canvas.turning { cursor:grabbing; }
+.view3d-axes { position:absolute; left:8px; bottom:8px; width:84px; height:84px; pointer-events:none; }
+.view3d-axes line { stroke-width:2; }
+.view3d-axes text { font-size:11px; fill:var(--ink); text-anchor:middle; dominant-baseline:central; }
+.view3d-views { position:absolute; right:10px; top:10px; display:flex; }
+.view3d-views button { border:1px solid var(--line); background:rgba(255,255,255,.92); color:var(--ink); padding:5px 10px; font-size:12px; cursor:pointer; margin-left:-1px; }
+.view3d-views button:hover { background:#edf3f6; }
+.view3d-legend { position:absolute; right:12px; bottom:12px; width:230px; padding:8px 10px; background:rgba(255,255,255,.92); border:1px solid var(--line); border-radius:7px; display:grid; grid-template-columns:1fr auto; gap:4px; font-size:12px; font-variant-numeric:tabular-nums; }
+.view3d-legend[hidden] { display:none; }
+.view3d-legend strong, .view3d-legend i { grid-column:1/-1; }
+.view3d-legend i { height:10px; border-radius:3px; }
+.view3d-hint { position:absolute; inset:0; margin:auto; width:min(420px,80%); height:fit-content; text-align:center; color:var(--muted); font-size:14px; line-height:1.7; pointer-events:none; }
+.view3d-details { grid-column:1/-1; display:grid; grid-template-columns:minmax(0,1.3fr) minmax(0,1fr); gap:0 14px; align-items:start; }
+.view3d-details[hidden] { display:none; }
+.view3d-details:has(> #view3dRun[hidden]) { grid-template-columns:minmax(0,1fr); }
+.view3d-details h3 { font-size:14px; margin:14px 0 6px; }
+.view3d-data { display:grid; grid-template-columns:auto minmax(0,1fr); gap:5px 14px; margin:0; font-size:13px; }
+.view3d-data dt { color:var(--muted); }
+.view3d-data dd { margin:0; overflow-wrap:anywhere; font-variant-numeric:tabular-nums; }
+.view3d-filter { display:flex; align-items:center; gap:8px; flex-wrap:wrap; font-size:13px; }
+.view3d-filter label { display:inline-flex; align-items:center; gap:6px; }
+.view3d-warnings { margin:12px 0; padding-left:18px; font-size:13px; color:#785717; line-height:1.5; }
+.view3d-warnings:empty { display:none; }
+.view3d-chart { position:relative; margin:10px 0; font-size:12px; color:var(--muted); }
+.view3d-chart svg { display:block; width:100%; }
+.view3d-chart text { font-size:11px; fill:var(--muted); font-variant-numeric:tabular-nums; }
+.view3d-chart .bar:hover, .view3d-chart .bar.near { fill:#1c5cab; }
+.view3d-tip { position:absolute; pointer-events:none; background:var(--ink); color:white; border-radius:5px; padding:4px 8px; font-size:12px; white-space:nowrap; transform:translate(-50%,-115%); }
+.view3d-tip[hidden] { display:none; }
+.view3d-worst { cursor:pointer; }
+@media (max-width:1100px) { .view3d { grid-template-columns:minmax(0,1fr); } .view3d-side { height:auto; order:3; } .view3d-stage { order:2; } .view3d-details { order:4; grid-template-columns:minmax(0,1fr); } }

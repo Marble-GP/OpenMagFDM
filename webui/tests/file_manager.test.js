@@ -224,10 +224,10 @@ test('combined edit retries only the unsaved description after a successful rena
     assert.equal(f.elements.fileEditDialog.open,false);
 });
 
-test('3D models are listed with download but no view, and an upload confirms a replacement',async()=>{
+test('3D models are listed with download and the 3D view, and an upload confirms a replacement',async()=>{
     const f=fixture([{category:'models',name:'motor.step'}]);
     const model=f.context.userFileHtml({category:'models',kind:'model',name:'motor.step',size:3}),result=f.context.userFileHtml({category:'results',kind:'result3d',name:'run',steps:2});
-    assert.match(model,/3D models/);assert.match(model,/fileManagerDownload/);assert.doesNotMatch(model+result,/fileManagerOpen/);
+    assert.match(model,/3D models/);assert.match(model,/fileManagerDownload/);for(const html of [model,result])assert.match(html,/fileManagerOpen\(this\)">Show in 3D</);
     assert.match(result,/3D, 2 step/);assert.match(f.context.userFileHtml({category:'results',kind:'result',name:'run'}),/Preview/);
     assert.match(f.context.fileRenameError({category:'models',name:'motor.step'},'motor.msh'),/extension/);
     assert.equal(f.context.fileRenameError({category:'models',name:'motor.step'},'motor2.STEP'),'');

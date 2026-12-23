@@ -133,6 +133,49 @@ std::vector<int> faceRegions(const TriMesh2D& m, const std::unordered_set<uint64
     return region;
 }
 
+// The constrained Delaunay triangulation of the arrangement's vertices and polyline points, without further points;
+// `chain` gets the node numbers along each edge.
+TriMesh2D triangulate(const Arrangement& arr, double tolerance, std::vector<std::vector<int>>* chain = nullptr) {
+    TriMesh2D m;
+    auto& pts = m.nodes;
+    pts.assign(arr.vertices.begin(), arr.vertices.end());
+    std::vector<std::pair<int, int>> cons;
+    if (chain) chain->assign(arr.edges.size(), {});
+    for (size_t e = 0; e < arr.edges.size(); ++e) {
+        const auto& P = arr.edges[e].points;
+        std::vector<int> c{arr.edges[e].a};
+        for (size_t k = 1; k + 1 < P.size(); ++k) {
+            c.push_back(int(pts.size()));
+            pts.push_back(P[k]);
+        }
+        c.push_back(arr.edges[e].b);
+        for (size_t k = 0; k + 1 < c.size(); ++k) cons.emplace_back(c[k], c[k + 1]);
+        if (chain) (*chain)[e] = std::move(c);
+    }
+    CDT::Triangulation<double> tri(CDT::VertexInsertionOrder::Auto, CDT::IntersectingConstraintEdges::NotAllowed, tolerance);
+    {
+        std::vector<CDT::V2d<double>> verts;
+        for (const P2& q : pts) verts.push_back(CDT::V2d<double>(q[0], q[1]));
+        tri.insertVertices(verts);
+        std::vector<CDT::Edge> edges;
+        std::unordered_set<uint64_t> seen;
+        for (const auto& c : cons)
+            if (c.first != c.second && seen.insert(key(c.first, c.second)).second) edges.emplace_back(CDT::VertInd(c.first), CDT::VertInd(c.second));
+        tri.insertEdges(edges);
+    }
+    tri.finalizeTriangulation(tri.collectOuterTriangles());
+    require(tri.vertices.size() == pts.size(), "Background triangulation of the section changed its points");
+    std::unordered_set<uint64_t> fixed;
+    for (const auto& e : tri.fixedEdges) fixed.insert(key(int(e.v1()), int(e.v2())));
+    for (const auto& t : tri.triangles) {
+        std::array<int, 3> v{int(t.vertices[0]), int(t.vertices[1]), int(t.vertices[2])};
+        if (cross(pts[size_t(v[0])], pts[size_t(v[1])], pts[size_t(v[2])]) < 0) std::swap(v[1], v[2]);
+        m.triangles.push_back(v);
+    }
+    m.region = faceRegions(m, fixed, arr, -1);
+    return m;
+}
+
 // The per-face size rules (SectionMeshOptions::faceMaxSize, faceEdgeSize) as a size field. A background
 // triangulation of the arrangement's own polylines locates the faces and gives each edge its faces.
 class FaceSizes {
@@ -150,43 +193,9 @@ public:
         active = true;
         for (double h : faceMax) smallestRule = std::min(smallestRule, h);
         for (double h : faceEdge) if (h > 0) smallestRule = std::min(smallestRule, h);
-        // background: the arrangement's vertices and polyline points, the polylines as constraints
-        pts.assign(arr.vertices.begin(), arr.vertices.end());
-        std::vector<std::vector<int>> chain(arr.edges.size());
-        std::vector<std::pair<int, int>> cons;
-        for (size_t e = 0; e < arr.edges.size(); ++e) {
-            const auto& P = arr.edges[e].points;
-            auto& c = chain[e];
-            c.push_back(arr.edges[e].a);
-            for (size_t k = 1; k + 1 < P.size(); ++k) {
-                c.push_back(int(pts.size()));
-                pts.push_back(P[k]);
-            }
-            c.push_back(arr.edges[e].b);
-            for (size_t k = 0; k + 1 < c.size(); ++k) cons.emplace_back(c[k], c[k + 1]);
-        }
-        CDT::Triangulation<double> tri(CDT::VertexInsertionOrder::Auto, CDT::IntersectingConstraintEdges::NotAllowed, tolerance);
-        {
-            std::vector<CDT::V2d<double>> verts;
-            for (const P2& q : pts) verts.push_back(CDT::V2d<double>(q[0], q[1]));
-            tri.insertVertices(verts);
-            std::vector<CDT::Edge> edges;
-            std::unordered_set<uint64_t> seen;
-            for (const auto& c : cons)
-                if (c.first != c.second && seen.insert(key(c.first, c.second)).second) edges.emplace_back(CDT::VertInd(c.first), CDT::VertInd(c.second));
-            tri.insertEdges(edges);
-        }
-        tri.finalizeTriangulation(tri.collectOuterTriangles());
-        require(tri.vertices.size() == pts.size(), "Background triangulation of the section changed its points");
-        std::unordered_set<uint64_t> fixed;
-        for (const auto& e : tri.fixedEdges) fixed.insert(key(int(e.v1()), int(e.v2())));
-        bg.nodes = pts;
-        for (const auto& t : tri.triangles) {
-            std::array<int, 3> v{int(t.vertices[0]), int(t.vertices[1]), int(t.vertices[2])};
-            if (cross(pts[size_t(v[0])], pts[size_t(v[1])], pts[size_t(v[2])]) < 0) std::swap(v[1], v[2]);
-            bg.triangles.push_back(v);
-        }
-        bg.region = faceRegions(bg, fixed, arr, -1);
+        std::vector<std::vector<int>> chain;
+        bg = triangulate(arr, tolerance, &chain);
+        pts = bg.nodes;
         // each edge's faces, from the triangles at its first segment
         std::unordered_map<uint64_t, std::vector<int>> at;
         for (size_t t = 0; t < bg.triangles.size(); ++t)
@@ -821,6 +830,12 @@ TriMesh2D rotatedSection(const SectionMesh& sm, int steps, std::vector<int>* bas
         out.periodic.pairs = std::move(pairs);
     }
     return out;
+}
+
+TriMesh2D plainSection(const Arrangement& arr) {
+    double x0 = 1e300, y0 = 1e300, x1 = -1e300, y1 = -1e300;
+    for (const auto& q : arr.vertices) { x0 = std::min(x0, q[0]); y0 = std::min(y0, q[1]); x1 = std::max(x1, q[0]); y1 = std::max(y1, q[1]); }
+    return triangulate(arr, 1e-12 * std::hypot(x1 - x0, y1 - y0));
 }
 
 void writeSectionVtu(const fs::path& path, const TriMesh2D& m) {

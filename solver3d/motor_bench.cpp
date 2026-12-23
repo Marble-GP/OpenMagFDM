@@ -273,7 +273,7 @@ int main(int argc, char** argv) {
         // column straight through the air above and below the stack up to the top and bottom
         // faces, where the current leaves (the same as the 2D problem); "project" keeps the
         // coils as modelled and lets the solver remove the divergence of the source by a
-        // potential flow through the whole domain (artefact, see V2_ISSUES_3D).
+        // potential flow through the whole domain (an artefact).
         if (args.str("coil", "extend") == "extend") {
             const size_t layer = size_t(grid.size[0]) * grid.size[1];
             for (size_t col = 0; col < layer; ++col) {

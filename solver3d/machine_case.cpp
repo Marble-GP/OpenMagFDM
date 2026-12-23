@@ -1751,7 +1751,6 @@ int runMachineCase(const fs::path& yaml, const fs::path& output, const CaseHooks
             checkMemory(c, {{"unknowns", size.edges}, {"nodes", size.nodes}, {"prisms", size.prisms}}, size.memoryGB, size.memoryGB / kMemoryOverestimate,
                         "coarsen the section mesh (section_mesh), the band (gap_band.sectors) or the z layers (stack)", meshOnly, report, log);
         }
-        if (meshOnly) return finish("mesh_only", 0, "");
 
         // the model: materials per face, a winding group per current-carrying material
         std::vector<int> groupOf(c.materials.size(), -1);
@@ -1795,6 +1794,22 @@ int runMachineCase(const fs::path& yaml, const fs::path& output, const CaseHooks
                 }
             }
         }
+        // the material law of a prism (null: air, the band, or beyond the part's ends)
+        const auto prismMaterial = [&](const PrismMesh& mesh, size_t p) -> const MachineMaterial* {
+            const size_t T = mesh.sectionTriangles();
+            const int face = mesh.section.region[p % T];
+            if (face == sm.bandFace) return nullptr;
+            const MachineMaterial& mm = model.materials[size_t(face)];
+            const double zc = .5 * (mesh.z[p / T] + mesh.z[p / T + 1]);
+            return zc > mm.z0 && zc < mm.z1 ? &mm : nullptr;
+        };
+        if (meshOnly || !c.fields) { // else the field files hold the mesh
+            const PrismMesh mesh(rotatedSection(sm, c.initialBandSteps), levels);
+            std::vector<double> material(mesh.prisms());
+            for (size_t p = 0; p < material.size(); ++p) material[p] = prismMaterial(mesh, p) ? faceMaterial[size_t(mesh.section.region[p % mesh.sectionTriangles()])] : -1;
+            writePrismVtu(output / "Mesh" / "mesh.vtu", mesh, {}, {{"material", &material}});
+        }
+        if (meshOnly) return finish("mesh_only", 0, "");
         // forces: a body per solid material and side of the band, every solid in one (so a material's row does not
         // depend on which other materials report theirs); the calc_force ones are written, the rest summed in _other
         std::vector<std::string> bodyName;
@@ -2056,12 +2071,9 @@ int runMachineCase(const fs::path& yaml, const fs::path& output, const CaseHooks
                 const std::vector<double> bmag = norms(fld.B);
                 std::vector<double> mur(wants("mu_r") ? P : 0), hmag, material(P);
                 for (size_t p = 0; p < P; ++p) {
-                    const int face = mesh.section.region[p % T];
-                    const MachineMaterial* mm = face == sm.bandFace ? nullptr : &model.materials[size_t(face)];
-                    const double zc = .5 * (mesh.z[p / T] + mesh.z[p / T + 1]);
-                    const bool inside = mm && zc > mm->z0 && zc < mm->z1;
-                    material[p] = inside ? faceMaterial[size_t(face)] : -1;
-                    if (!mur.empty()) mur[p] = !fld.nu.empty() ? 1 / (kMu0 * fld.nu[p]) : inside ? mm->mur : 1.0;
+                    const MachineMaterial* mm = prismMaterial(mesh, p);
+                    material[p] = mm ? faceMaterial[size_t(mesh.section.region[p % T])] : -1;
+                    if (!mur.empty()) mur[p] = !fld.nu.empty() ? 1 / (kMu0 * fld.nu[p]) : mm ? mm->mur : 1.0;
                 }
                 const bool more = wants("H") || wants("A") || wants("J") || wants("M") || wants("energy_density");
                 const QuasiStaticMachine::Fields more3 = more ? machine.fields() : QuasiStaticMachine::Fields{};

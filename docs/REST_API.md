@@ -100,9 +100,21 @@ retrieved revision. Use a fresh idempotency key per new analysis, reuse on retry
 | `GET /api/fem3d` | query `userId` | What the 3D solver can do: `available,version,imageSections,cadSections,gmsh` |
 | `GET /api/fem3d/template` | query `userId,kind` (`machine`, `cad`) | A starter configuration: `content`, and `model:{id,content}` when it needs one |
 | `POST /api/fem3d/check` | JSON `userId,configFile`, optional `materialLibraryFile` | `{success,check}`: the solver's reading of a 3D configuration, without a run |
+| `GET /api/view3d` | query `userId` | What the 3D view can show: `results:[{name,modified,steps,status,config}]`, `models:[{name,modified}]` |
+| `GET /api/view3d/results/:name` | query `userId` | `{success,result}` of a 3D result: `steps` with fields, `hasMesh`, `report`, `torque` |
+| `GET /api/view3d/results/:name/mesh` | query `userId`, `step` of the field files (without it the mesh of a run without fields) | Binary mesh, see below |
+| `GET /api/view3d/results/:name/field` | query `userId,step,field` (`B,H,A,J,M,mu_r,energy_density,B_magnitude`) | float32 values, element by element |
+| `GET /api/view3d/models/:filename` | query `userId` | Binary mesh of a `.json`, `.msh` or CAD model by its parts (CAD runs Gmsh) |
 | `GET /api/user-files` | query `userId` | `{success,files}` across categories; `kind` is `result3d` for results of the 3D solver |
 | `GET /api/workspace/file` | query `userId,id` | `{success,file}`; absent target is `file:null` |
 | `PUT /api/user-files/rename` | JSON `userId,category,name,newName,revision` | Rename within a category; `{success,file,warning?}` |
+
+A binary mesh is little-endian: uint32 length of the header; the header, JSON
+`{points,cells,corners,arrays:[{name,components}],groups:[{id,name,rgb,air}]}`
+padded to 4 bytes; float32 x, y, z of the points [m]; uint32 connectivity
+(`corners` 3: triangles, 4: tetrahedra, 6: prisms); int32 group of each element.
+Errors before the first byte are JSON as elsewhere; a later one ends the
+connection early.
 
 A missing config GET returns server-default YAML with an empty revision; use
 workspace metadata to check existence. Creation uses `expectedRevision:null`;

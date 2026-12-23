@@ -3,6 +3,7 @@ import { AppState } from '../core/state.js';
 import { actionButton, badge, jobCards } from '../shell/job-cards.js';
 import { duration, isActive, isRunning, isWaiting, jobActivity, jobName, jobState } from '../shell/job-format.js';
 import { JobsPanel } from '../shell/jobs-panel.js';
+import { openView3d } from '../shell/open-view3d.js';
 
 const PAGE = 20;
 const el = id => document.getElementById(id);
@@ -100,8 +101,8 @@ function drawHistory(page) {
         if (job.message && jobState(job).tone !== 'ok') outcome.append(node('small', job.message));
         const times = node('td', clockTime(job.finished || job.created));
         if (job.started && job.finished) times.append(node('small', `took ${duration(Date.parse(job.finished) - Date.parse(job.started))}`));
-        // the result views read 2D results only
-        if (job.dimension !== 3 && job.completed) actions.append(actionButton('Open results', () => JobsPanel.openResult(job), report));
+        if (job.dimension === 3 && job.completed) actions.append(actionButton('Show in 3D', () => openView3d(job.resultId), report));
+        else if (job.completed) actions.append(actionButton('Open results', () => JobsPanel.openResult(job), report));
         actions.append(actionButton('Show log', () => showLog(job.jobId), report));
         row.append(title, outcome, times, actions);
         return row;

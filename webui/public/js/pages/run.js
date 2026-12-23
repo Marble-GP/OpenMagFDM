@@ -19,7 +19,7 @@ import {
 import {
     applyQuantizeFilter, closeQuantizeFilterModal, openQuantizeFilterModal, runAutoTune,
 } from '../run/quantize.js';
-import { checkModel3d, refreshModel3d, uploadModel3d } from '../run/model3d.js';
+import { checkModel3d, followResults, refreshModel3d, uploadModel3d } from '../run/model3d.js';
 import { runMeshOnly, runSolver } from '../run/solver.js';
 import { insertCartesianTemplate } from '../run/yaml-templates.js';
 import { Workbench } from '../shell/workbench.js';
@@ -37,6 +37,7 @@ export const handlers = {
 
 export async function init() {
     initInputImageViewer();
+    followResults();
     Workbench.onChange(() => { if (AppState.currentTab === 'run') void refreshModel3d(); });
     await refreshImageList();
 }

@@ -427,6 +427,27 @@ std::vector<GmshSolid> probeGmsh(const fs::path& gmsh, const GmshGeometry& geome
     return solids;
 }
 
+void writeSurfaceMesh(const fs::path& gmsh, const GmshGeometry& geometry, const std::vector<GmshSolid>& solids, const fs::path& workDir) {
+    require(!solids.empty(), "The geometry has no solids");
+    Vec lo = solids[0].lo, hi = solids[0].hi;
+    for (const auto& s : solids)
+        for (size_t k = 0; k < 3; ++k) {
+            lo[k] = std::min(lo[k], s.lo[k]);
+            hi[k] = std::max(hi[k], s.hi[k]);
+        }
+    const double diagonal = std::hypot(hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]);
+    {
+        std::ofstream out(workDir / "surface.geo");
+        out << header() << geometryCommands(geometry);
+        for (size_t k = 0; k < solids.size(); ++k)
+            out << "b() = Abs(Boundary{ Volume{" << solids[k].tag << "}; });\nPhysical Surface(" << k + 1 << ") = {b()};\n";
+        out << "Mesh.MeshSizeFromPoints = 0;\nMesh.MeshSizeFromCurvature = 36;\nMesh.MeshSizeMax = " << num(diagonal / 10)
+            << ";\nMesh.MshFileVersion = 2.2;\nMesh.Binary = 0;\nMesh.SaveAll = 0;\n";
+        require(bool(out), "Cannot write surface.geo");
+    }
+    runGmsh(gmsh, workDir, {"surface.geo", "-2", "-o", "surface.msh"}, "surface.log");
+}
+
 bool gmshHasNetgen(const fs::path& gmsh, const fs::path& workDir) {
     runGmsh(gmsh, workDir, {"-info"}, "gmsh_info.log");
     std::ifstream in(workDir / "gmsh_info.log");

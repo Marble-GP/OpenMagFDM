@@ -21,7 +21,7 @@ investigations remain under `docs/archive/research/`.
 - FDM: a magnet that shares its `rgb` with a later material no longer
   magnetises that material's pixels.
 - WebUI: every page has its own URL (`/config`, `/run`, `/jobs`, `/results`,
-  `/files`, `/integrations`), so reload, bookmarks, the browser's back button
+  `/view3d`, `/files`, `/integrations`), so reload, bookmarks, the browser's back button
   and "open in new tab" work. A page loads its scripts and libraries on its
   first visit.
 - WebUI: the Jobs page shows running analyses with step, iteration, residual
@@ -30,6 +30,9 @@ investigations remain under `docs/archive/research/`.
   show the same state.
 - WebUI: 3D analyses (`dimension: 3`) can be written from a starter, checked,
   meshed and run from the Configuration and Model & Run pages.
+- WebUI: the page 3D View draws 3D models (STEP, IGES, BREP, STL, Gmsh meshes,
+  sections), meshes and fields: hide parts, cut, colour by material, field or
+  element quality, find the worst elements, step through a run.
 - The number of parallel solver processes, the limit per workspace and the
   threads of each solver are settings: Jobs page or console `solver ...`
   (`docs/OPERATIONS.md`). The environment variables still take precedence.

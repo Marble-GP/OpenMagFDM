@@ -19,16 +19,17 @@ async function browser(exe, label, url, base, root) {
             const first = await loadedScripts();
             assert.ok(first.includes('/js/pages/config.js'));
             assert.deepEqual(first.filter(p=>/^\/js\/(plots|files|run)\/|pages\/(run|results|files)|plotly|gridstack|geotiff/.test(p)),[],'the first page loads its own scripts only');
-            for(const [tab,path] of [['jobs','/jobs'],['dashboard','/results'],['files','/files'],['integrations','/integrations'],['run','/run']]){
+            for(const [tab,path] of [['jobs','/jobs'],['dashboard','/results'],['view3d','/view3d'],['files','/files'],['integrations','/integrations'],['run','/run']]){
                 await cdp.evaluate(`document.querySelector('.tab[data-tab=${tab}]').click()`);await visit(path,tab);
             }
-            const all = await loadedScripts();
+            // the worker of the 3D view reads its modules itself
+            const all = (await loadedScripts()).filter(p=>!p.startsWith('/js/view3d/'));
             assert.equal(new Set(all.filter(p=>p.startsWith('/js/')||p.startsWith('/vendor/plotly'))).size,all.filter(p=>p.startsWith('/js/')||p.startsWith('/vendor/plotly')).length,'every script is loaded once');
             await cdp.evaluate('history.back()');await visit('/integrations','integrations');
-            await cdp.evaluate('history.go(-2)');await visit('/results','dashboard');
+            await cdp.evaluate('history.go(-2)');await visit('/view3d','view3d');
             await cdp.evaluate('history.forward()');await visit('/files','files');
             await reload();await visit('/files','files');
-            for(const [path,tab] of [['/run','run'],['/results','dashboard'],['/jobs','jobs'],['/integrations','integrations'],['/config','config']]){
+            for(const [path,tab] of [['/run','run'],['/results','dashboard'],['/view3d','view3d'],['/jobs','jobs'],['/integrations','integrations'],['/config','config']]){
                 const loaded=cdp.event('Page.loadEventFired');await cdp.send('Page.navigate',{url:url+path});await loaded;await ready();await visit(path,tab);
                 const missing=await cdp.evaluate(`[...document.querySelectorAll('#tab-${tab} [onclick],#tab-${tab} [onchange],#tab-${tab} [oninput]')].flatMap(e=>['onclick','onchange','oninput'].map(a=>e.getAttribute(a)).filter(Boolean)).map(c=>c.match(/^\\s*(?:void |return )?([A-Za-z_$][\\w$]*)\\s*[.(]/)?.[1]).filter(n=>n&&!['document','this','event','if'].includes(n)&&typeof window[n]==='undefined')`);
                 assert.deepEqual(missing,[],`${label} handlers of ${path}`);

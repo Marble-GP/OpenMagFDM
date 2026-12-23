@@ -325,6 +325,8 @@ test('the manuals and the starter files', async t => {
 
 test('an executable that is not the 3D solver is reported, not trusted', async () => {
     const solver = new Solver3d(() => ({ path: process.execPath, available: true }));
+    const own = path.join(os.tmpdir(), 'omfdm-view-own');
+    assert.equal(await solver.run(['-p', 'JSON.stringify(process.env.TMPDIR)'], own), own);
     const { available, error } = await solver.capabilities();
     assert.equal(available, false);
     assert.match(error, /gave no answer/);
