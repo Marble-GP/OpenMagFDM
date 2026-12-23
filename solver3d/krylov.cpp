@@ -1,4 +1,5 @@
 #include "krylov.h"
+#include <sstream>
 #include <algorithm>
 #include <amgcl/adapter/crs_tuple.hpp>
 #include <amgcl/amg.hpp>
@@ -80,8 +81,16 @@ Vector solveLaplacian(const Sparse& A, const Vector& b) {
     prm.solver.maxiter = 2000;
     Solver solver(std::tie(n, ptr, col, val), prm);
     std::vector<double> rhs(b.data(), b.data() + n), x(n, 0.0);
-    solver(rhs, x);
-    return Eigen::Map<Vector>(x.data(), n);
+    require(b.allFinite(), "Laplacian solve: the right-hand side is not finite");
+    const auto [iterations, residual] = solver(rhs, x);
+    const Eigen::Map<Vector> result(x.data(), n);
+    // the target is 1e-13; a few digits above it is rounding, further away the solve has failed
+    if (!(std::isfinite(residual) && residual <= 1e-8 && result.allFinite())) {
+        std::ostringstream msg; // std::to_string would print a residual of 1e-7 as 0.000000
+        msg << "Laplacian solve did not converge (" << iterations << " iterations, residual " << residual << ")";
+        require(false, msg.str());
+    }
+    return result;
 }
 
 EdgeSystem::EdgeSystem(const Sparse& K, Preconditioner preconditioner, const Sparse* G, const Sparse* Pi, Sparse laplacian,
@@ -317,6 +326,7 @@ Stats EdgeSystem::solve(const Vector& rhs, Vector& x, double tolerance, int maxI
     const Eigen::Index ne = rhs.size();
     Stats s;
     if (x.size() != ne) x = Vector::Zero(ne);
+    require(rhs.allFinite() && x.allFinite(), "Edge solve: the right-hand side or the start vector is not finite");
     const double bnorm = rhs.norm();
     if (!(bnorm > 0)) {
         x.setZero();

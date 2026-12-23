@@ -51,7 +51,7 @@ Grid readGrid(const fs::path& path,size_t maxCells){
     if(!g.mixSolid.empty()){
         auto f=readWords("mix_fraction","Float32",1),n=readWords("mix_normal","Float32",3);require(!f.empty()&&!n.empty(),"Incomplete partial-volume arrays");
         g.mixFraction.resize(cells);g.mixNormal.resize(cells);
-        for(size_t i=0;i<cells;++i){g.mixFraction[i]=asFloat(f[i]);for(int a=0;a<3;++a)g.mixNormal[i][a]=asFloat(n[3*i+size_t(a)]);require(g.mixFraction[i]>=0&&g.mixFraction[i]<=1,"Invalid mix_fraction");}
+        for(size_t i=0;i<cells;++i){g.mixFraction[i]=asFloat(f[i]);for(int a=0;a<3;++a)g.mixNormal[i][a]=asFloat(n[3*i+size_t(a)]);for(float c:g.mixNormal[i])if(!std::isfinite(c))require(false,"Invalid mix_normal");if(!(g.mixFraction[i]>=0&&g.mixFraction[i]<=1))require(false,"Invalid mix_fraction");}
     }
     for(size_t i=0;i<cells;++i)require((g.material[i]==0)==(g.solid[i]==0),"Air/material/solid IDs disagree");
     g.hash=digest(path);return g;

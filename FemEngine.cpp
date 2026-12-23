@@ -2260,9 +2260,11 @@ FemEngine::ContactForces FemEngine::contactForces(const ForceClusters& fc) const
     // (kept apart so that a lone piece gets exactly g_C), for the clusters
     // with a calc_force member.
     std::vector<std::vector<double>> clusterWeight(nForce, std::vector<double>(nVert, 0.0)), pieceSum(nForce, std::vector<double>(nVert, 0.0));
+    std::vector<double> dC(nForce), sC(nForce); // per node: allocated once
     for (int r = 0; r < nVert; ++r) {
         if (root[r] != r || !touch[r].empty() || wallSeed[r]) continue;
-        std::vector<double> dC(nForce, inf), sC(nForce, 0.0);
+        std::fill(dC.begin(), dC.end(), inf);
+        std::fill(sC.begin(), sC.end(), 0.0);
         for (int k = 0; k < K; ++k) {
             const int f = forceIndex[pieceCluster[forcePiece[k]]];
             dC[f] = std::min(dC[f], dist[k][r]);

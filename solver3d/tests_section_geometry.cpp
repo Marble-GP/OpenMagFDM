@@ -98,8 +98,14 @@ int main() {
             check(relErr(m["disc"].first, pi) < 1e-12, "disc area exact (pi r^2)", m["disc"].first, pi);
             check(relErr(m["patch"].first, 8) < 1e-12, "patch covers the plate", m["patch"].first, 8);
             bool covered = true; // no edge inside the patch (the plate's edge under it is gone)
+            // by the middle of every segment as well: the plate's side under the patch has both ends outside it
+            const auto outside = [&](double x, double y) { return !(x > 3.01 * mm && x < 6.99 * mm && std::abs(y) < .99 * mm); };
             for (const auto& e : a.edges)
-                for (const auto& p : e.points) covered = covered && !(p[0] > 3.01 * mm && p[0] < 6.99 * mm && std::abs(p[1]) < .99 * mm);
+                for (size_t i = 0; i < e.points.size(); ++i) {
+                    const auto& p = e.points[i];
+                    covered = covered && outside(p[0], p[1]);
+                    if (i) covered = covered && outside(.5 * (p[0] + e.points[i - 1][0]), .5 * (p[1] + e.points[i - 1][1]));
+                }
             check(covered, "the plate's boundary under the patch is no edge");
         }
         {

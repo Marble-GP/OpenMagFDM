@@ -431,7 +431,7 @@ void vtu(const fs::path& dir) {
     text << in.rdbuf();
     const std::string head = text.str().substr(0, 2000);
     check(head.find("NumberOfCells=\"" + std::to_string(m.tets.size()) + "\"") != std::string::npos && head.find("Name=\"B\"") != std::string::npos &&
-              head.find("Name=\"group\"") != std::string::npos,
+              head.find("Name=\"group\"") != std::string::npos && head.find("Name=\"s\"") != std::string::npos,
           "tetrahedra, groups and fields written");
 }
 } // namespace

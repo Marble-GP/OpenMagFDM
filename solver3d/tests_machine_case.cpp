@@ -68,6 +68,15 @@ std::vector<std::vector<double>> csv(const fs::path& path) {
     }
     return rows;
 }
+std::string header(const fs::path& path);
+// The index of a named column of a CSV file.
+size_t column(const fs::path& path, const std::string& name) {
+    std::stringstream names(header(path));
+    std::string cell;
+    for (size_t i = 0; std::getline(names, cell, ','); ++i)
+        if (cell == name) return i;
+    throw std::runtime_error("no column " + name + " in " + path.string());
+}
 std::string header(const fs::path& path) {
     std::ifstream f(path);
     std::string line;
@@ -364,10 +373,13 @@ int main(int argc, char** argv) {
             opt.tolerance = 1e-11;
             QuasiStaticMachine m(MachineModel{&sm, mat, {0, .005, .01}}, opt);
             double worstT = 0, worstW = 0, worstPhi = 0, scaleT = 0, scalePhi = 0;
+            const size_t coenergyColumn = column(dir / "out" / "Torque" / "torque.csv", "coenergy_J");
+            // std::max would drop a NaN
+            const auto grow = [](double& worst, double error) { worst = std::isfinite(error) ? std::max(worst, error) : INFINITY; };
             for (int i = 0; i < 3 && i < int(rows.size()); ++i) {
                 const MachineSolution r = m.solve(state(7 * i, 360, 5e6, .4, 1));
-                worstT = std::max(worstT, std::abs(rows[size_t(i)][2] - r.torque.total));
-                worstW = std::max(worstW, std::abs(rows[size_t(i)][rows[size_t(i)].size() - 8] / r.coenergy - 1));
+                grow(worstT, std::abs(rows[size_t(i)][2] - r.torque.total));
+                grow(worstW, std::abs(rows[size_t(i)].at(coenergyColumn) / r.coenergy - 1));
                 scaleT = std::max(scaleT, std::abs(r.torque.total));
                 for (size_t k = 0; k < 3; ++k) {
                     worstPhi = std::max(worstPhi, std::abs(flux[size_t(i)][k + 1] - r.fluxLinkage[k]));
@@ -514,7 +526,10 @@ int main(int argc, char** argv) {
         {
             const auto r2 = csv(dir / "out-array" / "Torque" / "torque.csv");
             double worst = 0;
-            for (size_t i = 0; i < r2.size(); ++i) worst = std::max(worst, std::abs(r2[i][2] / rows[i][2] - 1));
+            for (size_t i = 0; i < r2.size(); ++i) {
+                const double error = std::abs(r2[i][2] / rows[i][2] - 1);
+                worst = std::isfinite(error) ? std::max(worst, error) : INFINITY;
+            }
             check(worst < 1e-9, "parallel_array (2 poles, offset -90) is the parallel magnetisation", worst, 1e-9);
         }
         check(quietRun(dir / "case.yaml", dir / "out-mesh", {}, true) == 0 && readJson(dir / "out-mesh" / "fem_report.json")["status"] == "mesh_only" &&

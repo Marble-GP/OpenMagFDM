@@ -92,6 +92,7 @@ struct MagnetoOptions {
     // physical Helmholtz projection: the removed current is a gradient field, decaying with distance) instead of unit
     // weights (the graph Laplacian spreads a local divergence over node hops, through a few coarse layers deep into
     // a stack: open coil ends on the test machine lost 58 % of the mid-stack gap B^2, 6 % with the mass matrix)
+    // End rings: the stage inside the conductor uses the edge mass matrix even when this is off.
     bool massProjection = true;
 };
 

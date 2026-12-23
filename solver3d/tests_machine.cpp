@@ -36,6 +36,18 @@ int main() {
 
         // Cogging (no current), extruded 10 mm with Dirichlet ends.
         MachineModel model{&sm, materials(1), {0, .005, .01}};
+        {
+            MachineModel bad = model;
+            bad.materials[0].z0 = .01;
+            bad.materials[0].z1 = 0;
+            bool refused = false;
+            try {
+                QuasiStaticMachine reversed(bad, opt);
+            } catch (const std::exception&) {
+                refused = true;
+            }
+            check(refused, "a material with z0 > z1 is refused");
+        }
         QuasiStaticMachine cog(model, opt);
         std::cout << "cogging torque over one period (60 deg), every 5 deg\n";
         std::vector<double> T;

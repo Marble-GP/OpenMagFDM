@@ -125,6 +125,7 @@ int main(int argc, char** argv) {
                 const auto comma = spec.find(',');
                 double fine = std::stod(spec.substr(0, comma)) * 1e-3;
                 const double ratio = comma == std::string::npos ? 1.5 : std::stod(spec.substr(comma + 1));
+                require(std::isfinite(fine) && fine > 0 && std::isfinite(ratio) && ratio >= 1, "zgrade=fine_mm,ratio needs fine_mm > 0 and ratio >= 1");
                 const double half = .5 * (coreHi - coreLo);
                 std::vector<double> bottom;
                 double used = 0;
@@ -222,6 +223,7 @@ int main(int argc, char** argv) {
                 pr.m0 = {s * m0 * std::cos(ang), s * m0 * std::sin(ang), 0};
             } else if (role == "coil") {
                 const std::string ph = part.at("phase");
+                require(ph.size() == 2 && ph[0] >= 'A' && ph[0] <= 'C' && (ph[1] == '+' || ph[1] == '-'), "phase must be A+ ... C-, not " + ph);
                 const int p = ph[0] - 'A';
                 const double sign = ph[1] == '+' ? 1.0 : -1.0;
                 pr.j = {0, 0, sign * jPhase[p]};
@@ -298,6 +300,7 @@ int main(int argc, char** argv) {
                                : pc == "none"   ? Preconditioner::None : Preconditioner::HiptmairXu;
         }
         MagnetoResult result;
+        bool nonlinearConverged = true; // of the Picard loop; result.converged is its last linear solve
         int outer = 0, linIters = 0;
         const auto t1 = std::chrono::steady_clock::now();
         if (nonlinear) {
@@ -309,6 +312,7 @@ int main(int argc, char** argv) {
             nl.maxIterations = int(args.num("nl_max", 200));
             auto r = solveNonlinear(model, nl);
             result = std::move(r.field);
+            nonlinearConverged = r.converged;
             outer = r.iterations;
             linIters = r.linearIterations;
             std::cout << "nonlinear " << (r.converged ? "converged" : "NOT converged") << ", outer " << outer
@@ -561,7 +565,7 @@ int main(int argc, char** argv) {
                 zp << z * 1e3 << "," << b[1] << "," << b[2] << "," << torquePerZ[k] / dz << "\n";
             }
         }
-        return result.converged ? 0 : 1;
+        return result.converged && nonlinearConverged ? 0 : 1;
     } catch (const std::exception& e) {
         std::cerr << "error: " << e.what() << "\n";
         return 2;

@@ -128,6 +128,7 @@ QuasiStaticMachine::QuasiStaticMachine(MachineModel model, MagnetoOptions option
         const MachineMaterial& m = model_.materials[k];
         require(m.mur > 0 && std::isfinite(m.mur), "Relative permeability must be positive");
         require(m.turns > 0 && std::isfinite(m.turns), "Coil turns must be positive");
+        require(m.z0 < m.z1, "Material z range needs z0 < z1"); // NaN too; otherwise the part would silently be air
         require(m.stackingFactor > 0 && m.stackingFactor <= 1, "Stacking factor must be in (0, 1]");
         if (m.stackingFactor == 1) continue;
         const LaminatedLaw law = laminatedLaw(m);

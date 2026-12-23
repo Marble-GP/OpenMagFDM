@@ -1,5 +1,6 @@
 // Gates for the prototype edge-element magnetostatic solver (design V1/V2/V4/V5).
 #include "force.h"
+#include "krylov.h"
 #include "magneto.h"
 #include <cmath>
 #include <cstdlib>
@@ -523,6 +524,29 @@ int main(int argc, char** argv) {
         std::cout << "    n=8: " << e8 << "  n=16: " << e16 << "  n=32: " << e32 << '\n';
         check(std::log2(e8 / e16) > 1.8 && std::log2(e16 / e32) > 1.9, "second-order convergence", std::log2(e16 / e32), 1.9);
 
+        std::cout << "Non-finite right-hand sides\n";
+        {
+            krylov::Sparse I(3, 3);
+            I.setIdentity();
+            krylov::Vector b = krylov::Vector::Ones(3);
+            b[1] = NAN;
+            const auto refused = [](auto&& f) {
+                try {
+                    f();
+                } catch (const std::exception&) {
+                    return true;
+                }
+                return false;
+            };
+            check(refused([&] { krylov::solveLaplacian(I, b); }), "the Laplacian solve refuses a NaN");
+            const krylov::EdgeSystem edges(I, Preconditioner::Jacobi);
+            check(refused([&] {
+                      krylov::Vector x;
+                      edges.solve(b, x, 1e-10, 10);
+                  }),
+                  "the edge solve does not call a NaN converged");
+        }
+
         std::cout << "Interface (exactness of the series reluctance)\n";
         ironLayers();
 
@@ -599,6 +623,7 @@ int main(int argc, char** argv) {
             const int hx = aspectIterations(aspect, Preconditioner::HiptmairXu, &cx);
             const int jac = aspectIterations(aspect, Preconditioner::Jacobi, &cj);
             std::cout << "    aspect " << aspect << ": HX " << hx << (cx ? "" : " (not converged)") << ", Jacobi " << jac << (cj ? "" : " (not converged)") << '\n';
+            check(cx, "HX converges at this aspect ratio"); // Jacobi is shown for comparison only
         }
         std::cout << "M1b: V4 cube in a geometrically stretched box\n";
         {

@@ -3,6 +3,7 @@
 #include "bh.h"
 #include <algorithm>
 #include <chrono>
+#include <exception>
 #include <memory>
 #include <climits>
 #include <limits>
@@ -176,11 +177,19 @@ double forPrisms(const PrismMesh& m, F f) {
             for (size_t l = parity; l < m.layers(); l += 2)
                 for (size_t i = start[c]; i < start[c + 1]; i += kChunk) items.push_back({l, i, std::min(i + kChunk, start[c + 1])});
             results.assign(items.size(), 0.0);
+            // an exception must not leave the parallel region (std::terminate): kept and thrown after it
+            std::vector<std::exception_ptr> errors(items.size());
 #pragma omp parallel for schedule(dynamic, 1)
             for (int i = 0; i < int(items.size()); ++i) {
                 const Item& it = items[size_t(i)];
-                results[size_t(i)] = f(it.layer, tri.data() + it.first, tri.data() + it.last);
+                try {
+                    results[size_t(i)] = f(it.layer, tri.data() + it.first, tri.data() + it.last);
+                } catch (...) {
+                    errors[size_t(i)] = std::current_exception();
+                }
             }
+            for (const auto& e : errors)
+                if (e) std::rethrow_exception(e);
             for (double r : results) total += r;
         }
     return total;

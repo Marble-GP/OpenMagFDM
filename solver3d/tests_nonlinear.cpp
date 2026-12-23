@@ -114,6 +114,7 @@ struct Solution2D {
     std::vector<Vec> B;
     double energy = 0;
     int iterations = 0;
+    bool converged = false;
 };
 // A_z on the nodes, Dirichlet zero on the boundary; Newton with the exact tangent, LDLT, residual backtracking.
 Solution2D newton2D(const TriMesh2D& s, const Model2D& md) {
@@ -212,6 +213,7 @@ Solution2D newton2D(const TriMesh2D& s, const Model2D& md) {
         phi += alpha * d;
         r = residual(phi);
     }
+    out.converged = r.norm() <= 1e-9 * scale; // the loop aims at 1e-13; rounding may stop it a little above
     out.B.resize(T);
     for (size_t t = 0; t < T; ++t) {
         const auto B = field(phi, t);
@@ -269,6 +271,7 @@ void twoDimensional(const BHCurve& iron) {
     const TriMesh2D s = square(24, -1, 1, -1, 1, .15);
     const Model2D md = ringModel(s, &iron, 2e6);
     const Solution2D ref = newton2D(s, md);
+    check(ref.converged, "the 2D reference Newton converged");
     double bmax = 0;
     for (size_t t = 0; t < s.triangles.size(); ++t)
         if (md.curve[t]) bmax = std::max(bmax, std::hypot(ref.B[t][0], ref.B[t][1]));

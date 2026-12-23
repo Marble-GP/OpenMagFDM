@@ -101,7 +101,7 @@ jobs:
 
     - name: Install dependencies
       run: |
-        brew install cmake eigen yaml-cpp opencascade gmsh
+        brew install cmake eigen yaml-cpp opencascade gmsh opencv
         gmsh --version
 
     - name: Build and test solver3d
@@ -131,7 +131,9 @@ jobs:
       uses: actions/cache@v6
       with:
         path: vcpkg-archives
-        key: ${{ runner.os }}-vcpkg-3d-eigen3-yaml-cpp-opencascade-v1
+        key: ${{ runner.os }}-vcpkg-3d-eigen3-yaml-cpp-opencascade-opencv4-v1
+        # an older cache still spares the Open CASCADE build
+        restore-keys: ${{ runner.os }}-vcpkg-3d-eigen3-yaml-cpp-opencascade-
 
     - name: Install dependencies
       shell: pwsh
@@ -140,7 +142,7 @@ jobs:
         # The repository root has a vcpkg.json (manifest mode would reject package
         # names), so run the classic-mode install from a directory outside the tree.
         Set-Location $env:RUNNER_TEMP
-        & "$env:VCPKG_INSTALLATION_ROOT\vcpkg.exe" install eigen3:x64-windows yaml-cpp:x64-windows opencascade:x64-windows --clean-after-build
+        & "$env:VCPKG_INSTALLATION_ROOT\vcpkg.exe" install eigen3:x64-windows yaml-cpp:x64-windows opencascade:x64-windows "opencv4[core,jpeg,png]:x64-windows" --clean-after-build
 
     - name: Build and test solver3d
       shell: pwsh

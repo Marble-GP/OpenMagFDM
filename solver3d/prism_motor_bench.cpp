@@ -322,6 +322,7 @@ int main(int argc, char** argv) {
                 m.magnetAngle = std::abs(std::sin(ang)) > .5 ? ang : ang + kPi; // N/S alternate (parts.json convention)
             } else if (role == "coil") {
                 const std::string ph = part.at("phase");
+                require(ph.size() == 2 && ph[0] >= 'A' && ph[0] <= 'C' && (ph[1] == '+' || ph[1] == '-'), "phase must be A+ ... C-");
                 m.phase = ph[0] - 'A';
                 m.phaseSign = ph[1] == '+' ? 1.0 : -1.0;
                 m.turns = args.num("turns", 1);
@@ -490,7 +491,9 @@ int main(int argc, char** argv) {
                 MachineState plus = ms, minus = ms;
                 plus.steps = st + 1;
                 minus.steps = st - 1;
-                const double wp = machine.solve(plus, warm).coenergy, wm = machine.solve(minus, warm).coenergy;
+                const MachineSolution up = machine.solve(plus, warm), down = machine.solve(minus, warm);
+                allConverged = allConverged && up.converged && down.converged;
+                const double wp = up.coenergy, wm = down.coenergy;
                 tv = (wp - wm) / (2 * dphi);
                 vwErr = std::max(vwErr, std::abs(tv - r.torque.total));
                 vwScale = std::max(vwScale, std::abs(r.torque.total));

@@ -1813,6 +1813,7 @@ int runMachineCase(const fs::path& yaml, const fs::path& output, const CaseHooks
                     mm.z0 = d["z0"].get<double>() * zUnit;
                     mm.z1 = d["z1"].get<double>() * zUnit;
                 }
+                require(mm.z1 > mm.z0, "stack.part_ends: actual, section part " + std::to_string(arr.faces[f].part) + ": the z range needs z0 < z1");
             }
         }
         // the material law of a prism (null: air, the band, or beyond the part's ends)

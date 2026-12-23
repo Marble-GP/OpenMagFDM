@@ -1,6 +1,7 @@
 // Gates for the queries round a case (MagFEM3D --inspect and --check): the parts and free annuli of a polygon section and
 // the groups of a Gmsh mesh against known extents, areas and volumes, the refused files, and the case check's problems.
 // With a gmsh executable also the solids of a CAD file.
+#include <sstream>
 #include <cmath>
 #include <cstring>
 #include <fstream>
@@ -108,6 +109,13 @@ void polygons(const fs::path& dir) {
     const Json& a = j["free_annuli_m"];
     check(a.size() == 2 && near(a[0][0], .005) && near(a[0][1], .006) && near(a[1][0], .0095) && near(a[1][1], .011), "the annuli between the parts");
     check(near(j["domain"]["min"][0], -.03) && near(j["domain"]["max"][1], .03), "the domain");
+
+    // one part of two separate squares: the radii between them are free
+    Json two = section();
+    two["parts"] = Json::array({{{"role", "bars"}, {"loops", {{{5, -.5}, {6, -.5}, {6, .5}, {5, .5}}, {{10, -.5}, {11, -.5}, {11, .5}, {10, .5}}}}}});
+    writeJson(dir / "two-bodies.json", two);
+    const Json f = inspectModel(dir / "two-bodies.json")["free_annuli_m"];
+    check(f.size() == 2 && near(f[0][1], .005) && near(f[1][0], std::hypot(.006, .0005)) && near(f[1][1], .010), "a gap between the bodies of one part");
 }
 
 void mesh(const fs::path& dir) {
@@ -125,6 +133,31 @@ void mesh(const fs::path& dir) {
     check(face["name"] == "face" && face["triangles"] == 1 && near(face["r_max"], std::sqrt(5.)), "the named surface");
     const Json shown = previewModel(dir / "two.msh", dir / "two.vtu");
     check(shown["cells"] == "tetrahedra" && shown["parts"].size() == 2 && shown["parts"][0]["name"] == "core" && fs::file_size(dir / "two.vtu") > 0, "its preview");
+
+    // the side x = 1 of this tetrahedron is nearer to the axis than any of its vertices
+    write(dir / "side.msh", "$MeshFormat\n2.2 0 8\n$EndMeshFormat\n$PhysicalNames\n2\n3 1 \"wedge\"\n2 2 \"base\"\n$EndPhysicalNames\n"
+                            "$Nodes\n4\n1 1 -1 0\n2 2 0 0\n3 1 1 0\n4 1.5 0 1\n$EndNodes\n"
+                            "$Elements\n2\n1 4 2 1 1 1 2 3 4\n2 2 2 2 2 1 2 3\n$EndElements\n");
+    const Json w = inspectModel(dir / "side.msh");
+    check(near(w["volumes"][0]["r_min"], 1) && near(w["surfaces"][0]["r_min"], 1), "r_min on a side between two vertices");
+
+    // faces on radial planes, seen edge-on: the rounding of their projections must not put the axis inside them
+    std::ostringstream nodes, elements;
+    nodes.precision(17);
+    const int planes = 40;
+    for (int i = 0; i < planes; ++i) {
+        const double t = .1 + .15 * i, c = std::cos(t), s = std::sin(t);
+        const double r[3] = {1 + .013 * i, 1.37 + .007 * i, 1.91 - .003 * i};
+        for (int k = 0; k < 3; ++k) nodes << 4 * i + k + 1 << ' ' << r[k] * c << ' ' << r[k] * s << ' ' << k % 2 << '\n';
+        nodes << 4 * i + 4 << ' ' << 1.5 * std::cos(t + .05) << ' ' << 1.5 * std::sin(t + .05) << " .5\n"; // the face's tetrahedron
+        elements << 2 * i + 1 << " 4 2 2 1 " << 4 * i + 1 << ' ' << 4 * i + 2 << ' ' << 4 * i + 3 << ' ' << 4 * i + 4 << '\n';
+        elements << 2 * i + 2 << " 2 2 1 1 " << 4 * i + 1 << ' ' << 4 * i + 2 << ' ' << 4 * i + 3 << '\n';
+    }
+    write(dir / "radial.msh", "$MeshFormat\n2.2 0 8\n$EndMeshFormat\n$PhysicalNames\n2\n2 1 \"sides\"\n3 2 \"wedges\"\n$EndPhysicalNames\n$Nodes\n" +
+                                  std::to_string(4 * planes) + "\n" + nodes.str() + "$EndNodes\n$Elements\n" + std::to_string(2 * planes) + "\n" +
+                                  elements.str() + "$EndElements\n");
+    const Json q = inspectModel(dir / "radial.msh");
+    check(near(q["surfaces"][0]["r_min"], 1) && near(q["volumes"][0]["r_min"], 1), "r_min of faces on radial planes");
 }
 
 void cad(const fs::path& dir) {
@@ -154,8 +187,9 @@ void refused(const fs::path& dir) {
     std::cout << "refused files\n";
     refuses([&] { previewModel(dir / "script.stl", dir / "no.vtu"); }, "No such file", "a preview of a missing file");
     refuses([&] { inspectModel(dir / "none.json"); }, "No such file", "a missing file");
-    write(dir / "script.geo", "SystemCall \"echo no\";\n");
+    write(dir / "script.geo", "SystemCall \"echo no > geo-was-run.txt\";\n");
     refuses([&] { inspectModel(dir / "script.geo"); }, "Cannot inspect script.geo", "a .geo script");
+    check(!fs::exists(dir / "geo-was-run.txt") && !fs::exists("geo-was-run.txt"), "and nothing of it was run");
     write(dir / "other.json", "{\"a\": 1}\n");
     refuses([&] { inspectModel(dir / "other.json"); }, "Not a polygon section", "a JSON file that is no section");
     write(dir / "broken.msh", "$MeshFormat\n3.0 0 8\n$EndMeshFormat\n");

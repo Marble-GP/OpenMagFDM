@@ -28,6 +28,12 @@ struct Extent {
         rMin = std::min(rMin, r);
         rMax = std::max(rMax, r);
     }
+    // The point of the segment a b that is nearest to the z axis (seen along z), if it lies between the ends.
+    void addEdge(const Vec& a, const Vec& b) {
+        const double dx = b[0] - a[0], dy = b[1] - a[1], l2 = dx * dx + dy * dy;
+        const double s = l2 > 0 ? -(a[0] * dx + a[1] * dy) / l2 : 0;
+        if (s > 0 && s < 1) rMin = std::min(rMin, std::hypot(a[0] + s * dx, a[1] + s * dy));
+    }
     void write(Json& j) const {
         j["min"] = lo;
         j["max"] = hi;
@@ -56,6 +62,52 @@ void addCurve(Extent& e, const Curve& c) {
     }
 }
 
+// The middle of a curve.
+std::array<double, 2> middle(const Curve& c) {
+    if (!c.arc) return {.5 * (c.p[0] + c.q[0]), .5 * (c.p[1] + c.q[1])};
+    const double t = c.t0 + .5 * c.sweep;
+    return {c.c[0] + c.r * std::cos(t), c.c[1] + c.r * std::sin(t)};
+}
+
+// The radial ranges a part covers. It may be several bodies (separate outer loops, even-odd), with free radii
+// between them: one range per body.
+void addRanges(std::vector<std::array<double, 2>>& covered, const std::vector<std::vector<Curve>>& loops) {
+    SectionOutline probe;
+    const std::array<double, 2> corner[4] = {{-1e6, -1e6}, {1e6, -1e6}, {1e6, 1e6}, {-1e6, 1e6}};
+    for (size_t i = 0; i < 4; ++i) {
+        Curve side;
+        side.p = corner[i];
+        side.q = corner[(i + 1) % 4];
+        probe.domain.push_back(side);
+    }
+    probe.parts.resize(1);
+    const auto contains = [&](const std::vector<std::vector<Curve>>& region, const std::array<double, 2>& x) {
+        probe.parts[0].loops = region;
+        return partAt(probe, x) == 0;
+    };
+    // Loops do not cross but may touch: a loop lies in another when most of three of its curves do.
+    const auto liesIn = [&](const std::vector<Curve>& loop, const std::vector<Curve>& other) {
+        int votes = 0;
+        for (size_t k = 0; k < 3; ++k) votes += contains({other}, middle(loop[k * loop.size() / 3]));
+        return votes >= 2;
+    };
+    std::vector<std::vector<size_t>> around(loops.size()); // the loops each loop lies in
+    for (size_t i = 0; i < loops.size(); ++i)
+        for (size_t j = 0; j < loops.size(); ++j)
+            if (i != j && !loops[i].empty() && !loops[j].empty() && liesIn(loops[i], loops[j])) around[i].push_back(j);
+    for (size_t i = 0; i < loops.size(); ++i) {
+        if (loops[i].empty() || around[i].size() % 2) continue; // a hole
+        std::vector<std::vector<Curve>> body = {loops[i]};
+        for (size_t j = 0; j < loops.size(); ++j)
+            if (around[j].size() == around[i].size() + 1 && std::find(around[j].begin(), around[j].end(), i) != around[j].end())
+                body.push_back(loops[j]);
+        Extent e;
+        for (const auto& loop : body)
+            for (const auto& c : loop) addCurve(e, c);
+        covered.push_back({contains(body, {0, 0}) ? 0 : e.rMin, e.rMax});
+    }
+}
+
 Json inspectPolygons(const fs::path& file) {
     const Json json = readJson(file);
     require(isPolygonSection(json), "Not a polygon section (units, domain, parts): " + file.filename().u8string());
@@ -78,7 +130,7 @@ Json inspectPolygons(const fs::path& file) {
         alone.domain = outline.domain;
         alone.parts = {p};
         if (partAt(alone, {0, 0}) == 0) e.rMin = 0;
-        covered.push_back({e.rMin, e.rMax});
+        addRanges(covered, p.loops);
         Json j = p.data.is_object() ? p.data : Json::object();
         j["part"] = k;
         j["area_m2"] = area[k];
@@ -101,13 +153,19 @@ Json inspectPolygons(const fs::path& file) {
             {"free_annuli_m", annuli}};
 }
 
-// The z axis meets the tetrahedron: the origin lies in one of its faces seen along z.
+// The origin lies in the triangle seen along z. A triangle seen edge-on (e.g. on a radial plane, where the signs below
+// are rounding noise) is left to Extent::addEdge.
+bool aroundAxis(const Vec& a, const Vec& b, const Vec& c) {
+    const double ab = a[0] * b[1] - a[1] * b[0], bc = b[0] * c[1] - b[1] * c[0], ca = c[0] * a[1] - c[1] * a[0];
+    const auto length2 = [](const Vec& p, const Vec& q) { return (q[0] - p[0]) * (q[0] - p[0]) + (q[1] - p[1]) * (q[1] - p[1]); };
+    if (!(std::abs(ab + bc + ca) > 1e-9 * std::max({length2(a, b), length2(b, c), length2(c, a)}))) return false;
+    return (ab >= 0 && bc >= 0 && ca >= 0) || (ab <= 0 && bc <= 0 && ca <= 0);
+}
+
+// The z axis meets the tetrahedron: it passes through one of its faces.
 bool onAxis(const std::array<Vec, 4>& x) {
-    for (size_t skip = 0; skip < 4; ++skip) {
-        const Vec &a = x[(skip + 1) % 4], &b = x[(skip + 2) % 4], &c = x[(skip + 3) % 4];
-        const double ab = a[0] * b[1] - a[1] * b[0], bc = b[0] * c[1] - b[1] * c[0], ca = c[0] * a[1] - c[1] * a[0];
-        if ((ab >= 0 && bc >= 0 && ca >= 0 && ab + bc + ca > 0) || (ab <= 0 && bc <= 0 && ca <= 0 && ab + bc + ca < 0)) return true;
-    }
+    for (size_t skip = 0; skip < 4; ++skip)
+        if (aroundAxis(x[(skip + 1) % 4], x[(skip + 2) % 4], x[(skip + 3) % 4])) return true;
     return false;
 }
 
@@ -122,12 +180,18 @@ Json inspectMesh(const fs::path& file) {
             volume[g] += m.volume(t);
             std::array<Vec, 4> x;
             for (size_t k = 0; k < 4; ++k) volumes[g].add(x[k] = m.nodes[size_t(m.tets[t][k])]);
+            for (size_t a = 0; a < 4; ++a)
+                for (size_t b = a + 1; b < 4; ++b) volumes[g].addEdge(x[a], x[b]);
             if (onAxis(x)) volumes[g].rMin = 0;
         }
     for (size_t f = 0; f < m.faces.size(); ++f)
         for (int g : m.groupsOfFace(f)) {
             ++triangles[g];
             for (int v : m.faces[f]) surfaces[g].add(m.nodes[size_t(v)]);
+            std::array<Vec, 3> x;
+            for (size_t k = 0; k < 3; ++k) x[k] = m.nodes[size_t(m.faces[f][k])];
+            for (size_t k = 0; k < 3; ++k) surfaces[g].addEdge(x[k], x[(k + 1) % 3]);
+            if (aroundAxis(x[0], x[1], x[2])) surfaces[g].rMin = 0; // the axis through the triangle itself
         }
     Json vol = Json::array(), sur = Json::array();
     for (const auto& [g, name] : m.volumeNames) {

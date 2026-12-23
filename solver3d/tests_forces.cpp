@@ -101,7 +101,8 @@ void stressDerivative() {
             double scale = 0;
             for (int i = 0; i < 3; ++i)
                 for (int j = 0; j < 3; ++j) scale += std::abs(T[i][j] * G[i][j]);
-            worst = std::max(worst, std::abs(analytic - numeric) / scale);
+            const double error = std::abs(analytic - numeric) / scale;
+            worst = std::isfinite(error) ? std::max(worst, error) : INFINITY; // std::max would drop a NaN
         }
         check(worst < 1e-6, "T : G equals d/ds e(B_s) det F_s, " + law.name + " (/ sum |T_ij G_ij|)", worst, 1e-6);
     }
