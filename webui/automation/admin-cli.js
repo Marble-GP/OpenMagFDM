@@ -4,8 +4,9 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const {privateDirectory,atomicJSON,ensurePrivateDirectory} = require('./access');
 const {passwordHash} = require('./accounts');
-const {userKey,noLinks,digest,locked} = require('./workspace');
-const {readSettings,root,configure} = require('./storage');
+const {userKey,noLinks,digest,locked,roots} = require('./workspace');
+const storage = require('./storage');
+const {readSettings,root,configure} = storage;
 const HELP = `OpenMagFDM server CLI
   help | --help | -h                 Show this help (also: <group> --help)
   --runtime-info                    Print embedded Node runtime without starting the server
@@ -22,26 +23,46 @@ const HELP = `OpenMagFDM server CLI
   network local
   network shared --cert <path> --key <path> [--host address]
   limits show [workspace]
-  limits set-default <configs|images|libraries|results|result-mib> <value|unlimited>
+  limits set-default <configs|images|models|libraries|results|result-mib> <value|unlimited>
   limits set <workspace> <category> <value|unlimited|default>
+  solver show                        Show how many analyses run at the same time, and their limits
+  solver set-max-processes <1-64|default>
+  solver set-max-per-workspace <1-64|default>
+  solver set-threads <1-1024|default>  OpenMP threads of each solver process
+  solver set-max-memory-gb <1-65536|default>   Memory estimate of a 3D analysis
+  solver set-max-elements <count|default>      Mesh elements of a 3D analysis
+  view3d show                        Show the limits of the 3D View and what its cache holds
+  view3d set-max-elements <1000-67108864|default>
+  view3d set-cache-mib <0-1048576|default>     Room for the surfaces of CAD models; 0: none
+  view3d clear-cache
 
 With a terminal attached, starting the server opens an interactive console.
 Type help at OpenMagFDM> for commands, or use --no-console for service mode.
 For source installs, one-shot commands remain available with:
   node webui/launcher.js <command>
 For packaged installs, use: webui-server[.exe] <command>
-One-shot storage/network/limit changes require the server to be stopped.
-In the interactive console, account/owner/limit changes apply while running;
+One-shot storage/network/limit/solver/view3d changes require the server to be stopped.
+In the interactive console, account/owner/limit/solver/view3d changes apply while running;
 storage/network changes use stop, change settings, then start in that console.
-Workspace-root settings cover configs/uploads/user-libs/outputs; a separate
+Workspace-root settings cover configs/uploads/models/user-libs/outputs; a separate
 results-root override takes precedence. migrate-workspaces consolidates all
-four categories and clears that override after verified copying. Originals stay.
+categories and clears that override after verified copying. Originals stay.
 Limits apply per workspace (the existing browser userId), across WebUI and MCP.
 Input counts include nested files. results counts result folders; result-mib
 limits stored result bytes in MiB. Result limits default to unlimited.
 Result storage is checked before admission/import/write and queued starts;
 a running solver can exceed it. No result is automatically deleted or cancelled.
-Defaults: configs 20, images 20, libraries unlimited. 0 blocks new files.
+solver: default is 2 processes, one per workspace. Once set-max-processes is given,
+a local server lets one workspace use all of them. The environment variables
+MAX_SOLVER_PROCESSES, MAX_CONCURRENT_JOBS, MAX_CONCURRENT_JOBS_PER_USER and
+OMP_NUM_THREADS take precedence.
+A 3D analysis above set-max-memory-gb or set-max-elements stops before it solves,
+whatever its YAML says (OMFDM_MAX_MEMORY_GB, OMFDM_MAX_ELEMENTS). Without them only
+the YAML and the physical memory limit it.
+view3d: defaults 8388608 elements, 1024 MiB (OMFDM_VIEW3D_MAX_ELEMENTS,
+OMFDM_MODEL_CACHE_MIB). What was not used for the longest time goes first, and
+after 30 days.
+Defaults: configs 20, images 20, models 20, libraries unlimited. 0 blocks new files.
 Existing files are retained; replacement remains possible at/above the limit.
 Start again after offline changes. 'default' removes a workspace override.
 `;
@@ -105,7 +126,7 @@ async function command(base,args,{password:askPassword=password,live=false}={}) 
         } else {
             if(command==='list') {
                 const found=new Set(Object.keys(data.owners));configure(base);
-                for(const folder of ['configs','uploads','user-libs','outputs'])try{for(const e of await fs.readdir(root(base,folder),{withFileTypes:true}))if(e.isDirectory())found.add(e.name);}catch(e){if(e.code!=='ENOENT')throw e;}
+                for(const folder of Object.values(roots))try{for(const e of await fs.readdir(root(base,folder),{withFileTypes:true}))if(e.isDirectory())found.add(e.name);}catch(e){if(e.code!=='ENOENT')throw e;}
                 console.table([...found].map(workspace=>({workspace,owner:data.owners[workspace]||'(unassigned)'})));return;
             }
             if(command!=='assign')throw Error('Use workspaces assign <workspace> <account>');
@@ -115,14 +136,15 @@ async function command(base,args,{password:askPassword=password,live=false}={}) 
         await atomicJSON(filename,data);console.log('Saved. No workspace files were deleted.');
     });
     const settings=readSettings(base);
-    if(group!=='limits')configure(base,settings);
-    if(group==='limits') {
-        const limits=require('./limits');
+    if(!['limits','solver','view3d'].includes(group))configure(base,settings);
+    // The WebUI writes the same file while the server runs: read and write under one lock.
+    if(group==='limits') return locked(settingsFile,async()=>{
+        const limits=require('./limits'),settings=readSettings(base);
         if(command==='show') {console.log(JSON.stringify({workspace:value?userKey(value):null,limits:limits.effective(settings,value?userKey(value):undefined),overrides:settings.fileLimits||{}},null,2));return;}
         settings.fileLimits ||= {defaults:{},workspaces:{}};
         settings.fileLimits.defaults ||= {};settings.fileLimits.workspaces ||= {};
         const category=command==='set-default'?value:rest[0];
-        if(!Object.hasOwn(limits.defaults,category))throw Error('Category must be configs, images, libraries, results or result-mib');
+        if(!Object.hasOwn(limits.defaults,category))throw Error(`Category must be one of ${Object.keys(limits.defaults).join(', ')}`);
         if(command==='set-default')settings.fileLimits.defaults[category]=limits.value(rest[0]);
         else if(command==='set') {
             const workspace=userKey(value);
@@ -131,21 +153,46 @@ async function command(base,args,{password:askPassword=password,live=false}={}) 
             else settings.fileLimits.workspaces[workspace][category]=limits.value(rest[1]);
         } else throw Error('Use limits show, set-default or set');
         await atomicJSON(settingsFile,settings);configure(base,settings);
-        console.log(live?'Saved and applied to the running server. Existing files were retained.':'Saved. Restart the server. Existing files were retained.');return;
+        console.log(live?'Saved and applied to the running server. Existing files were retained.':'Saved. Restart the server. Existing files were retained.');
+    });
+    if(group==='solver') {
+        const concurrency=require('./concurrency');
+        const keys={'set-max-processes':'maxProcesses','set-max-per-workspace':'maxPerWorkspace','set-threads':'threads','set-max-memory-gb':'maxMemoryGb','set-max-elements':'maxElements'};
+        if(command!=='show') {
+            if(!Object.hasOwn(keys,command||'')||value===undefined)throw Error('Use solver show, set-max-processes, set-max-per-workspace, set-threads, set-max-memory-gb or set-max-elements <number|default>');
+            await concurrency.save(base,{[keys[command]]:value});
+        }
+        const {total,perWorkspace,threads,memoryGb,elements,fixed}=concurrency.effective(storage.settings(base));
+        console.log(JSON.stringify({maxProcesses:total,maxPerWorkspace:perWorkspace,threads:threads??'solver default',maxMemoryGb:memoryGb??'no limit of the server',maxElements:elements??'no limit of the server',setByEnvironment:Object.values(fixed).filter(Boolean)},null,2));
+        if(command!=='show')console.log(live?'Saved and applied. Running analyses go on.':'Saved. Restart the server.');
+        return;
+    }
+    if(group==='view3d') {
+        const view3d=require('./view3d-settings'),{ModelCache}=require('./model-cache'),cache=new ModelCache(base);
+        const keys={'set-max-elements':'maxElements','set-cache-mib':'cacheMib'};
+        if(command==='clear-cache')console.log(`Removed: ${await cache.trim(0)}.`);
+        else if(command!=='show') {
+            if(!Object.hasOwn(keys,command||'')||value===undefined)throw Error('Use view3d show, set-max-elements <number|default>, set-cache-mib <number|default> or clear-cache');
+            await view3d.save(base,keys[command],value);await cache.trim();
+        }
+        const {maxElements,cacheMib,fixed}=view3d.of(base);
+        console.log(JSON.stringify({maxElements,cacheMib,cached:await cache.status(),setByEnvironment:Object.values(fixed).filter(Boolean)},null,2));
+        if(Object.hasOwn(keys,command))console.log(live?'Saved and applied.':'Saved. Restart the server.');
+        return;
     }
     if(group==='storage') {
         const workspaceRoot=settings.workspaceRoot?path.resolve(settings.workspaceRoot):path.resolve(base);
-        if(command==='show'){console.log(JSON.stringify({workspaceRoot,configsRoot:root(base,'configs'),imagesRoot:root(base,'uploads'),librariesRoot:root(base,'user-libs'),resultsRoot:root(base,'outputs'),resultsRootOverride:settings.resultsRoot||null},null,2));return;}
+        if(command==='show'){console.log(JSON.stringify({workspaceRoot,configsRoot:root(base,'configs'),imagesRoot:root(base,'uploads'),modelsRoot:root(base,'models'),librariesRoot:root(base,'user-libs'),resultsRoot:root(base,'outputs'),resultsRootOverride:settings.resultsRoot||null},null,2));return;}
         if(!['set-workspace-root','migrate-workspaces','set-results-root','migrate-results'].includes(command))throw Error('Unknown storage command');
         if(!value||!path.isAbsolute(value))throw Error('An absolute directory is required');
         const target=path.resolve(value),source=root(base,'outputs');await noLinks(target,{missing:true});
         if(within(target,directory)||within(directory,target))throw Error('Workspace storage must not overlap private server state');
-        const targets=command.endsWith('workspaces')||command==='set-workspace-root'?['configs','uploads','user-libs','outputs'].map(folder=>path.join(target,folder)):[target];
+        const targets=command.endsWith('workspaces')||command==='set-workspace-root'?Object.values(roots).map(folder=>path.join(target,folder)):[target];
         for(const location of targets)for(const publicDir of [path.join(base,'public'),path.join(base,'webui','public'),path.join(base,'icon'),path.join(base,'webui','icon')]) {
             if(within(location,publicDir)||within(publicDir,location))throw Error('Workspace storage must not overlap public web assets');
         }
         if(command==='migrate-workspaces') {
-            const folders=['configs','uploads','user-libs','outputs'];
+            const folders=Object.values(roots);
             for(const folder of folders){const original=root(base,folder);if(within(original,target)||within(target,original))throw Error('Source and destination must not overlap');}
             await fs.mkdir(target,{recursive:true});if((await fs.readdir(target)).length)throw Error('Migration destination must be empty');
             for(const folder of folders)await copyVerified(root(base,folder),path.join(target,folder));
@@ -173,16 +220,16 @@ async function command(base,args,{password:askPassword=password,live=false}={}) 
         }else throw Error('Use network local or network shared');
         await atomicJSON(settingsFile,settings);console.log('Saved. Restart the server.');return;
     }
-    throw Error('Commands: users, workspaces, storage, network');
+    throw Error('Commands: users, workspaces, limits, solver, view3d, storage, network');
 }
 async function run(base,args,options={}) {
     if(args.some(a=>['help','--help','-h'].includes(a))) {console.log(HELP);return;}
     const directory=privateDirectory(base);await ensurePrivateDirectory(directory);
-    const maintenance=args[0]==='network'||(['storage','limits'].includes(args[0])&&args[1]!=='show');
+    const maintenance=args[0]==='network'||(['storage','limits','solver','view3d'].includes(args[0])&&args[1]!=='show');
     if(options.live) {
         const lock=JSON.parse(await fs.readFile(path.join(directory,'server-lock.json'),'utf8'));
         if(lock.pid!==process.pid)throw Error('Live commands must run inside the owning server');
-        if(maintenance && args[0]!=='limits')throw Error('Use stop, change settings here, then start. Running analyses must finish first.');
+        if(maintenance && !['limits','solver','view3d'].includes(args[0]))throw Error('Use stop, change settings here, then start. Running analyses must finish first.');
         return command(base,args,options);
     }
     if(!maintenance)return command(base,args,options);

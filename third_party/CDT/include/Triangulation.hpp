@@ -62,6 +62,7 @@ CDT_INLINE_IF_HEADER_ONLY Unrefined::Unrefined()
     , sharpFixedCorner(0)
     , shortEdges(0)
     , splitVertexInvalid(0)
+    , keptEdges(0)
 {}
 
 template <typename T, typename TNearPointLocator>
@@ -1479,6 +1480,8 @@ bool Triangulation<T, TNearPointLocator>::isRefinementNeeded(
     const V2d<T>& a = vertices[tri.vertices[0]];
     const V2d<T>& b = vertices[tri.vertices[1]];
     const V2d<T>& c = vertices[tri.vertices[2]];
+    if(sizeRatio(tri) > T(1))
+        return true;
     switch(refinementCriterion)
     {
     case RefinementCriterion::SmallestAngle:
@@ -1491,6 +1494,22 @@ bool Triangulation<T, TNearPointLocator>::isRefinementNeeded(
 }
 
 template <typename T, typename TNearPointLocator>
+T Triangulation<T, TNearPointLocator>::sizeRatio(const Triangle& tri) const
+{
+    if(!refinementSize)
+        return T(0);
+    const V2d<T>& a = vertices[tri.vertices[0]];
+    const V2d<T>& b = vertices[tri.vertices[1]];
+    const V2d<T>& c = vertices[tri.vertices[2]];
+    const T longest = std::sqrt(std::max(
+        distanceSquared(a, b),
+        std::max(distanceSquared(b, c), distanceSquared(c, a))));
+    const T h = refinementSize(
+        V2d<T>((a.x + b.x + c.x) / T(3), (a.y + b.y + c.y) / T(3)));
+    return h > T(0) ? longest / h : T(0);
+}
+
+template <typename T, typename TNearPointLocator>
 T Triangulation<T, TNearPointLocator>::triangleBadness(
     const Triangle& tri,
     const RefinementCriterion::Enum refinementCriterion) const
@@ -1498,6 +1517,9 @@ T Triangulation<T, TNearPointLocator>::triangleBadness(
     const V2d<T>& a = vertices[tri.vertices[0]];
     const V2d<T>& b = vertices[tri.vertices[1]];
     const V2d<T>& c = vertices[tri.vertices[2]];
+    const T ratio = sizeRatio(tri);
+    if(ratio > T(1))
+        return T(4) + ratio; // above every angle badness (-angle)
     return refinementCriterion == RefinementCriterion::SmallestAngle
                ? -smallestAngle(a, b, c)
                : area(a, b, c);
@@ -1666,6 +1688,12 @@ TriIndVec Triangulation<T, TNearPointLocator>::resolveEncroachedEdges(
         if(distance(vertices[edge.v1()], vertices[edge.v2()]) <= minEdgeLength)
         {
             ++unrefined.shortEdges;
+            continue;
+        }
+        if(keepFixedEdge &&
+           keepFixedEdge(vertices[edge.v1()], vertices[edge.v2()]))
+        {
+            ++unrefined.keptEdges;
             continue;
         }
         // split encroached edge
@@ -2745,7 +2773,7 @@ Unrefined Triangulation<T, TNearPointLocator>::refineTriangles(
             continue; // skip triangle that got modified since put in queue
         if(!isRefinementNeeded(t, refinementCriterion, refinementThreshold) ||
            (refinementCriterion == RefinementCriterion::SmallestAngle &&
-            isSmallestAngleFixed(t)))
+            isSmallestAngleFixed(t) && !(sizeRatio(t) > T(1))))
         {
             // fixed-edge sharp angle is impossible to refine
             continue;

@@ -71,6 +71,14 @@ public:
     // the line search and the assembled K(A)A - rhs at the current solution,
     // relative to the largest assembled entry.
     double residualAgreement();
+    // Test hook: unknowns above which Newton steps are solved by AMG + CG
+    // (< 0: the default) and CG's iteration limit, and the steps of the last
+    // solve that were.
+    void setNewtonIterative(long long unknowns, int maxIterations = kAmgMaxIterations) {
+        newtonIterativeUnknowns_ = unknowns;
+        newtonAmgIterations_ = maxIterations;
+    }
+    int iterativeSteps() const { return lastIterativeSteps_; }
     // Test hook: override the source J_z(x,y) (used by MMS).
     void setSourceFunction(std::function<double(double,double)> f) { sourceFn_ = f; }
     double dx() const { return dx_; }
@@ -115,7 +123,7 @@ private:
         // Magnetically active (needs the reduced-potential source or a nonunit
         // permeability); air and pure conductors are not.
         bool isMagnetic() const {
-            return hasMagnetization || hasBH() || std::fabs(mu_r - 1.0) > kUnityMuTolerance;
+            return hasMagnetization || hasBH() || std::fabs(mu_r - 1.0) > (jzOfStep || jz != 0.0 ? kConductorMuTolerance : kUnityMuTolerance);
         }
         // A body of the force clusters and the gap mesh: a current (in any
         // step), a magnetization or a nonunit permeability.
@@ -217,10 +225,13 @@ private:
     double refineForceChange_ = -1.0;
     bool refineForceGoal_ = false; // the forces were measured at least once
     bool noForceBodiesWarned_ = false; // warned once per run: no body to measure
-    mutable bool groupWallWarned_ = false; // warned once per run: a wall group shares materials
+    bool maxNodesGiven_ = false; // solver.fem.mesh.max_nodes is set
     std::vector<Point2D> extraInteriorPoints_;
     int lastIterations_ = 0;
     int lastFixedPointSteps_ = 0;
+    long long newtonIterativeUnknowns_ = -1;
+    int newtonAmgIterations_ = kAmgMaxIterations;
+    int lastIterativeSteps_ = 0;
     double fixedPointContraction_ = 0.0;
     double lastResidual_ = 0.0;
     bool lastConverged_ = false;
@@ -311,7 +322,6 @@ private:
     // Constant mu_r or B-H curve of a material from the model.
     bool modelPermeability(MatData& md, std::string& err);
     bool loadImage(std::string& err);
-    bool checkForceBodies(std::string& err) const;
     bool buildMesh(std::string& err);
     void buildTriangleIndex();
     // elemMx_/elemMy_ of the current mesh: the model's magnetization grid at
@@ -344,14 +354,19 @@ private:
             int triangles = 0;
         };
         std::vector<int> root;        // node -> periodic class
+        std::vector<int> sign;        // A(node) = sign * A(root): -1 across an anti-periodic seam
         std::vector<int> nodeCluster; // class -> cluster, -1 off the bodies
         std::vector<char> wall;       // class on a nonperiodic side
         std::vector<Cluster> clusters;
     };
     ForceClusters forceClusters() const;
-    // Partition-of-unity virtual work of each calc_force cluster off the
-    // walls (zero for the others): F_C = -integral over air of T(B) grad g_C.
-    std::vector<BodyForce> virtualWorkForces(const ForceClusters& fc) const;
+    // Contact virtual work: the force of each configured material's solid
+    // elements (body, by base material) and of each contact cluster
+    // (cluster), touching other bodies or walls or not, for the clusters with
+    // a calc_force member (zero for the others); all bodies and the walls
+    // balance exactly. See contactForces in FemEngine.cpp.
+    struct ContactForces { std::vector<BodyForce> body, cluster; };
+    ContactForces contactForces(const ForceClusters& fc) const;
     // The configured material of element material mid (a sign twin's base),
     // -1 for an anti-aliased colour or implicit air.
     int baseMaterialOf(int mid) const;

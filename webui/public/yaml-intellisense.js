@@ -131,6 +131,8 @@
         try { doc = yaml.load(text); }
         catch (e) { return [{row: e.mark?.line || 0, column: e.mark?.column || 0, type: 'error', text: `Syntax error: ${e.reason || e.message}`}]; }
         if (doc == null) return annotations;
+        // The keys of a 3D analysis (docs/CONFIGURATION_3D.md) are the 3D solver's to check.
+        if (map(doc) && String(doc.dimension) === '3') return annotations;
         const entries = scan(text, yaml), locations = new Map(entries.map(e => [id(e.path), e]));
         function report(path, message, type = 'warning') {
             const original = path;

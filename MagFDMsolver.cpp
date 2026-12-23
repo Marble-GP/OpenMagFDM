@@ -710,11 +710,9 @@ int main(int argc, char* argv[]) {
             // Static analysis: single solve
             analyzer.solve();
 
-            // Use the same robust default as transient analysis. The legacy
-            // edge-based Maxwell stress path is retained as an explicit
-            // research API, but its result container is not the default
-            // Forces export consumed by the WebUI.
-            analyzer.calculateForceDistributedAmperian(0, 0.0);
+            // The same Forces rows as the transient analysis (contact virtual
+            // work by default, solver.fdm.force_method).
+            analyzer.calculateForces(0);
 
             // Calculate total magnetic energy
             double total_energy = analyzer.calculateTotalMagneticEnergy();

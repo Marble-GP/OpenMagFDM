@@ -1,7 +1,7 @@
 'use strict';
 const test=require('node:test'),assert=require('node:assert/strict'),fs=require('node:fs'),vm=require('node:vm');
 const FluxFilter=require('../public/flux-filter');
-const source=fs.readFileSync(require.resolve('../public/app.js'),'utf8');
+const {declarations}=require('./helpers/ui-source.cjs');
 function fixture(config={},metadataStatus=404){
     const state={plotConfigs:{p:{fluxFilter:{...config,resultPath:'results/a'}}}},captured={};
     const data={steps:Array.from({length:144},(_,i)=>i),phiNames:['Phi_A'],phiSeries:{Phi_A:Array.from({length:144},(_,i)=>Math.sin(i*Math.PI/36))}};
@@ -10,12 +10,12 @@ function fixture(config={},metadataStatus=404){
         getCurrentResultPath:()=> 'results/a',document:{getElementById:()=>container},
         ensureDashboardRenderContext:()=>renderContext,assertRenderContextCurrent(){},isRenderContextCurrent:()=>!controller.signal.aborted,
         loadFluxLinkageData:async()=>data,fetch:async()=>({status:metadataStatus,ok:metadataStatus===200,text:async()=> 'bad quality header'}),
-        fileManagerEscape:s=>String(s).replaceAll('&','&amp;').replaceAll('<','&lt;'),fluxPhaseColor:()=> '#d62728',
+        escapeHtml:s=>String(s).replaceAll('&','&amp;').replaceAll('<','&lt;'),fluxPhaseColor:()=> '#d62728',
         preparePlotlyContainer(){},getContainerSize:()=>({width:800,height:450}),
         newPlotForRender:async(c,t,l)=>{captured.traces=t;captured.layout=l;},
         showPlotMessage:(c,s)=>{captured.error=s;},discardStaleRender:()=>{captured.stale=true;}
     });
-    vm.runInContext(source.slice(source.indexOf('function fluxFilterSettings('),source.indexOf('async function renderEnergyTime(')),context);
+    vm.runInContext(declarations('fluxFilterSettings','fluxFilterControls','updateFluxFilterInputs','loadFluxQuality','calculateFluxEstimate','renderFluxTimeline','renderFluxLinkageTime','renderBackEMFTime'),context);
     return {context,captured,controller,state,data};
 }
 test('EMF defaults to raw and uses true midpoint and step difference',async()=>{
@@ -51,9 +51,7 @@ test('aborted filter work terminates its worker and cannot publish stale curves'
     const result=f.context.calculateFluxEstimate(f.data,{mode:'local',window:9},null,f.controller.signal);
     f.controller.abort();await assert.rejects(result,{name:'AbortError'});assert.ok(worker.terminated);
 });
-test('page loads local filter module before app and worker uses the same tested implementation',()=>{
-    const page=fs.readFileSync(require.resolve('../public/index.html'),'utf8');
-    assert.ok(page.indexOf('src="flux-filter.js"')<page.indexOf('src="app.js"'));
+test('worker uses the same tested implementation',()=>{
     const worker=fs.readFileSync(require.resolve('../public/flux-filter-worker.js'),'utf8');
     assert.match(worker,/importScripts\('flux-filter.js'\)/);assert.match(worker,/FluxFilter.analyze/);
 });

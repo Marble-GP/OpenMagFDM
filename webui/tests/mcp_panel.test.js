@@ -1,8 +1,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const fs = require('node:fs');
 const vm = require('node:vm');
-const source = fs.readFileSync(require.resolve('../public/mcp-panel.js'), 'utf8');
+const source = require('./helpers/ui-source.cjs').moduleScript('shell/mcp-panel.js');
 
 class Element {
     constructor(tag) { this.tag = tag; this.children = []; this.events = {}; this.textContent = ''; }

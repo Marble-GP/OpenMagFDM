@@ -6,7 +6,7 @@ const storage=require('../automation/storage');
 const {run}=require('../automation/admin-cli');
 const {privateDirectory}=require('../automation/access');
 test('CLI help never starts the server or creates state',()=>{
-    for(const args of [['help'],['--help'],['users','--help'],['limits','--help']]){
+    for(const args of [['help'],['--help'],['users','--help'],['limits','--help'],['view3d','--help']]){
         const r=spawnSync(process.execPath,[path.resolve(__dirname,'../launcher.js'),...args],{encoding:'utf8',timeout:5000});
         assert.equal(r.status,0,r.stderr);assert.match(r.stdout,/limits set/);assert.match(r.stdout,/storage migrate-results/);assert.doesNotMatch(r.stdout,/Server running/);
     }

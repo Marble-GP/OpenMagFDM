@@ -3,6 +3,52 @@
 All notable user-facing changes are summarized here. Detailed technical
 investigations remain under `docs/archive/research/`.
 
+## Unreleased
+
+- Forces on every `calc_force` material, in the FDM and the FEM: the virtual
+  work of a rigid motion of it, whether it touches other bodies, a side of the
+  domain or a periodic seam or not. v1.8.0 skipped such bodies, among them
+  sector rotors. Between touching bodies the row is the force across a
+  vanishing air gap; a coil (also one with copper's `mu_r`) gets its Lorentz
+  force. `_GROUP` rows remain.
+- The FDM's Forces rows are now virtual work by default, so their values
+  differ from v1.8.0; `solver.fdm.force_method: amperian` gives the former
+  Distributed Amperian rows. FEM rows also changed: free bodies share the
+  motion of the air by the fourth power of the distance (was the first).
+- FEM: `max_nodes` is 2000000 by default (was 200000) and large meshes solve
+  their Newton steps iteratively. The automatic force refinement still stops at
+  200000 nodes unless `max_nodes` is set.
+- FDM: a magnet that shares its `rgb` with a later material no longer
+  magnetises that material's pixels.
+- WebUI: every page has its own URL (`/config`, `/run`, `/jobs`, `/results`,
+  `/view3d`, `/files`, `/integrations`), so reload, bookmarks, the browser's back button
+  and "open in new tab" work. A page loads its scripts and libraries on its
+  first visit.
+- WebUI: the Jobs page shows running analyses with step, iteration, residual
+  and remaining time, the queue in its order (reorder, hold, cancel) with the
+  reason why a job waits, and the log of any job. The Run page and the header
+  show the same state.
+- WebUI: 3D analyses (`dimension: 3`) can be written from a starter, checked,
+  meshed and run from the Configuration and Model & Run pages.
+- WebUI: the page 3D View draws 3D models (STEP, IGES, BREP, STL, Gmsh meshes,
+  sections), meshes and fields: hide parts, cut, colour by material, field or
+  element quality, find the worst elements, step through a run. While a model is
+  read, the page shows the stage, the progress and the time, and can cancel it.
+  The surfaces of CAD models are kept, so that a model opens without Gmsh the next time.
+- The number of parallel solver processes, the limit per workspace and the
+  threads of each solver are settings: Jobs page or console `solver ...`
+  (`docs/OPERATIONS.md`). The environment variables still take precedence.
+- The server console limits the memory estimate and the mesh elements of a 3D
+  analysis (`solver set-max-memory-gb`, `solver set-max-elements`), the elements
+  the 3D View shows and the room of its cache (`view3d ...`). The limits also
+  hold for Gmsh: sizes that ask for a far larger mesh stop before meshing, and its
+  memory is limited on Windows and Linux.
+- Closing the terminal or SSH session of the server on Linux and macOS also ends
+  its running analyses.
+- Experimental: a 3D magnetostatic solver `MagFEM3D` (rotating machines from
+  sections, whole 3D models; `docs/CONFIGURATION_3D.md`) and 3D analyses
+  through MCP. Not built by default (`OMFDM_BUILD_3D`).
+
 ## 1.8.0 — 2026-12-10
 
 - Make the image-based 2D FEM engine (`solver.engine: fem`) run the FDM's

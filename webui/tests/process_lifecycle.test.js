@@ -2,7 +2,8 @@ const assert = require('node:assert/strict');
 const test = require('node:test');
 const { EventEmitter, once } = require('node:events');
 const http = require('node:http');
-const { spawnSync } = require('node:child_process');
+const { spawn, spawnSync } = require('node:child_process');
+const { readFileSync } = require('node:fs');
 const fs = require('node:fs').promises;
 const path = require('node:path');
 
@@ -345,4 +346,25 @@ test('version lookup is single-flight and then served from cache', () => {
     assert.equal(summary.afterCache, 0);
     assert.deepEqual(summary.versions, [summary.cached, summary.cached]);
     assert.match(summary.cached, /^\d+\.\d+\.\d+$/);
+});
+
+// The 3D solver leads a process group of its own (process-group.js), which a closed terminal does not reach.
+for (const how of ['SIGHUP', 'crash']) test(`the end of the server by ${how} ends a running 3D solver`, { skip: process.platform === 'win32' && 'POSIX signals' }, async () => {
+    const script = `
+        const { spawn } = require('node:child_process'), { groupOptions, markGroup } = require('./automation/process-group');
+        const server = require('./server');
+        server.startServer().once('listening', () => {
+            // as the solver runs Gmsh: a shell with a child
+            const child = markGroup(spawn('sh', ['-c', 'sleep 300 & echo $!; wait'], { stdio: ['ignore', 'pipe', 'ignore'], ...groupOptions }));
+            server._test.registerTrackedSolverProcess(child, { purpose: 'job' });
+            child.stdout.once('data', data => { process.send(Number(data)); if (process.argv[1] === 'crash') setImmediate(() => { throw Error('crash'); }); });
+        });`;
+    const child = spawn(process.execPath, ['-e', script, how], { cwd: path.join(__dirname, '..'), stdio: ['ignore', 'ignore', 'ignore', 'ipc'] });
+    const [grandchild] = await once(child, 'message'), ended = once(child, 'exit');
+    if (how === 'SIGHUP') { child.kill('SIGHUP'); setTimeout(() => child.kill('SIGHUP'), 5); } // the shell and the system both send it
+    const [code] = await ended;
+    assert.equal(code, how === 'SIGHUP' ? 0 : 1);
+    const gone = () => { try { process.kill(grandchild, 0); } catch (e) { return e.code === 'ESRCH'; } try { return /^State:\s+Z/m.test(readFileSync(`/proc/${grandchild}/status`, 'utf8')); } catch { return false; } }; // no /proc on macOS
+    for (let k = 0; k < 50 && !gone(); ++k) await new Promise(resolve => setTimeout(resolve, 100));
+    assert.ok(gone(), 'the grandchild is still running');
 });

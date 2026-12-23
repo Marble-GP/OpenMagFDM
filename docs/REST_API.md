@@ -7,7 +7,7 @@ HTTPS address in shared mode. Baseline: v1.8.0. See [CLI](CLI.md) and [Operation
 
 - Send JSON mutations with `Content-Type: application/json`; uploads use multipart.
 - `userId` is a workspace ID, not authorization. Shared access is checked against the login session. Explicitly send the workspace, even where `default` is accepted.
-- Logical file IDs are `configs/<name>`, `images/<name>`, `libraries/<name>` and `results/<folder>`.
+- Logical file IDs are `configs/<name>`, `images/<name>`, `libraries/<name>`, `models/<name>` (3D model files) and `results/<folder>`.
 - A result query uses the returned `outputs/<workspace>/<folder>` identifier, never an OS path. `file` is relative to that result, e.g. `Az/step_0001`. URL-encode parameters.
 - Revisions are opaque 64-character SHA-256 hexadecimal values. Retrieve before updating/deleting.
 - Responses may be JSON, YAML text, images, TIFF or ZIP. Some legacy getters return HTTP 200 with `success:false` on error: inspect status, body and Content-Type.
@@ -94,9 +94,27 @@ retrieved revision. Use a fresh idempotency key per new analysis, reuse on retry
 | `POST /api/material-libraries` | multipart `userId,library` | New YAML `filename,revision` |
 | `GET /api/material-libraries/:filename` | query `userId` | YAML, `X-File-Revision` |
 | `PUT /api/material-libraries/:filename` | JSON `userId,content,expectedRevision` | `{success,filename,revision}` |
-| `GET /api/user-files` | query `userId` | `{success,files}` across categories |
+| `POST /api/models` | multipart `userId,model,name?,expectedRevision?` | 3D model file `.json,.step,.stp,.iges,.igs,.brep,.stl,.msh` up to 512 MiB; replacing needs the current revision; `{success,file}` |
+| `GET /api/models/:filename` | query `userId` | The file as a download |
+| `GET /api/models/:filename/contents` | query `userId` | `{success,contents}`: parts of a section, solids of a CAD file (runs Gmsh), groups of a mesh |
+| `GET /api/fem3d` | query `userId` | What the 3D solver can do: `available,version,imageSections,cadSections,gmsh` |
+| `GET /api/fem3d/template` | query `userId,kind` (`machine`, `cad`) | A starter configuration: `content`, and `model:{id,content}` when it needs one |
+| `POST /api/fem3d/check` | JSON `userId,configFile`, optional `materialLibraryFile` | `{success,check}`: the solver's reading of a 3D configuration, without a run |
+| `GET /api/view3d` | query `userId` | What the 3D view can show: `maxElements` (the server's limit), `results:[{name,modified,steps,status,config}]`, `models:[{name,modified}]` |
+| `GET /api/view3d/results/:name` | query `userId` | `{success,result}` of a 3D result: `steps` with fields, `hasMesh`, `report`, `torque` |
+| `GET /api/view3d/results/:name/mesh` | query `userId`, `step` of the field files (without it the mesh of a run without fields) | Binary mesh, see below |
+| `GET /api/view3d/results/:name/field` | query `userId,step,field` (`B,H,A,J,M,mu_r,energy_density,B_magnitude`) | float32 values, element by element |
+| `GET /api/view3d/models/:filename` | query `userId` | Binary mesh of a `.json`, `.msh` or CAD model by its parts (CAD runs Gmsh, which ends when the client disconnects; the surfaces are kept, see [Operations](OPERATIONS.md)) |
+| `GET /api/user-files` | query `userId` | `{success,files}` across categories; `kind` is `result3d` for results of the 3D solver |
 | `GET /api/workspace/file` | query `userId,id` | `{success,file}`; absent target is `file:null` |
 | `PUT /api/user-files/rename` | JSON `userId,category,name,newName,revision` | Rename within a category; `{success,file,warning?}` |
+
+A binary mesh is little-endian: uint32 length of the header; the header, JSON
+`{points,cells,corners,arrays:[{name,components}],groups:[{id,name,rgb,air}]}`
+padded to 4 bytes; float32 x, y, z of the points [m]; uint32 connectivity
+(`corners` 3: triangles, 4: tetrahedra, 6: prisms); int32 group of each element.
+Meshes and fields come with their `Content-Length`. Errors before the first byte are JSON as elsewhere; a later one ends the
+connection early.
 
 A missing config GET returns server-default YAML with an empty revision; use
 workspace metadata to check existence. Creation uses `expectedRevision:null`;
@@ -110,12 +128,16 @@ establish physical validity, evaluated expressions, file resolution or convergen
 
 | Method / path | Input | Response |
 |---|---|---|
-| `POST /api/jobs` | JSON `userId,configFile,imageFile,idempotencyKey`, optional `materialLibraryFile` | 202 initially, 200 on retry; `jobId,status,resultId,...` |
+| `POST /api/jobs` | JSON `userId,configFile,imageFile,idempotencyKey`, optional `materialLibraryFile`; 3D (`dimension: 3`) without `imageFile`, optional `meshOnly: true` | 202 initially, 200 on retry; `jobId,status,resultId,...` |
 | `GET /api/jobs` | query `userId` | `{success,jobs}`, newest first, including history |
 | `GET /api/jobs` (current source) | query `userId,view,offset,limit` | Paged active/history view and counts; see below |
 | `GET /api/jobs/:jobId` | query `userId` | State, progress, completion/convergence/warning, `logTail` |
 | `DELETE /api/jobs/:jobId` | query `userId` | 202; state after cancellation request |
 | `POST /api/jobs/resume` | JSON `userId` | `{success,jobs}` after releasing held jobs |
+| `POST /api/jobs/hold` | JSON `userId` | Hold every waiting job of the workspace |
+| `POST /api/jobs/cancel-waiting` | JSON `userId` | Cancel every waiting job; running ones go on |
+| `POST /api/jobs/:jobId/move` | JSON `userId,direction` (`up`, `down`, `first`) | Change the place of a waiting job |
+| `GET`, `PUT /api/jobs/settings` | PUT: JSON `maxProcesses,maxPerWorkspace,threads,maxMemoryGb,maxElements` (number or null) | Parallel analyses and the size of a 3D analysis; PUT needs an administrator in shared mode |
 | `POST /api/jobs/history/delete` | JSON `userId,period` | Delete matching finished history and return `{success,deleted}` |
 
 History periods are `hour`, `day`, `week`, `month`, `older-month`, and `all`,
@@ -137,6 +159,9 @@ components are rejected rather than rewritten to another filename.
 
 In current source, `view=active|history|all` requests a page (`offset=0`,
 `limit=20`, maximum 100), returning `total,nextOffset,counts:{active,history}`.
+A page also has `slots:{total,perWorkspace,busy}`; running jobs carry
+`activity` (phase, step, iteration, residual, remaining time) and waiting ones
+their `position`. `GET /api/jobs/:jobId?lines=` returns up to 500 log lines.
 `view=overview` returns at most 50 active and 20 recent finished records for
 background status/result discovery. Finished history is ordered by completion
 time, including jobs resumed after newer submissions. Omitting `view` preserves the previous

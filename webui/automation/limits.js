@@ -1,5 +1,5 @@
 'use strict';
-const defaults = Object.freeze({configs:20, images:20, libraries:null, results:null, 'result-mib':null});
+const defaults = Object.freeze({configs:20, images:20, models:20, libraries:null, results:null, 'result-mib':null});
 // Live transfer reservations are memory-only and shared by every admission path.
 const reservationSources=new Set();
 function registerReservations(source) {reservationSources.add(source);return ()=>reservationSources.delete(source);}

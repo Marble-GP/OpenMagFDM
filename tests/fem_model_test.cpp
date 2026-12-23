@@ -442,7 +442,7 @@ static Eigen::MatrixXd readCsvMatrix(const fs::path& csv) {
 // Runs a polar configuration; img is in lattice layout (row j from the
 // bottom), written top-down.
 static int runPolar(const fs::path& dir, const cv::Mat& lattice, const std::string& body, Eigen::MatrixXd& az,
-                    FemEngineResult& info) {
+                    FemEngineResult& info, const std::string& solverExtra = "") {
     fs::create_directories(dir);
     cv::Mat img;
     cv::flip(lattice, img, 0);
@@ -450,7 +450,7 @@ static int runPolar(const fs::path& dir, const cv::Mat& lattice, const std::stri
     {
         std::ofstream c(dir / "config.yaml");
         c << "coordinate_system: polar\n" << body;
-        c << "solver:\n  engine: fem\n";
+        c << "solver:\n  engine: fem\n" << solverExtra;
         c << "export: { format: csv, async: false }\n";
     }
     FemEngine eng((dir / "config.yaml").string(), (dir / "model.png").string());
@@ -556,6 +556,78 @@ static int testPolarSector(const fs::path& root) {
     return 0;
 }
 
+static std::vector<std::vector<std::string>> readForceTable(const fs::path& csv);
+
+// Forces of bodies on walls and across sector seams: the polar sector
+// machine above with the rotor reaching the inner side and the stator the
+// outer side, both cut by the seams of the quarter model (anti-periodic).
+// Every calc_force material gets a row, and the torque of the rotor
+// (rotor + magnet) and of the stator (stator + coils) in the quarter model is
+// a quarter of the full turn's. Fixed meshes of the same size: the rows of
+// single materials in contact converge more slowly than their sums, and a
+// material's anti-periodic twins put other slots under its name in the full
+// turn (the full turn's coil_p is the quarter's coil_p and coil_m).
+static int testPolarSectorForces(const fs::path& root) {
+    const int nr = 32, nth = 128;
+    auto lattice = [&](int rows) {
+        cv::Mat lat(rows, nr, CV_8UC3, cv::Scalar(255, 255, 255));
+        const char* slot = "+.-.-.+.";
+        for (int j = 0; j < rows; ++j)
+            for (int i = 0; i < nr; ++i) {
+                cv::Vec3b c(255, 255, 255);
+                if (i < 10) c = cv::Vec3b(100, 100, 100);
+                else if (i >= 10 && i < 13) { if (j % 32 >= 2 && j % 32 < 30) c = cv::Vec3b(0, 0, 255); }
+                else if (i >= 15) {
+                    const int k = j / 8, q = j % 8;
+                    if (q >= 2 && q < 6 && i < 23) {
+                        if (slot[k % 8] == '+') c = cv::Vec3b(0, 200, 0);
+                        else if (slot[k % 8] == '-') c = cv::Vec3b(0, 100, 0);
+                    } else c = cv::Vec3b(255, 0, 0);
+                }
+                lat.at<cv::Vec3b>(j, i) = c;
+            }
+        return lat;
+    };
+    auto body = [&](const char* range, const char* value) {
+        std::ostringstream b;
+        b << "polar_domain: { r_start: 0.01, r_end: 0.042, r_orientation: horizontal, theta_range: " << range << " }\n"
+          << "polar_boundary_conditions:\n  inner: { type: dirichlet, value: 0 }\n  outer: { type: dirichlet, value: 0 }\n"
+          << "  theta_min: { type: periodic, value: " << value << " }\n  theta_max: { type: periodic, value: " << value << " }\n"
+          << "materials:\n"
+          << "  rotor: { rgb: [100, 100, 100], mu_r: 1000, calc_force: true }\n"
+          << "  magnet: { rgb: [255, 0, 0], mu_r: 1.05, calc_force: true, magnetization: { Br: 1.2, pattern: radial_array, p: 4, cx: 0, cy: 0, direction: outward } }\n"
+          << "  stator: { rgb: [0, 0, 255], mu_r: 1000, calc_force: true }\n"
+          << "  coil_p: { rgb: [0, 200, 0], mu_r: 1, jz: 3.0e6, calc_force: true }\n"
+          << "  coil_m: { rgb: [0, 100, 0], mu_r: 1, jz: -3.0e6, calc_force: true }\n";
+        return b.str();
+    };
+    const std::string fixed = "  fem:\n    refinement: { enabled: false }\n    mesh: { min_spacing: 0.000125, max_spacing: 0.00025 }\n";
+    Eigen::MatrixXd az;
+    FemEngineResult info;
+    if (int r = runPolar(root / "polar_force_full", lattice(nth), body("2*pi", "1"), az, info, fixed)) return r;
+    if (int r = runPolar(root / "polar_force_quarter", lattice(nth / 4), body("pi/2", "-1"), az, info, fixed)) return r;
+    auto torques = [&](const char* dir) {
+        std::map<std::string, double> t;
+        for (const auto& row : readForceTable(root / dir / "out" / "Forces" / "step_0001.csv"))
+            if (row.size() > 8) t[row[0]] = std::stod(row[8]);
+        return t;
+    };
+    auto full = torques("polar_force_full"), quarter = torques("polar_force_quarter");
+    for (const char* name : {"rotor", "magnet", "stator", "coil_p", "coil_m", "_GROUP:rotor+magnet", "_GROUP:stator+coil_p+coil_m"})
+        if (!quarter.count(name) || !std::isfinite(quarter[name]) || !full.count(name))
+            return fail(std::string("polar sector forces: no row ") + name);
+    const double rotorFull = full["_GROUP:rotor+magnet"], rotorQuarter = 4.0 * quarter["_GROUP:rotor+magnet"];
+    const double statorFull = full["_GROUP:stator+coil_p+coil_m"], statorQuarter = 4.0 * quarter["_GROUP:stator+coil_p+coil_m"];
+    const double dRotor = std::fabs(rotorQuarter / rotorFull - 1.0), dStator = std::fabs(statorQuarter / statorFull - 1.0);
+    const double sumRows = std::fabs(quarter["rotor"] + quarter["magnet"] - quarter["_GROUP:rotor+magnet"]) / std::fabs(quarter["_GROUP:rotor+magnet"]);
+    if (!(std::fabs(rotorFull) > 0.0) || dRotor > 0.02 || dStator > 0.02 || sumRows > 1e-12)
+        return fail("polar sector forces: rotor torque full " + std::to_string(rotorFull) + " vs 4 x quarter " + std::to_string(rotorQuarter) +
+                    ", stator " + std::to_string(statorFull) + " vs " + std::to_string(statorQuarter) + ", rows vs group " + std::to_string(sumRows));
+    std::cout << "polar sector forces: OK rotor torque full " << rotorFull << " vs 4 x quarter " << rotorQuarter << " (" << dRotor
+              << "), stator " << statorFull << " vs " << statorQuarter << " (" << dStator << "), rotor + magnet rows = group" << std::endl;
+    return 0;
+}
+
 // The Forces rows in file order (all columns).
 static std::vector<std::vector<std::string>> readForceTable(const fs::path& csv) {
     std::vector<std::vector<std::string>> rows;
@@ -571,6 +643,61 @@ static std::vector<std::vector<std::string>> readForceTable(const fs::path& csv)
         rows.push_back(cols);
     }
     return rows;
+}
+
+// An anti-periodic quarter that reaches the axis, two irons meeting on the
+// seam and in the middle, and the same machine cut 45 degrees further: a
+// material's torque is the same. The contact edge on the seam starts at the
+// axis, a node of both sides, whose sign says nothing: the stress across that
+// edge was wrong (b's torque 3.8 to 4.9 % apart, now 0.7 to 1.8 %, over 40
+// radii within 0.1 %). The coil does not cross the seam, where its current
+// would change sign. The forces themselves depend on the node at the axis and
+// are not compared. A mesh that reaches the axis fails in about one of ten of
+// these radii, by rounding and so by platform: the next radius is tried then.
+static int testAxisSeamForces(const fs::path& root) {
+    auto image = [](int shift) {
+        cv::Mat lat(24, 20, CV_8UC3, cv::Scalar(255, 255, 255));
+        for (int j = 0; j < 24; ++j)
+            for (int i = 0; i < 20; ++i) {
+                const int q = (j + 24 - shift) % 24;
+                cv::Vec3b& pixel = lat.at<cv::Vec3b>(23 - j, i);
+                if (i < 8 || (i < 11 && q >= 8 && q < 12)) pixel = q < 12 ? cv::Vec3b(100, 100, 100) : cv::Vec3b(0, 0, 255);
+                else if (i >= 9 && i < 14 && q >= 2 && q < 6) pixel = cv::Vec3b(0, 200, 0);
+            }
+        return lat;
+    };
+    const std::string body =
+        "polar_boundary_conditions:\n  outer: { type: dirichlet, value: 0 }\n"
+        "  theta_min: { type: periodic, value: -1 }\n  theta_max: { type: periodic, value: -1 }\n"
+        "materials:\n"
+        "  a: { rgb: [100, 100, 100], mu_r: 1000, calc_force: true }\n"
+        "  b: { rgb: [255, 0, 0], mu_r: 20, calc_force: true }\n"
+        "  coil: { rgb: [0, 200, 0], mu_r: 1, jz: 3.0e6 }\n";
+    const std::string fixed = "  fem:\n    refinement: { enabled: false }\n";
+    Eigen::MatrixXd az;
+    FemEngineResult info;
+    std::map<std::string, double> torque[2];
+    for (int k = 0; k < 2; ++k) {
+        std::string name;
+        for (int attempt = 0;; ++attempt) {
+            name = "axis_seam_" + std::to_string(k) + "_" + std::to_string(attempt);
+            const std::string domain = "polar_domain: { r_start: 0, r_end: " + std::to_string(30.0 + 0.001 * attempt) +
+                                       "e-3, r_orientation: horizontal, theta_range: pi/2 }\n";
+            const int r = runPolar(root / name, image(12 * k), domain + body, az, info, fixed);
+            if (r == 0) break;
+            if (attempt == 9 || info.error.rfind("FEM_MESH_FAILED", 0) != 0) return r;
+            std::cout << "axis seam forces: no mesh at this radius, trying the next one" << std::endl;
+        }
+        for (const auto& row : readForceTable(root / name / "out" / "Forces" / "step_0001.csv"))
+            if (row.size() > 8) torque[k][row[0]] = std::stod(row[8]);
+    }
+    for (const char* name : {"a", "b"}) {
+        const double t0 = torque[0][name], t1 = torque[1][name];
+        std::cout << "axis seam forces: " << name << " torque " << t0 << " | " << t1 << std::endl;
+        if (!(std::fabs(t1) > 0.0) || std::fabs(t0 / t1 - 1.0) > 0.03)
+            return fail(std::string("axis seam forces: the torque of ") + name + " depends on the cut");
+    }
+    return 0;
 }
 
 // Forces rows: calc_force materials in configuration order, then a _GROUP
@@ -640,6 +767,27 @@ static int testForceRows(const fs::path& root) {
     if (lr.size() != 2 || lr[0][0] != "pm" || std::stod(lr[0][4]) != 0.0 || std::stod(lr[0][5]) != 0.0 || std::stod(lr[0][8]) != 0.0)
         return fail("force rows: a lone periodic magnet feels a force");
 
+    // Copper's own mu_r makes no iron of a coil: in a slot it keeps its
+    // Lorentz row.
+    cv::Mat slot(kN, kN, CV_8UC3, cv::Scalar(255,255,255));
+    fillRect(slot, 10, 30, 14, 50, cv::Vec3b(255,0,0));  // core
+    fillRect(slot, 20, 30, 24, 40, cv::Vec3b(0,0,200));  // coil in its slot
+    fillRect(slot, 40, 50, 30, 54, cv::Vec3b(0,200,0));  // pm, apart
+    std::vector<double> coil[2];
+    for (int k = 0; k < 2; ++k) {
+        const fs::path dir = root / (k ? "rows_copper" : "rows_coil");
+        if (run(dir, slot, "materials:\n  air: { rgb: [255,255,255], mu_r: 1 }\n  core: { rgb: [0,0,255], mu_r: 1000 }\n" + pm +
+                "  coil: { rgb: [200,0,0], mu_r: " + (k ? "0.999991" : "1") + ", jz: 3e6, calc_force: true }\n", nullptr) != 0)
+            return fail("force rows: coil run failed");
+        for (const auto& row : readForceTable(dir / "out" / "Forces" / "step_0001.csv"))
+            if (row[0] == "coil") coil[k] = {std::stod(row[4]), std::stod(row[5])};
+        if (coil[k].size() != 2) return fail("force rows: no coil row");
+    }
+    std::cout << "force rows: coil in a slot (" << coil[0][0] << ", " << coil[0][1] << "), with copper's mu_r (" << coil[1][0] << ", " << coil[1][1] << ")" << std::endl;
+    if (!(std::hypot(coil[0][0], coil[0][1]) > 0.0) ||
+        std::hypot(coil[1][0] - coil[0][0], coil[1][1] - coil[0][1]) > 1e-3 * std::hypot(coil[0][0], coil[0][1]))
+        return fail("force rows: a coil of mu_r 0.999991 lost its Lorentz force");
+
     // export_fields without Forces: neither Forces/ rows nor Energy.txt.
     const std::string tr = "transient:\n  enabled: true\n  total_steps: 1\n  export_fields: [Az]\n";
     if (run(root / "rows_fields", img, mats + periodic + tr, nullptr) != 0) return fail("force rows: export_fields run failed");
@@ -656,7 +804,7 @@ static std::string readText(const fs::path& p) {
 }
 
 // Force-goal refinement in the report: one measurement is not convergence,
-// bodies that all touch a wall skip the automatic refinement, a run that
+// bodies on a wall are refined for like any other, a run that
 // writes no Forces does not refine for them, and a failing chunk of a
 // parallel sweep stops the sweep with its own status.
 static int testForceRefinementReport(const fs::path& root) {
@@ -684,10 +832,13 @@ static int testForceRefinementReport(const fs::path& root) {
             "  coil: { rgb: [0,0,255], jz: 1e6, calc_force: true }\n";
         if (runTransient(root / "fr_wall", img, mats + dirichlet, info) != 0) return fail("force refinement: wall run failed: " + info.error);
         const std::string r = readText(root / "fr_wall" / "out" / "fem_report.json");
-        if (r.find("\"refinement_goal\":\"none\"") == std::string::npos ||
-            r.find("\"refinement_status\":\"no_force_bodies\",\"refinement_rounds\":1") == std::string::npos ||
-            r.find("\"force_not_converged_steps\":0") == std::string::npos)
-            return fail("force refinement: bodies on a wall still refined: " + r);
+        if (r.find("\"refinement_goal\":\"force\"") == std::string::npos ||
+            r.find("\"refinement_status\":\"force_converged\"") == std::string::npos)
+            return fail("force refinement: a body on a wall is not refined for its force: " + r);
+        // A current on the A = 0 side is pushed off it (its image is opposite).
+        const auto rows = readForceTable(root / "fr_wall" / "out" / "Forces" / "step_0001.csv");
+        if (rows.empty() || rows[0][0] != "coil" || !(std::stod(rows[0][4]) > 0.0))
+            return fail("force refinement: the coil on the wall is not pushed off it");
         const std::string t = mats + dirichlet + "transient:\n  enabled: true\n  total_steps: 1\n  export_fields: [Az]\n";
         if (runTransient(root / "fr_noforces", img, t, info) != 0) return fail("force refinement: export_fields run failed: " + info.error);
         if (readText(root / "fr_noforces" / "out" / "fem_report.json").find("\"refinement\":null") == std::string::npos)
@@ -812,6 +963,8 @@ int main() {
         if (int r = testTransientAntiperiodic(root)) return r;
         if (int r = testPolarCoax(root)) return r;
         if (int r = testPolarSector(root)) return r;
+        if (int r = testPolarSectorForces(root)) return r;
+        if (int r = testAxisSeamForces(root)) return r;
         if (int r = testForceRows(root)) return r;
         if (int r = testForceRefinementReport(root)) return r;
         if (int r = testMeshSizeControl(root)) return r;

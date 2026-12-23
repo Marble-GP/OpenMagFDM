@@ -1,0 +1,95 @@
+#pragma once
+#include <cmath>
+#include <string>
+#include <vector>
+#include "core.h"
+
+// Meshing a whole 3D rotating machine with Gmsh for the tetrahedral path (tet_machine.h). Gmsh is never linked: this
+// writes a .geo script (OpenCASCADE kernel) and runs the user's gmsh executable on it as a separate program, then the
+// .msh file is read (tet_mesh.h).
+//
+// The script imports the solids (a STEP file, or .geo commands that make them), puts them in an air cylinder about the
+// z axis, and adds the sliding surface: a cylinder r = radius in the air gap from the bottom to the top of the air,
+// made of quarter faces per axial segment whose meshes are structured (transfinite): `sectors` equally spaced nodes on
+// every ring, rings at the segment ends and evenly between them. All of it is fragmented into one conforming geometry;
+// each part becomes a physical volume, the rest of the air one more, the sliding surface a physical surface.
+namespace omfdm::d3 {
+struct GmshGeometry {
+    fs::path step;      // a STEP (or IGES, BREP) file: its solids are 1..n in file order, converted to metres
+    std::string script; // or .geo commands (OpenCASCADE factory, metres) that create the solids
+};
+
+// A solid of the geometry as Gmsh imports it: its volume tag and bounding box [m] (OpenCASCADE pads it slightly).
+struct GmshSolid {
+    int tag = 0;
+    Vec lo{0, 0, 0}, hi{0, 0, 0};
+    // only with probeGmsh's `details`: the volume [m^3], the centroid [m] and the radii about the z axis between which
+    // its vertices lie (a cylindrical face has vertices on it, a flat one may come nearer to the axis than they do)
+    double volume = 0;
+    Vec centroid{0, 0, 0};
+    double vertexR0 = 0, vertexR1 = 0;
+};
+
+struct GmshPart {
+    std::string name;        // physical volume name (material lookup)
+    std::vector<int> solids; // volume tags (STEP: 1-based file order)
+    double size = 0;         // largest element size inside [m]; 0: no rule
+};
+
+struct GmshMachineSpec {
+    GmshGeometry geometry;
+    std::vector<GmshPart> parts; // every solid in exactly one part
+    // the sliding surface: a cylinder of this radius in the air gap (it must cut no solid)
+    double slidingRadius = 0;
+    int sectors = 360;
+    double axialSize = 0;        // ring spacing target [m]; 0: twice the gap size
+    // the air: a cylinder about z; 0 / NaN: the solids' extent plus `padding`
+    double airRadius = 0;
+    double airZ0 = NAN, airZ1 = NAN;
+    double padding = 0;          // [m]; 0: half the solids' largest radius
+    // element sizes: gapSize at the sliding surface, growing by (growth - 1) per unit distance from it up to maxSize
+    double gapSize = 0;          // 0: the sliding surface's angular step
+    double maxSize = 0;          // 0: 16 gapSize
+    double growth = 1.25;
+    int curvaturePoints = 12;    // elements per 2 pi on curved faces (Mesh.MeshSizeFromCurvature); 0: off
+    // Gmsh's Netgen optimiser after meshing (Mesh.OptimizeNetgen). IEEJ-D (2 million tetrahedra): meshing 105 -> 230 s,
+    // smallest shape quality 0.0005 -> 0.06, CG 191 -> 152 iterations per step; the mesh serves every step of a sweep.
+    bool optimizeNetgen = true;
+    std::string airName = "air", slidingName = "sliding";
+};
+
+// The sliding surface's ring levels: the air's ends and every solid's axial ends between them (breaks less than a
+// quarter of the ring spacing apart merged into their middle, or into the air's end), each segment split evenly at
+// about axialSize.
+std::vector<double> slidingRings(const GmshMachineSpec& spec, const std::vector<GmshSolid>& solids);
+
+// About how many tetrahedra the element sizes ask for: the volume over that of a regular tetrahedron of the local size,
+// for the sizes of the gap's field or of the parts (solids with their volumes: probeGmsh's `details`), or the tetrahedra at
+// the sliding surface's sectors and rings, whichever is most.
+// Gmsh's meshes had 0.4 to 1.3 times as many.
+double expectedTetrahedra(const GmshMachineSpec& spec, const std::vector<GmshSolid>& solids);
+
+// The .geo script for the spec (solids from probeGmsh). Checks the parts against the solids and the sliding radius
+// against the air; the script itself stops Gmsh with an error when a solid is cut (by the sliding surface or another
+// solid) or lies outside the air, or the sliding surface is not found after the fragmentation.
+std::string machineGeo(const GmshMachineSpec& spec, const std::vector<GmshSolid>& solids);
+
+// The gmsh executable: `hint` if given, else the OMFDM_GMSH environment variable, gmsh on the PATH, or a FreeCAD
+// installation's copy. Empty when none is found.
+fs::path findGmsh(const std::string& hint = {});
+// Runs gmsh inside `dir` with these arguments (plain ASCII, names relative to dir), its output into dir/logName; throws
+// with the log's errors when it fails. OMFDM_MAX_MEMORY_GB limits its memory (runCommand of sysinfo.h).
+void runGmsh(const fs::path& gmsh, const fs::path& dir, const std::vector<std::string>& args, const std::string& logName);
+// The geometry's solids (writes probe.geo and probe.log into workDir); with `details` also their volumes, centroids and vertex radii.
+std::vector<GmshSolid> probeGmsh(const fs::path& gmsh, const GmshGeometry& geometry, const fs::path& workDir, bool details = false);
+// The solids' surfaces as triangles, for pictures: workDir/surface.msh (format 2.2, ASCII, metres), where physical surface
+// k + 1 holds the faces of solids[k].
+void writeSurfaceMesh(const fs::path& gmsh, const GmshGeometry& geometry, const std::vector<GmshSolid>& solids, const fs::path& workDir);
+// Whether this gmsh was built with the Netgen optimiser (Debian's and Ubuntu's packages are not: Mesh.OptimizeNetgen is
+// an error there). Its answer is kept in workDir/gmsh_info.log.
+bool gmshHasNetgen(const fs::path& gmsh, const fs::path& workDir);
+// Writes machine.geo into workDir and meshes it into workDir/machine.msh (format 4.1 binary; log gmsh.log), copied to
+// `msh` when that is elsewhere. Returns whether the Netgen optimiser ran: spec.optimizeNetgen, and gmsh has it.
+bool meshMachine(const fs::path& gmsh, GmshMachineSpec spec, const std::vector<GmshSolid>& solids, const fs::path& workDir,
+                 const fs::path& msh);
+} // namespace omfdm::d3

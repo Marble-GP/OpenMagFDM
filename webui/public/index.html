@@ -5,22 +5,10 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>OpenMagFDM - Integrated Environment</title>
 
-    <!-- External Libraries -->
-    <script src="vendor/plotly.js"></script>
-    <link rel="stylesheet" href="vendor/gridstack.min.css" />
-    <link rel="stylesheet" href="vendor/gridstack-extra.min.css" />
-
-    <!-- Ace Editor for YAML Editing with Syntax Highlighting and Autocomplete -->
-    <script src="vendor/ace/ace.js"></script>
-    <script src="vendor/ace/ext-language_tools.js"></script>
-
-    <!-- js-yaml for YAML parsing and validation -->
-    <script src="vendor/js-yaml.min.js"></script>
-
-    <!-- Vendored geotiff UMD bundle for client-side TIFF decoding. Served by
-         server.js as a static file so the standalone (pkg) build works
-         offline. Exposes window.GeoTIFF. -->
-    <script src="lib/geotiff.js"></script>
+    <!-- Scripts are ES modules: js/main.js starts the application, js/router.js loads the
+         modules and libraries of a page on its first visit. -->
+    <link rel="stylesheet" href="/vendor/gridstack.min.css" />
+    <link rel="stylesheet" href="/vendor/gridstack-extra.min.css" />
 
     <style>
         * {
@@ -507,55 +495,6 @@
             border-radius: 10px;
             padding: 20px;
             overflow-y: auto;
-        }
-
-        .output-item {
-            background: #f8f9fa;
-            border: 1px solid #dee2e6;
-            border-radius: 5px;
-            padding: 15px;
-            margin-bottom: 10px;
-            display: flex;
-            justify-content: space-between;
-            align-items: center;
-            transition: all 0.2s ease;
-            cursor: pointer;
-        }
-
-        .output-item:hover {
-            background: #e9ecef;
-            border-color: #667eea;
-        }
-
-        .output-item.active {
-            background: #e3f2fd;
-            border-color: #2196F3;
-        }
-
-        .output-checkbox {
-            margin-right: 10px;
-            cursor: pointer;
-        }
-
-        .output-info {
-            flex: 1;
-        }
-
-        .output-name {
-            font-weight: 600;
-            color: #333;
-            font-size: 1rem;
-            margin-bottom: 5px;
-        }
-
-        .output-details {
-            font-size: 0.85rem;
-            color: #666;
-        }
-
-        .output-actions {
-            display: flex;
-            gap: 5px;
         }
 
         .btn-delete {
@@ -1153,34 +1092,36 @@
         }
         .polar-dirty-badge.active { display: inline-block; }
     </style>
-    <link rel="stylesheet" href="workspace.css">
-    <link rel="stylesheet" href="mcp-panel.css">
+    <link rel="stylesheet" href="/workspace.css">
+    <link rel="stylesheet" href="/mcp-panel.css">
 </head>
 <body>
     <div class="container">
         <!-- Header -->
         <header>
             <div class="workspace-brand"><small>Magnetic analysis workspace</small><h1>OpenMagFDM</h1></div>
-            <div class="workspace-user">2D field analysis<br>Workspace: <span id="userIdDisplay"></span></div>
+            <div class="workspace-user">Field analysis<br>Workspace: <span id="userIdDisplay"></span></div>
         </header>
 
         <!-- Tabs Navigation -->
         <div class="tabs" role="tablist" aria-label="Analysis workflow">
-            <button class="tab active" role="tab" id="nav-config" aria-controls="tab-config" aria-selected="true" data-tab="config">01 · Configuration<small>YAML, materials & validation</small></button>
-            <button class="tab" role="tab" id="nav-run" aria-controls="tab-run" aria-selected="false" data-tab="run">02 · Model & Run<small>Prepare inputs & calculate</small></button>
-            <button class="tab" role="tab" id="nav-jobs" aria-controls="tab-jobs" aria-selected="false" data-tab="jobs">03 · Jobs<small>Queue, progress &amp; history</small></button>
-            <button class="tab" role="tab" id="nav-dashboard" aria-controls="tab-dashboard" aria-selected="false" data-tab="dashboard">04 · Results<small>Fields, waveforms & inspection</small></button>
-            <button class="tab" role="tab" id="nav-files" aria-controls="tab-files" aria-selected="false" data-tab="files">05 · Files<small>Manage, import & export</small></button>
-            <button class="tab" role="tab" id="nav-integrations" aria-controls="tab-integrations" aria-selected="false" data-tab="integrations">06 · Help &amp; Integrations<small>Local MCP connections &amp; activity</small></button>
+            <a class="tab" role="tab" id="nav-config" aria-controls="tab-config" aria-selected="false" data-tab="config" href="/config">01 · Configuration<small>YAML, materials & validation</small></a>
+            <a class="tab" role="tab" id="nav-run" aria-controls="tab-run" aria-selected="false" data-tab="run" href="/run">02 · Model & Run<small>Prepare inputs & calculate</small></a>
+            <a class="tab" role="tab" id="nav-jobs" aria-controls="tab-jobs" aria-selected="false" data-tab="jobs" href="/jobs">03 · Jobs<small>Queue, progress &amp; history</small></a>
+            <a class="tab" role="tab" id="nav-dashboard" aria-controls="tab-dashboard" aria-selected="false" data-tab="dashboard" href="/results">04 · Results<small>Fields, waveforms & inspection</small></a>
+            <a class="tab" role="tab" id="nav-view3d" aria-controls="tab-view3d" aria-selected="false" data-tab="view3d" href="/view3d">05 · 3D View<small>Models, meshes &amp; 3D fields</small></a>
+            <a class="tab" role="tab" id="nav-files" aria-controls="tab-files" aria-selected="false" data-tab="files" href="/files">06 · Files<small>Manage, import & export</small></a>
+            <a class="tab" role="tab" id="nav-integrations" aria-controls="tab-integrations" aria-selected="false" data-tab="integrations" href="/integrations">07 · Help &amp; Integrations<small>Local MCP connections &amp; activity</small></a>
         </div>
         <div class="workspace-context" aria-label="Current workspace context">
             <strong id="workspaceConfig">Loading configuration…</strong>
             <span id="workspaceSaved" role="status">Loading</span>
             <span id="workspaceImage">No image selected</span>
-            <span id="workspaceRun" role="status">Idle</span>
+            <a id="workspaceRun" href="/jobs" onclick="switchTab('jobs'); return false;">Connecting…</a>
             <span id="workspaceResult">No result loaded</span>
         </div>
 
+        <div id="pageNotice" class="page-notice" role="status">Loading…</div>
         <div id="mcpExternalChanges" class="mcp-external" role="status" hidden></div>
 
         <!-- Help and local agent connection management -->
@@ -1225,30 +1166,144 @@
             </div>
             <section class="workspace-card"><h3>Workspace activity</h3><p>Saved-file changes are reported here. Your editor draft and current image are never replaced automatically. Reload a changed file explicitly; a stale save is rejected.</p><button id="mcpRefreshActivity" class="btn-secondary">Refresh activity</button><div id="mcpActivity" aria-live="polite"></div></section>
         </div>
-        <div class="tab-content" id="tab-jobs">
-            <section class="workspace-card">
-                <h2>Analysis jobs</h2>
-                <p>Jobs belong to workspace <strong id="jobsWorkspace"></strong>. Browser and MCP submissions share this queue. Closing a page does not stop an analysis.</p>
-                <div class="button-group">
-                    <label for="jobsFilter">Show</label><select id="jobsFilter"><option value="active">Active queue</option><option value="history">Finished history</option></select>
-                    <button class="btn-secondary" onclick="JobsPanel.refresh()">Refresh jobs</button>
-                    <span id="jobsConnection" role="status"></span>
+        <div class="tab-content" id="tab-view3d">
+            <div class="view3d">
+                <div class="view3d-bar">
+                    <label for="view3dSource">Show</label>
+                    <select id="view3dSource"><option value="">Choose a 3D result or model…</option></select>
+                    <button type="button" class="btn-secondary" id="view3dReload" title="Read the list and what is shown again">Reload</button>
+                    <span id="view3dSteps" class="view3d-steps" hidden>
+                        <button type="button" class="btn-secondary" id="view3dPrevious" aria-label="Previous step">◀</button>
+                        <input type="range" id="view3dStep" min="0" max="0" step="1" aria-label="Step">
+                        <button type="button" class="btn-secondary" id="view3dNext" aria-label="Next step">▶</button>
+                        <output id="view3dStepText" for="view3dStep"></output>
+                    </span>
+                    <span id="view3dStatus" class="view3d-status" role="status"></span>
                 </div>
-                <p id="jobsCounts"></p>
-                <div class="button-group"><label for="jobsHistoryPeriod">Clear finished history:</label>
-                    <select id="jobsHistoryPeriod"><option value="hour">Last hour</option><option value="day">Last 24 hours</option><option value="week">Last 7 days</option><option value="month">Last 30 days</option><option value="older-month">Older than 30 days</option><option value="all">All time</option></select>
-                    <button class="btn-secondary" id="jobsClearHistory">Clear history…</button><span id="jobsHistoryStatus" role="status"></span>
+                <aside class="view3d-side" aria-label="What is drawn">
+                    <section>
+                        <h3>Parts <button type="button" class="view3d-link" id="view3dAll">all</button> <button type="button" class="view3d-link" id="view3dNone">none</button> <button type="button" class="view3d-link" id="view3dSolid">without air</button></h3>
+                        <ul id="view3dParts" class="view3d-parts"></ul>
+                        <p id="view3dNote" class="view3d-note" hidden></p>
+                    </section>
+                    <section>
+                        <h3>Colour</h3>
+                        <select id="view3dColour" aria-label="Colour by"></select>
+                        <select id="view3dComponent" aria-label="Component" hidden>
+                            <option value="magnitude">magnitude</option><option value="x">x</option><option value="y">y</option><option value="z">z</option>
+                            <option value="r">radial</option><option value="t">tangential</option>
+                        </select>
+                        <div id="view3dRange" class="view3d-range" hidden>
+                            <label><input type="checkbox" id="view3dAuto" checked> automatic range</label>
+                            <label>from <input type="number" step="any" id="view3dLow"></label><label>to <input type="number" step="any" id="view3dHigh"></label>
+                        </div>
+                        <label><input type="checkbox" id="view3dEdges" checked> edges</label>
+                    </section>
+                    <section>
+                        <h3>Cut</h3>
+                        <select id="view3dCut" aria-label="Cutting plane">
+                            <option value="">no cut</option><option value="x">across x</option><option value="y">across y</option><option value="z">across z</option>
+                            <option value="axis">through the z axis</option>
+                        </select>
+                        <div id="view3dCutOptions" hidden>
+                            <input type="range" id="view3dCutAt" min="0" max="1000" value="500" aria-label="Position of the cut">
+                            <label><span id="view3dCutUnit">at</span> <input type="number" step="any" id="view3dCutValue" aria-label="Position of the cut as a number"> <span id="view3dCutSuffix">mm</span></label>
+                            <label><input type="checkbox" id="view3dFlip"> keep the other side</label>
+                            <label><input type="checkbox" id="view3dWhole"> whole elements</label>
+                        </div>
+                    </section>
+                    <section id="view3dElement" hidden>
+                        <h3>Element <button type="button" class="view3d-link" id="view3dElementClose">clear</button></h3>
+                        <dl id="view3dElementData" class="view3d-data"></dl>
+                    </section>
+                </aside>
+                <div class="view3d-stage">
+                    <canvas id="view3dCanvas" tabindex="0" aria-label="3D view. Drag to turn, Shift and drag to move, wheel to zoom, click an element for its data."></canvas>
+                    <svg id="view3dAxes" class="view3d-axes" viewBox="-40 -40 80 80" aria-hidden="true"></svg>
+                    <div class="view3d-views" role="group" aria-label="View from">
+                        <button type="button" data-view="fit" title="Show everything">Fit</button><button type="button" data-view="iso" title="Oblique view">Iso</button><button type="button" data-view="z" title="From above, along z">Z</button><button type="button" data-view="x" title="Along x">X</button><button type="button" data-view="y" title="Along y">Y</button>
+                    </div>
+                    <div id="view3dLegend" class="view3d-legend" hidden><strong></strong><i></i><span></span><span></span></div>
+                    <div id="view3dLoading" class="view3d-loading" hidden>
+                        <div><i class="spinner" aria-hidden="true"></i><strong></strong><small></small><span></span><progress max="1" aria-label="Progress"></progress><button type="button" class="btn-secondary" id="view3dCancel">Cancel</button></div>
+                    </div>
+                    <p id="view3dHint" class="view3d-hint">Choose a 3D result or a model file above. A finished 3D analysis is also opened by “Show in 3D” on the Jobs page.</p>
                 </div>
-                <div class="jobs-table-wrap"><table class="jobs-table"><thead><tr><th>Job / configuration</th><th>Submitted by</th><th>Status</th><th>Progress</th><th>Created</th><th>Actions</th></tr></thead><tbody id="analysisJobs"></tbody></table></div>
-                <p id="jobsEmpty" hidden>No active jobs. Finished jobs are available in history.</p>
-                <div class="button-group"><button class="btn-secondary" id="jobsPrevious">Previous</button><span id="jobsPage" role="status"></span><button class="btn-secondary" id="jobsNext">Next</button></div>
-            </section>
-            <section class="workspace-card">
-                <h3>Job details</h3><p id="jobDetails">Select a job to inspect its status and log.</p>
-                <details id="jobLogDetails"><summary>Solver log</summary><pre id="solverOutput" class="job-log"></pre></details>
-            </section>
+                <div class="view3d-details" id="view3dDetails" hidden>
+                    <section class="workspace-card" id="view3dQuality" aria-labelledby="view3dQualityHeading">
+                        <h2 id="view3dQualityHeading">Mesh</h2>
+                        <p id="view3dMeshText" class="page-intro"></p>
+                        <div id="view3dQualityBody">
+                            <div class="view3d-filter">
+                                <label for="view3dMetric">Quality</label>
+                                <select id="view3dMetric"><option value="shape">shape (1 = regular, 0 = flat)</option><option value="aspect">longest / shortest edge</option><option value="size">element size</option></select>
+                                <label><input type="checkbox" id="view3dFilter"> show only elements with <span id="view3dFilterText">shape below</span></label>
+                                <input type="number" step="any" id="view3dLimit" aria-label="Limit of the filter"> <span id="view3dLimitUnit"></span> <strong id="view3dFilterCount" role="status"></strong>
+                            </div>
+                            <div id="view3dHistogram"></div>
+                            <div id="view3dGroups"></div>
+                            <h3>Worst elements</h3>
+                            <div id="view3dWorst"></div>
+                        </div>
+                    </section>
+                    <section class="workspace-card" id="view3dRun" aria-labelledby="view3dRunHeading">
+                        <h2 id="view3dRunHeading">Analysis</h2>
+                        <dl id="view3dRunData" class="view3d-data"></dl>
+                        <ul id="view3dWarnings" class="view3d-warnings"></ul>
+                        <div id="view3dTorque"></div>
+                    </section>
+                </div>
+            </div>
         </div>
-        <div class="tab-content active" id="tab-config">
+        <div class="tab-content" id="tab-jobs">
+            <p class="page-intro">Analyses of workspace <strong id="jobsWorkspace"></strong>, started here or by a connected agent. They go on when this page is closed. <span id="jobsConnection" role="status"></span></p>
+            <div id="jobsMessage" class="jobs-message" role="status"></div>
+            <div class="jobs-layout">
+                <div>
+                    <section class="workspace-card" aria-labelledby="jobsRunningHeading">
+                        <h2 id="jobsRunningHeading">Running <span id="jobsSlots" class="jobs-count"></span></h2>
+                        <div id="jobsRunning"></div>
+                        <p id="jobsRunningEmpty">No analysis is running.</p>
+                        <details id="jobsSettings">
+                            <summary>Analyses at the same time: <strong id="jobsSettingsSummary">…</strong></summary>
+                            <form id="jobsSettingsForm" class="jobs-settings">
+                                <label>At most <input id="jobsMaxProcesses" type="number" min="1" max="64"> solver processes</label>
+                                <label hidden>At most <input id="jobsMaxPerWorkspace" type="number" min="1" max="64"> per workspace</label>
+                                <label><input id="jobsThreads" type="number" min="1" max="1024"> threads per solver</label>
+                                <button type="submit" class="btn-primary">Save</button>
+                            </form>
+                            <p id="jobsSettingsHint"></p>
+                        </details>
+                    </section>
+                    <section class="workspace-card" aria-labelledby="jobsWaitingHeading">
+                        <div class="jobs-heading">
+                            <h2 id="jobsWaitingHeading">Queue <span id="jobsWaitingCount" class="jobs-count"></span></h2>
+                            <button class="btn-secondary" id="jobsHold" hidden title="Waiting jobs do not start until the queue is resumed">Hold queue</button>
+                            <button class="btn-primary" id="jobsResume" hidden>Resume queue</button>
+                            <button class="btn-secondary" id="jobsCancelWaiting" hidden>Cancel all waiting</button>
+                        </div>
+                        <ol id="jobsWaiting" class="jobs-waiting"></ol>
+                        <p id="jobsWaitingEmpty">Nothing is waiting. Start analyses in Model &amp; Run; those beyond the limit wait here.</p>
+                    </section>
+                    <section class="workspace-card" aria-labelledby="jobsFinishedHeading">
+                        <h2 id="jobsFinishedHeading">Finished</h2>
+                        <div class="jobs-table-wrap" id="jobsFinishedTable" hidden><table class="jobs-table"><thead><tr><th>Analysis</th><th>Outcome</th><th>Finished</th><th>Actions</th></tr></thead><tbody id="analysisJobs"></tbody></table></div>
+                        <p id="jobsFinishedEmpty">No finished jobs.</p>
+                        <div class="button-group" id="jobsPager" hidden><button class="btn-secondary" id="jobsPrevious">Previous</button><span id="jobsPage" role="status"></span><button class="btn-secondary" id="jobsNext">Next</button></div>
+                        <div class="button-group"><label for="jobsHistoryPeriod">Delete records of finished jobs:</label>
+                            <select id="jobsHistoryPeriod"><option value="hour">Last hour</option><option value="day">Last 24 hours</option><option value="week">Last 7 days</option><option value="month">Last 30 days</option><option value="older-month">Older than 30 days</option><option value="all">All time</option></select>
+                            <button class="btn-secondary" id="jobsClearHistory">Delete records…</button>
+                        </div>
+                    </section>
+                </div>
+                <section class="workspace-card jobs-log" id="jobLogPanel" aria-labelledby="jobLogTitle" hidden>
+                    <div class="jobs-heading"><h2 id="jobLogTitle">Log</h2><button class="btn-secondary" id="jobLogCopy">Copy</button><button class="btn-secondary" id="jobLogClose">Close</button></div>
+                    <p id="jobDetails" role="status"></p>
+                    <pre id="solverOutput" class="job-log" tabindex="0"></pre>
+                </section>
+            </div>
+        </div>
+        <div class="tab-content" id="tab-config">
             <div class="config-section">
                 <h2>YAML Configuration</h2>
                 <p class="page-intro">Define the model, review inline diagnostics, then prepare the image in Model &amp; Run. Ctrl/Cmd + S saves your changes.</p>
@@ -1267,6 +1322,11 @@
                     <button class="btn-danger" onclick="deleteConfig()">Delete</button>
                     <button class="btn-primary" onclick="saveConfig()">Save</button>
                     <button class="btn-secondary" onclick="saveConfigAs()">Save As...</button>
+                    <select id="template3dSelect" class="btn-secondary" aria-label="New 3D configuration" title="A new configuration for the 3D solver (experimental)" onchange="newFrom3dTemplate(this)">
+                        <option value="">New 3D configuration…</option>
+                        <option value="machine">Rotating machine from a section (runs as it is)</option>
+                        <option value="cad">Whole 3D CAD model (to fill in)</option>
+                    </select>
                     <span style="margin-left: 12px; padding-left: 12px; border-left: 1px solid #dee2e6;
                                 display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap;">
                         <button class="btn-secondary" onclick="openLibraryManager()">Material Library Manager</button>
@@ -1296,13 +1356,26 @@
         <div class="tab-content" id="tab-run">
             <section class="workspace-card" aria-labelledby="reviewHeading">
                 <h2 id="reviewHeading">Execution review</h2>
-                <p id="workspaceReviewNote">Authored settings, before formula evaluation. The selected image below is the image sent to the solver.</p>
+                <p id="workspaceReviewNote">Authored settings, before formula evaluation.</p>
                 <dl class="review-grid" id="workspaceReview"></dl>
                 <button class="btn-secondary" onclick="switchTab('config')">Edit configuration</button>
             </section>
             <div class="run-section">
+                <!-- Left Panel of a 3D configuration: its model files -->
+                <div class="panel only-3d">
+                    <h3>3D model</h3>
+                    <p class="page-intro">The files the configuration names, from this workspace's 3D models and images.</p>
+                    <ul id="model3dFiles" class="jobs-waiting"></ul>
+                    <p id="model3dEmpty" class="page-intro">The configuration names no model yet: section.polygons, section.image.file, section.cad.file, mesh_3d.cad or mesh_3d.msh.</p>
+                    <button class="btn-secondary" onclick="document.getElementById('uploadModel3dInput').click()" title="A polygon section or part data (.json), a section image (.png, .jpg, .bmp), a CAD model (.step, .iges, .brep, .stl) or a Gmsh mesh (.msh)">Upload model or image</button>
+                    <input type="file" id="uploadModel3dInput" accept=".png,.jpg,.jpeg,.bmp,.json,.step,.stp,.iges,.igs,.brep,.stl,.msh" hidden onchange="uploadModel3d(this)">
+                    <div id="model3dStatus"></div>
+                    <div id="model3dContents"></div>
+                    <p id="model3dSolver" class="page-intro"></p>
+                </div>
+
                 <!-- Left Panel: Image Upload -->
-                <div class="panel">
+                <div class="panel only-2d" id="inputImagePanel">
                     <h3>Input Image</h3>
                     <div style="margin-bottom: 10px;">
                         <select id="imageSelect" style="width: 100%; padding: 8px; border: 1px solid #dee2e6; border-radius: 3px;">
@@ -1393,31 +1466,25 @@
                 <!-- Right Panel: Solver Control -->
                 <div class="panel">
                     <h3>Solver Control</h3>
-                    <p class="page-intro">Run with the saved inputs, then open Results to load data and explore plots.</p>
-                    <button class="btn-secondary" onclick="ResultsWorkspace.chooseResult()">Open Results / load data</button>
+                    <p class="page-intro only-2d">Run with the saved inputs, then open Results to load data and explore plots.</p>
+                    <p class="page-intro only-3d">Check the configuration, look at the mesh, then run.</p>
+                    <button class="btn-secondary only-2d" onclick="ResultsWorkspace.chooseResult()">Open Results / load data</button>
 
                     <div class="button-group" style="margin-top: 15px;">
+                        <button class="btn-secondary only-3d" onclick="checkModel3d()" id="checkModel3dBtn" title="Read the configuration and its files as the solver does, without a run">Check configuration</button>
+                        <button class="btn-secondary only-3d" onclick="runMeshOnly()" id="meshOnlyBtn" title="Build and check the mesh and estimate the memory; no fields">Mesh only</button>
                         <button class="btn-primary" onclick="runSolver()" id="solverBtn">Run Solver</button>
-                        <button class="btn-danger" onclick="stopSolver()" id="stopBtn" style="display: none;">Stop Calculation</button>
                     </div>
                     <div id="solverStatus"></div>
-                    <!-- Progress Bar -->
-                    <div id="solverProgressContainer" style="display: none; margin-top: 15px;">
-                        <div style="margin-bottom: 5px; display: flex; justify-content: space-between; align-items: center;">
-                            <span id="solverProgressText" style="font-size: 0.9rem; color: #666;">Initializing...</span>
-                            <span id="solverProgressPercent" style="font-size: 0.9rem; font-weight: 600; color: #667eea;">0%</span>
-                        </div>
-                        <div style="background: #e0e0e0; border-radius: 10px; overflow: hidden; height: 20px;">
-                            <div id="solverProgressBar" style="background: linear-gradient(90deg, #667eea 0%, #764ba2 100%); height: 100%; width: 0%; transition: width 0.3s ease;"></div>
-                        </div>
-                    </div>
-                    <p id="jobsOverview" role="status">Connecting to the job service…</p>
-                    <button class="btn-secondary" onclick="switchTab('jobs')">Open job manager</button>
+                    <div id="runJobs"></div>
+                    <p id="model3dResult" class="only-3d"></p>
+                    <div id="model3dCheck" class="only-3d"></div>
+                    <p><span id="jobsOverview" role="status">Connecting to the job service…</span> <a href="/jobs" onclick="switchTab('jobs'); return false;">Queue, logs and finished jobs</a></p>
                     <p id="jobsResultNotice" role="status"></p>
                 </div>
 
                 <!-- Results Preview (Full Width) -->
-                <div class="panel" style="grid-column: 1 / -1;">
+                <div class="panel only-2d" style="grid-column: 1 / -1;">
                     <h3>Quick Preview</h3>
                     <div class="result-grid" id="previewGrid">
                         <div class="result-plot" id="previewPlot1"></div>
@@ -1455,7 +1522,7 @@
                     </div>
                     <button class="btn-primary" id="loadResultBtn" onclick="loadSelectedResult()" disabled>Load selected</button>
                     <button class="btn-secondary" id="refreshResultListBtn" onclick="refreshResultsList()">Refresh list</button>
-                    <button class="btn-secondary" id="reloadResultBtn" onclick="ResultsWorkspace.reload()" disabled>Reload loaded data</button>
+                    <button class="btn-secondary" id="reloadResultBtn" onclick="reloadLoadedResult()" disabled>Reload loaded data</button>
                 </div>
                 <p id="resultSelectionHint">Selecting a result does not change the plots until you load it.</p>
                 <p id="resultLoadStatus" role="status" aria-live="polite"></p>
@@ -1479,7 +1546,7 @@
                     <summary>Display options &amp; data format</summary>
                     <div id="resultMetaBadge"></div>
                     <div id="polarControls" style="display: none;">
-                        <label><input type="checkbox" id="polarAspectLocked" checked onchange="ResultImprovements.aspect(this.checked)"> Lock aspect ratio (XY)</label>
+                        <label><input type="checkbox" id="polarAspectLocked" checked onchange="togglePolarAspectLock(this.checked)"> Lock aspect ratio (XY)</label>
                         <label><input type="checkbox" id="polarCartesianTransform" onchange="toggleCartesianTransform()"> Cartesian Transform (Arc/Donut view)</label>
                         <label><input type="checkbox" id="polarFullModel" onchange="toggleFullModel()"> Full Model (×<span id="fullModelMultiplier">N</span>)</label>
                         <div id="polarInfo"></div>
@@ -1621,7 +1688,7 @@
         <div class="tab-content" id="tab-files">
             <div class="file-manager-container">
                 <!-- All user-owned files live here: YAML, input images,
-                     material libraries, and completed analysis results. -->
+                     material libraries, 3D models, and completed analysis results. -->
                 <div class="file-list-panel">
                     <h2>File Manager</h2>
                     <p style="color: #666; margin-bottom: 12px;">
@@ -1640,11 +1707,15 @@
                         <button class="btn-secondary" id="importBackupButton" onclick="document.getElementById('importDataInput').click()">Import backup</button>
                         <input type="file" id="importDataInput" accept=".zip,application/zip,application/json,.json"
                                style="display:none" onchange="importUserData(this)">
+                        <button class="btn-secondary" id="uploadModelButton" title="A polygon section (.json), CAD model or Gmsh mesh for 3D analyses" onclick="document.getElementById('uploadModelInput').click()">Upload 3D model</button>
+                        <input type="file" id="uploadModelInput" accept=".json,.step,.stp,.iges,.igs,.brep,.stl,.msh"
+                               style="display:none" onchange="uploadModelFile(this)">
                         <select id="fileManagerFilter" onchange="renderUserFiles()" style="padding: 7px; border:1px solid #dee2e6; border-radius:4px;">
                             <option value="all">All file types</option>
                             <option value="configs">YAML configs</option>
                             <option value="images">Input images</option>
                             <option value="libraries">Material libraries</option>
+                            <option value="models">3D models</option>
                             <option value="results">Analysis results</option>
                         </select>
                         <span id="userFileSelectedCount" style="color:#666; font-size:0.9rem;">0 selected</span>
@@ -2253,22 +2324,6 @@
         </div>
     </div>
 
-    <!-- GridStack.js -->
-    <script src="vendor/gridstack-all.js"></script>
-
-    <!-- Application JavaScript -->
-    <script src="yaml-intellisense.js"></script>
-    <script src="workspace-core.js"></script>
-    <script src="color-themes.js"></script>
-    <script src="workspace.js"></script>
-    <script src="results-workspace.js"></script>
-    <script src="mcp-panel.js"></script>
-    <script src="auth-client.js"></script>
-    <script src="flux-filter.js"></script>
-    <script src="app.js"></script>
-    <script src="result-improvements.js"></script>
-    <script src="jobs-panel.js"></script>
-    <script src="field-metrics.js"></script>
-    <script src="neighbor-preload.js"></script>
+    <script type="module" src="/js/main.js"></script>
 </body>
 </html>

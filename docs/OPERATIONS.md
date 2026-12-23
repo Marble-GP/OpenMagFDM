@@ -79,12 +79,13 @@ Legacy results remain readable; missing inputs are reported.
 ## Jobs and shutdown
 
 Reload, tab close, logout and MCP disconnect do not cancel jobs. Reconnect to
-restore controls. Default concurrency is two overall and one per workspace.
+restore controls. Default concurrency is two overall and one per workspace; see
+[Parallel analyses](#parallel-analyses).
 Retry submissions with the same idempotency key. On server restart, running
 jobs become `interrupted`, queued jobs become `held`. Use `jobs resume <workspace>`;
 interrupted calculations do not continue automatically. Normal stop/exit
-refuses active work; `--force` terminates it. EOF, OS shutdown and supervisor
-loss stop the server and solvers. Current source normally shows unfinished jobs;
+refuses active work; `--force` terminates it. EOF, OS shutdown, supervisor loss
+and a closed terminal or SSH session stop the server and solvers. Current source normally shows unfinished jobs;
 `jobs list --all` includes history.
 
 ## Deletion failures
@@ -123,6 +124,75 @@ remain. v1.7.2 provides
 overlap/nonempty targets. Verification failure retains settings and source data;
 partial destination copies remain for inspection.
 
+## Parallel analyses
+
+How many solver processes run at the same time is a server setting: on the Jobs
+page under "Analyses at the same time", or in the console:
+
+```text
+solver show
+solver set-max-processes 4
+solver set-max-per-workspace 2
+solver set-threads 6
+```
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `maxProcesses` | 2 | solver processes on this computer (1 to 64) |
+| `maxPerWorkspace` | 1; all of `maxProcesses` once that is set in local mode | solver processes of one workspace |
+| `threads` | the solver's own (all cores, or the YAML) | OpenMP threads given to each solver process |
+
+A change applies at once: running analyses go on, and the queue uses the new
+limit. In shared mode only administrators change it. The values are kept as
+`solver` in the private `server-settings.json`. An environment variable of the
+next section takes precedence, and `solver show` names it. More processes than
+`cores / threads` slow each other down, and each needs its own memory.
+
+Checking a 3D configuration and reading a 3D model do not wait for analyses: they
+have two processes of their own beside `maxProcesses`, one per workspace. Further
+ones wait for their turn, and go when their page is closed.
+
+## Size of 3D analyses and the 3D View
+
+These limits are set in the console (also under `configure`) or, with the server
+stopped, on the command line. They apply at once to what starts afterwards:
+
+```text
+solver set-max-memory-gb 32
+solver set-max-elements 5000000
+view3d show
+view3d set-max-elements 20000000
+view3d set-cache-mib 4096
+view3d clear-cache
+```
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `solver` `maxMemoryGb` | none | upper memory estimate of one 3D analysis [GB] |
+| `solver` `maxElements` | none | prisms or tetrahedra of one 3D analysis |
+| `view3d` `maxElements` | 8388608 | elements of a mesh, or triangles of a model, that the 3D View shows (1000 to 67108864) |
+| `view3d` `cacheMib` | 1024 | room for the surfaces of CAD models [MiB]; 0 keeps none |
+
+A 3D analysis above a `solver` limit stops with `FEM3D_TOO_LARGE` before it
+solves, even when its YAML has a higher `solver_3d.memory_limit_gb` or 0. With
+*Mesh only* it gives a warning. Element sizes that ask for a mesh far above a
+limit stop the analysis before Gmsh meshes the model, also with *Mesh only*; a
+mesh near the limit is counted once it is made. Gmsh's own memory is held to
+`maxMemoryGb` on Windows and Linux (macOS has no such limit). The limits count per
+analysis: the memory in use can reach `maxProcesses` times `maxMemoryGb`, and
+that of two queries more (previous section). They do not apply to the 2D solvers,
+whose FEM mesh has `max_nodes` in the YAML.
+
+A mesh in the 3D View also needs memory in the browser: with a higher limit a
+large one can end there with an error.
+
+Gmsh meshes the surfaces of a CAD model (STEP, IGES, BREP) for the 3D View once.
+They are kept as `model-cache` in the private server folder, for the contents of
+the file: a changed or replaced file, another solver or another Gmsh is meshed
+again. When the room is full, those not used for the longest time go, and any
+after 30 days without use. A deleted model may stay there until then;
+`view3d clear-cache` removes everything.
+
 ## Environment and resources
 
 Set environment variables before startup; the console passes them to its server.
@@ -131,15 +201,18 @@ Set environment variables before startup; the console passes them to its server.
 |---|---|
 | `PORT` | 3000; WebUI/REST port |
 | `SOLVER_PATH` | Absolute solver override |
-| `MAX_SOLVER_PROCESSES` | 2; solver process cap |
-| `MAX_CONCURRENT_JOBS` | 2; job concurrency cap |
-| `MAX_CONCURRENT_JOBS_PER_USER` | 1; per-workspace cap |
-| `MAX_SOLVER_START_OPERATIONS` | `MAX_SOLVER_PROCESSES`; preparation cap |
+| `SOLVER3D_PATH` | Absolute path of the experimental 3D solver `MagFEM3D` (else next to the solver, or in `build` / `build_3d`) |
+| `MAX_SOLVER_PROCESSES` | Solver process cap; overrides `maxProcesses` |
+| `MAX_CONCURRENT_JOBS` | Job concurrency cap; overrides `maxProcesses` for queued jobs |
+| `MAX_CONCURRENT_JOBS_PER_USER` | Per-workspace cap; overrides `maxPerWorkspace` |
+| `MAX_SOLVER_START_OPERATIONS` | the solver process cap; preparation cap |
 | `MAX_SOLVER_START_OPERATIONS_PER_USER` | 1; per-workspace preparation cap |
 | `MAX_JOB_RECORDS` | 200; temporary in-memory backend history cap |
 | `MAX_JOB_LOG_LINES` / `MAX_JOB_LOG_CHARS` | 500 / 262144; bounded job logs |
 | `JOB_TTL_MS` | 86400000; in-memory finished-history retention |
-| `OMP_NUM_THREADS` | Solver OpenMP threads |
+| `OMP_NUM_THREADS` | Solver OpenMP threads; overrides `threads` |
+| `OMFDM_MAX_MEMORY_GB` / `OMFDM_MAX_ELEMENTS` | Limits of a 3D analysis; override `maxMemoryGb` / `maxElements` of `solver` |
+| `OMFDM_VIEW3D_MAX_ELEMENTS` / `OMFDM_MODEL_CACHE_MIB` | Limits of the 3D View; override `maxElements` / `cacheMib` of `view3d` |
 
 The durable ledger and temporary backend history are different stores.
 `JOB_TTL_MS` does not expire durable jobs. Inputs/configurations are not deleted

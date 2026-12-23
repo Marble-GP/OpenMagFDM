@@ -275,30 +275,105 @@ materials:
 
 Other mesh keys are `boundary_tolerance`, `min_angle_deg` and `max_nodes`;
 refinement also takes `theta` and `target_relative_error`. With a
-`calc_force` material the mesh is refined for the forces automatically. A
-`calc_force` body that touches no other body or wall gets the virtual work of
-the field around it; touching bodies are also reported together as a
-`_GROUP:a+b` row. Rows starting with `_` are not bodies of their own.
+`calc_force` material the mesh is refined for the forces automatically.
+
+`max_nodes` (default 2000000; 200000 up to v1.8.0) guards against element
+sizes far finer than intended: a mesh above it stops with
+`FEM_MESH_TOO_LARGE`, and the adaptive refinement keeps the last mesh below
+it. It is no memory limit; a nonlinear motor model of 1.1 million nodes
+peaked at 3.1 GB, while writing the results. Above about 150000 unknowns the
+Newton steps are solved iteratively (AMG + CG), below directly.
+
+FEM forces: every `calc_force` material gets the virtual work of a rigid
+motion of its elements, whether it touches other bodies, the domain boundary
+or a periodic seam or not.
+
+- Between touching bodies the row is the force across a vanishing air gap
+  (a magnet on iron is pulled onto it, as in the FDM). The contact moves
+  with the magnet, else with the non-magnetic body, else with both bodies
+  (iron on iron), so its shear on a magnet follows the magnetisation.
+- A body of non-magnetic materials only (a coil) gets its Lorentz force
+  (current density times B over its area); with a current, `mu_r` within
+  0.001 of 1 counts as non-magnetic (copper's 0.999991). The rest of its
+  virtual work goes to the magnetic bodies it touches (else to those of its
+  group), so a `_GROUP` row with iron or a magnet in it is unchanged; touching
+  coils alone sum their Lorentz forces.
+- On a side the boundary under the body moves with it. On a periodic or
+  anti-periodic seam the body continues on the other side, so a rotor of a
+  sector model that reaches the inner radius and the seams gets its torque
+  (times the number of sectors for the whole machine).
+- All rows, the other bodies and the sides balance exactly. On a given mesh a
+  row does not depend on which other materials have `calc_force` (the
+  automatic force refinement follows the `calc_force` bodies only, so its
+  mesh can differ).
+- Touching bodies are also reported together as a `_GROUP:a+b` row, the sum
+  of their rows. Rows starting with `_` are not bodies of their own.
+- The row of a single material in contact converges with the mesh more
+  slowly than the group row; check a machine's torque on the group row (rotor
+  core + magnets). Under anti-periodic seams a material's sign twins count as
+  that material.
+- The automatic force refinement stops when the forces of the groups change
+  less than `force_tolerance` between two rounds. On a very coarse image
+  (a few pixels across the air gap) it can stop early; set
+  `solver.fem.mesh.max_spacing` or the refinement rounds for such models. It
+  also stops before a mesh of more than 200000 nodes (status `node_limit` in
+  `fem_report.json`), because it runs in every step and every parallel chunk;
+  setting `max_nodes` replaces that limit.
+- The force on a small body far from the others follows the mesh close to it.
+  On a coarse mesh without refinement such a row had an error of about 3 %
+  where v1.8.0 had 1 %; with the automatic refinement most rows stay within
+  about 2 %. Give such a body a `fem_max_spacing`.
 
 Known limits:
 
-- A magnetised `calc_force` body that touches the domain boundary is rejected,
-  as in the FDM; enlarge the domain or choose an interior body.
 - `domain_decomposition` is an FDM mode; the FEM warns and solves the whole
   domain.
 - A net current without a return path (no Dirichlet, Robin or anti-periodic
   side) is rejected.
-- A `_GROUP` row on a wall sums its Amperian rows; when its materials also form
-  other bodies a warning says their forces are included.
 - Anti-periodic theta over the full turn is not supported.
 - FEM and FDM results differ by their discretisation error, mostly the field
   mesh; refine both for a comparison.
+- A polar sector that reaches the axis (`r_start: 0`) often fails with
+  `FEM_MESH_FAILED` (minimum angle, inverted triangles) when the image has
+  narrow pixels at the axis; use a small positive `r_start`.
 
 ## Force, flux and output
 
-`calc_force: true` selects materials for the default Distributed Amperian
-force calculation in both static and transient analyses. Legacy Maxwell-stress
-implementations remain research APIs but are not the default export path.
+`calc_force: true` selects materials for the force calculation in both static
+and transient analyses. In both engines every `calc_force` material gets the
+virtual work of a rigid motion of it (its pixels in the FDM, its elements in
+the FEM above), whether it touches other bodies, a side of the domain or a
+periodic seam or not. Touching bodies are also reported together as a
+`_GROUP:a+b` row, the force on them as one rigid body (the sum of their
+rows when every member has `calc_force`).
+
+FDM forces:
+
+- Between touching bodies the row is the force across a vanishing air gap.
+- A body of non-magnetic materials only (a coil) gets its Lorentz force; the
+  magnetic bodies it touches get the rest of its virtual work, so their
+  `_GROUP` row is unchanged.
+- On a side the boundary under the body moves with it; on a periodic or
+  anti-periodic seam the body continues on the other side (a sector rotor on
+  the inner radius gets its torque).
+- The air pixels touching a body move with it, and the weight of the motion
+  changes in the air between bodies. Across an air gap of one pixel it
+  changes on the body surfaces and across two pixels in one step, where the
+  row is less accurate: give a gap three pixels or more.
+- All rows, the other bodies and the sides balance exactly. A row does not
+  depend on which other materials have `calc_force`, nor on the thread count.
+- `solver.fdm.force_method: amperian` gives the Distributed Amperian rows of
+  v1.8 instead (`virtual_work` is the default). There a magnetised
+  `calc_force` body must not touch a non-periodic side, and the rows of
+  touching materials are a decomposition of their `_GROUP` row. Any other
+  value is an error; the FEM ignores the key.
+- Of materials with the same `rgb` the last one holds the pixels, in the field
+  and in the forces.
+- A transient run without `Forces` in its exported fields does not evaluate
+  the forces.
+
+Legacy Maxwell-stress implementations remain research APIs but are not the
+default export path.
 
 `flux_linkage` supports a point/path form and an area-averaged material form in
 both Cartesian and polar coordinates. In polar coordinates the average uses the

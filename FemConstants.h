@@ -81,6 +81,9 @@ constexpr double kSideToleranceAbs = 1e-9;
 constexpr double kPeriodicMatchTolerance = 1e-6;
 // A relative permeability with |mu_r - 1| above this is magnetic.
 constexpr double kUnityMuTolerance = 1e-12;
+// With a current the material is a conductor up to this |mu_r - 1| (copper:
+// mu_r 0.999991): its force is its Lorentz force, as in the FDM.
+constexpr double kConductorMuTolerance = 1e-3;
 // A field magnitude [T] at or below this is zero (the B-H law's origin limit).
 constexpr double kZeroField = 1e-12;
 // Relative tolerance of "H-independent" for a sampled permeability law.
@@ -145,6 +148,34 @@ constexpr int kMaxGapLayers = 16;
 // between rounds stays near 2-3 %, so a tolerance below that never stops).
 constexpr int kDefaultForceRefinementRounds = 6;
 constexpr double kDefaultForceTolerance = 0.05;
+// The automatic one stops before a mesh of more nodes unless
+// solver.fem.mesh.max_nodes is set: it runs in every step and in every
+// parallel chunk (v1.8.0 stopped there by its max_nodes).
+constexpr int kAutoRefinementNodes = 200000;
+// Contact virtual work (FemEngine::contactForces): free nodes share the
+// motion by w(d) = d^-p of the graph distance d to each body. p = 4 keeps the
+// motion in the air between bodies; p = 1 (the former weight, kept for
+// comparison) left the sector torque of a quarter model 1.5 % off the full
+// model. Distances are floored at kContactMinDistance [m].
+constexpr double kContactWeightPower = 4.0;
+constexpr double kContactMinDistance = 1e-12;
+// Contact nodes of touching bodies go to the part that moves under the
+// virtual displacement: magnets, then non-magnetic parts (coils), then soft
+// iron, whose stress (~1/mu_r) is the smallest, so the vanishing-gap term per
+// contact edge (H_t weighted by permeability) carries the force across. A
+// body of non-magnetic elements only takes its Lorentz force. true: the
+// former rule (the magnetised parts in equal shares, a plain mean H_t, coil
+// rows from the virtual work; kept for comparison). A magnet magnetised at
+// 45 deg on an iron face: shear -44.8 / -28.9 / -16.3 N/m at 1x / 2x / 4x the
+// pixels against about 2.2 (now 1.9 / 2.7 / 2.2); a coil on iron 5 % off its
+// Lorentz force (now 0.3 %). Its normal force on a magnet with ends aligned
+// with the iron's converges faster (168 at 1x, 174 at 8x; now 156 / 166).
+constexpr bool kContactMagnetisedOwners = false;
+// Contact nodes where the contact opens into air (a non-body element touches
+// them too) shared equally by the touching pieces. Off: it gives the aligned
+// magnet above 166 at 1x, but the 45 deg shear -4.4 at 1x (the wrong sign),
+// and in 3D, where a contact face's whole rim is open, 7 % to the wrong sign.
+constexpr bool kContactShareOpenEnds = false;
 
 // mesh.json issue: a material's area-weighted mean edge above this factor
 // times its fem_max_spacing (the grid spacing never exceeds the target; a
@@ -154,8 +185,14 @@ constexpr double kSizeCheckFactor = 1.5;
 // the pixel edges, so it cannot reach the pixel centres.
 constexpr double kThinFeatureTolerancePx = 0.499;
 
-// AMG + CG (large linear systems).
+// AMG + CG above this many unknowns: the linear problem, and the Newton steps
+// (IEEJ-D motor, one step: 0.15 s direct, 0.19 s AMG at 106 thousand nodes;
+// 1.1 s and 0.55 s at 334 thousand).
+constexpr size_t kIterativeUnknowns = 30000;
+constexpr size_t kNewtonIterativeUnknowns = 150000;
 constexpr double kAmgTolerance = 1e-10;
+// Relative residual of a Newton step.
+constexpr double kAmgNewtonTolerance = 1e-8;
 constexpr int kAmgMaxIterations = 5000;
 
 // ---------------------------------------------------------------------------

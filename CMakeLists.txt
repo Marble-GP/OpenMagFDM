@@ -141,6 +141,10 @@ if(BUILD_TESTING)
     target_link_libraries(amperian_force_test PRIVATE omfdm_core)
     add_test(NAME amperian_force COMMAND amperian_force_test
         ${CMAKE_CURRENT_BINARY_DIR}/amperian_force_fixture)
+    add_executable(contact_force_test tests/contact_force_test.cpp)
+    target_link_libraries(contact_force_test PRIVATE omfdm_core)
+    add_test(NAME contact_force COMMAND contact_force_test
+        ${CMAKE_CURRENT_BINARY_DIR}/contact_force_fixture)
     add_executable(chunk_threads_test tests/chunk_threads_test.cpp)
     target_link_libraries(chunk_threads_test PRIVATE omfdm_core)
     add_test(NAME chunk_threads COMMAND chunk_threads_test
@@ -211,4 +215,31 @@ if(BUILD_TESTING)
     target_include_directories(fem_model_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
     target_link_libraries(fem_model_test PRIVATE omfdm_core)
     add_test(NAME fem_model COMMAND fem_model_test)
+endif()
+
+# --- v2 3D (experimental) -------------------------------------------------
+# Off by default: the 2D solver and its release packages are unaffected.
+# MagFEM3D and its tests live in solver3d/; the STEP voxelizer needs Open CASCADE.
+option(OMFDM_BUILD_3D "Build the experimental 3D solver (solver3d/)" OFF)
+if(OMFDM_BUILD_3D)
+    add_subdirectory(solver3d)
+    option(OMFDM_BUILD_VOXELIZER "Build MagVoxelizer (needs Open CASCADE 7.6+)" ON)
+    if(OMFDM_BUILD_VOXELIZER)
+        add_subdirectory(tools/voxelizer)
+    endif()
+    # MagFEM3D reads CAD sections (STEP, STL) through the voxelizer when both are built
+    if(TARGET omfdm_voxel_core AND TARGET MagFEM3D)
+        cmake_policy(SET CMP0079 NEW)  # link a target made in another directory
+        target_link_libraries(MagFEM3D PRIVATE omfdm_voxel_core)
+        target_compile_definitions(MagFEM3D PRIVATE OMFDM3D_HAVE_CAD)
+        # the CAD route: MagFEM3D on an STL of the test machine (written by solver3d_machine_case), whose torque
+        # must equal that of the polygon section
+        if(BUILD_TESTING AND TARGET solver3d_machine_case_tests)
+            add_test(NAME solver3d_fem3d_cad COMMAND MagFEM3D ${OMFDM3D_CASE_DIR}/cad.yaml --output ${OMFDM3D_CASE_DIR}/cad-out)
+            set_tests_properties(solver3d_fem3d_cad PROPERTIES FIXTURES_REQUIRED omfdm3d_case FIXTURES_SETUP omfdm3d_cad)
+            add_test(NAME solver3d_fem3d_cad_torque COMMAND solver3d_machine_case_tests --compare
+                     ${OMFDM3D_CASE_DIR}/cad-out/Torque/torque.csv ${OMFDM3D_CASE_DIR}/out/Torque/torque.csv 1e-3)
+            set_tests_properties(solver3d_fem3d_cad_torque PROPERTIES FIXTURES_REQUIRED "omfdm3d_case;omfdm3d_cad")
+        endif()
+    endif()
 endif()

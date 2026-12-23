@@ -29,10 +29,40 @@ WebUI-only archive.
 - [Documentation index](../docs/README.md)
 - [Historical investigations and acceptance records](../docs/archive/README.md)
 
-Account, owner and file-limit changes entered in the resident console apply
-while the server runs. Storage and network changes use `stop`, settings, `start`.
+Account, owner, file-limit and parallel-analysis changes entered in the resident
+console apply while the server runs. Storage and network changes use `stop`, settings, `start`.
 Browser reloads and MCP disconnects do not cancel durable analysis jobs.
 Existing one-shot administration commands remain available.
+
+## Structure of the browser code
+
+The UI is one HTML document (`public/index.html`) with one URL per page. The
+server returns it for every path in `automation/pages.js`; `public/js/router.js`
+shows the page of the current URL. The scripts are ES modules without a build
+step:
+
+| Path in `public/js/` | Contents |
+|---|---|
+| `main.js`, `router.js` | start, navigation, loading of pages |
+| `core/` | shared state, session, small helpers, on-demand libraries |
+| `shell/` | parts seen on every page: header context, state of the jobs, result list, MCP activity |
+| `pages/` | one entry per page: `handlers`, `init()` (first visit), `enter()` (every visit) |
+| `fem3d/` | what the 3D parts of several pages share |
+| `config/`, `run/`, `jobs/`, `results/`, `plots/`, `files/` | the features of the pages |
+| `view3d/` | the page 3D View: `page.js` (controls), `loading.js` (the notice while it reads), `viewer.js`, `renderer.js` (WebGL 2), `camera.js`; `worker.js` with `mesh.js` and `stl.js` does the geometry in a module worker |
+
+- A page is imported on its first visit. Code of another page is reached with
+  `await switchTab(...)` or `ensurePage(...)` and a dynamic `import()`, not with a
+  static import.
+- A function called by an inline event handler must be listed in `handlers` of its
+  page (or in `main.js` when several pages use it).
+- Vendored libraries and the classic scripts shared with Node or the workers are
+  loaded through `loadLibraries()` in `core/libraries.js`.
+
+`tests/ui_modules.test.js` checks these rules. Unit tests run single functions with
+stubs through `tests/helpers/ui-source.cjs`. With Chrome and Edge installed,
+`tests/browser_release_smoke.cjs` drives the real pages and
+`tests/browser_3d_smoke.cjs` 3D analyses and their view with the real `MagFEM3D`.
 
 ## Development checks
 

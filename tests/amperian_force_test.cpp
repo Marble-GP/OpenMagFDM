@@ -114,7 +114,9 @@ void transient(const fs::path& root) {
     const auto position=yaml.find("jz: 1e6");
     check(position!=std::string::npos,"Missing transient fixture current");
     yaml.replace(position,7,"jz: [0, 1e6, -1e6]");
-    yaml+="\ntransient: {enabled: true, total_steps: 3, enable_sliding: false, parallel_chunks: 1, export_fields: [Forces]}\nexport: {format: csv, async: false}\n";
+    // The transient Forces rows of the Amperian method (the default is the
+    // contact virtual work, tests/contact_force_test.cpp).
+    yaml+="\ntransient: {enabled: true, total_steps: 3, enable_sliding: false, parallel_chunks: 1, export_fields: [Forces]}\nexport: {format: csv, async: false}\nsolver: {fdm: {force_method: amperian}}\n";
     {std::ofstream out(dir/"input.yaml");out<<yaml;}
     MagneticFieldAnalyzer a((dir/"input.yaml").string(),(root/"coil/input.png").string());
     a.performTransientAnalysis((dir/"out").string());

@@ -55,6 +55,46 @@ Summarize one result's conditions, convergence and warnings. Do not edit files
 or start analyses yet.
 ```
 
+## 3D analyses
+
+With the experimental 3D solver next to the server (`MagFEM3D`, see the
+[3D configuration](CONFIGURATION_3D.md)), agents can run rotating machines in 3D.
+The server finds it next to `MagFDMsolver`, in the repository's `build` or
+`build_3d` folder, or at `SOLVER3D_PATH`. `workspace_status` tells whether it is
+there (`solver3d`: version, the sections it reads, whether Gmsh was found).
+Without it every other tool works as before.
+
+A 3D configuration has `dimension: 3` and names its model files by workspace ID:
+`models/NAME.json` (polygon section), `models/NAME.step` (CAD section or whole
+model), `models/NAME.msh` (Gmsh mesh) or `images/NAME.png` (label image).
+
+| Step | Tools |
+|---|---|
+| Learn the keys | `config_reference` (document `3d`; lists sections, then reads one), `yaml_template` with kind `fem3d` (a small machine that runs as it is) or `fem3d_cad` (a skeleton for a whole CAD model) |
+| Store the model | `model_write` (section JSON up to 512 KiB), or `transfer_begin` with kind `model`, `transfer_append` and `model_import` (CAD files and meshes up to 512 MiB); `image_import` for label images |
+| Look into it | `model_inspect`: the parts of a section and the free annuli for the air-gap band, the numbered solids of a CAD file, the named volumes of a mesh |
+| Check the case | `analysis_check`: reads the YAML and its files as the solver does, without a run |
+| Check the mesh | `analysis_start` with `meshOnly: true`, then `result_summary` (warnings, memory estimate) and `result_field3d_slice` with field `material` |
+| Solve | `analysis_start` without `image`; `analysis_get` for progress, `analysis_cancel` to stop |
+| Read the results | `result_summary` (convergence, torque over the steps), `results_table` (the CSV files), `result_field3d_slice` (a picture of any plane with its numbers), `result_field3d_sample` (values at points or on an air-gap circle) |
+
+`model_inspect`, `analysis_check` and `analysis_start` need the `run` permission;
+they start `MagFEM3D`, which runs Gmsh for CAD models. Gmsh `.geo` scripts and the
+key `mesh_3d.gmsh` are refused here: both would run a program of the caller's
+choice. A check or an inspection may take 50 s at most. The pictures come as PNG
+images in the tool's answer; `.vtu` files open in ParaView.
+
+A first request can be:
+
+```text
+Use the 3D tools of OpenMagFDM. Start from yaml_template kind fem3d, store its
+section and configuration, check it, build the mesh only and show me the material
+picture and the memory estimate. Wait for my approval before the full run.
+```
+
+The WebUI's File Manager lists, uploads, downloads, renames and deletes the files of
+`models/` (**3D models**) and 3D results; "Show in 3D" draws them on the page *3D View*.
+
 Disconnecting, revoking or turning MCP OFF does not cancel running analyses.
 Server shutdown terminates solvers. The server stores its queue/state in local
 private JSON; workspace/result discovery reads actual directories. See
@@ -76,6 +116,8 @@ and MCP management pairing/CSRF are separate mechanisms.
 | Connection refused | Server running, MCP enabled/listening, port conflict; the listener retries binding automatically once the port is free |
 | Stdio failure | Same OS account/install, absolute executable path and arguments |
 | "Authorization was refused" after a restart | Token, revocation state or MCP enabled state — restarts do not invalidate tokens |
+| `SOLVER_UNAVAILABLE` | `MagFEM3D` is not installed next to the solver; set `SOLVER3D_PATH` before starting the server |
+| `solver3d.gmsh` is false | CAD models cannot be meshed: install Gmsh on the PATH, set `OMFDM_GMSH` or install FreeCAD; `.msh` meshes and sections still work |
 | Missing files | Assigned workspace, ownership, permissions and browser workspace ID |
 | 409 conflict | Retrieve revision and rebuild the operation |
 | Lost token | Revoke the old connection and create a replacement |

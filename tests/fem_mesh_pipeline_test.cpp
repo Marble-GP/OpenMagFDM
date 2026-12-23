@@ -272,6 +272,16 @@ int main() {
             if (big.quality.passed || big.quality.failureReason.find("max_nodes") == std::string::npos)
                 return fail("sizes: the node budget was not enforced: " + big.quality.failureReason);
             if (!big.quality.tooLarge) return fail("sizes: the node budget failure is not marked too large");
+            // The default budget takes a fine mesh (it refused more than 200000 nodes up to v1.8.0).
+            {
+                const cv::Mat wide = makeRectImage(480, 480, 100, 100, 280, 280);
+                MeshBuildOptions fineOpts;
+                fineOpts.minSpacing = fineOpts.maxSpacing = dx;
+                const FemMesh large = MeshBuilder::build(wide, mats, dx, dx, fineOpts);
+                std::cout << "sizes: default node budget, " << large.vertices.size() << " nodes" << std::endl;
+                if (!large.quality.passed || large.vertices.size() <= 200000)
+                    return fail("sizes: a mesh of " + std::to_string(large.vertices.size()) + " nodes failed: " + large.quality.failureReason);
+            }
             // Periodic in x: the iron/air interface on the seam (column 0
             // iron, the last column air) is graded like any other interface.
             {

@@ -2,10 +2,9 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const vm = require('node:vm');
-const app = fs.readFileSync(require.resolve('../public/app.js'), 'utf8');
-const ui = fs.readFileSync(require.resolve('../public/results-workspace.js'), 'utf8');
+const {declarations, moduleScript} = require('./helpers/ui-source.cjs');
+const ui = moduleScript('shell/results-workspace.js');
 const html = fs.readFileSync(require.resolve('../public/index.html'), 'utf8');
-const slice = (from, to) => app.slice(app.indexOf(from), app.indexOf(to));
 const deferred = () => { let resolve; const promise = new Promise(r => { resolve = r; }); return { promise, resolve }; };
 const tick = () => new Promise(resolve => setImmediate(resolve));
 
@@ -65,7 +64,8 @@ function fixture() {
     const counters = { cacheClears: 0, renders: 0, purges: 0 };
     const context = vm.createContext({
         AppState: state, document, window: {addEventListener() {}}, console: { log() {}, warn() {}, error() {} }, AbortController, Event,
-        Workbench: { schedule() {} }, switchTab: tab => { state.currentTab = tab; },
+        Workbench: { schedule() {} }, switchTab: async tab => { state.currentTab = tab; return true; },
+        ResultImprovements: { description() {} }, recordMetric() {},
         updateCustomSelectDisplay() {}, pauseAnimation() {}, showStatus() {},
         invalidateDashboardRenders() { state.dashboardRenderGeneration++; },
         invalidateFieldLoads() {}, clearFieldDataCache() { counters.cacheClears++; }, clearCoarseningMaskCache() {},
@@ -79,7 +79,8 @@ function fixture() {
         Plotly: { newPlot: async () => ({}) },
     });
     vm.runInContext(ui + '\nthis.ResultsWorkspace = ResultsWorkspace;', context);
-    vm.runInContext(slice('function createAbortError', 'async function loadResultLog'), context);
+    vm.runInContext(declarations('createAbortError', 'isResultLoadCurrent', 'assertResultLoadCurrent', 'loadSelectedResult',
+        'reloadLoadedResult', 'finalizeCommittedResult', 'restoreCommittedResultAfterValidationFailure'), context);
     function plot(type = 'b_magnitude') {
         const content = new Element(); content.dataset.plotType = type; content.label = new Element();
         const container = new Element(); container.content = content; container.id = 'container-test';
@@ -92,7 +93,7 @@ function fixture() {
     return { context, state, nodes, controls, palette, plots, counters, plot, api: context.ResultsWorkspace };
 }
 
-test('empty Results offers a loader and disables field controls; adding a plot guides to the loader', () => {
+test('empty Results offers a loader and disables field controls; adding a plot guides to the loader', async () => {
     const f = fixture(); f.api.refresh();
     assert.match(f.nodes.resultLoadStatus.textContent, /No result loaded/);
     assert.equal(f.nodes.loadResultBtn.disabled, true);
@@ -100,6 +101,7 @@ test('empty Results offers a loader and disables field controls; adding a plot g
     assert.equal(f.controls.inert, true);
     assert.equal(f.nodes.resultsEmptyLoad.hidden, false);
     assert.equal(f.api.canAddPlot(), false);
+    await tick();
     assert.equal(f.state.currentTab, 'dashboard');
     assert.equal(f.nodes.resultSelectTrigger.focused, true);
     f.api.listReady(0);
@@ -166,7 +168,7 @@ test('timeline provenance counts finite rendered points, not the field step or d
 test('reload targets the loaded result, refreshes cached fields and retains a valid current step', async () => {
     const f = fixture(); f.state.resultsData.currentResult = 'A'; f.state.currentStep = 4;
     f.nodes.resultSelect.value = 'B';
-    await f.api.reload();
+    await f.context.reloadLoadedResult();
     assert.equal(f.nodes.resultSelect.value, 'A');
     assert.equal(f.state.resultsData.currentResult, 'A');
     assert.equal(f.state.currentStep, 4);
@@ -207,8 +209,8 @@ test('overlapping real loads only commit the latest request and its status', asy
 
 test('real Plotly commit publishes provenance only after completion and cannot publish an obsolete step', async () => {
     const f = fixture(); const c = f.plot();
-    vm.runInContext(slice('function createDashboardRenderContext', 'function createFilePreviewRenderContext'), f.context);
-    vm.runInContext(slice('function isRenderContextCurrent', 'function discardStaleRender'), f.context);
+    vm.runInContext(declarations('createDashboardRenderContext'), f.context);
+    vm.runInContext(declarations('isRenderContextCurrent', 'assertRenderContextCurrent', 'purgeOwnedStaleRender', 'newPlotForRender', 'commitPlotForRender'), f.context);
     f.state.resultsData.currentResult = 'A'; f.state.currentStep = 1;
     const context = f.context.createDashboardRenderContext(c.containerId, 'A', 1);
     const wait = deferred(); f.context.Plotly.newPlot = () => wait.promise;
@@ -227,7 +229,7 @@ test('real Plotly commit publishes provenance only after completion and cannot p
 test('list refresh preserves a mid-fetch choice and ignores stale responses; failures preserve options', async () => {
     const f = fixture();
     f.context.AbortSignal=AbortSignal;
-    vm.runInContext(slice('let resultListGeneration', '// Initialize custom select event handlers'), f.context);
+    vm.runInContext(declarations('resultListGeneration', 'refreshResultsList', 'updateCustomSelectDisplay'), f.context);
     const response = rows => ({ ok: true, json: async () => ({ results: rows }) });
     const a = deferred(), b = deferred(); let calls = 0;
     f.context.fetch = url => url.startsWith('/api/results') ? (++calls === 1 ? a.promise : b.promise)
@@ -260,7 +262,7 @@ test('palette supports click/Enter/Space while rejecting additions before a resu
     f.context.plotDefinitions = { b_magnitude: { name: '|B|' } };
     let added = 0;
     f.context.addPlotWidget = () => { if (f.api.canAddPlot()) added++; };
-    vm.runInContext(slice('function setupPaletteDragDrop', '// Add plot widget to dashboard'), f.context);
+    vm.runInContext(declarations('setupPaletteDragDrop'), f.context);
     f.context.setupPaletteDragDrop();
     assert.equal(f.palette.tabIndex, 0);
     f.palette.dispatchEvent({ type: 'click' }); assert.equal(added, 0);
@@ -271,14 +273,13 @@ test('palette supports click/Enter/Space while rejecting additions before a resu
     await tick();
 });
 
-test('single Results-owned loader, accessible controls and dependency order remain intact', () => {
+test('single Results-owned loader and accessible controls remain intact', () => {
     const ids = [...html.matchAll(/\bid="([^"]+)"/g)].map(m => m[1]);
     assert.equal(new Set(ids).size, ids.length);
     const start = html.indexOf('id="tab-dashboard"'), end = html.indexOf('id="tab-files"');
     for (const id of ['resultSelect', 'resultLoadStatus', 'polarControls', 'resultMetaBadge', 'emptyCanvas']) {
         assert.ok(html.indexOf(`id="${id}"`) > start && html.indexOf(`id="${id}"`) < end, id);
     }
-    assert.ok(html.indexOf('src="results-workspace.js"') < html.indexOf('src="app.js"'));
     assert.match(html, /id="resultSelectTrigger"[^>]+aria-haspopup="listbox"/);
     assert.match(html, /id="resultLoadStatus" role="status" aria-live="polite"/);
 });
@@ -293,8 +294,8 @@ test('result picker keyboard navigation selects without implicitly loading and c
         const option = new Element(); option.setAttribute('data-value', value);
         option.closest = () => option; options.appendChild(option);
     }
-    vm.runInContext(slice('function initCustomSelect', 'function createAbortError'), f.context);
-    f.context.initCustomSelect();
+    vm.runInContext(declarations('initCustomSelect'), f.context);
+    f.context.initCustomSelect('result', select, {sync() {}, choose() {}});
     trigger.dispatchEvent({ type: 'keydown', key: 'ArrowDown', preventDefault() {} });
     assert.equal(trigger.getAttribute('aria-expanded'), 'true');
     assert.equal(options.children[0].focused, true);
@@ -332,9 +333,13 @@ function pickerFixture(kind, count = 100) {
         }
     }
     select.value = select.children.at(-1)?.value || '';
-    vm.runInContext(slice('function syncConfigPicker', '// Load selected config from dropdown'), f.context);
-    vm.runInContext(slice('function initCustomSelect', 'function createAbortError'), f.context);
-    f.context.initCustomSelect(kind);
+    vm.runInContext(declarations('syncConfigPicker'), f.context);
+    vm.runInContext(declarations('initCustomSelect'), f.context);
+    // The same actions as pages/config.js and pages/results.js.
+    if (kind === 'config') f.context.syncConfigPicker(true);
+    f.context.initCustomSelect(kind, select, kind === 'config'
+        ? {sync:() => f.context.syncConfigPicker(), choose:() => f.context.loadSelectedConfig()}
+        : {sync:() => f.context.updateCustomSelectDisplay(select.value), choose() {}});
     for (const option of options.children) option.closest = () => option;
     const key = (name, target = options.children.at(-1)) => options.dispatchEvent({type:'keydown', key:name, target, preventDefault() {}});
     const open = () => trigger.dispatchEvent({type:'click'});
@@ -377,7 +382,7 @@ test('YAML picker preserves a dirty editor on cancellation and restores its file
     f.context.Workbench = {dirty:() => true, refresh() {}};
     f.context.confirm = () => false;
     f.context.fetch = () => { throw Error('must not load a discarded choice'); };
-    vm.runInContext(slice('async function loadSelectedConfig', 'async function saveConfig'), f.context);
+    vm.runInContext(declarations('loadSelectedConfig', 'loadConfig'), f.context);
     f.open(); f.key('Home');
     assert.equal(f.options.children[0].focused, true);
     f.key('Enter', f.options.children[0]); await tick();
@@ -396,7 +401,7 @@ test('YAML picker restores the displayed name after load failure and follows reb
         aceEditor:{getValue:() => 'saved'}});
     f.context.Workbench = {dirty:() => false, refresh() {}};
     f.context.fetch = async () => ({ok:false});
-    vm.runInContext(slice('async function loadSelectedConfig', 'async function saveConfig'), f.context);
+    vm.runInContext(declarations('loadSelectedConfig', 'loadConfig'), f.context);
     f.open(); f.key('Enter', f.options.children[0]); await tick();
     assert.equal(f.select.value, loaded);
     assert.equal(f.nodes.configSelectDisplay.textContent, loaded);
@@ -411,7 +416,7 @@ test('YAML picker restores the displayed name after load failure and follows reb
 
 test('missing data uses the real message lifecycle and never remains labelled as plotted data', () => {
     const f = fixture(), c = f.plot();
-    vm.runInContext(slice('function preparePlotlyContainer', 'function invalidateDashboardRenders'), f.context);
+    vm.runInContext(declarations('preparePlotlyContainer', 'showPlotMessage'), f.context);
     f.context.assertRenderContextCurrent = () => {};
     f.api.plotStatus(c, 'ready');
     f.context.showPlotMessage(c.container, '<p>No data available</p>', c);
@@ -422,8 +427,8 @@ test('missing data uses the real message lifecycle and never remains labelled as
 
 test('overlapping Plotly updates serialize commits and skip superseded pending steps',async()=>{
     const f=fixture(),c=f.plot();
-    vm.runInContext(slice('function createDashboardRenderContext','function createFilePreviewRenderContext'),f.context);
-    vm.runInContext(slice('function isRenderContextCurrent','function discardStaleRender'),f.context);
+    vm.runInContext(declarations('createDashboardRenderContext'),f.context);
+    vm.runInContext(declarations('isRenderContextCurrent', 'assertRenderContextCurrent', 'purgeOwnedStaleRender', 'newPlotForRender', 'commitPlotForRender'),f.context);
     f.state.resultsData.currentResult='A';f.state.currentStep=1;
     const wait=deferred(),calls=[];
     c.container._fullLayout={};c.container._preservePlot=true;

@@ -31,6 +31,9 @@
             growth: num(mesh.max_growth_ratio, 'none (default)'), materialSizes: sizes.join(', '),
             refinement: enabled === true ? true : enabled === undefined && anyForce ? 'forces' : false};
     }
+    // The files a 3D configuration names: [{key, id}]
+    const MODEL_KEYS = ['section.polygons', 'section.image.file', 'section.cad.file', 'section.cad.part_data', 'mesh_3d.cad', 'mesh_3d.msh'];
+    const modelFiles = doc => MODEL_KEYS.map(key => ({key, id: key.split('.').reduce((at, part) => at?.[part], doc)})).filter(({id}) => typeof id === 'string' && id);
     function dirty(current, saved) { return saved !== null && current !== saved; }
     function inspect(content, schema, yaml) {
         const diagnostics = assist.analyze(content, schema, yaml);
@@ -43,6 +46,20 @@
         const summary = library ? {
             kind: 'materials',
             materialCount: presets && typeof presets === 'object' && !Array.isArray(presets) ? Object.keys(presets).length : 0,
+        } : object && String(doc.dimension) === '3' ? {
+            kind: 'config',
+            engine: 'fem3d',
+            modelFiles: modelFiles(doc),
+            femMesh: null,
+            coordinates: `3D (${['section', 'mesh_3d'].filter(key => doc[key]).join(', ') || 'no model yet'})`,
+            solver: 'newton',
+            nonlinear: 'by the materials (B-H, mu_r of $H)',
+            tolerance: scalar(doc.solver_3d?.newton?.tolerance, 'solver default'),
+            steps: scalar(doc.transient?.total_steps, '1'),
+            transient: scalar(doc.transient?.enabled, 'false (default)'),
+            threads: scalar(doc.omp?.threads, 'runtime default'),
+            chunks: 'not used',
+            materialCount: doc.materials && typeof doc.materials === 'object' ? Object.keys(doc.materials).length : 0,
         } : object ? {
             kind: 'config',
             engine: scalar(doc.solver?.engine, 'fdm (default)'),
@@ -58,7 +75,8 @@
             materialCount: doc.materials && typeof doc.materials === 'object' ? Object.keys(doc.materials).length : 0,
         } : null;
         return {version: 1, valid: Boolean(object) && !diagnostics.some(d => d.type === 'error'), diagnostics, summary,
-            scope: 'Editor assistance only; formulas, external files and physical consistency are not fully evaluated.'};
+            scope: summary?.engine === 'fem3d' ? 'Syntax only: the 3D solver checks a 3D configuration itself (analysis_check, or MagFEM3D --check).'
+                : 'Editor assistance only; formulas, external files and physical consistency are not fully evaluated.'};
     }
     function files(items, query, sort) {
         const q = query.trim().toLocaleLowerCase();

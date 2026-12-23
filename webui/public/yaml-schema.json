@@ -7,8 +7,20 @@
     },
     "solver": {
       "description": "Solver engine selection. 'fdm' (default) or 'fem' (image-based 2D FEM). FEM supports cartesian and polar coordinates (static and transient analysis; domain_decomposition is an FDM mode and is ignored).",
-      "children": ["engine", "fem"],
+      "children": ["engine", "fem", "fdm"],
       "example": "solver:\n  engine: fem\n  fem:\n    mesh:\n      min_spacing: 0.001"
+    },
+    "fdm": {
+      "description": "FDM options.",
+      "children": ["force_method"],
+      "example": "fdm:\n  force_method: virtual_work",
+      "validParents": ["solver"]
+    },
+    "force_method": {
+      "description": "FDM Forces rows: 'virtual_work' (default; every calc_force material gets the virtual work of a rigid motion of its pixels, touching other bodies, a side or a periodic seam or not) or 'amperian' (the Distributed Amperian rows of v1.8; a magnetised calc_force body must not touch a non-periodic side). The FEM ignores it.",
+      "values": ["virtual_work", "amperian"],
+      "example": "force_method: virtual_work",
+      "validParents": ["fdm"]
     },
     "engine": {
       "description": "Solver engine: 'fdm' (default) or 'fem'.",
@@ -65,9 +77,9 @@
       "validParents": ["mesh"]
     },
     "max_nodes": {
-      "description": "FEM mesh node budget.",
+      "description": "FEM mesh node budget (default 2000000): a larger mesh stops with FEM_MESH_TOO_LARGE. Unless it is set, the automatic force refinement stops at 200000 nodes.",
       "type": "integer",
-      "example": "max_nodes: 200000",
+      "example": "max_nodes: 2000000",
       "validParents": ["mesh"]
     },
     "refinement": {
@@ -318,7 +330,7 @@
       "validParents": ["materials"]
     },
     "calc_force": {
-      "description": "Calculate Maxwell stress force on this material (true/false)",
+      "description": "Calculate the force and torque on this material (true/false): the virtual work of a rigid motion of it, touching other bodies, a side or a periodic seam or not (FDM and FEM). Touching bodies also get a _GROUP:a+b row, the force on them as one rigid body (the sum of their rows when every member has calc_force).",
       "type": "boolean",
       "example": "calc_force: true",
       "validParents": ["materials"]

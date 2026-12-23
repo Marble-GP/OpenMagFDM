@@ -107,6 +107,7 @@ webui/node_modules/
 configs/
 outputs/
 user-libs/
+/models/
 
 CLAUDE.md
 technical_report.md

@@ -1,14 +1,14 @@
 'use strict';
 const test=require('node:test'),assert=require('node:assert/strict'),fs=require('node:fs'),vm=require('node:vm');
-const source=fs.readFileSync(require.resolve('../public/app.js'),'utf8');
+const {declarations,moduleScript,files:uiModules,load}=require('./helpers/ui-source.cjs');
 function fixture(files) {
     const elements={fileManagerStatus:{},userFilesList:{},deleteSelectedUserFilesBtn:{},userFileSelectedCount:{},selectAllUserFiles:{}};
     for (const id of ['fileEditDialog','fileEditTitle','fileEditCategory','fileEditName','fileEditRenameField','fileEditDescriptionField','fileEditHelp','fileEditSave','fileEditCancel','fileEditClose','fileEditDiscard','fileEditNewName','fileEditDescription','fileEditStatus','fileManagerSearch']) elements[id]={value:'',dataset:{},hidden:false,setAttribute(k,v){this[k]=v;},focus(){this.focused=true;},setSelectionRange(){},showModal(){this.open=true;},close(){this.open=false;}};
     const state={userId:'alice',userFiles:files,userFileSelection:new Set()};
     const context=vm.createContext({AppState:state,document:{getElementById:id=>elements[id],querySelectorAll:()=>[],querySelector:()=>elements.fileEditCancel},console,AbortSignal,performance,
         WorkspaceCore:require('../public/workspace-core'),confirm:()=>true,fmtBytes:String,
-        refreshResultsList:async()=>{},refreshConfigList:async()=>{},refreshImageList:async()=>{},clearFilePreview(){},setTimeout:fn=>{fn();}});
-    vm.runInContext(source.slice(source.indexOf('function fileManagerEscape'),source.indexOf('/**\n * Refresh the list of output folders')),context);
+        refreshResultsList:async()=>{},refreshConfigList:async()=>{},refreshImageList:async()=>{},clearFilePreview(){},recordMetric(){},Workbench:{refresh(){}},ResultImprovements:{syncDescription(){},rename(){}},setTimeout:fn=>{fn();}});
+    vm.runInContext(moduleScript('files/file-manager.js')+'\n'+declarations('escapeHtml','workspaceFileMeta','uploadModel'),context);
     return {context,state,elements};
 }
 const response=data=>({ok:true,json:async()=>data});
@@ -69,16 +69,32 @@ test('successful ZIP import discovers results immediately and restores operation
         uploadBackupWithProgress:async()=>({success:true,transferId:'one',files:[{id:'results/run/data.txt',expectedRevision:null}]}),
         fetch:async()=>response({success:true,written:{results:1}}),
         refreshConfigList:async()=>{},refreshImageList:async()=>{},refreshUserFiles:async()=>{},refreshResultsList:async()=>{refreshes++;}});
-    vm.runInContext(source.slice(source.indexOf('async function importUserData('),source.indexOf('async function insertPolarYaml(')),context);
+    vm.runInContext(declarations('importUserData'),context);
     await context.importUserData({files:[{name:'backup.zip',size:100}],value:'backup.zip'});
     assert.equal(refreshes,1);
     assert.equal(state.fileImportBusy,false);
+});
+test('the first visit follows only a running deletion and lists the files again after it',async()=>{
+    const f=fixture([]);let operations=[{id:'old',status:'complete',total:1,results:[{id:'results/old',success:true}]}],lists=0,hidden=0;
+    f.context.clearFilePreview=()=>{hidden++;};
+    f.context.fetch=async url=>{
+        if(url.startsWith('/api/file-operations?'))return response({success:true,operations});
+        if(url.startsWith('/api/file-operations/'))return response({success:true,operation:{id:'now',status:'complete',total:1,results:[{id:'results/now',success:true}]}});
+        lists++;return response({success:true,files:[]});
+    };
+    f.elements.fileManagerStatus.textContent='1 file(s) available.';
+    await f.context.restoreFileOperations();
+    assert.equal(f.elements.fileManagerStatus.textContent,'1 file(s) available.');assert.equal(hidden,0);assert.equal(lists,0);
+    operations=[{id:'now',status:'running',total:1,results:[]}];
+    await f.context.restoreFileOperations();
+    assert.match(f.elements.fileManagerStatus.textContent,/Deletion succeeded/);assert.equal(lists,1);assert.equal(f.state.fileDeleteBusy,false);
 });
 test('application-owned public UI source uses English',()=>{
     const path=require('node:path'),root=path.dirname(require.resolve('../public/index.html'));
     for(const name of fs.readdirSync(root))if(/\.(html|js)$/.test(name)) {
         assert.doesNotMatch(fs.readFileSync(path.join(root,name),'utf8'),/[\u3040-\u30ff\u3400-\u9fff]/,`${name} contains Japanese public text`);
     }
+    for(const name of uiModules)assert.doesNotMatch(load(name).text,/[\u3040-\u30ff\u3400-\u9fff]/,`${name} contains Japanese public text`);
     assert.match(fs.readFileSync(path.join(root,'index.html'),'utf8'),/<html lang="en">/);
     assert.match(fs.readFileSync(path.join(root,'login.html'),'utf8'),/<html lang="en">/);
 });
@@ -206,4 +222,25 @@ test('combined edit retries only the unsaved description after a successful rena
     assert.deepEqual(writes.map(w=>w.url),['/api/user-files/rename','/api/user-outputs/new/description','/api/user-outputs/new/description']);
     assert.equal(writes[0].body.revision,'file-r1');assert.equal(writes[2].body.expectedRevision,'notes-r1');
     assert.equal(f.elements.fileEditDialog.open,false);
+});
+
+test('3D models are listed with download and the 3D view, and an upload confirms a replacement',async()=>{
+    const f=fixture([{category:'models',name:'motor.step'}]);
+    const model=f.context.userFileHtml({category:'models',kind:'model',name:'motor.step',size:3}),result=f.context.userFileHtml({category:'results',kind:'result3d',name:'run',steps:2});
+    assert.match(model,/3D models/);assert.match(model,/fileManagerDownload/);for(const html of [model,result])assert.match(html,/fileManagerOpen\(this\)">Show in 3D</);
+    assert.match(result,/3D, 2 step/);assert.match(f.context.userFileHtml({category:'results',kind:'result',name:'run'}),/Preview/);
+    assert.match(f.context.fileRenameError({category:'models',name:'motor.step'},'motor.msh'),/extension/);
+    assert.equal(f.context.fileRenameError({category:'models',name:'motor.step'},'motor2.STEP'),'');
+    const calls=[],questions=[];let listed=0;
+    class Form{constructor(){this.fields={};}append(name,value){this.fields[name]=value;}}
+    Object.assign(f.context,{FormData:Form,refreshUserFiles:async()=>{++listed;},confirm:text=>{questions.push(text);return true;},
+        fetch:async(url,options)=>{calls.push([url,options]);return response(url.startsWith('/api/workspace/file')?{success:true,file:{revision:'old'}}:{success:true,file:{}});}});
+    const input={files:[{name:'motor.step'}],value:'x'};
+    await f.context.uploadModelFile(input);
+    assert.equal(input.value,'');assert.equal(questions.length,1);assert.equal(calls[1][0],'/api/models');
+    assert.deepEqual([calls[1][1].body.fields.name,calls[1][1].body.fields.expectedRevision,calls[1][1].body.fields.userId],['motor.step','old','alice']);
+    assert.equal(listed,1);assert.match(f.elements.fileManagerStatus.textContent,/models\/motor\.step/);assert.equal(f.state.fileImportBusy,false);
+    f.context.fetch=async url=>url.startsWith('/api/workspace/file')?response({success:true,file:null}):({ok:false,status:400,json:async()=>({success:false,error:'The content is not a .step file'})});
+    await f.context.uploadModelFile({files:[{name:'motor.step'}]});
+    assert.match(f.elements.fileManagerStatus.textContent,/Upload failed: The content is not/);assert.equal(f.state.fileImportBusy,false);
 });

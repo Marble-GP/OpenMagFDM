@@ -47,6 +47,9 @@ const serverSettings = dataStorage.configure(BASE_DIR);
 const UPLOAD_DIR = dataStorage.root(BASE_DIR, 'uploads');
 // Explicit environment override > saved administrator setting > standard layouts.
 const solverLocation = require('./automation/solver-location');
+const concurrency = require('./automation/concurrency');
+const { Progress } = require('./automation/progress');
+const { groupOptions, markGroup, signal: signalChild } = require('./automation/process-group');
 let SOLVER_PATH = solverLocation.locate(BASE_DIR).path;
 const CONFIG_PATH = path.join(BASE_DIR, 'sample_config.yaml');
 const USER_CONFIGS_DIR = dataStorage.root(BASE_DIR, 'configs');
@@ -88,17 +91,13 @@ function positiveIntegerFromEnv(name, fallback) {
 
 // Solves are memory intensive; keep conservative defaults and allow explicit
 // deployment overrides for larger hosts.
-const MAX_SOLVER_PROCESSES = positiveIntegerFromEnv('MAX_SOLVER_PROCESSES', 2);
-const MAX_SOLVER_START_OPERATIONS = positiveIntegerFromEnv(
-    'MAX_SOLVER_START_OPERATIONS',
-    MAX_SOLVER_PROCESSES
-);
+// The process limits come from server-settings.json or the environment and can change while the server runs.
+const solverConcurrency = () => concurrency.effective(dataStorage.settings(BASE_DIR));
+const maxSolverStartOperations = () => positiveIntegerFromEnv('MAX_SOLVER_START_OPERATIONS', solverConcurrency().processes);
 const MAX_SOLVER_START_OPERATIONS_PER_USER = positiveIntegerFromEnv(
     'MAX_SOLVER_START_OPERATIONS_PER_USER',
     1
 );
-const MAX_CONCURRENT_JOBS = positiveIntegerFromEnv('MAX_CONCURRENT_JOBS', 2);
-const MAX_CONCURRENT_JOBS_PER_USER = positiveIntegerFromEnv('MAX_CONCURRENT_JOBS_PER_USER', 1);
 const MAX_JOB_RECORDS = positiveIntegerFromEnv('MAX_JOB_RECORDS', 200);
 const MAX_JOB_LOG_LINES = positiveIntegerFromEnv('MAX_JOB_LOG_LINES', 500);
 const MAX_JOB_LOG_CHARS = positiveIntegerFromEnv('MAX_JOB_LOG_CHARS', 256 * 1024);
@@ -113,10 +112,7 @@ const LEGACY_RESPONSE_LOG_CHARS = positiveIntegerFromEnv(
     'LEGACY_RESPONSE_LOG_CHARS',
     256 * 1024
 );
-const MAX_LEGACY_RESPONSES = positiveIntegerFromEnv(
-    'MAX_LEGACY_RESPONSES',
-    MAX_SOLVER_PROCESSES
-);
+const maxLegacyResponses = () => positiveIntegerFromEnv('MAX_LEGACY_RESPONSES', solverConcurrency().processes);
 const LEGACY_RESPONSE_DRAIN_TIMEOUT_MS = positiveIntegerFromEnv(
     'LEGACY_RESPONSE_DRAIN_TIMEOUT_MS',
     10000
@@ -301,10 +297,10 @@ function beginSolverStartOperation(userId = 'default') {
         throw makeProcessError('Server is shutting down', 'SERVER_SHUTTING_DOWN', 503);
     }
     if (trackedSolverProcesses.size + activeSolverStartOperations.size >=
-        MAX_SOLVER_PROCESSES ||
-        activeSolverStartOperations.size >= MAX_SOLVER_START_OPERATIONS) {
+        solverConcurrency().processes ||
+        activeSolverStartOperations.size >= maxSolverStartOperations()) {
         throw makeProcessError(
-            `Solver preparation limit reached (${MAX_SOLVER_START_OPERATIONS})`,
+            `Solver preparation limit reached (${maxSolverStartOperations()})`,
             'SOLVER_START_LIMIT',
             429
         );
@@ -339,9 +335,9 @@ function beginSolverStartOperation(userId = 'default') {
 }
 
 function claimLegacyResponsePermit(res) {
-    if (activeLegacyResponses.size >= MAX_LEGACY_RESPONSES) {
+    if (activeLegacyResponses.size >= maxLegacyResponses()) {
         throw makeProcessError(
-            `Legacy solver response limit reached (${MAX_LEGACY_RESPONSES})`,
+            `Legacy solver response limit reached (${maxLegacyResponses()})`,
             'LEGACY_RESPONSE_LIMIT',
             429
         );
@@ -403,9 +399,10 @@ function assertSolverCapacity() {
     if (shuttingDown) {
         throw makeProcessError('Server is shutting down', 'SERVER_SHUTTING_DOWN', 503);
     }
-    if (trackedSolverProcesses.size >= MAX_SOLVER_PROCESSES) {
+    const { processes } = solverConcurrency();
+    if (trackedSolverProcesses.size >= processes) {
         throw makeProcessError(
-            `Solver process limit reached (${MAX_SOLVER_PROCESSES})`,
+            `Solver process limit reached (${processes})`,
             'SOLVER_PROCESS_LIMIT',
             503
         );
@@ -431,7 +428,10 @@ function registerTrackedSolverProcess(child, metadata = {}) {
 
 function spawnTrackedSolver(args, metadata = {}, options = {}) {
     assertSolverCapacity();
-    const child = spawn(SOLVER_PATH, args, { cwd: BASE_DIR, ...options });
+    // options.executable: the 3D solver, which leads a process group of its own (it runs Gmsh)
+    const { executable, ...spawnOptions } = options;
+    const common = { cwd: BASE_DIR, env: concurrency.environment(solverConcurrency()), ...spawnOptions };
+    const child = executable ? markGroup(spawn(executable, args, { ...common, ...groupOptions })) : spawn(SOLVER_PATH, args, common);
     registerTrackedSolverProcess(child, metadata);
     return child;
 }
@@ -475,7 +475,7 @@ function terminateChildProcess(child, options = {}) {
 
         child.once('close', finish);
         try {
-            child.kill('SIGTERM');
+            signalChild(child, 'SIGTERM');
         } catch (error) {
             console.warn(`Failed to send SIGTERM to child ${child.pid || 'unknown'}: ${error.message}`);
         }
@@ -485,7 +485,7 @@ function terminateChildProcess(child, options = {}) {
             if (!isChildRunning(child)) return finish();
             forced = true;
             try {
-                child.kill('SIGKILL');
+                signalChild(child, 'SIGKILL');
             } catch (error) {
                 console.warn(`Failed to send SIGKILL to child ${child.pid || 'unknown'}: ${error.message}`);
             }
@@ -531,7 +531,7 @@ function createChildCloseWaiter(child) {
 function forceKillChild(child) {
     if (!isChildRunning(child)) return false;
     try {
-        return child.kill('SIGKILL');
+        return signalChild(child, 'SIGKILL');
     } catch (error) {
         console.warn(`Failed final SIGKILL for child ${child.pid || 'unknown'}: ${error.message}`);
         return false;
@@ -815,6 +815,19 @@ async function isAnalysisResult(folderPath) {
             return false;
         }
     }
+}
+
+// A result folder of the 3D solver, by its mesh check, its torque or (a run that ended before them) its report or its
+// configuration. The 2D result views do not read these.
+async function is3dResult(folderPath) {
+    for (const file of [path.join('Mesh', 'mesh_check.json'), path.join('Torque', 'torque.csv')])
+        try { await fs.access(path.join(folderPath, file)); return true; } catch { /* the next one */ }
+    try { if (JSON.parse(await fs.readFile(path.join(folderPath, 'fem_report.json'), 'utf8'))?.engine === 'fem3d') return true; } catch { /* no report */ }
+    try { return require('./automation/fem3d').isFem3d(yaml.load(await fs.readFile(path.join(folderPath, '.inputs', 'config.yaml'), 'utf8'))); } catch { return false; }
+}
+async function count3dSteps(folderPath) {
+    try { return (await fs.readdir(path.join(folderPath, 'Fields'))).filter(name => /^step_\d+\.vtu$/.test(name)).length; }
+    catch (error) { if (error.code === 'ENOENT') return 0; throw error; }
 }
 
 // Field steps of a result folder; 0 for FEM mesh-only results without Az.
@@ -1151,6 +1164,11 @@ app.post('/api/config', async (req, res) => {
 // Backup GUI and MCP use the same streaming, scoped and revision-aware service.
 require('./automation/gui-backup').installBackupRoutes(app, BASE_DIR, () => automation,
     multer({storage, limits:{fileSize:1024*1024*1024, files:1, fields:16}}));
+
+require('./automation/gui-models').installModelRoutes(app, BASE_DIR, (user, id) => automation.jobs.busy(user, id),
+    multer({storage, limits:{fileSize:require('./automation/models').MAX_MODEL_BYTES, files:1, fields:16}}));
+require('./automation/gui-fem3d').installFem3dRoutes(app, BASE_DIR, async () => { await browserJobsReady(); return automation; });
+require('./automation/gui-view3d').installView3dRoutes(app, BASE_DIR, async () => { await browserJobsReady(); return automation; });
 
 // Validate YAML configuration without saving
 // Side-effect-free versioned inspection, shared with the GUI. Text only;
@@ -3504,6 +3522,8 @@ app.get('/api/user-files', async (req, res) => {
             name => /\.(png|jpe?g|bmp)$/i.test(name));
         await addRegularFiles(getUserLibsDir(userIdKey), 'libraries', 'library',
             name => /\.ya?ml$/i.test(name));
+        await addRegularFiles(path.join(dataStorage.root(BASE_DIR, 'models'), userIdKey), 'models', 'model',
+            name => require('./automation/models').MODEL_ID.test(`models/${name}`));
 
         const outputDir = path.join(OUTPUTS_DIR, userIdKey);
         let outputNames = [];
@@ -3512,13 +3532,14 @@ app.get('/api/user-files', async (req, res) => {
         for (const entry of outputNames) {
             if (!entry.isDirectory()) continue;
             const folderPath = path.join(outputDir, entry.name);
-            if (!await isAnalysisResult(folderPath)) continue;
+            const flat = await isAnalysisResult(folderPath);
+            if (!flat && !await is3dResult(folderPath)) continue;
             const stat = await fs.stat(folderPath);
             files.push({
-                category: 'results', kind: 'result', name: entry.name,
+                category: 'results', kind: flat ? 'result' : 'result3d', name: entry.name,
                 size: await getDirectorySize(folderPath),
                 modified: stat.mtime.toISOString(),
-                steps: await countResultSteps(folderPath),
+                steps: await (flat ? countResultSteps : count3dSteps)(folderPath),
                 path: `outputs/${userIdKey}/${entry.name}`,
             });
         }
@@ -3637,7 +3658,7 @@ app.get('/api/solver/info', async (req, res) => {
                 features: [
                     'amgcl_multigrid', 'domain_decomposition',
                     'transient', 'parallel_chunks', 'sliding_mesh',
-                    'distributed_amperian_force', 'tiff_async_export'
+                    'distributed_amperian_force', 'contact_virtual_work_force', 'tiff_async_export'
                 ]
             },
             build: {
@@ -3847,6 +3868,14 @@ app.get('/api/results/:resultFolder/field-at-point', async (req, res) => {
 // Async Job Queue API
 // ============================================================
 
+function assertJobCapacity(userIdKey) {
+    const { total, perWorkspace } = solverConcurrency();
+    if (activeJobs().length >= total) throw makeProcessError(`Concurrent job limit reached (${total})`, 'JOB_LIMIT', 429);
+    if (activeJobs(userIdKey).length >= perWorkspace) {
+        throw makeProcessError(`Concurrent job limit for this user reached (${perWorkspace})`, 'USER_JOB_LIMIT', 409);
+    }
+}
+
 // Submit async solve job (non-blocking, returns jobId immediately)
 async function submitAnalysisJob(input, options = {}) {
     const guard = options.guard || (() => {});
@@ -3869,16 +3898,7 @@ async function submitAnalysisJob(input, options = {}) {
         if (runningProcesses.has(userIdKey)) {
             throw makeProcessError('An interactive solver process is already running for this user', 'SOLVER_ALREADY_RUNNING', 409);
         }
-        if (activeJobs().length >= MAX_CONCURRENT_JOBS) {
-            throw makeProcessError(`Concurrent job limit reached (${MAX_CONCURRENT_JOBS})`, 'JOB_LIMIT', 429);
-        }
-        if (activeJobs(userIdKey).length >= MAX_CONCURRENT_JOBS_PER_USER) {
-            throw makeProcessError(
-                `Concurrent job limit for this user reached (${MAX_CONCURRENT_JOBS_PER_USER})`,
-                'USER_JOB_LIMIT',
-                409
-            );
-        }
+        assertJobCapacity(userIdKey);
         if (jobs.size >= MAX_JOB_RECORDS) {
             throw makeProcessError('Job history capacity is temporarily full', 'JOB_HISTORY_LIMIT', 503);
         }
@@ -3887,12 +3907,14 @@ async function submitAnalysisJob(input, options = {}) {
         const userDir = getUserDir(userIdKey);
         const configPath = options.prepared?.configPath || resolveUserFilePath(userDir, configFile, 'configFile');
         const userUploadDir = getUserUploadsDir(userIdKey);
-        const imagePath = options.prepared?.imagePath || resolveUserFilePath(userUploadDir, imageFile, 'imageFile');
+        // A 3D run (automation only) has no image: its configuration names the model files.
+        const solver3d = options.prepared?.dimension === 3 ? solverLocation.locate3d(BASE_DIR, SOLVER_PATH).path : null;
+        const imagePath = solver3d ? null : options.prepared?.imagePath || resolveUserFilePath(userUploadDir, imageFile, 'imageFile');
 
         // Validate files exist
         await fs.access(configPath);
-        await fs.access(imagePath);
-        await fs.access(SOLVER_PATH);
+        if (imagePath) await fs.access(imagePath);
+        await fs.access(solver3d || SOLVER_PATH);
         guard();
 
         // Merge material library if provided
@@ -3920,25 +3942,18 @@ async function submitAnalysisJob(input, options = {}) {
         if (runningProcesses.has(userIdKey)) {
             throw makeProcessError('An interactive solver process is already running for this user', 'SOLVER_ALREADY_RUNNING', 409);
         }
-        if (activeJobs().length >= MAX_CONCURRENT_JOBS) {
-            throw makeProcessError(`Concurrent job limit reached (${MAX_CONCURRENT_JOBS})`, 'JOB_LIMIT', 429);
-        }
-        if (activeJobs(userIdKey).length >= MAX_CONCURRENT_JOBS_PER_USER) {
-            throw makeProcessError(
-                `Concurrent job limit for this user reached (${MAX_CONCURRENT_JOBS_PER_USER})`,
-                'USER_JOB_LIMIT',
-                409
-            );
-        }
+        assertJobCapacity(userIdKey);
         if (jobs.size >= MAX_JOB_RECORDS) {
             throw makeProcessError('Job history capacity is temporarily full', 'JOB_HISTORY_LIMIT', 503);
         }
         guard();
 
+        const progress = new Progress(solver3d ? 3 : 2);
         const job = {
             jobId,
             userId: userIdKey,
             status: 'running',
+            activity: () => progress.summary(),
             progress: 0,
             log: [],
             resultPath: null,
@@ -3957,11 +3972,12 @@ async function submitAnalysisJob(input, options = {}) {
 
         // Spawn solver in background
         solverProcess = spawnTrackedSolver(
-            [effectiveConfigPath, imagePath, outputPath],
+            solver3d ? [effectiveConfigPath, '--output', outputPath, ...(options.prepared.meshOnly ? ['--mesh-only'] : [])]
+                : [effectiveConfigPath, imagePath, outputPath],
             { purpose: 'job', userId: userIdKey, jobId },
             // Diagnostic CSVs / DD scratch files use relative paths inside C++.
             // An automation run must keep those inside its assigned result.
-            options.prepared ? {cwd: outputPath, windowsHide: true} : {}
+            options.prepared ? {cwd: outputPath, windowsHide: true, ...(solver3d ? {executable: solver3d} : {})} : {}
         );
         job.process = solverProcess;
         jobs.set(jobId, job);
@@ -3976,17 +3992,23 @@ async function submitAnalysisJob(input, options = {}) {
             if (!line.trim()) return;
             job.log = appendCappedLog(job.log, line);
         };
+        let solver3dError = null;
         const consumeStdoutLine = (line) => {
             if (!line.trim()) return;
             appendJobLine(line);
-            if (line.startsWith('FEM mesh generated (mesh_only, no solve)')) job.femMeshOnly = true;
-            const stepMatch = line.match(/---\s*Step\s+(\d+)\s*\/\s*(\d+)\s*---/i);
-            if (stepMatch) {
-                const current = parseInt(stepMatch[1]);
-                const total = parseInt(stepMatch[2]);
-                job.progress = Math.round(((current - 1) / total) * 100);
+            progress.line(line);
+            job.progress = progress.percent();
+            if (solver3d) {
+                // "error: ..." comes before a failed end.
+                if (line.startsWith('error: ')) solver3dError = line.slice(7);
+                return;
             }
-            if (line.includes('completed successfully')) job.progress = 100;
+            if (line.startsWith('FEM mesh generated (mesh_only, no solve)')) job.femMeshOnly = true;
+        };
+        const consumeStderrLine = (line) => {
+            if (!line.trim()) return;
+            appendJobLine(`[err] ${line}`);
+            if (solver3d && line.startsWith('MagFEM3D: ')) solver3dError = line.slice(10);
         };
         const cleanMergedTemp = () => {
             if (!mergedTempPath) return;
@@ -3998,7 +4020,7 @@ async function submitAnalysisJob(input, options = {}) {
             if (finalized) return;
             finalized = true;
             if (stdoutPartial.trim()) consumeStdoutLine(truncateLogLine(stdoutPartial.trim()));
-            if (stderrPartial.trim()) appendJobLine(`[err] ${truncateLogLine(stderrPartial.trim())}`);
+            if (stderrPartial.trim()) consumeStderrLine(truncateLogLine(stderrPartial.trim()));
             if (error) appendJobLine(`[error] ${error.message}`);
 
             const outcome = error && !job.cancelRequested
@@ -4015,6 +4037,11 @@ async function submitAnalysisJob(input, options = {}) {
                 job.converged = false;
                 job.message = 'FEM mesh generated (solver.fem.mesh_only): no fields were solved; inspect it with the FEM Mesh plot';
             }
+            if (solver3d && options.prepared.meshOnly && code === 0) {
+                job.converged = false;
+                job.message = '3D mesh generated (mesh only): no fields were solved';
+            }
+            if (outcome.status === 'failed' && solver3dError) job.message = solver3dError;
             job.finished = new Date().toISOString();
             if (job.process === solverProcess) job.process = null;
             if (outcome.completed) {
@@ -4034,9 +4061,7 @@ async function submitAnalysisJob(input, options = {}) {
         solverProcess.stderr.on('data', (data) => {
             const parsed = splitCappedLines(stderrPartial, data.toString());
             stderrPartial = parsed.partial;
-            for (const line of parsed.lines) {
-                if (line.trim()) appendJobLine(`[err] ${line}`);
-            }
+            for (const line of parsed.lines) consumeStderrLine(line);
         });
         solverProcess.once('error', (error) => {
             processError = error;
@@ -4072,12 +4097,13 @@ app.post('/api/jobs', async (req, res) => {
         };
         if (typeof req.body.idempotencyKey !== 'string' || !req.body.idempotencyKey || req.body.idempotencyKey.length > 128) throw makeProcessError('idempotencyKey is required', 'INVALID_INPUT',400);
         const prior = service.records.find(j => j.key === `gui:${user}:${req.body.idempotencyKey}`);
-        const requestHash = require('node:crypto').createHash('sha256').update(JSON.stringify({configFile:req.body.configFile,imageFile:req.body.imageFile,materialLibraryFile:req.body.materialLibraryFile})).digest('hex');
+        const requestHash = require('node:crypto').createHash('sha256').update(JSON.stringify({configFile:req.body.configFile,imageFile:req.body.imageFile,materialLibraryFile:req.body.materialLibraryFile,meshOnly:req.body.meshOnly})).digest('hex');
         if (prior) {
             if (prior.browserRequestHash !== requestHash) throw makeProcessError('Idempotency key reused with different inputs','IDEMPOTENCY_CONFLICT',409);
             return res.json({success:true,...service.public(prior)});
         }
-        const input = {config:await reference('configs',req.body.configFile),image:await reference('images',req.body.imageFile),idempotencyKey:req.body.idempotencyKey,browserRequestHash:requestHash};
+        // a 3D analysis takes no image: its YAML names the model files
+        const input = {config:await reference('configs',req.body.configFile),...(req.body.imageFile?{image:await reference('images',req.body.imageFile)}:{}),...(req.body.meshOnly===undefined?{}:{meshOnly:req.body.meshOnly===true}),idempotencyKey:req.body.idempotencyKey,browserRequestHash:requestHash};
         if (req.body.materialLibraryFile) input.library = await reference('libraries',req.body.materialLibraryFile);
         const job = await service.start({id:`gui:${user}`,user,name:'WebUI',guard:()=>{}},input);
         const record = service.records.find(j => j.jobId === job.jobId); record.browserRequestHash = requestHash; await service.save();
@@ -4088,9 +4114,31 @@ app.post('/api/jobs/resume', async (req,res) => {
     try { res.json({success:true,jobs:await (await browserJobsReady()).resume(normalizeUserId(req.body.userId))}); }
     catch(error) { res.status(error.statusCode || 500).json({success:false,error:error.message}); }
 });
+// The number of analyses at the same time. On a shared server only an administrator changes it.
+app.get('/api/jobs/settings', (req,res) => {
+    const editable = !req.identity||req.identity.role==='admin';
+    res.json({success:true,...solverConcurrency(),editable,shared:!!req.identity,...(editable?{machine:concurrency.machine()}:{})});
+});
+app.put('/api/jobs/settings', async (req,res) => {
+    try {
+        if (req.identity && req.identity.role !== 'admin') throw makeProcessError('Administrator required','FORBIDDEN',403);
+        const service = await browserJobsReady();
+        const settings = await concurrency.save(BASE_DIR, req.body);
+        res.json({success:true,...settings});
+        void service.pump().catch(() => {});
+    } catch(error) { res.status(error.statusCode || 500).json({success:false,error:error.statusCode?error.message:'The setting could not be saved'}); }
+});
+const queueAction = run => async (req,res) => {
+    try { res.json({success:true,...await run(await browserJobsReady(),normalizeUserId(req.body.userId),req)}); }
+    catch(error) { res.status(error.statusCode || 500).json({success:false,error:error.message}); }
+};
+app.post('/api/jobs/hold', queueAction(async (service,user) => ({jobs:await service.hold(user)})));
+app.post('/api/jobs/cancel-waiting', queueAction((service,user) => service.cancelWaiting(user)));
+app.post('/api/jobs/:jobId/move', queueAction(async (service,user,req) => ({jobs:await service.move(user,req.params.jobId,req.body.direction)})));
 app.get('/api/jobs', async (req,res) => {
     try { const service=await browserJobsReady(),user=normalizeUserId(req.query.userId);
-        res.json({success:true,...(req.query.view?service.page(user,{view:req.query.view,offset:Number(req.query.offset||0),limit:Number(req.query.limit||20)}):{jobs:service.list(user)})}); }
+        const {total,perWorkspace} = solverConcurrency();
+        res.json({success:true,slots:{total,perWorkspace,busy:activeJobs().length},...(req.query.view?service.page(user,{view:req.query.view,offset:Number(req.query.offset||0),limit:Number(req.query.limit||20)}):{jobs:service.list(user)})}); }
     catch(error) { res.status(error.statusCode || 500).json({success:false,error:error.message}); }
 });
 app.post('/api/jobs/history/delete', async (req,res) => {
@@ -4098,7 +4146,7 @@ app.post('/api/jobs/history/delete', async (req,res) => {
     catch(error) { res.status(error.statusCode || 500).json({success:false,error:error.message}); }
 });
 app.get('/api/jobs/:jobId', async (req,res) => {
-    try { res.json({success:true,...(await browserJobsReady()).get(normalizeUserId(req.query.userId),req.params.jobId)}); }
+    try { res.json({success:true,...(await browserJobsReady()).get(normalizeUserId(req.query.userId),req.params.jobId,Math.min(500,Math.max(1,Number(req.query.lines)||50)))}); }
     catch(error) { res.status(error.statusCode || 500).json({success:false,error:error.message}); }
 });
 app.delete('/api/jobs/:jobId', async (req,res) => {
@@ -4245,8 +4293,8 @@ app.put('/api/material-libraries/:filename', async (req, res) => {
 });
 
 // Delete a library file
-// ルートへのアクセス
-app.get('/', (req, res) => {
+// ルートと各ページのURLへのアクセス
+app.get(['/', ...require('./automation/pages')], (req, res) => {
     res.sendFile(path.join(PUBLIC_DIR, 'index.html'));
 });
 
@@ -4701,8 +4749,17 @@ function logServerStarted() {
 function installShutdownHandlers() {
     if (shutdownHandlersInstalled) return;
     shutdownHandlersInstalled = true;
-    for (const signal of ['SIGINT', 'SIGTERM']) {
+    // The 3D solver has a process group of its own, which neither the terminal's signals nor the end of this process reach.
+    process.once('exit', () => {
+        for (const child of trackedSolverProcesses.keys()) forceKillChild(child);
+        automation.solver3d.kill();
+    });
+    // SIGHUP: the terminal or its SSH session was closed. It often comes twice (from the shell and from the system): with
+    // no listener left the second one would end this process at once, without the shutdown and the exit handler.
+    process.on('SIGHUP', () => {});
+    for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) {
         process.once(signal, () => {
+            if (signal === 'SIGHUP') for (const stream of [process.stdout, process.stderr]) stream.on('error', () => {}); // no terminal to write to
             void shutdownServer(signal).then(
                 (result) => {
                     if (!result.clean) {
@@ -4842,7 +4899,8 @@ const { AutomationRuntime } = require('./automation/runtime');
 const automation = new AutomationRuntime(BASE_DIR, {
     configureSolver: saved => { SOLVER_PATH = solverLocation.locate(BASE_DIR,saved).path; },
     solverStatus: () => ({...solverLocation.locate(BASE_DIR,automation.access.state.solverPath),activePath:SOLVER_PATH}),
-    jobs, submitAnalysisJob, mergeLibraryIntoConfig, isChildRunning, terminateChildProcess, userHasActiveSolver, getSolverVersion, maxConcurrentJobs: MAX_CONCURRENT_JOBS, workspaceEnabled: user=>accounts.workspaceEnabled(user),
+    locate3d: () => solverLocation.locate3d(BASE_DIR,SOLVER_PATH),
+    jobs, submitAnalysisJob, mergeLibraryIntoConfig, isChildRunning, terminateChildProcess, userHasActiveSolver, getSolverVersion, concurrency: solverConcurrency, workspaceEnabled: user=>accounts.workspaceEnabled(user),
     legacySolverActive:user=>runningProcesses.has(user),
     detectPolarGeometry, warpPolar, quantizeImage
 });

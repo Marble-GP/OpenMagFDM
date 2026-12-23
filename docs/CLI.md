@@ -110,12 +110,12 @@ unassigned workspaces. Assignment and disabling do not delete or move files.
 
 ```text
 limits show [workspace]
-limits set-default <configs|images|libraries|results|result-mib> <value|unlimited>
+limits set-default <configs|images|models|libraries|results|result-mib> <value|unlimited>
 limits set <workspace> <category> <value|unlimited|default>
 ```
 
-Defaults are 20 configuration files, 20 input images and unlimited material
-libraries per workspace. Counts include nested files in that input category,
+Defaults are 20 configuration files, 20 input images, 20 3D model files and
+unlimited material libraries per workspace. Counts include nested files in that input category,
 not generated results or frozen run inputs. Limits apply to WebUI, MCP and
 backup imports. A count is a nonnegative integer; `0` blocks creation.
 `unlimited` removes the cap; `default` removes a workspace override and is only
@@ -146,6 +146,19 @@ limits set user_example results 100
 limits set user_example result-mib 10240
 ```
 
+### Parallel analyses
+
+```text
+solver show
+solver set-max-processes <1-64|default>
+solver set-max-per-workspace <1-64|default>
+solver set-threads <1-1024|default>
+```
+
+These set how many solver processes run at the same time, in all and in one
+workspace, and the OpenMP threads of each. In the resident console they apply at
+once. See [Operations](OPERATIONS.md#parallel-analyses).
+
 ## 7. Storage (stop before changes)
 
 ```text
@@ -158,7 +171,7 @@ storage migrate-results <absolute-empty-directory>
 
 `storage show` prints the workspace root, each resolved category path and any results override.
 The default workspace root is the application directory, with `configs`,
-`uploads`, `user-libs` and `outputs` beneath it.
+`uploads`, `models`, `user-libs` and `outputs` beneath it.
 
 ```text
 stop
@@ -167,7 +180,7 @@ start
 ```
 
 `set-workspace-root` changes settings only. It does not move existing data, and
-preserves a separate results override. `migrate-workspaces` copies all four
+preserves a separate results override. `migrate-workspaces` copies all
 categories from their currently resolved locations, including separately stored
 results, verifies file counts/hashes, then switches to the new common root and
 clears the results override. Original data is retained.
@@ -205,9 +218,9 @@ These are OS-shell arguments, not console commands:
 | `--runtime-info` | Print embedded Node version, OS, architecture and packaging information |
 | `--mcp-admin-code` | Print the running installation's pairing code |
 | `--mcp-stdio --connection <id>` | Bridge to an existing MCP server |
-| `users`, `workspaces`, `limits`, `storage`, `network` | One-shot administration |
+| `users`, `workspaces`, `limits`, `solver`, `storage`, `network` | One-shot administration |
 
-One-shot storage/network/limit mutations require the server to be stopped.
+One-shot storage/network/limit/solver mutations require the server to be stopped.
 Use the resident console for live administration. `status`, `menu`, `jobs`,
 `start` and `stop` are console commands. One-shot success exits 0; errors exit nonzero.
 
