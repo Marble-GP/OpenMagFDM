@@ -227,7 +227,7 @@ export const worseWhen = { shape: 'low', aspect: 'high', size: 'low' };
 
 // Of the chosen elements: a histogram of the metric, a row per group and the worst elements.
 export function statistics(mesh, metrics, metric, chosen, worst = 10) {
-    const values = metrics[metric], sign = worseWhen[metric] === 'low' ? 1 : -1, rows = new Map();
+    const values = metrics[metric], sign = worseWhen[metric] === 'low' ? 1 : -1, log = metric !== 'shape', rows = new Map();
     let low = Infinity, high = -Infinity, count = 0;
     const list = []; // the worst, worst first
     for (let c = 0; c < mesh.cells; ++c) {
@@ -239,8 +239,9 @@ export function statistics(mesh, metrics, metric, chosen, worst = 10) {
         row.shapeMin = Math.min(row.shapeMin, metrics.shape[c]); row.aspectMax = Math.max(row.aspectMax, metrics.aspect[c]);
         row.sizeMin = Math.min(row.sizeMin, metrics.size[c]); row.sizeMax = Math.max(row.sizeMax, metrics.size[c]);
         const value = values[c];
-        ++count; low = Math.min(low, value);
-        if (value !== Infinity) high = Math.max(high, value);
+        ++count;
+        // elements without a size, or with an edge of length zero, go to the ends of the scale
+        if (Number.isFinite(value) && (value > 0 || !log)) { low = Math.min(low, value); high = Math.max(high, value); }
         if (list.length < worst || sign * value < sign * values[list.at(-1)]) {
             let k = list.length;
             while (k > 0 && sign * values[list[k - 1]] > sign * value) --k;
@@ -248,9 +249,10 @@ export function statistics(mesh, metrics, metric, chosen, worst = 10) {
             if (list.length > worst) list.pop();
         }
     }
-    const BINS = 20, bins = new Array(BINS).fill(0), log = metric !== 'shape';
+    const BINS = 20, bins = new Array(BINS).fill(0);
     if (!log) { low = 0; high = 1; }
-    if (count && !(high > low)) high = low * 1.0001 || 1;
+    if (low === Infinity) low = 1;
+    if (!(high > low)) high = low * 1.0001;
     const scale = x => log ? Math.log(x) : x, back = x => log ? Math.exp(x) : x, a = scale(low), b = scale(high);
     for (let c = 0; c < mesh.cells; ++c) if (chosen[c]) ++bins[Math.max(0, Math.min(BINS - 1, Math.floor((scale(values[c]) - a) / (b - a) * BINS)))];
     return {

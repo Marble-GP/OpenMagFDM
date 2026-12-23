@@ -9,7 +9,7 @@ const express = require('express');
 const { Workspace, noLinks, fail } = require('../automation/workspace');
 const { installView3dRoutes } = require('../automation/gui-view3d');
 const { Solver3d } = require('../automation/fem3d');
-const { isAir } = require('../automation/view3d');
+const { isAir, modelMesh, resultMesh } = require('../automation/view3d');
 const { ModelCache } = require('../automation/model-cache');
 const view3d = require('../automation/view3d-settings');
 const storage = require('../automation/storage');
@@ -78,6 +78,13 @@ test('element quality: regular, flat and thin elements, volumes, the worst first
     assert.deepEqual([s.count, s.bins.length, s.bins.at(-1), s.worst.map(w => w.cell), s.rows.map(r => r.elements)], [2, 20, 1, [1, 0], [1, 1]]);
     assert.deepEqual(m.statistics(regular, q, 'aspect', Uint8Array.of(1, 1)).worst.map(w => w.cell), [1, 0]);
     assert.equal(m.statistics(regular, q, 'size', Uint8Array.of(0, 0)).count, 0);
+    // elements without a size or with an edge of length zero do not spoil the scale of the others
+    const odd = { size: Float32Array.of(0, 1, 4, 2), aspect: Float32Array.of(Infinity, Infinity, Infinity, Infinity), shape: new Float32Array(4), volume: new Float32Array(4) };
+    const four = { ...regular, cells: 4, group: new Int32Array(4), connectivity: new Uint32Array(16) }, all = new Uint8Array(4).fill(1);
+    const sizes = m.statistics(four, odd, 'size', all), aspects = m.statistics(four, odd, 'aspect', all);
+    near(sizes.edges[0], 1); near(sizes.edges.at(-1), 4);
+    assert.deepEqual([sizes.bins[0], sizes.bins.at(-1), sizes.bins.reduce((a, b) => a + b)], [2, 1, 4]);
+    assert.ok(aspects.edges.every(Number.isFinite)); assert.equal(aspects.bins.at(-1), 4);
     // a prism is judged by its triangle, not by its height
     const thin = box(6, 2, 1, 1); for (let k = 2; k < thin.points.length; k += 3) thin.points[k] *= .01;
     const p = m.quality(thin);
@@ -384,6 +391,24 @@ test('results and model files go to the browser as meshes and fields', async t =
     assert.deepEqual(await problem('/models/a.step'), [400, 'INVALID_MODEL']);
     await assert.rejects(fs.stat(folder), { code: 'ENOENT' });
     assert.deepEqual(await problem('/models/a.exe'), [400, 'INVALID_INPUT']);
+});
+
+test('a preset of a material counts for what it is, and a folder that stays does not hide the error', async t => {
+    const temp = await fs.mkdtemp(path.join(await fs.realpath(os.tmpdir()), 'omfdm-preset-')); t.after(() => fs.rm(temp, { recursive: true, force: true }));
+    const ws = new Workspace(path.join(temp, 'workspace'), 'user_a');
+    await fs.mkdir(ws.base); await ws.init();
+    const put = async (id, content) => { const target = await ws.resolve(id, { create: true, internal: true }); await fs.mkdir(path.dirname(target), { recursive: true }); await fs.writeFile(target, content); };
+    await put('results/run/Mesh/mesh.vtu', vtu(box(6, 1, 1, 1), [['material', 'Int32', 1, new Int32Array(2)]]));
+    await put('results/run/fem_report.json', JSON.stringify({ engine: 'fem3d', status: 'mesh_only', materials: ['gap', 'core', 'coil'] }));
+    await put('results/run/.inputs/config.yaml', 'material_presets:\n  space: {mu_r: 1, rgb: [7, 8, 9]}\n  steel: {mu_r: 1000}\nmaterials:\n  gap: {preset: space}\n  core: {preset: steel}\n  coil: {preset: space, jz: 5}\n');
+    const { vtu: open, groups } = await resultMesh(ws, 'run'); await open.close();
+    assert.deepEqual(groups.slice(1).map(({ name, air, rgb }) => [name, air, rgb]), [['gap', true, [7, 8, 9]], ['core', false, null], ['coil', false, [7, 8, 9]]]);
+    await put('models/a.msh', 'x');
+    const remove = fs.rm, said = t.mock.method(console, 'error', () => {});
+    t.mock.method(fs, 'rm', async (target, options) => { if (/omfdm|work/i.test(String(target))) throw Object.assign(Error('busy'), { code: 'EBUSY' }); return remove(target, options); });
+    await assert.rejects(modelMesh(ws, { tools: async () => null, async preview() { return { ok: false, error: 'no such solid' }; } }, 'models/a.msh'), { code: 'INVALID_MODEL', message: 'no such solid' });
+    assert.equal(said.mock.callCount(), 1);
+    t.mock.restoreAll();
 });
 
 test('materials that are nothing but air', () => {

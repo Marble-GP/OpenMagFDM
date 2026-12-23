@@ -64,7 +64,12 @@ async function materialsOf(ws, id) {
     let definitions = {};
     try {
         const config = yaml.load(await fs.readFile(await ws.resolve(`${id}/.inputs/config.yaml`), 'utf8'));
-        definitions = config?.materials || {};
+        definitions = { ...config?.materials };
+        // a preset's keys under those of the material, as the solver reads them
+        for (const [name, material] of Object.entries(definitions)) {
+            const preset = config.material_presets?.[material?.preset];
+            if (preset && typeof preset === 'object') { definitions[name] = { ...preset, ...material }; delete definitions[name].preset; }
+        }
         for (const [name, material] of Object.entries(definitions))
             if (Array.isArray(material?.rgb) && material.rgb.length === 3 && material.rgb.every(c => Number.isInteger(c) && c >= 0 && c <= 255)) colours[name] = material.rgb;
     } catch (e) { if (!(e instanceof yaml.YAMLException)) missing(e); }

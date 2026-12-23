@@ -107,6 +107,8 @@ async function resultField(ws, name, step, field) {
 }
 
 // ---- model files ----
+// A folder that cannot go now is left to trim(), and does not hide the error that came before.
+const letGo = done => done().catch(error => console.error('A working folder of the 3D view could not be removed:', error.code || error.message));
 // The solver's picture of a model: {file, answer: {kind, parts}, done()}; done() lets go of the file. The surfaces of CAD
 // models, which take Gmsh long, are kept in the cache. cancelled: an AbortSignal
 async function picture(ws, solver3d, id, cancelled) {
@@ -122,10 +124,9 @@ async function picture(ws, solver3d, id, cancelled) {
             // a file replaced meanwhile is not what the key says
             const stored = key && await state() === before ? await cache.keep(key, folder, answer) : null;
             if (!stored) return { file, answer, done };
-            // the surface is safe: a folder that cannot go now is left to trim()
-            await done().catch(error => console.error('A working folder of the 3D view could not be removed:', error.code || error.message));
+            await letGo(done);
             return stored;
-        } catch (e) { await done(); throw e; }
+        } catch (e) { await letGo(done); throw e; }
     };
     return key ? locked(`${cache.directory}:${key}`, make) : make(); // a second request for the model waits for the first
 }
@@ -136,6 +137,6 @@ async function modelMesh(ws, solver3d, id, cancelled) {
         // of a .msh the elements of no named volume, which may be all of them
         groups.unshift(kind === 'msh' ? { id: -1, name: 'Unnamed volumes', rgb: [150, 162, 170], air: false } : { id: -1, name: 'Air between the parts', air: true });
         return { vtu: await open(ws, file), groups, array: 'part', kind, done };
-    } catch (e) { await done(); throw e; }
+    } catch (e) { await letGo(done); throw e; }
 }
 module.exports = { isAir, meshStream, sources, resultInfo, resultMesh, resultField, modelMesh };

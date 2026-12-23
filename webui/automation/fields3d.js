@@ -87,7 +87,7 @@ function colourScale(values, { signed, logarithmic, range }) {
     const sorted = Float64Array.from(values).sort(), quantile = q => sorted[Math.min(sorted.length - 1, Math.floor(q * sorted.length))];
     const a = quantile(.005), b = quantile(.995), log = Boolean(logarithmic) && !range && sorted[0] > 0;
     let [low, high] = range || (signed ? [-1, 1].map(side => side * Math.max(Math.abs(a), Math.abs(b))) : [log ? a : Math.min(0, a), b]);
-    if (!(high > low)) high = low + (Math.abs(low) * 1e-3 || 1);
+    if (!(high > low)) [low, high] = signed ? [-1, 1] : [low, low + (Math.abs(low) * 1e-3 || 1)]; // signed: zero everywhere, the middle colour
     const colours = ramp(signed ? DIVERGING : SEQUENTIAL);
     const place = value => log ? Math.log(value / low) / Math.log(high / low) : (value - low) / (high - low);
     return { low, high, logarithmic: log, min: sorted[0], max: sorted[sorted.length - 1], ramp: colours, colour: value => colours(place(value)), at: s => log ? low * (high / low) ** s : low + s * (high - low) };

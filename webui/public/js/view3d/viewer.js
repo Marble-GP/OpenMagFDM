@@ -12,6 +12,11 @@ export class Viewer {
         this.camera = new Camera(); this.renderer = new Renderer(canvas); this.renderer.onrestored = onlost;
         this.look = { plane: null, edges: true, box: false }; this.box = null; this.chosen = null; this.shown = false;
         this.pending = new Map(); this.number = 0;
+        this.start();
+        this.listen();
+        new ResizeObserver(() => this.redraw()).observe(canvas);
+    }
+    start() {
         this.worker = new Worker('/js/view3d/worker.js', { type: 'module' });
         this.worker.onmessage = ({ data: { id, result, error, progress } }) => {
             const request = this.pending.get(id);
@@ -24,8 +29,6 @@ export class Viewer {
             for (const { reject } of this.pending.values()) reject(Error(`The 3D view's worker stopped${event.message ? `: ${event.message}` : ''}. Reload the browser page.`));
             this.pending.clear();
         };
-        this.listen();
-        new ResizeObserver(() => this.redraw()).observe(canvas);
     }
     // onprogress({phase, done, total}): see the worker's `report`
     ask(operation, input = {}, onprogress) {
@@ -34,9 +37,12 @@ export class Viewer {
             this.worker.postMessage({ id: this.number, operation, input });
         });
     }
-    // Drops everything asked so far, a download or a running CAD program included.
+    // Drops everything asked so far, a download or a running CAD program included, and with it the mesh: the next thing
+    // to ask is `load`. The worker ends, as it would hear nothing in the middle of a calculation.
     stop() {
-        this.worker.postMessage({ stop: true });
+        if (!this.pending.size) return;
+        this.worker.terminate();
+        this.start();
         for (const { reject } of this.pending.values()) reject(new Stopped('Stopped'));
         this.pending.clear();
     }

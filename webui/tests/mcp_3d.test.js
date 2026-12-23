@@ -239,6 +239,10 @@ test('planes through prisms and tetrahedra: areas, values and the picture', asyn
         const across = (await sliceField(file, { ...options, axis: 'x', position: 1.5, bounds: null, component: 'z' })).info;
         assert.deepEqual([across.axes, across.materials], [['y', 'z'], [{ material: 'magnet', area_m2: across.materials[0].area_m2, min: 4, mean: 4, max: 4 }]]);
         assert.ok(Math.abs(across.materials[0].area_m2 - 1) < .02);
+        // a component that is zero everywhere: the grey in the middle of the signed colours
+        const zero = await Jimp.read((await sliceField(file, { ...options, component: 'y', bounds: [.1, .9, .1, .9] })).png);
+        const [r, g, b] = zero.bitmap.data.subarray(4 * (150 * zero.bitmap.width + 100));
+        assert.ok(Math.max(r, g, b) - Math.min(r, g, b) < 12 && r > 200, `grey, not ${r},${g},${b}`);
         const solid = await sliceField(file, { ...options, field: 'material', colours: { iron: [1, 2, 3] } });
         assert.deepEqual(solid.info.materials[0], { material: 'iron', area_m2: 1, rgb: [1, 2, 3] });
         await assert.rejects(sliceField(file, { ...options, position: 7 }), { code: 'INVALID_INPUT', message: /misses the mesh \(z from 0 to 1 m\)/ });
