@@ -5,7 +5,8 @@ function fixture(files) {
     const elements={fileManagerStatus:{},userFilesList:{},deleteSelectedUserFilesBtn:{},userFileSelectedCount:{},selectAllUserFiles:{}};
     for (const id of ['fileEditDialog','fileEditTitle','fileEditCategory','fileEditName','fileEditRenameField','fileEditDescriptionField','fileEditHelp','fileEditSave','fileEditCancel','fileEditClose','fileEditDiscard','fileEditNewName','fileEditDescription','fileEditStatus','fileManagerSearch']) elements[id]={value:'',dataset:{},hidden:false,setAttribute(k,v){this[k]=v;},focus(){this.focused=true;},setSelectionRange(){},showModal(){this.open=true;},close(){this.open=false;}};
     const state={userId:'alice',userFiles:files,userFileSelection:new Set(),results:[]};
-    const context=vm.createContext({AppState:state,document:{getElementById:id=>elements[id],querySelectorAll:()=>[],querySelector:()=>elements.fileEditCancel},console,AbortSignal,performance,
+    const kept={config:'old.yaml',result:'other'}; // core/remember.js
+    const context=vm.createContext({kept,recall:name=>kept[name]??null,remember:(name,value)=>{kept[name]=value;},AppState:state,document:{getElementById:id=>elements[id],querySelectorAll:()=>[],querySelector:()=>elements.fileEditCancel},console,AbortSignal,performance,
         WorkspaceCore:require('../public/workspace-core'),confirm:()=>true,fmtBytes:String,
         refreshResultsList:async()=>{},refreshConfigList:async()=>{},refreshImageList:async()=>{},clearFilePreview(){},recordMetric(){},Workbench:{refresh(){}},ResultImprovements:{syncDescription(){},rename(){}},setTimeout:fn=>{fn();}});
     evaluate(context,'core/names.js');
@@ -36,6 +37,7 @@ test('renaming the loaded configuration keeps its draft and revision',async()=>{
     f.elements.fileEditNewName.value='new.yaml';await f.context.saveFileEditor();
     assert.equal(f.state.loadedConfigFile,'new.yaml');assert.equal(f.state.configRevision,'existing-revision');
     assert.equal(f.state.aceEditor.getValue(),'unsaved draft');assert.equal(f.elements.configFileSelect.value,'new.yaml');
+    assert.equal(f.context.kept.config,'new.yaml','the next visit opens it under its new name');
 });
 test('renaming a loaded result keeps its viewer and description pointed at the new folder',async()=>{
     const f=fixture([{category:'results',name:'old'}]);
@@ -47,6 +49,7 @@ test('renaming a loaded result keeps its viewer and description pointed at the n
     f.elements.fileEditNewName.value='new';await f.context.saveFileEditor();
     assert.equal(f.state.resultsData.currentResult,'outputs/alice/new');assert.equal(f.elements.resultSelect.value,'outputs/alice/new');
     assert.deepEqual(calls,[['old','new'],'outputs/alice/new']);
+    assert.equal(f.context.kept.result,'other','another result stays the one to open');
 });
 
 test('renaming an active library persists its selection and preserves the editor draft',async()=>{

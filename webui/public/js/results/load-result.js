@@ -155,6 +155,7 @@ export async function reloadLoadedResult() {
 }
 
 async function finalizeCommittedResult(loadContext) {
+    previewed = null; // read again, the same result may have other data
     if (AppState.resultsData.currentResult) void ResultImprovements.description(AppState.resultsData.currentResult.split(/[\\/]/).pop());
     assertResultLoadCurrent(loadContext);
     // The plots are what the user waits for.

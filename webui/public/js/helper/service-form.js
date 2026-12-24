@@ -4,6 +4,7 @@ import { computer, element } from './answers.js';
 
 const count = number => number.toLocaleString('en');
 const hostOf = url => { try { return new URL(url.trim()).host; } catch { return ''; } };
+const originOf = url => { try { return new URL(url.trim()).origin; } catch { return ''; } };
 const field = (label, input, note) => element('label', { className: 'helper-field' }, label, input, ...(note ? [element('small', {}, note)] : []));
 // The line of a form that tells what came of it.
 function line() {
@@ -27,7 +28,7 @@ export function serviceForm(status, typed, { search, update, done }) {
     key.addEventListener('input', () => { typed.key = key.value; });
     model.setAttribute('list', names.id);
     // The key belongs to its address; the server does not give it to another one.
-    function tellKey() { key.placeholder = saved?.key && hostOf(url.value) === hostOf(saved.url) ? 'Saved; leave empty to keep it' : ''; }
+    function tellKey() { key.placeholder = saved?.key && originOf(url.value) === originOf(saved.url) ? 'Saved; leave empty to keep it' : ''; }
     tellKey();
     const given = () => ({ url: url.value, ...(key.value.trim() ? { key: key.value } : {}) });
     const busy = async work => {

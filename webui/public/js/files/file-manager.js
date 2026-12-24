@@ -1,6 +1,7 @@
 // Workspace files: list, open, edit, rename, delete.
 import { loadSelectedConfig, refreshConfigList, syncConfigPicker } from '../config/documents.js';
 import { resultName, when } from '../core/names.js';
+import { recall, remember } from '../core/remember.js';
 import { setCookie } from '../core/session.js';
 import { recordMetric } from '../core/metrics.js';
 import { AppState } from '../core/state.js';
@@ -419,6 +420,8 @@ async function renameWorkspaceFile(target, newName) {
     const imageActive = file.category === 'images' && AppState.uploadedImageFilename === file.name;
     const resultPath = AppState.resultsData?.currentResult;
     const resultActive = file.category === 'results' && resultPath && resultPath.split('/').pop() === file.name;
+    const kept = { configs: 'config', images: 'image', results: 'result' }[file.category]; // what the next visit opens
+    if (kept && recall(kept) === file.name) remember(kept, newName);
     if (configActive) AppState.loadedConfigFile = newName;
     if (imageActive) AppState.uploadedImageFilename = newName;
     if (file.category === 'libraries') {

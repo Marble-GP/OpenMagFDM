@@ -2,6 +2,7 @@
 // change is shown as a request, and only the server carries it out, exactly as shown, after the user's approval.
 import { loadConfig, refreshConfigList, saveConfig, syncConfigPicker } from '../config/documents.js';
 import { render as formatted } from '../core/markdown.js';
+import { remember } from '../core/remember.js';
 import { AppState } from '../core/state.js';
 import { ensurePage, switchTab } from '../router.js';
 import { JobsPanel } from '../shell/jobs-panel.js';
@@ -34,7 +35,7 @@ export const HelperPanel = (() => {
     }
     async function begin() {
         const old = conversation;
-        working?.abort();
+        if (working) { stoppedAt = performance.now(); working.abort(); }
         conversation = undefined; requests = null; proposed = null; refused = false;
         welcome();
         render();
@@ -142,6 +143,7 @@ export const HelperPanel = (() => {
         const renamed = asked.find(({ tool, input }) => tool === 'files_rename' && input.id === `configs/${AppState.loadedConfigFile}`)?.input.targetId.slice('configs/'.length);
         if (!renamed || there(AppState.loadedConfigFile) || !there(renamed)) return;
         AppState.loadedConfigFile = select.value = renamed;
+        remember('config', renamed);
         syncConfigPicker();
         Workbench.refresh();
     }

@@ -82,6 +82,13 @@ async function drive(exe, label, artifacts) {
         await press('Settings');
         await wait(`${shown} && ${setup}.includes('of 500,000 tokens')`, 'the settings');
         assert.equal(await evaluate("document.querySelectorAll('.helper-service input')[1].value"), '');
+        // the saved key belongs to the address with its protocol
+        const promised = "document.querySelector('.helper-service input[type=password]').placeholder";
+        assert.match(await evaluate(promised), /^Saved/);
+        await fill(0, service.url.replace('http:', 'https:'));
+        assert.equal(await evaluate(promised), '');
+        await fill(0, service.url);
+        assert.match(await evaluate(promised), /^Saved/);
         await evaluate("document.querySelector('.helper-service input[type=number]').value = 10000");
         await press('Save limit');
         await wait(`${setup}.includes('of 10,000 tokens')`, 'the new limit');
