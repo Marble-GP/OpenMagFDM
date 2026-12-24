@@ -11,6 +11,13 @@ const { contextOf } = require('./retrieval');
 const { Policy, Approvals } = require('./policy');
 const { TASKS, offered, problemsOf, proposal, yamlIn } = require('./tools');
 const error = (code, message) => Object.assign(Error(message), { code });
+// An error of the connection to a service, which the SDK may have wrapped: its words are for the user.
+function ofService(e) {
+    for (let at = e, depth = 0; at && depth < 6; at = at.cause ?? at.lastError, depth++) if (['HELPER_SERVICE', 'HELPER_LIMIT', 'HELPER_CONTEXT'].includes(at.code)) return at;
+    return null;
+}
+// The longest answer of one word. A model of a service may think before it, which counts too.
+const WORD = { local: 5, external: 3000 };
 
 const UNKNOWN = 'NOT_DOCUMENTED';
 // room: tokens for the messages and the tools' results of a turn. The rest of the model's context (16384, service.js) is for
@@ -153,13 +160,16 @@ class Conversation {
     }
 }
 class Helper {
-    // server: {baseURL, apiKey} of runtime.js. operate(name, input, permission, user): runs an operation of the server and
+    // server: {baseURL, apiKey} of runtime.js, or the server of a Connection (external.js). operate(name, input, permission, user): runs an operation of the server and
     // gives {data, picture} or {error}. check3d(content, user): the problems the 3D solver finds in a draft.
     constructor({ server, retrieval, operate, check3d, policy = new Policy(), approvals = new Approvals(), limits = {}, language = languageModel }) {
         this.limits = { ...LIMITS, ...limits };
         Object.assign(this, { retrieval, operate, check3d, policy, approvals });
         this.model = language({ ...server, thinking: this.limits.thinking });
         this.sorter = language({ ...server, thinking: false });
+        this.word = server?.external ? WORD.external : WORD.local;
+        this.external = Boolean(server?.external);
+        this.fault = server?.fault; // (message) => the error for the user, when the model is one of a service
     }
     // The tools of one turn. Everything that needs the user is presented by approval() and carried out by execute(), which
     // trusts only policy.js, not the order in which the framework calls it.
@@ -243,7 +253,7 @@ class Helper {
         const before = conversation.turns.at(-1), lines = before ? [`User: ${shorten(before[0].content, 600)}`, `Assistant: ${shorten(textOf(before.at(-1)), 600)}`, ''] : [];
         const { text: word } = await generateText({
             model: this.sorter, instructions: SORTING, prompt: `${lines.join('\n')}Last message:\n${outlined(text, 2000)}`,
-            maxOutputTokens: 5, temperature: 0, maxRetries: 0, abortSignal: signal
+            maxOutputTokens: this.word, temperature: 0, maxRetries: 0, abortSignal: signal
         });
         return Object.keys(TASKS).find(task => word.toLowerCase().includes(task)) ?? 'question';
     }
@@ -252,7 +262,7 @@ class Helper {
         const outline = task === 'configuration' ? outlineOf(yaml) : '';
         const { text: word } = await generateText({
             model: this.sorter, instructions: CONCERNS[task], prompt: `${outline && `${outline}\n\n`}Last message:\n${outlined(text, 2000)}`,
-            maxOutputTokens: 5, temperature: 0, maxRetries: 0, abortSignal: signal
+            maxOutputTokens: this.word, temperature: 0, maxRetries: 0, abortSignal: signal
         });
         return /file/i.test(word);
     }
@@ -262,7 +272,11 @@ class Helper {
         try {
             const task = await this.sort(conversation, text, either);
             return { task, own: Boolean(conversation.editor) && task !== 'operation' && !yamlIn(text) && await this.concerns(text, task, either, conversation.editor.yaml) };
-        } catch (e) { return signal?.aborted ? { stopped: true } : { task: 'question', own: false }; }
+        } catch (e) {
+            if (signal?.aborted) return { stopped: true };
+            if (ofService(e)) throw ofService(e); // the answer would fail in the same way
+            return { task: 'question', own: false };
+        }
     }
     // What the page told about its editor. A draft that waits for the user stays as long as the text it would change does.
     look(conversation, editor, refused) {
@@ -392,8 +406,19 @@ class Helper {
             turn.messages.push(...await result.responseMessages);
             complete = true;
         } catch (e) {
+            // A service that knows no prescribed tools (external.js) may answer with words instead, such as a question to the user.
+            if (this.external && ToolChoiceViolationError.isInstance(e) && e.toolChoice?.type === 'required' && e.finishReason !== 'length' && answer.trim()) {
+                complete = true;
+                conversation.turns.push([turn.question, { role: 'assistant', content: answer }]);
+                conversation.open = null;
+                this.approvals.forget(conversation.id);
+                yield { type: 'done', documented: !answer.includes(UNKNOWN), usage: null };
+                return;
+            }
             const reason = ToolChoiceViolationError.isInstance(e) ? 'steps' : looping.signal.aborted ? 'repetition' : limit.aborted ? 'time' : signal?.aborted ? 'user' : null;
             this.close(conversation, reason === 'user' ? 'The user stopped the answer.' : 'The answer was stopped before it was complete.');
+            if (!reason && ofService(e)) throw ofService(e);
+            if (!reason && this.fault) throw Object.assign(this.fault(String(e.message ?? e)), { cause: e });
             if (!reason) throw Object.assign(error(/context/i.test(e.message) && /exceed|size/i.test(e.message) ? 'HELPER_CONTEXT' : 'HELPER_MODEL', `The model gave no answer: ${e.message}`), { cause: e });
             yield { type: 'stopped', reason };
             return;

@@ -9,6 +9,8 @@ export function element(tag, { className, text, ...rest } = {}, ...children) {
     made.append(...children);
     return made;
 }
+// The computer of the server, as its user would say it.
+export const computer = () => /^(localhost|127\.|\[::1\])/.test(location.hostname) ? 'this computer' : 'the computer of this server';
 // Blocks of code, `code` and **bold**; everything else stays as it is written.
 export function parts(text) {
     const found = [];

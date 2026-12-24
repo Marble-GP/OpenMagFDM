@@ -1,6 +1,8 @@
-// Turning the assistant on, what this computer can do for it, choosing its model and downloading it.
+// Turning the assistant on and choosing where its model runs: on this computer, with a look at what it can do and the
+// download of a model, or at a service.
 import { ask } from './stream.js';
-import { element } from './answers.js';
+import { computer, element } from './answers.js';
+import { limitForm, serviceForm } from './service-form.js';
 
 const gigabytes = bytes => bytes >= 1e9 ? `${(bytes / 1e9).toFixed(1)} GB` : `${Math.round(bytes / 1e6)} MB`;
 const NOTES = { small: 'quicker but more often wrong', medium: 'recommended' };
@@ -27,6 +29,10 @@ export function remedy({ maker, page, name, version, date, code, fault }) {
 const card = ({ title, reason, steps, rest }) => element('section', { className: 'helper-card', ariaLabel: title }, element('h3', { text: title }), element('p', { text: reason }), element('ol', {}, ...steps.map(parts => element('li', {}, ...parts))), ...(rest ? [element('p', { className: 'helper-note', text: rest })] : []));
 
 let looking = null; // the diagnosis that runs; the view may be built anew meanwhile
+let typed = {}; // the same for what was entered for a service, and for the place that is shown but not in use yet
+// The settings are opened: they begin with the place in use.
+export const openSetup = () => { delete typed.place; };
+const forgetting = async work => { const next = await work; typed = {}; return next; };
 // status: the last answer of the server; update(status) takes a newer one; done(): the user goes to the conversation.
 export function setupView(status, { update, done }) {
     const root = element('div', { className: 'helper-setup' }), message = element('p', { className: 'helper-error', role: 'alert' });
@@ -41,7 +47,7 @@ export function setupView(status, { update, done }) {
         return button;
     };
     const buttons = (...children) => element('div', { className: 'button-group' }, ...children), heading = text => element('h3', { text });
-    root.append(element('p', { text: 'The assistant answers questions about OpenMagFDM, writes configurations and works with your files and analyses. Its language model runs on the computer of this server: questions and files are not sent to other services. Every change waits for your approval. Its answers can be wrong: check them.' }));
+    root.append(element('p', { text: `The assistant answers questions about OpenMagFDM, writes configurations and works with your files and analyses. ${status.enabled ? '' : `Its language model runs on ${computer()}, or at a service that the administrator chooses. `}Every change waits for your approval. Its answers can be wrong: check them.` }));
     if (!status.enabled) {
         root.append(status.editable ? buttons(act('Turn on', 'btn-primary', () => ask('settings', 'PUT', { enabled: true }))) : element('p', { text: 'An administrator has turned it off.' }), message);
         return root;
@@ -55,15 +61,37 @@ export function setupView(status, { update, done }) {
         return root;
     }
     if (!status.editable) {
-        root.append(element('p', { text: status.installed ? 'The model is chosen by the administrator.' : 'Its model is not there yet. Ask the administrator.' }));
-        if (status.installed) root.append(buttons(element('button', { type: 'button', className: 'btn-primary', text: 'Back to the conversation', onclick: done })));
+        root.append(element('p', { text: status.ready ? 'The model is chosen by the administrator.' : 'Its model is not there yet. Ask the administrator.' }));
+        if (status.ready) root.append(buttons(element('button', { type: 'button', className: 'btn-primary', text: 'Back to the conversation', onclick: done })));
         return root;
     }
     if (install?.error) message.textContent = install.error;
     const off = element('div', { className: 'button-group helper-off' }, act('Turn off', 'btn-secondary', () => ask('settings', 'PUT', { enabled: false }), 'Turn the assistant off for everybody on this server? Its conversations end; the downloaded files stay.'));
+    const back = () => buttons(element('button', { type: 'button', className: 'btn-primary', text: 'Back to the conversation', onclick: done }));
+    // Showing the other place changes nothing yet: the button at its end does.
+    const service = typed.place ? typed.place === 'service' : status.place === 'service', active = status.place === 'service';
+    const places = element('fieldset', { className: 'helper-models' }, element('legend', { text: 'Where the model runs' }));
+    for (const [value, name, note] of [
+        ['local', `On ${computer()}`, 'Nothing is sent to other services. The model is a download of some gigabytes, and it is quick only with a graphics processor.'],
+        ['service', 'At a service', 'For computers without a suitable graphics processor: a provider where you have an account, or a model server in your network. Your messages go there, with the file open in the editor and what the assistant reads for an answer.']
+    ]) places.append(element('div', { className: 'helper-model' }, element('label', {}, element('input', { type: 'radio', name: 'helperPlace', value, checked: service === (value === 'service'), onchange: () => { typed.place = value; update(status); } }),
+        element('span', {}, element('strong', { text: name }), status.ready && status.place === value ? ', in use' : '', element('small', { text: note })))));
+    root.append(places);
+    const program = status.parts.find(({ id }) => id === 'runtime');
+    if (service) {
+        const missing = status.parts.filter(part => !part.installed && part.size), size = gigabytes(missing.reduce((sum, part) => sum + part.size, 0)), search = missing.some(({ id }) => id !== 'runtime') && (program.installed || program.size) ? { words: size } : null;
+        root.append(serviceForm(status, typed, { search, update, done }));
+        if (active) {
+            root.append(heading('Limit'), limitForm(status, { update }));
+            if (search) root.append(heading('Search in the manuals'), element('p', { text: `It stays on ${computer()}. With a small model for it, it also finds what the manuals say in other words, and more for a question in Japanese.` }), buttons(act(`${install?.cancelled || install?.error ? 'Continue the download' : 'Download the search model'} (${size})`, 'btn-secondary', () => ask('install', 'POST', { only: 'search' }))));
+            root.append(message, back());
+            off.prepend(act('Remove the service', 'btn-secondary', () => forgetting(ask('service', 'DELETE', {})), `Remove ${status.destination} and its API key from this server? The assistant then works with a model on ${computer()}.`));
+        } else root.append(message);
+        root.append(off);
+        return root;
+    }
 
     // The program comes first: it tells which models suit this computer.
-    const program = status.parts.find(({ id }) => id === 'runtime');
     if (!program.installed) {
         root.append(heading('First, the program that runs the model'));
         if (program.own) root.append(element('p', { text: 'The llama-server set in the server console does not exist. Correct its path there: helper set-runtime <path>.' }));
@@ -78,7 +106,8 @@ export function setupView(status, { update, done }) {
     if (!devices) {
         const line = element('p', { role: 'status', text: 'Looking for the graphics processor…' });
         root.append(line);
-        check().then(update, error => { line.replaceChildren(`It could not be checked: ${error.message} `, act('Check again', 'btn-secondary', check)); });
+        // The user may have gone on to the other place meanwhile.
+        check().then(next => { if (root.isConnected) update(next); }, error => { line.replaceChildren(`It could not be checked: ${error.message} `, act('Check again', 'btn-secondary', check)); });
     } else {
         const again = act('Check again', 'btn-secondary', check);
         for (const { name, total } of devices.devices) root.append(element('p', { text: `${name} is ready, with ${gigabytes(total)} of memory for models.` }));
@@ -112,7 +141,7 @@ export function setupView(status, { update, done }) {
     const chosen = status.models.find(({ id }) => id === status.model), missing = [...status.parts, { ...chosen, source: `huggingface.co/${chosen.repo}` }].filter(part => !part.installed);
     if (missing.length) root.append(element('p', { text: `Still to download: ${missing.map(({ name, size }) => `${name} (${gigabytes(size)})`).join(' and ')}.` }),
         buttons(act(`${install?.cancelled || install?.error ? 'Continue the download' : 'Download'} (${gigabytes(missing.reduce((sum, { size }) => sum + size, 0))})`, 'btn-primary', () => ask('install', 'POST', {}))));
-    else root.append(buttons(element('button', { type: 'button', className: 'btn-primary', text: 'Back to the conversation', onclick: done })));
+    else root.append(active ? buttons(act('Use this model', 'btn-primary', () => forgetting(ask('settings', 'PUT', { place: 'local' })))) : back());
     root.append(message, off);
     return root;
 }

@@ -195,19 +195,30 @@ after 30 days without use. A deleted model may stay there until then;
 
 ## Assistant
 
-The assistant is a conversation with a small language model at the right edge of
+The assistant is a conversation with a language model at the right edge of
 every page. × closes it, and the Assistant strip along the right edge of the
 window opens it again. It answers questions from these manuals, writes and
 changes YAML configurations, and works with the files, analyses and results of
 the workspace.
-The model runs on the computer of the server: questions and files are not sent to
-other services. Its answers can be wrong; the sections of the manuals that it was
-given are named below each answer.
+Its answers can be wrong; the sections of the manuals that it was given are named
+below each answer.
 
 It is off until an administrator (in local mode: anybody at this computer) turns
-it on in the WebUI or with `helper enable`. Then the WebUI offers the downloads,
-which need the Internet once: first llama.cpp, which finds out what the computer
-can do, then the model.
+it on in the WebUI or with `helper enable`. Then the administrator chooses where
+the model runs:
+
+- **On the computer of the server** (the default). Questions and files are not
+  sent to other services.
+- **At a service**, for a computer without a suitable graphics processor. The line
+  above the message field always names where messages go.
+
+A change of the place ends the conversations: what was said to one is not told to
+the other.
+
+### A model on this computer
+
+The WebUI offers the downloads, which need the Internet once: first llama.cpp,
+which finds out what the computer can do, then the model.
 
 | Part | Source | Size |
 |---|---|---|
@@ -231,8 +242,45 @@ systems install `llama-server` and give its path with `helper set-runtime`.
 
 A model needs its size and 1.5 GB of free memory while it is loaded: E4B about
 7 GB, E2B about 5 GB. It is loaded with the first message and leaves the memory
-after 5 minutes without one (`helper set-idle-minutes`). It writes one answer at a
-time for the whole server.
+after 5 minutes without one (`helper set-idle-minutes`).
+
+The assistant writes one answer at a time for the whole server, wherever its model
+runs.
+
+### A model at a service
+
+Any service with the OpenAI-compatible chat API can be used: a provider where you
+have an account, or a model server in your own network such as Ollama, LM Studio
+or `llama-server`. Under Settings enter
+
+1. the address of the API, which often ends in `/v1`. Outside of the own network
+   only `https://` is accepted.
+2. the API key, unless the server in your network needs none.
+3. the name of the model. "Check connection" lists the names, and with a name it
+   sends one short message to find out whether the model answers and can use the
+   tools of the assistant. Without them questions work, but changing files and
+   running analyses do not.
+
+The service receives the messages, the configuration in the editor when a message
+is about it, sections of the manuals, and what the assistant reads for an answer:
+lists of files, configurations, jobs, numbers from results, and the name of the
+workspace. It does not receive pictures, passwords, or files that the assistant
+does not open. What the service does with the data, and what it costs, is between
+you and the service. All users of the server work with the account of this key.
+
+The key is kept in `helper-service.json` in the private server folder and is not
+shown again, neither in the WebUI nor on the console. It is sent only to the
+address that it was entered for: with another address enter it again. "Remove the
+service" or `helper remove-service` deletes it.
+
+A limit of 500,000 tokens a day for the whole server protects against surprises;
+under Settings or with `helper set-daily-tokens` it is changed, 0 removes it. The
+numbers are those of the service, and an estimate where it tells none. Set a
+limit at the service too: only that one is binding for your bill.
+
+The search in the manuals stays on the computer of the server. It works without a
+download, but then finds only the same words. With the search model (0.3 GB with
+llama.cpp, 1 GB of memory) it finds more, above all for questions in Japanese.
 
 ### Graphics processor
 

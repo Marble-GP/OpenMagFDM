@@ -41,6 +41,11 @@ const HELP = `OpenMagFDM server CLI
   helper set-folder <absolute-directory|default>   Where its models are kept
   helper set-runtime <path|default>  A llama-server of your own instead of the downloaded one
   helper set-idle-minutes <1-1440|default>     Unused, its model leaves the memory
+  helper set-service <url> <model>   Use a model of another service, by its OpenAI-compatible API
+  helper set-service-key             Its API key, through hidden interactive input; empty: forget it
+  helper set-place local|service     Go back to the model on this computer, or to the service
+  helper set-daily-tokens <10000-1000000000|0|default>   The most a day at the service; 0: no limit
+  helper remove-service              Forget the service and its key
 
 With a terminal attached, starting the server opens an interactive console.
 Type help at OpenMagFDM> for commands, or use --no-console for service mode.
@@ -187,16 +192,28 @@ async function command(base,args,{password:askPassword=password,live=false}={}) 
         return;
     }
     if(group==='helper') {
-        const helper=require('../helper/settings'),{installed}=require('../helper/models');
-        const keys={'set-model':'model','set-folder':'folder','set-runtime':'runtime','set-idle-minutes':'idleMinutes'},act=(command||'show')!=='show';
+        const helper=require('../helper/settings'),{installed}=require('../helper/models'),external=require('../helper/external');
+        const keys={'set-model':'model','set-folder':'folder','set-runtime':'runtime','set-idle-minutes':'idleMinutes','set-place':'place','set-daily-tokens':'tokensPerDay'},numbers=['set-idle-minutes','set-daily-tokens'],act=(command||'show')!=='show';
         if(command==='enable'||command==='disable')await helper.save(base,{enabled:command==='enable'});
+        else if(command==='set-service') {
+            if(value===undefined||rest.length!==1)throw Error('Use helper set-service <url> <model>; the key follows with helper set-service-key');
+            await helper.save(base,{service:{url:external.addressOf(value),model:external.modelOf(rest[0])},place:'service'});
+        }
+        else if(command==='set-service-key') {
+            const {service}=helper.of(base);
+            if(!service)throw Error('First name the service: helper set-service <url> <model>');
+            if(value!==undefined)throw Error('The key is asked for, so that it does not stay in the history: helper set-service-key');
+            await external.saveKey(base,service.url,(await askPassword(`API key for ${external.hostOf(service.url)}, empty to forget it: `)).trim()||null);
+        }
+        else if(command==='remove-service'){await external.saveKey(base,null,null);await helper.save(base,{service:null,place:null});}
         else if(act) {
-            if(!Object.hasOwn(keys,command)||value===undefined)throw Error('Use helper show, enable, disable, set-model, set-folder, set-runtime or set-idle-minutes <value|default>');
-            await helper.save(base,{[keys[command]]:value==='default'?null:command==='set-idle-minutes'?Number(value):value});
+            if(!Object.hasOwn(keys,command)||value===undefined)throw Error('Use helper show, enable, disable, set-model, set-folder, set-runtime, set-idle-minutes, set-place or set-daily-tokens <value|default>, set-service <url> <model>, set-service-key or remove-service');
+            await helper.save(base,{[keys[command]]:value==='default'?null:numbers.includes(command)?Number(value):value});
         }
         const values=helper.of(base),models=[];
         for(const [id,entry] of Object.entries(helper.choices(values)))models.push(`${id} (${(entry.size/1e9).toFixed(1)} GB, ${await installed(path.join(values.folder,'gguf'),entry)?'downloaded':'not downloaded'})`);
-        console.log(JSON.stringify({...values,models},null,2));
+        const service=values.service&&{...values.service,key:await external.keyFor(base,values.service.url)===null?'none':'saved'};
+        console.log(JSON.stringify({...values,service,models},null,2));
         if(act)console.log(live?'Saved and applied. The WebUI downloads a missing model when asked to.':'Saved. Restart the server.');
         return;
     }

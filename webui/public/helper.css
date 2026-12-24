@@ -65,6 +65,8 @@
 .helper-sources button { min-height:0; padding:2px 0; border:0; font-size:var(--small); text-align:left; background:none; color:var(--accent-strong); text-decoration:underline; text-underline-offset:3px; }
 .helper-sources button:hover { color:var(--ink); }
 .helper-form { padding:10px 12px; border-top:1px solid var(--line); background:var(--raised); }
+.helper-goes { margin:0 2px 6px; color:var(--muted); font-size:var(--small); overflow-wrap:anywhere; }
+.helper-goes strong { color:var(--ink); }
 .helper-form textarea { display:block; width:100%; resize:vertical; padding:9px 10px; border:1px solid var(--edge); border-radius:var(--radius); background:var(--surface); color:var(--ink); font:inherit; line-height:1.5; }
 .helper-form textarea:focus-visible { outline:3px solid var(--accent); outline-offset:1px; }
 .helper-form > div { display:flex; align-items:center; justify-content:space-between; gap:10px; margin-top:8px; font-size:var(--small); color:var(--muted); }
@@ -87,6 +89,18 @@
 .helper-another { border-top:1px solid var(--line); padding-top:6px; }
 .helper-another form { display:flex; gap:8px; margin:8px 0; }
 .helper-another input { flex:1; min-width:0; padding:8px 10px; border:1px solid var(--edge); border-radius:6px; font:inherit; font-size:var(--body); }
+.helper-service { display:grid; gap:14px; margin:16px 0; }
+.helper-field { display:grid; gap:4px; font-weight:600; }
+.helper-field input { width:100%; padding:8px 10px; border:1px solid var(--edge); border-radius:6px; background:var(--surface); color:var(--ink); font:inherit; font-weight:400; }
+.helper-service small { display:block; color:var(--muted); font-size:var(--small); font-weight:400; }
+.helper-service .button-group { margin:0; }
+.helper-service > p { margin:0; }
+.helper-service > .helper-note { color:var(--ink); }
+.helper-service > p:empty { display:none; }
+.helper-row { display:flex; align-items:flex-end; gap:8px; }
+.helper-row > label { flex:1; }
+.helper-check { display:flex; gap:9px; align-items:flex-start; }
+.helper-check input { margin-top:5px; }
 .helper-off { margin-top:24px!important; padding-top:12px; border-top:1px solid var(--line); }
 .helper-manual { max-width:min(860px,calc(100vw - 32px)); }
 .helper-manual .manual-text { max-height:60dvh; margin:12px 0; overflow:auto; }

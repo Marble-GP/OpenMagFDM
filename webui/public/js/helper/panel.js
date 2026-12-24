@@ -6,8 +6,8 @@ import { AppState } from '../core/state.js';
 import { ensurePage, switchTab } from '../router.js';
 import { JobsPanel } from '../shell/jobs-panel.js';
 import { Workbench } from '../shell/workbench.js';
-import { activity, described, element, showAnswer, showChanges, stoppedText } from './answers.js';
-import { setupView } from './setup.js';
+import { activity, computer, described, element, showAnswer, showChanges, stoppedText } from './answers.js';
+import { openSetup, setupView } from './setup.js';
 import { ask, turn } from './stream.js';
 
 const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
@@ -15,12 +15,13 @@ export const HelperPanel = (() => {
     let place = null, status = null, conversation, working = null, requests = null, settingUp = false, polling = null, stoppedAt = 0, seen = true, proposed = null, refused = false;
     const title = element('strong', { id: 'helperTitle', text: 'Assistant' }), model = element('small');
     const button = (text, onclick, label) => element('button', { type: 'button', className: 'btn-secondary', text, onclick, ...(label ? { title: label, ariaLabel: label } : {}) });
-    const fresh = button('New', () => void begin(), 'Begin a new conversation'), settings = button('Settings', () => { settingUp = !settingUp; render(); });
+    const fresh = button('New', () => void begin(), 'Begin a new conversation'), settings = button('Settings', () => void toggleSetup());
     const log = element('div', { className: 'helper-log', role: 'log', tabIndex: 0, ariaLabel: 'Conversation' });
     const setup = element('div', { className: 'helper-settings' });
     const input = element('textarea', { rows: 3, placeholder: 'Ask about OpenMagFDM, or say what to do', ariaLabel: 'Message to the assistant' });
     const reads = element('span', { className: 'helper-reads' }), send = element('button', { type: 'submit', className: 'btn-primary', text: 'Send' });
-    const form = element('form', { className: 'helper-form' }, input, element('div', {}, reads, send));
+    const goes = element('p', { className: 'helper-goes' });
+    const form = element('form', { className: 'helper-form' }, goes, input, element('div', {}, reads, send));
     const root = element('aside', { id: 'helperPanel', className: 'helper-panel', hidden: true }, element('div', { className: 'helper-head' }, element('span', {}, title, model), fresh, settings, element('button', { type: 'button', className: 'helper-close', text: '×', title: 'Close', ariaLabel: 'Close the assistant', onclick: () => place.close() })), setup, log, form);
     root.setAttribute('aria-labelledby', title.id);
 
@@ -165,7 +166,7 @@ export const HelperPanel = (() => {
         const show = event => {
             if (event.type === 'error' && !begun) throw Object.assign(new Error(event.message), { code: event.code });
             if (!begun && !['conversation', 'starting'].includes(event.type)) { begun = true; if (body.refused) refused = false; }
-            const next = activity(event), follow = atEnd();
+            const next = event.type === 'starting' && status.place === 'service' ? 'Getting ready' : activity(event), follow = atEnd();
             if (next && next !== doing) { doing = next; tell(); }
             switch (event.type) {
                 case 'conversation': conversation = event.id; break;
@@ -195,13 +196,18 @@ export const HelperPanel = (() => {
                     if (sources?.length) answer.append(element('div', { className: 'helper-sources' }, 'From the manuals:', element('ul', {}, ...sources.map(source => element('li', {}, element('button', { type: 'button', text: source.section, title: source.document, onclick: () => void manual(source) }))))));
                     break;
                 case 'stopped': ended = true; note(stoppedText(event.reason)); break;
-                case 'error': ended = true; note(event.message, 'helper-error'); break;
+                case 'error':
+                    ended = true;
+                    note(event.message, 'helper-error');
+                    if (!words && before && !input.value) input.value = before;
+                    break;
             }
             if (follow) log.scrollTop = log.scrollHeight;
         };
         try {
             for (;;) {
-                try { await turn(path, { ...body, ...(conversation ? { conversation } : {}) }, show, controller.signal); break; }
+                // destination: where this page says that the message goes. The server sends it nowhere else.
+                try { await turn(path, { ...body, destination: status.destination, ...(conversation ? { conversation } : {}) }, show, controller.signal); break; }
                 // After Stop the server needs a moment to end the last answer.
                 catch (error) { if (error.code !== 'HELPER_BUSY' || performance.now() - stoppedAt > 5000) throw error; await wait(300); }
             }
@@ -214,7 +220,7 @@ export const HelperPanel = (() => {
                 // Nothing was done: the text goes back, and requests can be answered again.
                 if (error.code && before && !input.value) input.value = before;
                 if (asked && NOT_BEGUN.includes(error.code)) add(answer, ...requestCards(asked));
-                if (['HELPER_DISABLED', 'HELPER_NOT_INSTALLED'].includes(error.code)) void refresh();
+                if (['HELPER_DISABLED', 'HELPER_NOT_INSTALLED', 'HELPER_DESTINATION'].includes(error.code)) void refresh();
             }
         } finally {
             clearInterval(clock);
@@ -245,28 +251,45 @@ export const HelperPanel = (() => {
     root.addEventListener('keydown', event => { if (event.key === 'Escape' && !event.isComposing && !place.docked()) place.close(); });
 
     // ---- the panel ----
+    // The settings show the present state, read before they open: what is entered there must not be built anew.
+    async function toggleSetup() {
+        settings.disabled = true;
+        if (!settingUp) await refresh();
+        settingUp = !settingUp;
+        openSetup();
+        render();
+    }
     const tellOpen = () => { const editor = open(); reads.textContent = editor ? `Reads ${editor.name} in the editor` : ''; };
     function render() {
         if (!status) return;
         tellOpen();
         place.tell(requests || proposed ? 'Needs your approval' : working ? 'Answering' : seen ? '' : 'Answer ready', Boolean(requests || proposed));
-        const ready = status.enabled && status.installed && !settingUp;
-        model.textContent = status.enabled ? status.models.find(({ id }) => id === status.model).name : '';
+        const ready = status.enabled && status.ready && !settingUp, local = status.place === 'local';
+        model.textContent = !status.enabled ? '' : local ? status.models.find(({ id }) => id === status.model).name : status.service.model.split(/[\\/]/).at(-1);
+        // Where a message goes stands above the place where it is written.
+        goes.replaceChildren('Messages and what the assistant reads ', ...(local ? [`stay on ${computer()}`] : ['go to ', element('strong', { text: status.destination })]));
         setup.hidden = ready; log.hidden = form.hidden = fresh.hidden = !ready;
-        settings.hidden = !(status.enabled && status.installed && status.editable);
+        settings.hidden = !(status.enabled && status.ready && status.editable);
         settings.disabled = Boolean(working);
         settings.textContent = settingUp ? 'Back' : 'Settings';
         send.textContent = working ? 'Stop' : 'Send';
         if (ready) return;
-        const chosen = 'input[name=helperModel]:checked', choosing = document.activeElement?.name === 'helperModel';
+        const choosing = document.activeElement?.type === 'radio' && setup.contains(document.activeElement) ? document.activeElement.name : null;
         setup.replaceChildren(setupView(status, { update, done: () => { settingUp = false; render(); input.focus(); } }));
-        if (choosing) setup.querySelector(chosen)?.focus({ preventScroll: true });
+        if (choosing) setup.querySelector(`input[name=${choosing}]:checked`)?.focus({ preventScroll: true });
     }
     function update(next) {
-        const installing = status?.install?.active;
+        const before = status;
         status = next;
-        // A finished download leads to the conversation.
-        if (installing && !next.install?.active && next.installed) settingUp = false;
+        // What was chosen is ready: on to the conversation. After a download only when it was for the model in use.
+        if (before && (before.install?.active && !next.install?.active && next.installed && next.place === 'local' || before.destination !== next.destination && next.ready)) settingUp = false;
+        // The server has ended the conversations with the other place.
+        if (before && before.destination !== next.destination && conversation) {
+            conversation = undefined; proposed = null;
+            requests?.forEach(({ drop }) => drop());
+            requests = null;
+            add(log, element('p', { className: 'helper-note', text: next.place === 'local' ? `From here on the assistant works on ${computer()} and does not know what was said before.` : `From here on the assistant works with ${next.destination} and does not know what was said before.` }));
+        }
         render();
         clearTimeout(polling);
         if (next.install?.active && !root.hidden) polling = setTimeout(() => void refresh(), 1000);

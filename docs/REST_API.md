@@ -320,6 +320,8 @@ quotas. Review inferred geometry/materials before analysis.
 | `GET /api/solver/info` | Solver version/path/features and Node/OS |
 | `GET /api/get-transient-config` | Server-default motion settings; use conditions for result-specific settings |
 | `GET /api/automation/activity?userId=...` | Local job/operation activity |
+| `GET /api/manuals` | `{success,manuals:[{document,title}]}`; the installed manuals |
+| `GET /api/manuals/:document` | One of them as `text/markdown` |
 | `POST /api/automation/jobs/:id/cancel` | Legacy local cancellation; prefer common jobs API |
 
 MCP management adds loopback checks/browser pairing to ordinary REST auth.
@@ -348,16 +350,19 @@ shared mode; use workspace-scoped image routes.
 
 | Method / path | Input / effect |
 |---|---|
-| `GET /api/helper/status` | Settings, models, what is installed, download progress; for an administrator the last diagnosis in `devices` |
-| `PUT /api/helper/settings` | `{enabled?,model?}`; administrator |
-| `POST` / `DELETE /api/helper/install` | Start / stop the download of what the chosen model needs, with `{only:"runtime"}` of llama.cpp alone; administrator |
+| `GET /api/helper/status` | Settings, models, what is installed, download progress, `ready` when messages can be sent, `destination` (see below); for an administrator the last diagnosis in `devices` |
+| `PUT /api/helper/settings` | `{enabled?,model?,place?,tokensPerDay?}`; `place` is `local` or `service`; administrator |
+| `PUT /api/helper/service` | `{url,model,key?}`; use a model at an OpenAI-compatible service. Without `key` the one saved for this address stays, `null` deletes it; administrator |
+| `DELETE /api/helper/service` | Forget the service and its key, and use a model on this computer; administrator |
+| `POST /api/helper/service/check` | `{url,model?,key?}`; without `model` the names in `models`, with it whether the model uses `tools`; saves nothing; administrator |
+| `POST` / `DELETE /api/helper/install` | Start / stop the download of what the chosen model needs, with `{only:"runtime"}` of llama.cpp alone, with `{only:"search"}` of the search in the manuals; administrator |
 | `POST /api/helper/devices` | Look which graphics processors can be used; the status with `devices` and a `fit` for each model; administrator |
 | `GET /api/helper/repository?name=<owner/name>` | The GGUF files of a repository at Hugging Face; administrator |
 | `POST /api/helper/models` | `{repo,file}`; add one of them to the list; administrator |
 | `DELETE /api/helper/models/:id` | Remove a downloaded model, an added one from the list too; administrator |
 | `GET /api/helper/manual?document=...&section=...` | A section of the manuals |
-| `POST /api/helper/chat` | `{userId,text,conversation?,editor?,refused?}`; a stream of events |
-| `POST /api/helper/decisions` | `{userId,conversation,decisions:{<request id>:true/false}}`; a stream of events |
+| `POST /api/helper/chat` | `{userId,text,conversation?,editor?,refused?,destination?}`; a stream of events |
+| `POST /api/helper/decisions` | `{userId,conversation,decisions:{<request id>:true/false},destination?}`; a stream of events |
 | `DELETE /api/helper/conversations/:id` | `{userId}`; forget a conversation |
 
 Every `POST` needs a JSON body with `Content-Type: application/json`, `{}` when there is
@@ -373,6 +378,14 @@ the lines in `changes` tell what. Nothing is written until the client does it.
 stream until then. Other streams end with `done`, `stopped` or `error`. Closing
 the connection stops the answer. While one is written, others get 409
 `HELPER_BUSY`.
+
+In the status `service` tells `{url,model,key}` of the service, where `key` is
+only `true` or `false`; other users than administrators get the `model` alone.
+`usage` has the tokens of `today` and the `limit`. `destination` is `local` or the
+host that receives the messages. Send it along as the user has seen it: when it
+is out of date, the answer is 409 `HELPER_DESTINATION` and nothing is sent.
+Errors of the service come as `HELPER_SERVICE`, `HELPER_CONTEXT` (the conversation
+is too long for its model) or `HELPER_LIMIT` (the tokens of the day are used).
 
 ## 11. Errors and retries
 

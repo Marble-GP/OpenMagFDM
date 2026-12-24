@@ -2,7 +2,7 @@
 const readline=require('node:readline');
 const {spawn}=require('node:child_process');
 const {PassThrough}=require('node:stream');
-const commands=['help','menu','configure','status','start','stop','restart','exit','jobs list','jobs cancel','jobs resume','users list','users create','users disable','users enable','users reset-password','workspaces list','workspaces assign','limits show','limits set-default','limits set','solver show','solver set-max-processes','solver set-max-per-workspace','solver set-threads','solver set-max-memory-gb','solver set-max-elements','view3d show','view3d set-max-elements','view3d set-cache-mib','view3d clear-cache','helper show','helper enable','helper disable','helper set-model','helper set-folder','helper set-runtime','helper set-idle-minutes','storage show','storage set-workspace-root','storage migrate-workspaces','storage set-results-root','storage migrate-results','network local','network shared'];
+const commands=['help','menu','configure','status','start','stop','restart','exit','jobs list','jobs cancel','jobs resume','users list','users create','users disable','users enable','users reset-password','workspaces list','workspaces assign','limits show','limits set-default','limits set','solver show','solver set-max-processes','solver set-max-per-workspace','solver set-threads','solver set-max-memory-gb','solver set-max-elements','view3d show','view3d set-max-elements','view3d set-cache-mib','view3d clear-cache','helper show','helper enable','helper disable','helper set-model','helper set-folder','helper set-runtime','helper set-idle-minutes','helper set-service','helper set-service-key','helper set-place','helper set-daily-tokens','helper remove-service','storage show','storage set-workspace-root','storage migrate-workspaces','storage set-results-root','storage migrate-results','network local','network shared'];
 const help=`OpenMagFDM interactive server console
   help / /help / ?                Show commands
   menu                           Choose an action with arrow keys
@@ -26,8 +26,12 @@ const help=`OpenMagFDM interactive server console
   view3d set-max-elements|set-cache-mib <number|default>
                                  Largest mesh shown; room for the surfaces of CAD models
   view3d clear-cache              Remove the kept surfaces
-  helper show|enable|disable      The assistant of the WebUI, a language model on this computer
+  helper show|enable|disable      The assistant of the WebUI and its language model
   helper set-model|set-folder|set-runtime|set-idle-minutes <value|default>
+                                 Its model on this computer
+  helper set-service <url> <model>, helper set-service-key, helper set-daily-tokens <number|default>
+                                 A model of another service; its key is asked for privately
+  helper set-place local|service, helper remove-service
   storage                         Guided storage location / verified migration
   storage show                    Inspect all workspace storage paths
   storage set-workspace-root <absolute-directory>

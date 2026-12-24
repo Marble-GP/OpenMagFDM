@@ -1,6 +1,7 @@
 'use strict';
-// The helper in the server: gets the models, starts their servers when somebody asks and stops them when nobody does, and
-// keeps the conversations, which exist only in memory. One turn runs at a time: there is one model.
+// The helper in the server: gets the models, starts their servers when somebody asks and stops them when nobody does, or
+// connects to the service that an administrator chose instead (external.js), and keeps the conversations, which exist only in
+// memory. One turn runs at a time: there is one model.
 const fs = require('node:fs/promises');
 const os = require('node:os');
 const path = require('node:path');
@@ -11,6 +12,7 @@ const { manualFolder, headings, readManual } = require('../automation/reference'
 const settings = require('./settings');
 const models = require('./models');
 const devices = require('./devices');
+const external = require('./external');
 const { catalog } = settings;
 
 const EMBEDDING = 'embeddinggemma-2';
@@ -18,6 +20,8 @@ const CONTEXT = 16384;
 const PER_WORKSPACE = 5, FORGET_MS = 2 * 60 * 60 * 1000;
 // Beside the model itself: its working memory and the search model.
 const RESERVE = 1.5 * 1024 ** 3;
+// A model of a service may think without telling how much; its answer comes after that.
+const SERVICE_LIMITS = { thinking: 6000 };
 // Reading a large model from a slow disk takes longer than the usual limit for a start: 50 MB/s at least.
 const startTime = size => Math.max(180000, size / 50000);
 const gigabytes = bytes => (bytes / 1e9).toFixed(1);
@@ -32,6 +36,8 @@ class HelperService {
     // automation: async () => the initialised automation runtime, whose operations the helper uses with the rights of its user
     constructor(base, { automation, start = options => require('./runtime').start(options), get = models, diagnose = devices.diagnose, freeMemory = os.freemem, memory = os.totalmem(), now = Date.now } = {}) {
         Object.assign(this, { base, automation, start, get, look: diagnose, freeMemory, memory, now });
+        this.usage = new external.Usage(base, { now });
+        this.known = undefined; // where the conversations have gone so far
         this.conversations = new Map();
         this.children = new Set();
         this.current = null; this.opening = null; this.leaving = null; this.turning = null; this.task = null; this.timer = null; this.closed = false;
@@ -46,20 +52,24 @@ class HelperService {
         if (!runtime) return this.get.runtimeInstalled(folder, catalog.runtime);
         return fs.access(runtime).then(() => runtime, () => null);
     }
+    // Where the messages go: 'local', or the host of the service.
+    destination({ place, service } = this.settings()) { return place === 'service' ? external.hostOf(service.url) : 'local'; }
+    connection({ service, key = null }) { return new external.Connection({ ...service, key, usage: this.usage, limit: () => this.settings().tokensPerDay }); }
     async status() {
-        const values = this.settings(), { enabled, model, folder, runtime } = values, directory = this.models(folder);
+        const values = this.settings(), { enabled, model, folder, runtime, place, service, tokensPerDay } = values, directory = this.models(folder);
         const present = async entry => Boolean(await this.get.installed(directory, entry)), { found } = this;
         const list = await Promise.all(Object.entries(settings.choices(values)).map(async ([id, entry]) => {
             const { name, tier = null, tested = null, size, repo, license } = entry, needed = size + RESERVE;
             return { id, name, tier, tested, added: Object.hasOwn(values.added, id), size, repo, license, memory: needed, fit: found && devices.fitOf(found, { size, needed }, this.memory), installed: await present(entry) };
         }));
         const asset = models.assetOf(catalog.runtime), program = Boolean(await this.runtime(values)), search = await present(catalog.models[EMBEDDING]), { size, repo } = catalog.models[EMBEDDING];
+        const complete = program && search && list.find(({ id }) => id === model).installed;
         return {
-            enabled, model, models: list.sort((a, b) => a.added - b.added || a.size - b.size), devices: found,
+            enabled, place, destination: this.destination(values), service: service && { ...service, key: await external.keyFor(this.base, service.url) !== null },
+            usage: { today: (await this.usage.read()).total, limit: tokensPerDay }, ready: place === 'service' || complete, model, models: list.sort((a, b) => a.added - b.added || a.size - b.size), devices: found,
             // what a download would bring besides the model
             parts: [{ id: 'runtime', name: `llama.cpp ${catalog.runtime.version}`, size: asset?.size ?? null, source: 'github.com/ggml-org/llama.cpp', installed: program, own: Boolean(runtime) }, { id: EMBEDDING, name: 'Search model', size, source: `huggingface.co/${repo}`, installed: search }],
-            installed: program && search && list.find(({ id }) => id === model).installed,
-            running: Boolean(this.current), busy: Boolean(this.turning), install: this.task && { ...this.task.told }
+            installed: complete, running: Boolean(this.current), busy: Boolean(this.turning), install: this.task && { ...this.task.told }
         };
     }
     // Looks which graphics processors can be used, for status(); needs the program.
@@ -75,14 +85,15 @@ class HelperService {
         } finally { if (this.looking === work) this.looking = null; }
     }
     // ---- downloads ----
-    // Starts to get what the chosen model needs, or only the program; status() tells how far it is.
+    // Starts to get what the chosen model needs, only the program, or what the search in the manuals needs; status() tells how
+    // far it is.
     install({ only } = {}) {
         if (this.closed) fail('NOT_READY', 'The server is stopping', 503);
         if (this.task?.told.active) fail('HELPER_BUSY', 'A download is running already', 409);
         const values = this.settings(), { model, folder, runtime } = values, directory = this.models(folder), cancel = new AbortController(), { signal } = cancel;
         const jobs = [
             ...(runtime ? [] : [['llama.cpp', models.assetOf(catalog.runtime)?.size ?? 0, options => this.get.installRuntime(folder, catalog.runtime, options)]]),
-            ...(only === 'runtime' ? [] : [catalog.models[EMBEDDING], settings.choices(values)[model]]).map(entry => [entry.name, entry.size, options => this.get.download(directory, entry, options)])
+            ...(only === 'runtime' ? [] : only === 'search' ? [catalog.models[EMBEDDING]] : [catalog.models[EMBEDDING], settings.choices(values)[model]]).map(entry => [entry.name, entry.size, options => this.get.download(directory, entry, options)])
         ];
         if (!jobs.length) return;
         const told = { active: true, model, what: jobs[0][0], done: 0, total: jobs.reduce((sum, [, size]) => sum + size, 0), error: null, cancelled: false };
@@ -100,6 +111,8 @@ class HelperService {
                 // Messages of our own say what to do; those of the system may name folders of this computer.
                 else told.error = /^(MODEL|HELPER)_/.test(e.code) ? e.message : `The download failed (${e.cause?.code || e.code || 'network'}); start it again to continue`;
             } finally { told.active = false; }
+            // A service works meanwhile, but without the search model; the next question loads it.
+            if (this.current && !this.turning && this.destination() !== 'local') await this.release();
         })();
         this.task = { told, cancel, work };
     }
@@ -126,9 +139,33 @@ class HelperService {
         if (Object.hasOwn(known, id) || Object.hasOwn(catalog.models, id)) fail('INVALID_INPUT', `Another model in the list has the name ${id}: remove it first`);
         await settings.save(this.base, { added: { ...values.added, [id]: { name: file.slice(0, -'.gguf'.length), license, repo, revision, ...chosen } } });
     }
+    // ---- the service ----
+    // Saves the service and works with it from now on. key: undefined keeps the one that was given for this address, null
+    // forgets it.
+    async useService({ url, model, key }) {
+        const service = { url: external.addressOf(url), model: external.modelOf(model) };
+        if (key !== undefined) await external.saveKey(this.base, service.url, key);
+        await settings.save(this.base, { service, place: 'service' });
+        await this.changed();
+    }
+    // Forgets the service and its key.
+    async dropService() {
+        await external.saveKey(this.base, null, null);
+        await settings.save(this.base, { service: null, place: null });
+        await this.changed();
+    }
+    // Tries a service before it is saved: the names of its models, or with a model whether that one answers and uses tools.
+    async checkService({ url, model, key }, signal) {
+        const address = external.addressOf(url), limit = AbortSignal.timeout(60000), either = signal ? AbortSignal.any([signal, limit]) : limit;
+        const connection = this.connection({ service: { url: address, model: model ? external.modelOf(model) : '' }, key: key ? external.checkedKey(key) : await external.keyFor(this.base, address) });
+        try { return { url: address, ...(model ? await connection.check(either) : { models: await connection.models(either) }) }; }
+        catch (e) { if (limit.aborted) fail('HELPER_SERVICE', `${external.hostOf(address)} did not answer within a minute`, 504); throw e; }
+    }
     // ---- the model servers ----
     async open(signal) {
         clearTimeout(this.timer);
+        // Never an old connection, whoever changed the settings.
+        if (this.current && this.current.destination !== this.destination()) void this.release();
         while (this.leaving) await this.leaving; // the memory of the last ones comes free first
         if (this.closed) fail('NOT_READY', 'The server is stopping', 503);
         if (this.current) return this.current;
@@ -141,15 +178,16 @@ class HelperService {
     }
     async load(signal) {
         const values = this.settings(), { model, folder, idleMinutes } = values, directory = this.models(folder), entry = settings.choices(values)[model], search = catalog.models[EMBEDDING];
-        const [executable, chatFile, searchFile] = await Promise.all([this.runtime(values), this.get.installed(directory, entry), this.get.installed(directory, search)]);
-        if (!executable || !chatFile || !searchFile) fail('HELPER_NOT_INSTALLED', 'The files of the helper are not complete: download them first', 409);
+        const service = values.place === 'service' ? this.connection({ ...values, key: await external.keyFor(this.base, values.service.url) }) : null;
+        const [executable, chatFile, searchFile] = await Promise.all([this.runtime(values), service ? null : this.get.installed(directory, entry), this.get.installed(directory, search)]);
+        if (!service && (!executable || !chatFile || !searchFile)) fail('HELPER_NOT_INSTALLED', 'The files of the helper are not complete: download them first', 409);
         // macOS counts only untouched memory as free, which says nothing about what a program can get.
-        const free = this.freeMemory();
-        let needed = entry.size + RESERVE;
+        const free = process.platform === 'darwin' ? Infinity : this.freeMemory();
+        let needed = service ? 0 : entry.size + RESERVE;
         // What goes to the memory of a graphics card does not need the computer's. Looked at anew: the last diagnosis may be
         // from a time when a model was in that memory.
-        if (process.platform !== 'darwin' && free < needed) needed -= devices.onCard(await this.diagnose(), entry.size);
-        if (process.platform !== 'darwin' && free < needed) fail('HELPER_MEMORY', `${entry.name} needs about ${gigabytes(needed)} GB of free memory; ${gigabytes(free)} GB are free. Close other programs, wait for running analyses, or choose a smaller model`, 503);
+        if (free < needed) needed -= devices.onCard(await this.diagnose(), entry.size);
+        if (free < needed) fail('HELPER_MEMORY', `${entry.name} needs about ${gigabytes(needed)} GB of free memory; ${gigabytes(free)} GB are free. Close other programs, wait for running analyses, or choose a smaller model`, 503);
         const failed = new AbortController(), either = AbortSignal.any([signal, failed.signal]), begun = [];
         const begin = options => {
             const server = this.start({
@@ -164,14 +202,20 @@ class HelperService {
         };
         try {
             const manuals = await manualFolder(this.base), { Retrieval, load, notesOf } = require('./retrieval'), { ChatProvider } = require('./provider');
-            const chat = begin({ model: chatFile, context: CONTEXT, startTimeoutMs: startTime(entry.size) }), provider = new ChatProvider(await begin({ model: searchFile, context: 4096, embedding: true }));
-            const retrieval = new Retrieval(await load(manuals), { notes: notesOf(), embed: (input, stop) => provider.embed(input, stop) });
-            await retrieval.prepare({ cache: path.join(folder, 'cache', 'manual-vectors.json'), model: search.sha256, signal: either });
-            const server = await chat, current = { servers: await Promise.all(begun) };
+            const chat = service ? service.server : begin({ model: chatFile, context: CONTEXT, startTimeoutMs: startTime(entry.size) }), passages = await load(manuals), notes = notesOf();
+            // The search in the manuals stays on this computer. With a service it does without its model where that is not
+            // there or does not start: then it finds only the same words.
+            let retrieval = new Retrieval(passages, { notes });
+            if (!service || (executable && searchFile && free > RESERVE)) try {
+                const provider = new ChatProvider(await begin({ model: searchFile, context: 4096, embedding: true })), exact = new Retrieval(passages, { notes, embed: (input, stop) => provider.embed(input, stop) });
+                await exact.prepare({ cache: path.join(folder, 'cache', 'manual-vectors.json'), model: search.sha256, signal: either });
+                retrieval = exact;
+            } catch (e) { if (!service || either.aborted) throw e; }
+            const server = await chat, current = { destination: this.destination(values), servers: (await Promise.allSettled(begun)).filter(({ value }) => value).map(({ value }) => value) };
             signal.throwIfAborted();
             const { Helper } = require('./agent');
             this.approvals ??= new (require('./policy').Approvals)(); // they outlive the servers: a request may wait that long
-            current.helper = new Helper({ server, retrieval, approvals: this.approvals, operate: (name, input, permission, user) => this.operate(name, input, permission, user), check3d: (content, user) => this.check3d(content, user) });
+            current.helper = new Helper({ server, retrieval, ...(service ? { limits: SERVICE_LIMITS } : {}), approvals: this.approvals, operate: (name, input, permission, user) => this.operate(name, input, permission, user), check3d: (content, user) => this.check3d(content, user) });
             // One that ends by itself takes the other along; the next question starts them anew.
             for (const { ended } of current.servers) void ended?.then(() => { if (this.current === current) void this.release(); });
             return this.current = current;
@@ -200,14 +244,22 @@ class HelperService {
     async changed() {
         const { enabled } = this.settings();
         this.turning?.abort();
+        this.redirected();
         this.found = this.looking = null; // another llama-server may see other devices
         if (!enabled) { await this.cancelInstall(); this.conversations.clear(); }
         await this.release();
     }
+    // What was said to one place is not told to another one: there the conversations begin anew.
+    redirected() {
+        const now = this.destination();
+        if (this.known !== undefined && this.known !== now) this.conversations.clear();
+        this.known = now;
+        return now;
+    }
     async close() {
         this.closed = true;
         this.turning?.abort();
-        await Promise.all([this.cancelInstall(), this.release()]);
+        await Promise.all([this.cancelInstall(), this.release(), this.usage.saving]);
         process.removeListener('exit', this.lastResort);
     }
     // ---- operations ----
@@ -250,8 +302,11 @@ class HelperService {
     forget(user, id) { if (this.conversations.get(id)?.conversation.user === user) this.conversations.delete(id); }
     // One turn: a message (text) or the answers to its requests (decisions). Gives {events}, the events of agent.js and
     // before them conversation {id} and starting; throws at once when the turn cannot begin.
-    async turn(user, { conversation: id, text, decisions, editor, refused }, signal) {
+    // destination: where the page tells its user that the message goes. When that is out of date, nothing is sent.
+    async turn(user, { conversation: id, text, decisions, editor, refused, destination }, signal) {
         if (!this.settings().enabled) fail('HELPER_DISABLED', 'The helper is turned off', 403);
+        const now = this.redirected();
+        if (destination !== undefined && destination !== now) fail('HELPER_DESTINATION', `The assistant now works ${now === 'local' ? 'on the computer of this server' : `with ${now}`}. Send the message again if that suits you`, 409);
         if (this.closed) fail('NOT_READY', 'The server is stopping', 503);
         if (this.turning) fail('HELPER_BUSY', 'The helper is answering another message; try again in a moment', 409);
         if (decisions !== undefined && id === undefined) fail('INVALID_INPUT', 'The conversation is missing');
