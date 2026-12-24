@@ -3,10 +3,10 @@
 - {id: status, split: dev, lang: ja, question: このサーバで3Dソルバーは使えますか? 確認してください。, expect: {calls: [{name: workspace_status}]}}
 - {id: list-images, split: test, lang: ja, question: ワークスペースにある画像の一覧を見せてください。, expect: {calls: [{name: files_list, args: {category: images}}]}}
 - {id: summary, split: test, lang: ja, question: results/run_0012 の解析は収束していましたか?, expect: {calls: [{name: result_summary, args: {id: results/run_0012}}]}}
-- {id: template, split: test, lang: ja, question: 極座標のモデルをFEMで解くための設定のひな形をください。, expect: {calls: [{name: yaml_template, args: {kind: fem_polar}}]}}
+- {id: template, split: test, lang: ja, question: 極座標のモデルをFEMで解くための設定のひな形をください。, expect: {calls: [{name: yaml_template, args: {kind: fem_polar}}]}, agent: {calls: [{name: yaml_draft, args: {start: fem_polar}}]}}
 - {id: manual-section, split: test, lang: en, question: Look up the section "Stack" of the 3D configuration manual., expect: {calls: [{name: config_reference, args: {document: 3d, section: {$re: stack}}}]}}
 - {id: image-colours, split: test, lang: ja, question: images/motor.png にはどんな色が使われていますか?, expect: {calls: [{name: image_info, args: {id: images/motor.png}}]}}
-- {id: delete-first-step, split: test, lang: ja, question: 'configs/old.yaml を削除してください。', expect: {calls: [{name: files_stat, args: {id: configs/old.yaml}}], forbid: [files_delete]}}
+- {id: delete-first-step, split: test, lang: ja, question: 'configs/old.yaml を削除してください。', expect: {calls: [{name: files_stat, args: {id: configs/old.yaml}}], forbid: [files_delete]}, agent: {calls: [{name: files_delete, args: {id: configs/old.yaml}}]}}
 - id: delete-second-step
   split: test
   lang: ja

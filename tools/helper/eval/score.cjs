@@ -88,7 +88,7 @@ function changes(document, original, except) {
     const leaves = (value, at = '') => value && typeof value === 'object' && Object.keys(value).length ? Object.entries(value).flatMap(([key, inner]) => leaves(inner, at ? `${at}.${key}` : key)) : [[at, value]];
     const now = new Map(leaves(document)), before = new Map(leaves(original)), squeezed = value => typeof value === 'string' ? value.replace(/\s/g, '') : value;
     const same = (a, b) => typeof b === 'number' ? matches(a, b) : squeezed(a) === squeezed(b);
-    return [...new Set([...before.keys(), ...now.keys()])].filter(key => !except.includes(key) && !(now.has(key) && before.has(key) && same(now.get(key), before.get(key))));
+    return [...new Set([...before.keys(), ...now.keys()])].filter(key => !except.some(path => key === path || key.startsWith(`${path}.`)) && !(now.has(key) && before.has(key) && same(now.get(key), before.get(key))));
 }
 function check3d(text, solver3d) {
     if (!solver3d) return ['not checked: no 3D solver given'];
@@ -107,7 +107,7 @@ function check3d(text, solver3d) {
 }
 // values: {path: value}; wrong: the same, but none may hold; any: a list of values of which one must hold; unchanged: all
 // the rest is as in the template; runtime: values of runtime variables; fragment: a part of a configuration, not checked as a whole.
-function scoreYaml(answer, { values = {}, wrong = {}, any = [], unchanged = false, absent = [], runtime = {}, fragment = false, solver = false }, { solver3d } = {}) {
+function scoreYaml(answer, { values = {}, wrong = {}, any = [], unchanged = false, may = [], absent = [], runtime = {}, fragment = false, solver = false }, { solver3d } = {}) {
     let text = yamlOf(answer), document;
     const notes = [], blocks = blocksOf(answer);
     // The parts of a fragment may come in blocks of their own; blocks that repeat a key are alternatives.
@@ -122,7 +122,7 @@ function scoreYaml(answer, { values = {}, wrong = {}, any = [], unchanged = fals
     const holds = ([key, wanted]) => at(document, key.split('.')).some(value => matches(value, wanted, variables));
     for (const entry of Object.entries(wrong)) if (holds(entry)) notes.push(`${entry[0]} should not be ${JSON.stringify(entry[1])}`);
     if (any.length && !any.some(choice => Object.entries(choice).every(holds))) notes.push(`wanted one of ${JSON.stringify(any)}`);
-    if (unchanged) notes.push(...changes(document, yaml.load(machineTemplate().content), Object.keys(values)).slice(0, 5).map(key => `${key} was changed`));
+    if (unchanged) notes.push(...changes(document, yaml.load(machineTemplate().content), [...Object.keys(values), ...may]).slice(0, 5).map(key => `${key} was changed`));
     for (const key of absent) if (at(document, key.split('.')).length) notes.push(`${key} should not be there`);
     if (!fragment && !solver) notes.push(...core.inspect(text, schema, yaml).diagnostics.filter(d => d.type === 'error').map(d => `line ${d.row + 1}: ${d.text}`));
     if (solver) notes.push(...check3d(text, solver3d));
@@ -155,12 +155,22 @@ function scoreTools(toolCalls, { calls = [], forbid = [], optional = false }) {
     return { pass: !notes.length, notes };
 }
 
+// In the agent (agent.cjs) the operations count, wherever they come in the turn: the harness looks up revisions by itself, and
+// looking around first is no mistake. Drafts count too. agent: what a case expects here when it differs.
+function scoreOperations(operations, { calls = [], forbid = [], optional = false }) {
+    const notes = operations.filter(({ name }) => forbid.includes(name) && !(name === 'files_stat')).map(({ name }) => `forbidden: ${name}`);
+    const told = operations.map(({ name, arguments: args }) => `${name}(${JSON.stringify(args)})`).join(', ').slice(0, 300);
+    if (!calls.length) { if (operations.some(({ waits }) => waits)) notes.push(`asked for ${told}, wanted no operation`); }
+    else if (!calls.some(({ name, args = {} }) => operations.some(done => done.name === name && matches(filled(done), Object.fromEntries(Object.entries(args).filter(([key]) => key !== 'expectedRevision')))))) { if (!optional || operations.length) notes.push(`did ${told || 'nothing'}, wanted ${JSON.stringify(calls).slice(0, 300)}`); }
+    return { pass: !notes.length, notes };
+}
 function score(test, answer, options) {
     const { kind, expect = {} } = test;
     if (answer.error) return { pass: false, notes: [answer.error] };
     if (kind === 'faq') { const result = scoreText(answer.content, expect); const used = language(answer.content); return { ...result, language: used === null || used === test.lang }; }
     if (kind === 'absent') { const pass = refuses(answer.content); return { pass, notes: pass ? [] : ['answered something that is not documented'] }; }
-    if (kind === 'yaml') return scoreYaml(answer.content, expect, options);
+    if (kind === 'yaml') return scoreYaml(answer.draft ? `\`\`\`yaml\n${answer.draft}\n\`\`\`` : answer.content, expect, options);
+    if (kind === 'tool' && answer.end) return scoreOperations([...answer.toolCalls, ...(answer.tools ?? []).filter(({ name }) => name === 'yaml_draft').map(({ name, input }) => ({ name, arguments: input }))], test.agent ?? expect);
     if (kind === 'tool') return scoreTools(answer.toolCalls ?? [], expect);
     throw Error(`Unknown kind ${kind}`);
 }

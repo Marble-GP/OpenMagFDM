@@ -1,7 +1,7 @@
 # Helper agent: development tools
 
 The helper answers questions about OpenMagFDM and prepares and runs analyses with a small language model on the user's
-computer. The model is exchangeable: everything talks to it through `webui/helper/provider.js`. It is work in progress and
+computer. The model is exchangeable: everything talks to it through the OpenAI-compatible chat API. It is work in progress and
 not part of any release.
 
 | Path | Purpose |
@@ -11,6 +11,7 @@ not part of any release.
 | `eval/cases/` | the questions: `faq`, `absent` (not in the manuals), `yaml`, `tool` |
 | `eval/score.cjs` | scores recorded answers, without a model |
 | `eval/run.cjs` | asks a model and records its answers |
+| `eval/agent.cjs` | puts a case to the helper's agent, in a made-up workspace |
 | `eval/search.yaml`, `eval/search.cjs` | questions for tuning the search in the manuals, and its measurement |
 
 ```text
@@ -20,7 +21,12 @@ node tools/helper/eval/run.cjs --score ../ai_models/results/FILE.json --solver3d
 ```
 
 `--mode raw` gives the question alone, `--mode oracle` also the section of the manual that answers it: the best that a search
-in the manuals can do. `--mode search` gives what the search of the helper finds.
+in the manuals can do. `--mode search` gives what the search of the helper finds. `--mode agent` goes through the helper's
+agent with its tools. `--thinking 512` lets the model think before it answers, at most 512 tokens.
+
+The agent (`webui/helper/agent.js`) runs on the AI SDK (`ai`), always against the given model server. Operations that change
+something wait for the user; `webui/helper/policy.js` holds the approvals, one operation each, once. After an update of the
+SDK run `webui/tests/helper-agent.test.js`: it plays broken and misled models.
 
 The search (`webui/helper/retrieval.js`) compares the question with passages of `docs/` and with the FAQ
 (`webui/helper/faq.yaml`, Japanese and English) by the vectors of an embedding model; without that model it compares words,

@@ -1,10 +1,11 @@
 'use strict';
 // Measures a model on the cases of this folder.
-//   node tools/helper/eval/run.cjs --files DIR --model NAME [--mode raw|oracle|search] [--out DIR] [--solver3d EXE]
-//        [--kind faq,yaml] [--split dev|test] [--id NAME,...] [--thinking] [--context N] [--cpu]
+//   node tools/helper/eval/run.cjs --files DIR --model NAME [--mode raw|oracle|search|agent] [--out DIR] [--solver3d EXE]
+//        [--kind faq,yaml] [--split dev|test] [--id NAME,...] [--thinking [TOKENS]] [--context N] [--cpu]
 //   node tools/helper/eval/run.cjs --score FILE [--solver3d EXE]     scores recorded answers again
 // --files: the folder of fetch.cjs. raw: the question alone. oracle: with the manual's section that answers it, the best
-// that a search can do. search: with what the search of the helper finds. Another server than llama-server: --url BASE [--name MODEL], its key in HELPER_API_KEY.
+// that a search can do. search: with what the search of the helper finds. agent: through the helper's agent with its tools, in a made-up workspace. Another server than llama-server: --url BASE [--name MODEL], its key in HELPER_API_KEY.
+// --thinking: the model thinks before it answers, at most TOKENS tokens when they are given.
 const fs = require('node:fs');
 const path = require('node:path');
 const { createRequire } = require('node:module');
@@ -51,7 +52,7 @@ const quantile = (values, q) => values.length ? [...values].sort((a, b) => a - b
 function report(record, options) {
     const scored = record.answers.map(answer => ({ answer, test: load().find(test => test.id === answer.id) })).filter(({ test }) => test)
         .map(({ answer, test }) => ({ test, answer, ...score(test, answer, options) }));
-    console.log(`\n${record.model}, ${record.mode}${record.thinking ? ', thinking' : ''}${record.cpu ? ', CPU' : ''}`);
+    console.log(`\n${record.model}, ${record.mode}${record.thinking ? `, thinking${record.thinking === true ? '' : ` up to ${record.thinking} tokens`}` : ''}${record.cpu ? ', CPU' : ''}`);
     for (const entry of scored) if (!entry.pass) console.log(`  FAIL ${entry.test.kind}/${entry.test.id}: ${entry.notes.join('; ').slice(0, 400)}`);
     const summary = {};
     for (const kind of KINDS) {
@@ -63,20 +64,28 @@ function report(record, options) {
     console.log(`  time per answer: median ${quantile(seconds, 0.5)?.toFixed(1)} s, 90 % ${quantile(seconds, 0.9)?.toFixed(1)} s; reading ${speed('prompt_per_second')}, writing ${speed('predicted_per_second')} tokens/s`);
     return summary;
 }
+// The agent gives every failure of the model a code of its own; the connection's is among the causes.
+const disconnected = e => { for (let cause = e.cause; cause; cause = cause.cause) if (/^E[A-Z]+$/.test(cause.code ?? '')) return true; return false; };
 async function main() {
     const args = process.argv.slice(2), flag = name => args.includes(name), value = name => { const i = args.indexOf(name); return i < 0 ? undefined : args[i + 1]; };
     const options = { solver3d: value('--solver3d') };
     if (value('--score')) return report(JSON.parse(fs.readFileSync(value('--score'), 'utf8')), options);
     const mode = value('--mode') ?? 'raw', name = value('--url') ? value('--name') ?? value('--model') ?? 'default' : value('--model'), files = value('--files');
-    if (!['raw', 'oracle', 'search'].includes(mode)) throw Error('--mode is raw, oracle or search');
-    if (mode === 'search' && !files) throw Error('--mode search needs --files DIR for the embedding model');
+    if (!['raw', 'oracle', 'search', 'agent'].includes(mode)) throw Error('--mode is raw, oracle, search or agent');
+    if (['search', 'agent'].includes(mode) && !files) throw Error('--mode search and agent need --files DIR for the embedding model');
     const only = (key, of) => { const wanted = value(key)?.split(','); return test => !wanted || wanted.includes(test[of]); };
     const tests = load().filter(only('--kind', 'kind')).filter(only('--split', 'split')).filter(only('--id', 'id'));
     if (!tests.length) throw Error('No case is selected');
     // A solver that does not start must show now, not after the last answer.
     if (options.solver3d && tests.some(test => test.expect?.solver)) check3d(machineTemplate().content, options.solver3d);
     // The search is done first and its model stopped: only one model is in memory while the answers are timed.
-    const found = new Map();
+    const found = new Map(), passages = [];
+    if (mode === 'agent') {
+        const { retrieval, stop } = await require('./search.cjs').open(files);
+        try { for (const test of tests) { const text = require('./agent.cjs').searchOf(test); found.set(text, await retrieval.search(text, { limit: 8 })); } }
+        finally { await stop(); }
+        passages.push(...retrieval.passages);
+    }
     if (mode === 'search') {
         const { retrieval, stop } = await require('./search.cjs').open(files);
         try { for (const test of tests) if (test.question) found.set(test.id, contextOf(retrieval, await retrieval.search(test.question, { limit: 8 }))); }
@@ -93,17 +102,17 @@ async function main() {
         server = await start({ executable, model, context: Number(value('--context') ?? 16384), gpuLayers: flag('--cpu') ? 0 : 'auto' });
         provider = new ChatProvider({ baseURL: server.baseURL, apiKey: server.apiKey });
     }
-    const record = { model: name, mode, thinking: flag('--thinking'), cpu: flag('--cpu'), runtime: list.runtime.version, date: new Date().toISOString(), answers: [] };
+    const record = { model: name, mode, thinking: flag('--thinking') && (/^[1-9]\d*$/.test(value('--thinking')) ? Number(value('--thinking')) : true), cpu: flag('--cpu'), runtime: list.runtime.version, date: new Date().toISOString(), answers: [] };
     const tools = functionsOf(definitions, z);
     let failure = null;
     try {
         for (const test of tests) {
             const began = performance.now();
             let answer;
-            try { answer = await provider.chat({ messages: messagesOf(test, mode, found.get(test.id)), tools: test.kind === 'tool' ? tools : undefined, thinking: record.thinking, maxTokens: record.thinking ? 6000 : test.kind === 'yaml' ? (test.template ? 2500 : 1200) : 700 }); }
+            try { answer = mode === 'agent' ? await require('./agent.cjs').ask(test, { server: { baseURL: provider.baseURL, apiKey: provider.apiKey, model: provider.model }, retrieval: { passages, search: async text => found.get(text) }, thinking: record.thinking, solver3d: options.solver3d }) : await provider.chat({ messages: messagesOf(test, mode, found.get(test.id)), tools: test.kind === 'tool' ? tools : undefined, thinking: record.thinking, maxTokens: record.thinking === true ? 6000 : record.thinking + (test.kind === 'yaml' ? (test.template ? 2500 : 1200) : 700) }); }
             catch (e) {
                 // Only what the model server answered counts for the model; without a connection the measurement ends.
-                if (!String(e.code).startsWith('HELPER_')) { failure = Error(`No answer to ${test.id}, the measurement is incomplete: ${e.message || e.code}`); break; }
+                if (!String(e.code).startsWith('HELPER_') || disconnected(e)) { failure = Error(`No answer to ${test.id}, the measurement is incomplete: ${e.message || e.code}`); break; }
                 answer = { error: e.message };
             }
             record.answers.push({ id: test.id, seconds: (performance.now() - began) / 1000, ...(found.has(test.id) ? { sources: found.get(test.id).sources } : {}), ...answer });
@@ -111,7 +120,7 @@ async function main() {
     } finally { await server?.stop(); }
     if (value('--out') && record.answers.length) {
         fs.mkdirSync(value('--out'), { recursive: true });
-        const file = path.join(value('--out'), `${name.replace(/[^\w.-]+/g, '_')}-${mode}${record.thinking ? '-thinking' : ''}${record.cpu ? '-cpu' : ''}-${record.date.replace(/[:.]/g, '')}.json`);
+        const file = path.join(value('--out'), `${name.replace(/[^\w.-]+/g, '_')}-${mode}${record.thinking ? `-thinking${record.thinking === true ? '' : record.thinking}` : ''}${record.cpu ? '-cpu' : ''}-${record.date.replace(/[:.]/g, '')}.json`);
         fs.writeFileSync(file, JSON.stringify(record, null, 1));
         console.log(file);
     }
@@ -119,4 +128,4 @@ async function main() {
     report(record, options);
 }
 if (require.main === module) main().catch(e => { console.error(e.message); process.exitCode = 1; });
-module.exports = { messagesOf, sectionText, PROMPTS };
+module.exports = { messagesOf, sectionText, PROMPTS, disconnected };

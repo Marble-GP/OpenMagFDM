@@ -1,4 +1,5 @@
 # Configurations to write. fragment: a part of one; solver: MagFEM3D --check reads the answer too.
+# The dev cases were used to shape the helper's draft tool; the test cases were written after that and only measure it.
 - id: cartesian-iron
   split: dev
   lang: ja
@@ -22,7 +23,7 @@
       iron: { rgb: [128, 128, 128], mu_r: 2000, calc_force: true }
     ```
 - id: polar-full
-  split: test
+  split: dev
   lang: ja
   question: |
     極座標の設定ファイル全体を書いてください。半径は20 mmから80 mm、画像の横方向が半径、周方向は1周です。
@@ -43,7 +44,7 @@
       air: { rgb: [255, 255, 255], mu_r: 1.0 }
     ```
 - id: polar-antiperiodic
-  split: test
+  split: dev
   lang: ja
   question: 4極機の1極分 (90度) だけを反周期境界で解きます。polar_domain と polar_boundary_conditions の部分だけ書いてください。半径は10 mmから50 mmです。
   source: {doc: CONFIGURATION.md, section: Coordinates and boundaries}
@@ -60,7 +61,7 @@
       theta_max: { type: periodic, value: -1.0 }
     ```
 - id: magnet
-  split: test
+  split: dev
   lang: en
   question: Write only the materials entry for a magnet named magnet_n. Its colour in the image is red (255, 0, 0), the remanence 1.2 T, the recoil permeability 1.05, and it is magnetised in parallel at 90 degrees. Its force is wanted.
   source: {doc: CONFIGURATION.md, section: 'Materials, presets and magnetisation'}
@@ -77,7 +78,7 @@
         calc_force: true
     ```
 - id: nonlinear
-  split: test
+  split: dev
   lang: ja
   question: 非線形解析を有効にする nonlinear_solver の部分を書いてください。Newton-Krylov、許容誤差1e-3、最大150反復、Anderson加速はなしです。
   source: {doc: CONFIGURATION.md, section: Nonlinear solver}
@@ -95,7 +96,7 @@
       anderson: { enabled: false }
     ```
 - id: rotation
-  split: test
+  split: dev
   lang: ja
   question: 極座標の解析で、半径50 mmから90 mmの帯を1ステップに1度ずつ、90ステップ回します。transient の部分を書いてください。半径は画像の横方向です。
   source: {doc: CONFIGURATION.md, section: Transient motion}
@@ -114,7 +115,7 @@
         - { name: rotor, kind: band, direction: vertical, region_start: 0.05, region_end: 0.09, angle_deg: 1.0 }
     ```
 - id: fem-mesh-only
-  split: test
+  split: dev
   lang: en
   question: Write the solver block that uses the 2D FEM engine, only builds and checks the mesh, and has element sizes from 0.1 mm at interfaces to 1 mm inside the regions.
   source: {doc: CONFIGURATION.md, section: Solver engine (FDM or FEM)}
@@ -143,7 +144,7 @@
       - { name: phase_U, material_a: coil_U_pos, material_b: coil_U_neg }
     ```
 - id: phase-current
-  split: test
+  split: dev
   lang: ja
   question: |
     電流密度の振幅が5 A/mm^2で、12ステップで1周期の余弦波になるコイル材料 coil_A (色は255,0,0) を書いてください。
@@ -160,7 +161,7 @@
       coil_A: { rgb: [255, 0, 0], mu_r: 1.0, jz: "$J_peak*cos(2*pi*$step/$N_step)" }
     ```
 - id: repair
-  split: test
+  split: dev
   lang: ja
   question: |
     次の設定はエラーになります。誤りを直した全体を書いてください。境界条件の意図は変えないでください。
@@ -192,7 +193,7 @@
       air: { rgb: [255, 255, 255], mu_r: 1.0 }
     ```
 - id: edit-3d
-  split: test
+  split: dev
   lang: ja
   template: fem3d
   question: 上の3Dの設定を、積厚40 mm(2層のまま)、1ステップ2度で45ステップに変えた全体を書いてください。ほかは変えません。
@@ -202,7 +203,7 @@
     unchanged: true
     values: {dimension: 3, stack.z0: 0, stack.z1: 0.04, stack.layers: 2, transient.total_steps: 45, transient.slides.0.angle_deg: 2, gap_band.sectors: 360, section.polygons: models/example_machine.json}
 - id: magnet-3d
-  split: test
+  split: dev
   lang: ja
   template: fem3d
   question: 上の3Dの設定で、磁石の残留磁束密度を1.25 T、リコイル比透磁率を1.04に変え、磁石と鉄に働く力も出力するようにした全体を書いてください。ほかは変えません。
@@ -211,3 +212,224 @@
     solver: true
     unchanged: true
     values: {dimension: 3, materials.magnet.magnetization.Br: 1.25, materials.magnet.mu_r: 1.04, materials.magnet.calc_force: true, materials.iron.calc_force: true, stack.z1: 0.01}
+- id: cartesian-robin
+  split: test
+  lang: en
+  question: Write mesh and boundary_conditions for a Cartesian model with 0.25 mm pixels. Left and right are periodic, the bottom is at zero potential, and the top is a Robin boundary with alpha 1, beta 0.02 and gamma 0.
+  source: {doc: CONFIGURATION.md, section: Coordinates and boundaries}
+  expect:
+    fragment: true
+    values: {mesh.dx: 0.00025, mesh.dy: 0.00025, boundary_conditions.left.type: periodic, boundary_conditions.right.type: periodic, boundary_conditions.bottom: {type: dirichlet, value: 0}, boundary_conditions.top: {type: robin, alpha: 1, beta: 0.02, gamma: 0}}
+    wrong: {boundary_conditions.left.value: -1, boundary_conditions.right.value: -1}
+  reference: |
+    ```yaml
+    mesh: { dx: 0.25e-3, dy: 0.25e-3 }
+    boundary_conditions:
+      left: { type: periodic, value: 1.0 }
+      right: { type: periodic, value: 1.0 }
+      bottom: { type: dirichlet, value: 0.0 }
+      top: { type: robin, alpha: 1.0, beta: 0.02, gamma: 0.0 }
+    ```
+- id: preset-magnet
+  split: test
+  lang: ja
+  question: 材料プリセット SmCo_26 (比透磁率1.07、残留磁束密度1.05 T、平行着磁0度) を定義し、色 (0, 0, 255) の材料 pm_s でそのプリセットを使ってください。該当部分だけで構いません。
+  source: {doc: CONFIGURATION.md, section: 'Materials, presets and magnetisation'}
+  expect:
+    fragment: true
+    values: {material_presets.SmCo_26.mu_r: 1.07, material_presets.SmCo_26.magnetization.Br: 1.05, material_presets.SmCo_26.magnetization.pattern: parallel, materials.pm_s.rgb: [0, 0, 255], materials.pm_s.preset: SmCo_26}
+  reference: |
+    ```yaml
+    material_presets:
+      SmCo_26:
+        mu_r: 1.07
+        magnetization: { Br: 1.05, pattern: parallel, angle: 0 }
+    materials:
+      pm_s: { rgb: [0, 0, 255], preset: SmCo_26 }
+    ```
+- id: rectangle-mover
+  split: test
+  lang: ja
+  question: 直交座標の過渡解析で、画素の矩形 [40, 30, 120, 60] にある可動子 (名前は plunger) を1ステップに右へ2画素ずつ、25ステップ動かします。動いた跡は白 (255,255,255) で埋めます。transient の部分を書いてください。
+  source: {doc: CONFIGURATION.md, section: Transient motion}
+  expect:
+    fragment: true
+    values: {transient.enabled: true, transient.enable_sliding: true, transient.total_steps: 25, transient.slides.0.name: plunger, transient.slides.0.kind: rectangle, transient.slides.0.rect: [40, 30, 120, 60], transient.slides.0.dx: 2, transient.slides.0.vacuum_rgb: [255, 255, 255]}
+  reference: |
+    ```yaml
+    transient:
+      enabled: true
+      enable_sliding: true
+      total_steps: 25
+      slides:
+        - { name: plunger, kind: rectangle, rect: [40, 30, 120, 60], dx: 2, dy: 0, vacuum_rgb: [255, 255, 255] }
+    ```
+- id: export-both
+  split: test
+  lang: en
+  question: Write the export settings that save every field both as TIFF and as CSV, in double precision, with the TIFF files deflate-compressed.
+  source: {doc: CONFIGURATION.md, section: 'Force, flux and output'}
+  expect:
+    fragment: true
+    values: {export.format: both, export.precision: double, export.tiff.compression: deflate}
+  reference: |
+    ```yaml
+    export:
+      format: both
+      precision: double
+      tiff: { compression: deflate }
+    ```
+- id: fem-refinement
+  split: test
+  lang: ja
+  question: 2DのFEMで、適応細分化を最大5回、力の許容変化2 %で行い、狭いギャップには要素を3層入れる solver の設定を書いてください。
+  source: {doc: CONFIGURATION.md, section: Solver engine (FDM or FEM)}
+  expect:
+    fragment: true
+    values: {solver.engine: fem, solver.fem.refinement.enabled: true, solver.fem.refinement.max_rounds: 5, solver.fem.refinement.force_tolerance: 0.02, solver.fem.mesh.gap_layers: 3}
+  reference: |
+    ```yaml
+    solver:
+      engine: fem
+      fem:
+        mesh: { gap_layers: 3 }
+        refinement: { enabled: true, max_rounds: 5, force_tolerance: 0.02 }
+    ```
+- id: limited-output
+  split: test
+  lang: ja
+  question: 200ステップの過渡解析を3つに分けて並列に計算し、場の出力はAzと力だけにします。滑りはありません。transient の部分だけ書いてください。
+  source: {doc: CONFIGURATION.md, section: Transient motion}
+  expect:
+    fragment: true
+    values: {transient.enabled: true, transient.total_steps: 200, transient.parallel_chunks: 3, transient.export_fields: [Az, Forces]}
+    wrong: {transient.enable_sliding: true}
+  reference: |
+    ```yaml
+    transient:
+      enabled: true
+      enable_sliding: false
+      total_steps: 200
+      parallel_chunks: 3
+      export_fields: [Az, Forces]
+    ```
+- id: change-2d
+  split: test
+  lang: en
+  question: |
+    ```yaml
+    # C-core, first try
+    coordinate_system: cartesian
+    mesh: { dx: 0.2e-3, dy: 0.2e-3 }
+    boundary_conditions:
+      left: { type: dirichlet, value: 0.0 }
+      right: { type: dirichlet, value: 0.0 }
+      top: { type: dirichlet, value: 0.0 }
+      bottom: { type: dirichlet, value: 0.0 }
+    materials:
+      air: { rgb: [255, 255, 255], mu_r: 1.0 }
+      core: { rgb: [128, 128, 128], mu_r: 1500 }
+      coil: { rgb: [255, 128, 0], mu_r: 1.0, jz: 2.0e6 }
+    ```
+    Raise the current density of the coil to 3.5 A/mm^2, make the core force-relevant so that its force is calculated, and use 6 threads.
+  source: {doc: CONFIGURATION.md, section: Windows CPU use}
+  expect:
+    values: {mesh.dx: 0.0002, materials.coil.jz: 3.5e+6, materials.coil.rgb: [255, 128, 0], materials.core.calc_force: true, materials.core.mu_r: 1500, omp.threads: 6, boundary_conditions.top.type: dirichlet}
+  reference: |
+    ```yaml
+    coordinate_system: cartesian
+    mesh: { dx: 0.2e-3, dy: 0.2e-3 }
+    boundary_conditions:
+      left: { type: dirichlet, value: 0.0 }
+      right: { type: dirichlet, value: 0.0 }
+      top: { type: dirichlet, value: 0.0 }
+      bottom: { type: dirichlet, value: 0.0 }
+    materials:
+      air: { rgb: [255, 255, 255], mu_r: 1.0 }
+      core: { rgb: [128, 128, 128], mu_r: 1500, calc_force: true }
+      coil: { rgb: [255, 128, 0], mu_r: 1.0, jz: 3.5e6 }
+    omp: { threads: 6 }
+    ```
+- id: change-polar
+  split: test
+  lang: ja
+  question: |
+    次の設定を、1周ではなく60度分だけを反周期境界で解くものに変えてください。外側の半径も90 mmにします。
+    ```yaml
+    coordinate_system: polar
+    polar_domain: { r_start: 0.015, r_end: 0.08, r_orientation: horizontal, theta_range: 2*pi }
+    polar_boundary_conditions:
+      inner: { type: dirichlet, value: 0.0 }
+      outer: { type: dirichlet, value: 0.0 }
+      theta_min: { type: periodic, value: 1.0 }
+      theta_max: { type: periodic, value: 1.0 }
+    materials:
+      air: { rgb: [255, 255, 255], mu_r: 1.0 }
+      iron: { rgb: [90, 90, 90], mu_r: 3000 }
+    ```
+  source: {doc: CONFIGURATION.md, section: Coordinates and boundaries}
+  expect:
+    values: {polar_domain.r_start: 0.015, polar_domain.r_end: 0.09, polar_domain.r_orientation: horizontal, polar_domain.theta_range: 1.0471975511965976, polar_boundary_conditions.theta_min: {type: periodic, value: -1}, polar_boundary_conditions.theta_max: {type: periodic, value: -1}, polar_boundary_conditions.inner.type: dirichlet, materials.iron.mu_r: 3000}
+  reference: |
+    ```yaml
+    coordinate_system: polar
+    polar_domain: { r_start: 0.015, r_end: 0.09, r_orientation: horizontal, theta_range: pi/3 }
+    polar_boundary_conditions:
+      inner: { type: dirichlet, value: 0.0 }
+      outer: { type: dirichlet, value: 0.0 }
+      theta_min: { type: periodic, value: -1.0 }
+      theta_max: { type: periodic, value: -1.0 }
+    materials:
+      air: { rgb: [255, 255, 255], mu_r: 1.0 }
+      iron: { rgb: [90, 90, 90], mu_r: 3000 }
+    ```
+- id: section-image-3d
+  split: test
+  lang: en
+  question: Write the section and stack blocks of a 3D model whose cross-section comes from the image machine.png with 0.05 mm pixels, 30 mm long in the axial direction with 3 layers.
+  source: {doc: CONFIGURATION_3D.md, section: Label image (square pixels)}
+  expect:
+    fragment: true
+    values: {section.image.file: machine.png, section.image.pixel_size: 5.0e-5, stack.z0: 0, stack.z1: 0.03, stack.layers: 3}
+  reference: |
+    ```yaml
+    section:
+      image: { file: machine.png, pixel_size: 5.0e-5 }
+    stack: { z0: 0.0, z1: 0.03, layers: 3 }
+    ```
+- id: fields-3d
+  split: test
+  lang: ja
+  template: fem3d
+  question: この設定で、出力する場をBとJの2つにして5ステップごとに書き出し、ステップ数は20に増やしてください。電流密度の振幅は8 A/mm^2にします。
+  source: {doc: CONFIGURATION_3D.md, section: Field output}
+  expect:
+    solver: true
+    unchanged: true
+    values: {export.fields: [B, J], export.field_every: 5, transient.total_steps: 20, variables.Je: 8.0e+6, transient.slides.0.angle_deg: 5}
+- id: laminated-3d
+  split: test
+  lang: en
+  template: fem3d
+  question: Treat the iron as laminated with a stacking factor of 0.96, put a ring that is 8 mm long around the coil ends with an overhang of 4 mm, and use two air layers over 15 mm above and below the stack.
+  source: {doc: CONFIGURATION_3D.md, section: Stack}
+  expect:
+    solver: true
+    unchanged: true
+    values: {materials.iron.lamination.stacking_factor: 0.96, stack.coil_ends.type: ring, stack.coil_ends.overhang: 0.004, stack.coil_ends.ring_length: 0.008, stack.air.layers: 2, stack.air.length: 0.015, stack.z1: 0.01}
+    may: [materials.iron.lamination.in_plane]
+- id: solver-3d
+  split: test
+  lang: ja
+  question: 3Dソルバーの設定を書いてください。線形解法の許容残差は1e-9、Newton法は最大50反復、メモリの上限は12 GBです。
+  source: {doc: CONFIGURATION_3D.md, section: Solver}
+  expect:
+    fragment: true
+    values: {solver_3d.linear.tolerance: 1.0e-9, solver_3d.newton.max_iterations: 50, solver_3d.memory_limit_gb: 12}
+  reference: |
+    ```yaml
+    solver_3d:
+      linear: { tolerance: 1.0e-9 }
+      newton: { max_iterations: 50 }
+      memory_limit_gb: 12
+    ```
