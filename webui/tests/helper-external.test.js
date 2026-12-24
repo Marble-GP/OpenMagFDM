@@ -192,11 +192,11 @@ test('the search in the manuals uses its model where it is there, and does witho
     w.service.start = async () => { throw Object.assign(Error('did not start'), { code: 'HELPER_RUNTIME' }); };
     assert.equal(said(await w.ask('chat', 'POST', { text: 'Which unit has dr?' })).trim(), 'In metres.');
     w.service.start = start;
-    // Little memory: the search model is left out, the service needs none.
+    // Little memory: the search model is left out, the service needs none. What macOS calls free is not looked at.
     await w.service.release();
     w.service.freeMemory = () => 1e8;
     assert.equal(said(await w.ask('chat', 'POST', { text: 'Which unit has dr?' })).trim(), 'In metres.');
-    assert.equal(w.started.length, 1);
+    assert.equal(w.started.length, process.platform === 'darwin' ? 2 : 1);
 });
 
 test('the download for the search does not bring the large model', async t => {
