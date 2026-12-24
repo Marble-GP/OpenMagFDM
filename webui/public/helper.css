@@ -1,17 +1,17 @@
 /* The assistant at the right edge. */
-/* Closed, it is a strip along the right edge of the window: one frame with the header, and easy to hit. */
+/* Closed, it is a quiet strip along the right edge of the window, below the header: easy to hit, with one coloured part. */
 .helper-there { --helper-strip:40px; }
 .helper-there .container { margin-right:var(--helper-strip); }
-.helper-strip { position:fixed; z-index:890; inset:0 0 0 auto; width:var(--helper-strip); padding:0; border:0; border-radius:0; display:flex; flex-direction:column; align-items:stretch; justify-content:flex-start; background:var(--header); color:white; }
+.helper-strip { position:fixed; z-index:890; inset:0 0 0 auto; width:var(--helper-strip); padding:0; border:0; border-radius:0; display:flex; flex-direction:column; align-items:stretch; justify-content:flex-start; background:linear-gradient(var(--header) 48px,transparent 48px),linear-gradient(90deg,var(--line) 1px,var(--quiet) 1px); color:var(--muted); }
 .helper-strip > span { writing-mode:vertical-rl; }
 .helper-strip:disabled { opacity:1; }
-.helper-strip:hover { background:#1b3f56; }
-.helper-strip:focus-visible { outline-offset:-4px; outline-color:white; }
-.helper-strip-label { display:flex; align-items:center; justify-content:center; gap:10px; margin-top:48px; padding:20px 0; background:var(--accent); font-size:15px; font-weight:600; }
+.helper-strip:hover { background:linear-gradient(var(--header) 48px,transparent 48px),linear-gradient(90deg,var(--line) 1px,var(--canvas) 1px); }
+.helper-strip:focus-visible { outline-offset:-4px; outline-color:var(--ink); }
+.helper-strip-label { display:flex; align-items:center; justify-content:center; gap:10px; margin-top:48px; padding:20px 0; background:var(--accent); color:white; font-size:15px; font-weight:600; }
 /* the direction in which the panel comes */
 .helper-strip-label::before { content:''; width:7px; height:7px; border:solid; border-width:0 0 2px 2px; transform:rotate(45deg); }
 .helper-strip:hover .helper-strip-label { background:#0b98a7; }
-.helper-strip-note { display:flex; align-items:center; justify-content:center; padding:16px 0; font-size:var(--body); color:#d6e5ec; }
+.helper-strip-note { display:flex; align-items:center; justify-content:center; padding:16px 0; font-size:var(--body); }
 .helper-strip-note[hidden] { display:none; }
 .helper-strip.urgent .helper-strip-note { background:#ffd98a; color:#3d2c05; font-weight:600; }
 .helper-panel { position:fixed; z-index:900; top:48px; right:0; bottom:0; width:min(var(--helper-width,440px),100vw); display:flex; flex-direction:column; background:var(--surface); border-left:1px solid var(--line); box-shadow:-8px 0 30px #10263220; font-size:15px; }

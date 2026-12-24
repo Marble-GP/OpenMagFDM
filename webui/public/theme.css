@@ -1,12 +1,13 @@
 /* Colours, sizes and controls of the whole application, the login page included. */
 :root {
  --ink:#182c3d; --muted:#586b7a;
- --surface:#fff; --raised:#f4f7f9; --canvas:#eef3f6; --header:#132e40;
+ --surface:#fff; --quiet:#f9fbfc; --raised:#f4f7f9; --canvas:#eef3f6; --header:#132e40;
  --line:#d9e2e8; --edge:#b6c8d2;
+ --button-hover:#e8eff3; --button-line:#cbd7df; --button-ink:#304959;
  --accent:#087f8c; --accent-strong:#066572; --accent-soft:#e5f4f4; --accent-line:#b2d8dc;
  --good:#22663a; --good-soft:#e7f5ea; --good-line:#bfe0c8;
  --warn:#785717; --warn-soft:#fff5df; --warn-line:#e9d39a;
- --bad:#9a2831; --bad-soft:#fff0f0; --bad-line:#e9c0c5;
+ --bad:#9a2831; --bad-soft:#fff2f2; --bad-hover:#ffe3e6; --bad-line:#edc5ca;
  --radius:6px; --radius-large:10px;
  --small:13px; --body:14px; --heading:16px; --title:19px;
  --control:36px;
@@ -21,14 +22,13 @@ h3 { font-size:var(--heading); }
 h4 { font-size:var(--body); }
 a { color:var(--accent-strong); text-underline-offset:3px; }
 code, pre { font-family:var(--mono); font-size:var(--small); }
-button, .menu > summary { display:inline-flex; align-items:center; justify-content:center; min-height:var(--control); padding:5px 14px; border:1px solid var(--line); border-radius:var(--radius); background:var(--surface); color:var(--ink); font:inherit; line-height:1.3; cursor:pointer; transition:background .12s; }
-button:hover, .menu > summary:hover { background:var(--raised); }
+button, .menu > summary { display:inline-flex; align-items:center; justify-content:center; min-height:var(--control); padding:5px 14px; border:1px solid var(--button-line); border-radius:var(--radius); background:var(--raised); color:var(--button-ink); font:inherit; line-height:1.3; cursor:pointer; transition:background .12s; }
+button:hover, .menu > summary:hover { background:var(--button-hover); }
 button:disabled { opacity:.5; cursor:not-allowed; }
 .btn-primary { background:var(--accent); border-color:var(--accent); color:white; }
 .btn-primary:hover { background:var(--accent-strong); }
-.btn-secondary { border-color:var(--edge); }
-.btn-danger, .btn-delete { background:var(--surface); border-color:var(--bad-line); color:var(--bad); }
-.btn-danger:hover, .btn-delete:hover { background:var(--bad-soft); }
+.btn-danger, .btn-delete { background:var(--bad-soft); border-color:var(--bad-line); color:var(--bad); }
+.btn-danger:hover, .btn-delete:hover { background:var(--bad-hover); }
 .btn-small { min-height:30px; padding:3px 10px; font-size:var(--small); }
 .btn-plain { min-height:0; padding:0 4px; border:0; background:none; color:inherit; font-size:var(--heading); }
 input, select, textarea { max-width:100%; color:var(--ink); font:inherit; }

@@ -135,13 +135,13 @@ test('actual Ace adapter delegates completions and change diagnostics', async ()
     const handlers = {};
     let annotations, swatches = false;
     const editor = {
-        setTheme() {}, setOptions() {}, getValue: () => text,
-        session: {setMode() {}, on: (name, fn) => { handlers[name] = fn; }, setAnnotations: a => { annotations = a; }},
+        getValue: () => text,
+        session: {on: (name, fn) => { handlers[name] = fn; }, setAnnotations: a => { annotations = a; }},
     };
     const context = vm.createContext({
         AppState: {}, OpenMagYaml: api, jsyaml: yaml, console,
         fetch: async () => ({json: async () => schema}),
-        ace: {edit: () => editor, require() {}}, ResizeObserver: class {observe() {}},
+        createYamlEditor: () => editor, ace: {require() {}}, ResizeObserver: class {observe() {}},
         addContextSnippets() {}, initMaterialSwatches: () => { swatches = true; },
     });
     vm.runInContext(declarations('initializeConfigEditor', 'validateYAML'), context);

@@ -205,12 +205,12 @@ test('the only image of a workspace is opened without a choice, the last one whe
 test('all pages take their colours from the theme', async () => {
     const read = name => fs.readFile(path.join(__dirname, '../public', name), 'utf8');
     const theme = await read('theme.css'), defined = new Set([...theme.matchAll(/(--[\w-]+)\s*:/g)].map(match => match[1]));
-    for (const name of ['theme.css', 'workspace.css', 'tools.css', 'helper.css', 'login.html', 'index.html']) {
+    for (const name of ['theme.css', 'workspace.css', 'tools.css', 'editor.css', 'helper.css', 'login.html', 'index.html']) {
         const text = await read(name);
         for (const [, used] of text.matchAll(/var\((--[\w-]+)/g)) assert.ok(defined.has(used) || text.includes(`${used}:`) || used === '--helper-width', `${name}: ${used}`);
         assert.doesNotMatch(text, /linear-gradient\([^)]*#(667eea|764ba2)/i, name);
     }
     const html = await read('index.html');
-    for (const sheet of ['theme.css', 'workspace.css', 'tools.css', 'helper.css']) assert.match(html, new RegExp(`href="/${sheet}"`));
+    for (const sheet of ['theme.css', 'workspace.css', 'tools.css', 'editor.css', 'helper.css']) assert.match(html, new RegExp(`href="/${sheet}"`));
     assert.doesNotMatch(html, /<style/);
 });

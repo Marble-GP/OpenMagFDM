@@ -1,6 +1,7 @@
 // Material library manager.
 import { loadBHMaterialList } from './bh-curves.js';
 import { createLibraryCompleter } from './completers.js';
+import { createYamlEditor } from './yaml-editor.js';
 import { when } from '../core/names.js';
 import { getCookie, setCookie } from '../core/session.js';
 import { AppState } from '../core/state.js';
@@ -124,18 +125,7 @@ export async function restoreActiveLibrary() {
 
 export async function openLibraryManager() {
     if (!AppState.libraryAceEditor) {
-        const editor = ace.edit('libraryAceEditor');
-        editor.setTheme('ace/theme/monokai');
-        editor.session.setMode('ace/mode/yaml');
-        editor.setOptions({
-            enableBasicAutocompletion: true,
-            enableLiveAutocompletion: true,
-            enableSnippets: false,
-            fontSize: '13px',
-            showPrintMargin: false,
-            tabSize: 2,
-            useSoftTabs: true
-        });
+        const editor = createYamlEditor('libraryAceEditor');
         ace.require('ace/ext/language_tools');
         editor.completers = [createLibraryCompleter()];
         AppState.libraryAceEditor = editor;

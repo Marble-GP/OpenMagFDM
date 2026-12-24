@@ -11,6 +11,7 @@ import {
     uploadLibrary,
 } from '../config/material-library.js';
 import { newFrom3dTemplate } from '../config/template3d.js';
+import { setEditorColours } from '../config/yaml-editor.js';
 import { initCustomSelect } from '../core/custom-select.js';
 import { loadLibraries } from '../core/libraries.js';
 import { recall } from '../core/remember.js';
@@ -20,7 +21,7 @@ import { Workbench } from '../shell/workbench.js';
 export const handlers = {
     clearActiveLibrary, closeLibraryManager, deleteConfig, deleteLibrary, handleLibraryUpload,
     loadSelectedConfig, newFrom3dTemplate, newLibrary, onLibBHAxisChange, openLibraryManager, saveConfig, saveConfigAs,
-    saveLibrary, setActiveLibrary, switchLibTab, uploadLibrary,
+    saveLibrary, setActiveLibrary, setEditorColours, switchLibTab, uploadLibrary,
 };
 
 export async function init() {

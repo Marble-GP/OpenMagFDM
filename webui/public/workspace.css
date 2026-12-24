@@ -11,10 +11,10 @@
 .workspace-user .menu { color:var(--ink); }
 .account-form { display:grid; gap:10px; padding:8px 10px 12px; }
 .account-form label { display:grid!important; gap:4px; padding:0!important; }
-.tabs { grid-column:1; grid-row:2/4; display:flex; flex-direction:column; gap:2px; padding:12px 10px; background:var(--surface); border-right:1px solid var(--line); overflow-y:auto; }
-.tab { padding:8px 12px; border-radius:var(--radius); color:var(--muted); font-size:15px; text-decoration:none; user-select:none; }
-.tab:hover { background:var(--raised); color:var(--ink); }
-.tab.active { background:var(--accent-soft); color:var(--accent-strong); font-weight:600; }
+.tabs { grid-column:1; grid-row:2/4; display:flex; flex-direction:column; gap:2px; padding:12px 10px; background:var(--quiet); border-right:1px solid var(--line); overflow-y:auto; }
+.tab { padding:7px 11px; border:1px solid transparent; border-radius:var(--radius); color:var(--muted); font-size:15px; text-decoration:none; user-select:none; }
+.tab:hover { background:var(--canvas); color:var(--ink); }
+.tab.active { background:var(--accent-soft); border-color:var(--accent-line); color:var(--accent-strong); font-weight:600; }
 /* the pages of the work, then those that manage it */
 .tab[data-tab=files] { margin-top:18px; }
 .workspace-context { grid-column:2; grid-row:2; display:flex; align-items:center; gap:6px 18px; min-width:0; padding:0 20px; background:var(--surface); border-bottom:1px solid var(--line); font-size:var(--small); color:var(--muted); white-space:nowrap; }
@@ -49,7 +49,7 @@
 .facts dd[data-tone=bad] { color:var(--bad); }
 /* Choices that are not needed all the time */
 .menu { position:relative; }
-.menu > summary { list-style:none; gap:8px; border-color:var(--edge); user-select:none; }
+.menu > summary { list-style:none; gap:8px; user-select:none; }
 .menu > summary::-webkit-details-marker { display:none; }
 .menu > summary::after, .custom-select-arrow { content:''; width:7px; height:7px; flex:none; border:solid var(--muted); border-width:0 2px 2px 0; transform:translateY(-2px) rotate(45deg); }
 .menu-panel { position:absolute; z-index:30; top:calc(100% + 4px); left:0; display:grid; gap:1px; width:max-content; min-width:180px; max-width:min(320px,calc(100vw - 32px)); max-height:70dvh; overflow:auto; padding:6px; background:var(--surface); border:1px solid var(--line); border-radius:var(--radius); box-shadow:0 10px 30px #10263226; }
@@ -57,6 +57,8 @@
 .menu.menu-up > .menu-panel { top:auto; bottom:calc(100% + 4px); }
 .menu-panel button { justify-content:flex-start; width:100%; padding:5px 10px; border:0; background:none; text-align:left; }
 .menu-panel button:hover { background:var(--raised); }
+/* the choice in use, where a menu holds settings */
+.menu-panel button[aria-pressed=true]::after { content:''; width:6px; height:11px; margin:0 4px 3px auto; border:solid var(--accent); border-width:0 2px 2px 0; transform:rotate(45deg); }
 .menu-panel .btn-danger:hover { background:var(--bad-soft); }
 .menu-panel .btn-primary { justify-content:center; background:var(--accent); }
 .menu-panel h3 { padding:8px 10px 2px; font-size:var(--small); font-weight:400; color:var(--muted); }
@@ -67,7 +69,7 @@
 /* File pickers stay within the window whatever the number and length of the names. */
 .custom-select { position:relative; min-width:0; user-select:none; }
 .file-picker { flex:0 1 320px; max-width:100%; }
-.custom-select-trigger { justify-content:space-between; gap:12px; width:100%; min-width:0; padding:5px 12px; border-color:var(--edge); text-align:left; }
+.custom-select-trigger { justify-content:space-between; gap:12px; width:100%; min-width:0; padding:5px 12px; border-color:var(--edge); background:var(--surface); color:var(--ink); text-align:left; }
 .custom-select-trigger > span:first-child { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .custom-select-options { display:none; position:fixed; z-index:1000; max-height:min(340px,50dvh); overflow:hidden auto; overscroll-behavior:contain; scrollbar-gutter:stable; padding:4px; background:var(--surface); border:1px solid var(--line); border-radius:var(--radius); box-shadow:0 10px 30px #10263226; }
 .custom-select.open .custom-select-options { display:block; }
@@ -104,8 +106,7 @@
 .problem-item:hover { background:#ffedc4; }
 .problem-item.error { border-color:#c34450; background:var(--bad-soft); color:var(--bad); }
 .problem-item.error:hover { background:#ffe0e2; }
-.yaml-editor { flex:1; min-height:220px; border-radius:0 0 var(--radius) var(--radius); }
-.ace_editor { font-family:var(--mono)!important; font-size:14px!important; }
+.yaml-editor { flex:1; min-height:220px; border:1px solid var(--line); border-radius:0 0 var(--radius) var(--radius); }
 
 /* ---- Model & Run ---- */
 /* Parts of a page for 2D or 3D configurations (body[data-dimension], set by shell/workbench.js) */
@@ -174,7 +175,7 @@ body[data-dimension="3"] .only-2d:not(.opened), body:not([data-dimension="3"]) .
 .jobs-table-wrap { overflow-x:auto; }
 .jobs-table { width:100%; border-collapse:collapse; }
 .jobs-table th, .jobs-table td { padding:8px 10px; text-align:left; border-bottom:1px solid var(--line); vertical-align:top; }
-.jobs-table th { color:var(--muted); font-weight:400; font-size:var(--small); }
+.jobs-table th { background:var(--quiet); color:var(--muted); font-weight:400; font-size:var(--small); }
 .jobs-table td small { display:block; margin-top:2px; color:var(--muted); font-size:var(--small); }
 .jobs-table td:first-child { max-width:23rem; overflow-wrap:anywhere; }
 .jobs-table button { margin:0 6px 4px 0; }
@@ -212,7 +213,7 @@ body[data-dimension="3"] .only-2d:not(.opened), body:not([data-dimension="3"]) .
 #resultNotes[data-state=dirty]::after { background:#c98a12; }
 #resultLoadStatus { color:var(--muted); overflow-wrap:anywhere; }
 #resultLoadStatus[data-state=error] { color:var(--bad); }
-.result-notes { margin-bottom:10px; padding:12px 14px; border:1px solid var(--line); border-radius:var(--radius); background:var(--surface); }
+.result-notes { margin-bottom:10px; padding:12px 14px; border:1px solid var(--line); border-radius:var(--radius); background:var(--quiet); }
 .result-notes-heading { display:flex; align-items:flex-start; justify-content:space-between; gap:16px; margin-bottom:8px; }
 .result-notes-heading > div { min-width:0; display:flex; flex-wrap:wrap; gap:0 12px; }
 .result-notes-heading label { font-weight:600; }
@@ -280,7 +281,7 @@ body[data-dimension="3"] .only-2d:not(.opened), body:not([data-dimension="3"]) .
 .file-operation-progress progress { width:100%; height:12px; }
 .file-category-heading { margin:18px 0 6px; font-size:var(--heading); }
 .file-category-heading span { color:var(--muted); font-weight:400; }
-.user-file-item { display:flex; align-items:center; gap:12px; padding:8px 12px; background:var(--surface); border:1px solid var(--line); border-bottom-width:0; }
+.user-file-item { display:flex; align-items:center; gap:12px; padding:8px 12px; background:var(--quiet); border:1px solid var(--line); border-bottom-width:0; }
 .file-category-heading + .user-file-item { border-radius:var(--radius) var(--radius) 0 0; }
 .user-file-item:last-child, .user-file-item:has(+ .file-category-heading) { border-bottom-width:1px; border-radius:0 0 var(--radius) var(--radius); }
 .file-category-heading + .user-file-item:last-child, .file-category-heading + .user-file-item:has(+ .file-category-heading) { border-radius:var(--radius); }
@@ -444,7 +445,7 @@ body[data-dimension="3"] .only-2d:not(.opened), body:not([data-dimension="3"]) .
 .narrow .jobs-log { position:static; }
 .narrow .jobs-log .job-log { max-height:24rem; }
 .narrow .container { grid-template-columns:148px minmax(0,1fr); }
-.narrow .tab { padding:8px 10px; font-size:var(--body); }
+.narrow .tab { padding:7px 9px; font-size:var(--body); }
 .narrow:not(.slim) .config-section .file-picker, .narrow:not(.slim) #imageSelect { flex-basis:220px; }
 .narrow .manual-reader { grid-template-columns:minmax(0,1fr); }
 .narrow .manual-reader nav { position:static; max-height:none; }

@@ -13,6 +13,7 @@
     <link rel="stylesheet" href="/theme.css">
     <link rel="stylesheet" href="/workspace.css">
     <link rel="stylesheet" href="/tools.css">
+    <link rel="stylesheet" href="/editor.css">
     <link rel="stylesheet" href="/helper.css">
 </head>
 <body>
@@ -269,6 +270,9 @@
                         <div class="menu-panel">
                             <button onclick="saveConfigAs()">Save as…</button>
                             <button class="btn-danger" onclick="deleteConfig()">Delete this file…</button>
+                            <h3>Colours of the editor</h3>
+                            <button data-editor-colours="dark" onclick="setEditorColours('dark')">Dark</button>
+                            <button data-editor-colours="light" onclick="setEditorColours('light')">Light</button>
                         </div>
                     </details>
                     <span id="configStatus" role="status"></span>
