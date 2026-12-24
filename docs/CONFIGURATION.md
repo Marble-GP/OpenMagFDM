@@ -45,6 +45,17 @@ Cartesian analyses require `mesh.dx`, `mesh.dy`, and four boundaries. Polar
 analyses require `polar_domain` and four polar boundaries.
 
 ```yaml
+coordinate_system: cartesian
+mesh: { dx: 0.1e-3, dy: 0.1e-3 }   # pixel size [m]
+boundary_conditions:
+  left: { type: dirichlet, value: 0.0 }
+  right: { type: dirichlet, value: 0.0 }
+  bottom: { type: dirichlet, value: 0.0 }
+  top: { type: dirichlet, value: 0.0 }
+```
+
+```yaml
+coordinate_system: polar
 polar_domain:
   r_start: 0.0            # 0 <= r_start < r_end
   r_end: 0.10
