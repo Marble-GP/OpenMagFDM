@@ -70,7 +70,7 @@ test('a question is answered from the manuals, with its sources and its thoughts
     assert.equal(request.tools, undefined, 'a question has no tools');
     assert.equal(w.sorting[0].thinking_budget_tokens, 0);
     assert.match(request.messages.at(-1).content, /pixel size in metres[\s\S]*Which unit/);
-    assert.equal(request.thinking_budget_tokens, 1024);
+    assert.equal(request.thinking_budget_tokens, 512);
     assert.equal(request.chat_template_kwargs.enable_thinking, true);
     // Later turns hold the question and the answer, but neither the excerpts nor the thoughts.
     await w.say('Really?');

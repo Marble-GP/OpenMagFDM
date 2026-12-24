@@ -419,7 +419,7 @@
   lang: en
   question: 'A rotor consists of a core and magnets that touch. On which row of the 2D FEM forces should I check its torque?'
   source: {doc: CONFIGURATION.md, section: 'Solver engine (FDM or FEM)'}
-  expect: {all: ['\bgroup']}
+  expect: {all: [group]}
   reference: 'The group row (rotor core + magnets); single rows in contact converge more slowly.'
 - id: coil-force
   split: test
