@@ -10,7 +10,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { createRequire } = require('node:module');
 const { score, load, check3d, KINDS, UNKNOWN } = require('./score.cjs');
-const list = require('../models.json');
+const list = require('../../../webui/helper/catalog.json');
 const root = path.join(__dirname, '..', '..', '..'), webui = path.join(root, 'webui');
 const z = createRequire(path.join(webui, 'package.json'))('zod');
 const { definitions } = require(path.join(webui, 'automation', 'tools.js'));

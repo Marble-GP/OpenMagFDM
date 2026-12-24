@@ -4,6 +4,7 @@ import { ApiSession } from './core/api-session.js';
 import { initializeUserId } from './core/session.js';
 import { AppState } from './core/state.js';
 import { ensurePage, startRouter, switchTab } from './router.js';
+import { HelperButton } from './shell/helper-button.js';
 import { JobsPanel } from './shell/jobs-panel.js';
 import { MCPPanel } from './shell/mcp-panel.js';
 import { refreshResultsList } from './shell/result-list.js';
@@ -23,6 +24,7 @@ async function start() {
     Object.assign(window, handlers);
     JobsPanel.mount();
     MCPPanel.mount();
+    void HelperButton.mount();
     void refreshResultsList();
     await startRouter();
     // The header shows the state of the configuration on every page.

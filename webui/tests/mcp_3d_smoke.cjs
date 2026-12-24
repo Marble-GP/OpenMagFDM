@@ -23,7 +23,7 @@ async function main() {
     const repo = path.join(__dirname, '..', '..'), temp = await fs.mkdtemp(path.join(await fs.realpath(os.tmpdir()), 'omfdm-mcp3d-')), base = path.join(temp, 'app');
     await fs.mkdir(path.join(base, 'webui'), { recursive: true });
     for (const name of ['server.js', 'launcher.js', 'package.json']) await fs.copyFile(path.join(repo, 'webui', name), path.join(base, 'webui', name));
-    for (const name of ['automation', 'public']) await fs.cp(path.join(repo, 'webui', name), path.join(base, 'webui', name), { recursive: true });
+    for (const name of ['automation', 'helper', 'public']) await fs.cp(path.join(repo, 'webui', name), path.join(base, 'webui', name), { recursive: true });
     await fs.cp(path.join(repo, 'docs'), path.join(base, 'docs'), { recursive: true, filter: source => !/[\\/]docs[\\/](development|archive)/.test(source) });
     for (const name of ['sample_config.yaml', 'general_materials.yaml']) await fs.copyFile(path.join(repo, name), path.join(base, name));
     const port = await freePort(), mcpPort = await freePort(), home = path.join(temp, 'home');

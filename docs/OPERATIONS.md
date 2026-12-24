@@ -193,6 +193,50 @@ again. When the room is full, those not used for the longest time go, and any
 after 30 days without use. A deleted model may stay there until then;
 `view3d clear-cache` removes everything.
 
+## Assistant
+
+The Assistant button in the header opens a conversation with a small language
+model. It answers questions from these manuals, writes and changes YAML
+configurations, and works with the files, analyses and results of the workspace.
+The model runs on the computer of the server: questions and files are not sent to
+other services. Its answers can be wrong; the sections of the manuals that it was
+given are named below each answer.
+
+It is off until an administrator (in local mode: anybody at this computer) turns
+it on in the WebUI or with `helper enable`. Then the WebUI offers the download,
+which needs the Internet once:
+
+| Part | Source | Size |
+|---|---|---|
+| Gemma 4 E4B (recommended) or E2B (quicker, more often wrong) | huggingface.co/google | 5.2 GB or 3.3 GB |
+| EmbeddingGemma 2, for the search in the manuals | huggingface.co/ggml-org | 0.3 GB |
+| llama.cpp, which runs the models | github.com/ggml-org | 31 MB |
+
+Every file is fixed by its version and checked by SHA-256. An interrupted
+download continues where it stopped. The files are kept outside the program
+folder, in `OpenMagFDM/helper` below the local application data of the server's
+account, so a new version of OpenMagFDM finds them again; `helper set-folder`
+chooses another place. llama.cpp is downloaded only on Windows x64. On other
+systems install `llama-server` and give its path with `helper set-runtime`.
+
+E4B needs about 7 GB of free memory while it is loaded, E2B about 5 GB. It is
+loaded with the first message and leaves the memory after 5 minutes without one
+(`helper set-idle-minutes`). It writes one answer at a time for the whole server.
+A graphics processor is used when there is one; without it answers take longer.
+
+What the assistant may do:
+
+- Reading and checking happen at once. Saving, renaming, starting, stopping and
+  resuming wait for Approve on the page, which shows what will be done. A request
+  is valid for 10 minutes and carried out once.
+- It cannot delete files or replace existing ones. A changed configuration is
+  saved under a new name, or put into the editor and saved there.
+- It works only in the user's workspace. Its operations are in the activity list
+  as `Helper`.
+
+Conversations are kept in memory only: the last five of a workspace, for two
+hours without use, and until the server stops.
+
 ## Environment and resources
 
 Set environment variables before startup; the console passes them to its server.

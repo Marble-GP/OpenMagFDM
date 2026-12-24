@@ -54,10 +54,13 @@ test('a model is downloaded once at a time, and a lock left behind does not coun
     go();
     assert.equal(await slow, file);
     assert.deepEqual(await fs.readdir(path.dirname(file)), [ENTRY.file]);
-    await fs.rm(file);
-    await fs.writeFile(`${file}.lock`, '2147483646');
-    await download(dir, ENTRY, { fetch: async () => response(DATA) });
-    assert.deepEqual(await fs.readFile(file), DATA);
+    // Of a process that is gone, or of an earlier one with the id of this one.
+    for (const owner of ['2147483646', String(process.pid)]) {
+        await fs.rm(file);
+        await fs.writeFile(`${file}.lock`, owner);
+        await download(dir, ENTRY, { fetch: async () => response(DATA) });
+        assert.deepEqual(await fs.readFile(file), DATA);
+    }
 });
 test('a wrong, short or oversized model file is not installed', async t => {
     const dir = await folder(t), file = modelPath(dir, ENTRY), other = Buffer.from(DATA);
@@ -78,7 +81,7 @@ test('a model entry names one file of one commit', () => {
         assert.throws(() => checkEntry({ ...ENTRY, ...change }), { code: 'MODEL_ENTRY' }, JSON.stringify(change));
 });
 test('the models of the benchmarks are complete entries', () => {
-    const { models, runtime } = require(path.join(evaluation, '..', 'models.json'));
+    const { models, runtime } = require('../helper/catalog.json');
     for (const entry of Object.values(models)) { checkEntry(entry); assert.ok(entry.license && ['chat', 'embedding'].includes(entry.role)); }
     for (const asset of Object.values(runtime.assets)) assert.match(asset.sha256, /^[a-f0-9]{64}$/);
 });

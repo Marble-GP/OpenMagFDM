@@ -2,6 +2,7 @@
 // The tools as the helper's model sees them: fewer than those for MCP clients, and without what a small model gets wrong.
 // Revisions and idempotency keys are filled in here, and a configuration is changed by values at paths, not rewritten.
 const crypto = require('node:crypto');
+const path = require('node:path');
 const z = require('zod');
 const jsYaml = require('js-yaml');
 const core = require('../public/workspace-core');
@@ -13,6 +14,7 @@ const { applyEdits } = require('./edits');
 const error = (code, message) => Object.assign(Error(message), { code });
 
 const CONFIG = z.string().regex(/^configs\/[^/]+\.ya?ml$/).describe('configs/NAME.yaml');
+const LIBRARY = z.string().regex(/^libraries\/[^/]+\.ya?ml$/).optional().describe('libraries/NAME.yaml, only when the configuration uses presets of a material library');
 const STARTERS = ['cartesian', 'polar', 'fem', 'fem_polar', 'fem3d', 'fem3d_cad'];
 const starter = kind => kind === 'fem3d' ? machineTemplate().content : kind === 'fem3d_cad' ? cadTemplate().content : template(kind);
 // What the solvers define themselves in expressions; $rotor_angle only the 3D one.
@@ -91,7 +93,7 @@ const TOOLS = [
             const { three, problems } = problemsOf(content);
             conversation.draft = content;
             turn.drafted = true;
-            const solver = three && !problems.length && check3d ? await check3d(content) : [];
+            const solver = three && !problems.length && check3d ? await check3d(content, conversation.user) : [];
             const missing3d = [];
             for (const { id } of three ? core.inspect(content, schema, jsYaml).summary.modelFiles : []) if (!await current(call, id).catch(() => true)) missing3d.push(`${id} is not in the workspace${id === EXAMPLE.id ? '; example_section_save stores it' : ': the user has to add it'}`);
             // The model knows what it wrote; it gets the text only when it has not seen the rest.
@@ -117,17 +119,21 @@ const TOOLS = [
     plain('model_inspect', { permission: 'check' }),
     {
         name: 'analysis_check', as: 'analysis_check', permission: 'check', description: 'Let the 3D solver check a saved 3D configuration (dimension: 3) and its model files, without a run.',
-        shape: { config: CONFIG }, prepare: async ({ config }, { call }) => ({ config: await versioned(call, config) })
+        shape: { config: CONFIG, library: LIBRARY }, prepare: async ({ config, library }, { call }) => ({ config: await versioned(call, config), ...(library ? { library: await versioned(call, library) } : {}) })
     },
     {
         name: 'analysis_start', as: 'analysis_start', permission: 'run',
         description: 'Start an analysis of a saved configuration. A 2D analysis needs image; a 3D one (dimension: 3) takes none. mesh_only: true builds and checks the 3D mesh without solving. The user is asked first.',
-        shape: { config: CONFIG, image: z.string().regex(/^images\/.+$/).optional().describe('images/NAME.png, for 2D'), mesh_only: z.boolean().optional() },
-        prepare: async ({ config, image, mesh_only: meshOnly }, { call }) => ({ config: await versioned(call, config), ...(image ? { image: await versioned(call, image) } : {}), ...(meshOnly ? { meshOnly: true } : {}), idempotencyKey: crypto.randomUUID() })
+        shape: { config: CONFIG, image: z.string().regex(/^images\/.+$/).optional().describe('images/NAME.png, for 2D'), library: LIBRARY, mesh_only: z.boolean().optional() },
+        prepare: async ({ config, image, library, mesh_only: meshOnly }, { call }) => ({ config: await versioned(call, config), ...(image ? { image: await versioned(call, image) } : {}), ...(library ? { library: await versioned(call, library) } : {}), ...(meshOnly ? { meshOnly: true } : {}), idempotencyKey: crypto.randomUUID() })
     },
     plain('analysis_list'), plain('analysis_get'), plain('analysis_cancel'), plain('analysis_resume'),
     plain('result_summary'), plain('results_table'), plain('result_field3d_slice'), plain('result_field3d_sample'),
-    { name: 'files_rename', as: 'files_rename', permission: 'edit', description: 'Rename a file or a result within its folder. The user is asked first.', shape: { id: z.string().min(1).max(1024), targetId: z.string().min(1).max(1024) }, prepare: async ({ id, targetId }, { call }) => ({ ...await versioned(call, id), targetId }) },
+    { name: 'files_rename', as: 'files_rename', permission: 'edit', description: 'Rename a file or a result within its folder. The user is asked first.', shape: { id: z.string().min(1).max(1024), targetId: z.string().min(1).max(1024) }, prepare: async ({ id, targetId }, { call }) => {
+        // Without its extension a file is in no list any more.
+        if (!id.startsWith('results/') && path.posix.extname(id).toLowerCase() !== path.posix.extname(targetId).toLowerCase()) throw error('INVALID_INPUT', `Keep the extension ${path.posix.extname(id)} in targetId`);
+        return { ...await versioned(call, id), targetId };
+    } },
     { name: 'files_delete', as: 'files_delete', permission: 'delete', description: 'Delete one file or result for ever. The user is asked first. Give the exact name; never guess it.', shape: { id: z.string().min(1).max(1024) }, prepare: ({ id }, { call }) => versioned(call, id) }
 ];
 // What a request is about decides which tools the model gets: with all of them at hand, a small model writes a configuration

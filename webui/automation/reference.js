@@ -7,12 +7,13 @@ const DOCUMENTS = { '2d': 'CONFIGURATION.md', '3d': 'CONFIGURATION_3D.md' };
 const CHUNK = 24000;
 
 // Releases and the repository have docs/ next to the WebUI's folder or executable.
-async function manual(base, name) {
+async function manualFolder(base, name = DOCUMENTS['2d']) {
     for (const folder of [path.join(base, 'docs'), path.join(__dirname, '..', '..', 'docs')])
-        try { return (await fs.readFile(path.join(folder, name), 'utf8')).replace(/\r\n/g, '\n'); }
+        try { await fs.access(path.join(folder, name)); return folder; }
         catch (e) { if (!['ENOENT', 'ENOTDIR'].includes(e.code)) throw e; }
     return fail('NOT_FOUND', 'The manuals (docs/) are not installed next to this server', 404);
 }
+const manual = async (base, name) => (await fs.readFile(path.join(await manualFolder(base, name), name), 'utf8')).replace(/\r\n/g, '\n');
 // [{section, level, start, end}] of the headings; a section ends at the next heading of its level or above.
 function headings(text) {
     const found = [];
@@ -110,4 +111,4 @@ export: {fields: [B], field_every: 1}
 `
     };
 }
-module.exports = { configReference, headings, machineTemplate, cadTemplate };
+module.exports = { manualFolder, configReference, headings, machineTemplate, cadTemplate };

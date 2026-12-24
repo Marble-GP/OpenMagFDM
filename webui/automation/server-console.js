@@ -2,7 +2,7 @@
 const readline=require('node:readline');
 const {spawn}=require('node:child_process');
 const {PassThrough}=require('node:stream');
-const commands=['help','menu','configure','status','start','stop','restart','exit','jobs list','jobs cancel','jobs resume','users list','users create','users disable','users enable','users reset-password','workspaces list','workspaces assign','limits show','limits set-default','limits set','solver show','solver set-max-processes','solver set-max-per-workspace','solver set-threads','solver set-max-memory-gb','solver set-max-elements','view3d show','view3d set-max-elements','view3d set-cache-mib','view3d clear-cache','storage show','storage set-workspace-root','storage migrate-workspaces','storage set-results-root','storage migrate-results','network local','network shared'];
+const commands=['help','menu','configure','status','start','stop','restart','exit','jobs list','jobs cancel','jobs resume','users list','users create','users disable','users enable','users reset-password','workspaces list','workspaces assign','limits show','limits set-default','limits set','solver show','solver set-max-processes','solver set-max-per-workspace','solver set-threads','solver set-max-memory-gb','solver set-max-elements','view3d show','view3d set-max-elements','view3d set-cache-mib','view3d clear-cache','helper show','helper enable','helper disable','helper set-model','helper set-folder','helper set-runtime','helper set-idle-minutes','storage show','storage set-workspace-root','storage migrate-workspaces','storage set-results-root','storage migrate-results','network local','network shared'];
 const help=`OpenMagFDM interactive server console
   help / /help / ?                Show commands
   menu                           Choose an action with arrow keys
@@ -26,6 +26,8 @@ const help=`OpenMagFDM interactive server console
   view3d set-max-elements|set-cache-mib <number|default>
                                  Largest mesh shown; room for the surfaces of CAD models
   view3d clear-cache              Remove the kept surfaces
+  helper show|enable|disable      The assistant of the WebUI, a language model on this computer
+  helper set-model|set-folder|set-runtime|set-idle-minutes <value|default>
   storage                         Guided storage location / verified migration
   storage show                    Inspect all workspace storage paths
   storage set-workspace-root <absolute-directory>
@@ -39,7 +41,7 @@ Tab completes commands; Up/Down recalls this session's history.
 Quoted paths are supported, e.g. storage set-results-root "D:\\Analysis Results".
 User passwords are requested privately and never added to command history.
 Use <group> --help for administration arguments. Account/owner/limit/solver/
-view3d changes apply while running. Storage/network changes require stop then start here.
+view3d/helper changes apply while running. Storage/network changes require stop then start here.
 stop/restart/exit refuse active work; --force explicitly terminates analyses.
 Queued jobs are preserved and held after restart; use jobs resume <workspace>.
 Ctrl+C clears a partial line; on an empty line it requests exit. Ctrl+D closes
@@ -162,7 +164,7 @@ class ServerConsole {
         try {
             if(['help','?','--help','-h'].includes(args[0]))return this.print(help);
             if(args[0]==='menu') {
-                const action=await this.ask('select',{message:'Server action',choices:['status','configure','users list','workspaces list','jobs list','jobs list --all','limits show','solver show','view3d show','storage',this.child?'stop':'start','exit'].map(value=>({name:value,value}))});
+                const action=await this.ask('select',{message:'Server action',choices:['status','configure','users list','workspaces list','jobs list','jobs list --all','limits show','solver show','view3d show','helper show','storage',this.child?'stop':'start','exit'].map(value=>({name:value,value}))});
                 return await this.execute(action);
             }
             if(args[0]==='configure') {
@@ -200,7 +202,7 @@ class ServerConsole {
                 if(args[0]==='exit'||args[0]==='quit'){this.closing=true;this.rl?.close();this.releaseInput?.();this.removeSignals();this.print('Console closed.');}
                 return;
             }
-            if(!['users','workspaces','limits','solver','view3d','storage','network','jobs'].includes(args[0]))throw Error('Unknown command. Type help.');
+            if(!['users','workspaces','limits','solver','view3d','helper','storage','network','jobs'].includes(args[0]))throw Error('Unknown command. Type help.');
             if(this.child)await this.rpc('command',args);
             else {
                 if(args[0]==='jobs')throw Error('Use start before managing jobs.');

@@ -91,7 +91,7 @@ class Conversation {
 }
 class Helper {
     // server: {baseURL, apiKey} of runtime.js. operate(name, input, permission, user): runs an operation of the server and
-    // gives {data, picture} or {error}. check3d(content): the problems the 3D solver finds in a draft.
+    // gives {data, picture} or {error}. check3d(content, user): the problems the 3D solver finds in a draft.
     constructor({ server, retrieval, operate, check3d, policy = new Policy(), approvals = new Approvals(), limits = {}, language = languageModel }) {
         this.limits = { ...LIMITS, ...limits };
         Object.assign(this, { retrieval, operate, check3d, policy, approvals });

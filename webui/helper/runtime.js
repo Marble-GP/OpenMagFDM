@@ -22,10 +22,11 @@ function argumentsOf({ model, port, context = 16384, gpuLayers = 'auto', threads
         ...(adapter ? ['--lora', adapter] : []), // An embedding needs its whole text in one physical batch (512 tokens unless set).
         ...(embedding ? ['--embeddings', '--batch-size', String(context), '--ubatch-size', String(context)] : ['--jinja'])];
 }
-async function start({ executable, startTimeoutMs = 180000, signal, spawn: run = spawn, ...options }) {
+async function start({ executable, startTimeoutMs = 180000, signal, onSpawn, spawn: run = spawn, ...options }) {
     const port = options.port ?? await freePort(), apiKey = crypto.randomBytes(24).toString('base64url');
     // The key goes through the environment: a command line can be read by other programs.
     const child = run(executable, argumentsOf({ ...options, port }), { env: { ...process.env, LLAMA_API_KEY: apiKey }, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    onSpawn?.(child);
     let log = '', failure = null;
     for (const stream of [child.stdout, child.stderr]) stream.on('data', data => { log = (log + data).slice(-65536); });
     child.on('error', e => { failure = e; });

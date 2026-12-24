@@ -321,6 +321,15 @@ test('edits change values and keep the rest', () => {
     applyEdits('', { edits: [{ path: '__proto__.polluted', value: true }] });
     assert.equal({}.polluted, undefined);
 });
+test('a number as a key of a mapping is found', () => {
+    assert.equal(applyEdits('materials:\n  1: {mu_r: 2}\n', { edits: [{ path: 'materials.1.mu_r', value: 3 }] }), 'materials:\n  1: {mu_r: 3}\n');
+});
+test('a renamed file keeps its extension, and an analysis may take a material library', async () => {
+    const tool = name => TOOLS.find(entry => entry.name === name), call = async (_, { id }) => ({ id, revision: REVISION });
+    await assert.rejects(tool('files_rename').prepare({ id: 'configs/a.yaml', targetId: 'configs/b' }, { call }), { code: 'INVALID_INPUT' });
+    assert.equal((await tool('files_rename').prepare({ id: 'results/run_1.5', targetId: 'results/b' }, { call })).targetId, 'results/b');
+    for (const name of ['analysis_start', 'analysis_check']) assert.deepEqual((await tool(name).prepare({ config: 'configs/a.yaml', library: 'libraries/l.yaml' }, { call })).library, { id: 'libraries/l.yaml', revision: REVISION });
+});
 test('the tools of the helper', () => {
     const names = offered(new Policy()).map(({ name }) => name);
     for (const name of ['files_delete', 'transfer_begin', 'backup_import', 'yaml_write']) assert.ok(!names.includes(name), name);

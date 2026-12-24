@@ -159,6 +159,22 @@ These set how many solver processes run at the same time, in all and in one
 workspace, and the OpenMP threads of each. In the resident console they apply at
 once. See [Operations](OPERATIONS.md#parallel-analyses).
 
+### Assistant
+
+```text
+helper show
+helper enable
+helper disable
+helper set-model <gemma-4-e2b|gemma-4-e4b|default>
+helper set-folder <absolute-directory|default>
+helper set-runtime <absolute-path-of-llama-server|default>
+helper set-idle-minutes <1-1440|default>
+```
+
+The assistant of the WebUI is off until it is enabled. In the resident console
+these apply at once and end an answer that is being written. The model itself is
+downloaded in the WebUI. See [Operations](OPERATIONS.md#assistant).
+
 ## 7. Storage (stop before changes)
 
 ```text

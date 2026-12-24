@@ -40,7 +40,8 @@ function set(document, path, value) {
             if (!isIndex(key)) throw error(`${path}: ${keys.slice(0, k).join('.')} is a list; ${key} should be a number from 0 to ${node.items.length}`);
             if (Number(key) > node.items.length) throw error(`${path}: ${keys.slice(0, k).join('.')} has ${node.items.length} entries`);
         }
-        const own = YAML.isSeq(node) ? Number(key) : key;
+        // The key 1 of a mapping is a number, not the text '1'.
+        const own = YAML.isSeq(node) || (isIndex(key) && !node.has(key) && node.has(Number(key))) ? Number(key) : key;
         if (last) { node.set(own, replacing(node.get(own, true), nodeOf(document, value))); return; }
         let next = node.get(own, true);
         if (YAML.isAlias(next)) throw error(`${path}: an alias cannot be changed`);

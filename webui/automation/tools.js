@@ -130,7 +130,7 @@ async function execute(name,input,actor,services) {
     if(!(await services.backend.workspaceEnabled?.(actor.user) ?? true)) fail('FORBIDDEN','Workspace is unassigned or disabled',403);
     const ws=new Workspace(services.base,actor.user,{guard:actor.guard,busy:id=>services.jobs.busy(actor.user,id)});
     switch(name) {
-        case 'workspace_status': return {workspace:actor.user,permissions:services.access.state.connections.find(c=>c.id===actor.id).permissions,jobs:services.jobs.list(actor.user),
+        case 'workspace_status': return {workspace:actor.user,permissions:actor.permissions??services.access.state.connections.find(c=>c.id===actor.id).permissions,jobs:services.jobs.list(actor.user),
             solver2d:{available:!!services.backend.solverStatus?.().available},solver3d:await services.solver3d.capabilities()};
         case 'files_list': return ws.list(input);
         case 'files_stat': return ws.describe(input.id);
@@ -156,7 +156,13 @@ async function execute(name,input,actor,services) {
             if(!ok)fail('INVALID_MODEL',error||'The model could not be read');
             return {id:input.id,...model};
         }
-        case 'files_rename': return ws.rename(input.id,input.targetId,input.revision);
+        case 'files_rename': {
+            const renamed=await ws.rename(input.id,input.targetId,input.revision);
+            // As on the Files page: the job of a result keeps leading to it.
+            if(/^results\/[^/]+$/.test(input.id))try {await services.jobs.renameResult?.(actor.user,input.id,input.targetId);}
+            catch {return {...renamed,warning:'The folder was renamed, but job history could not be updated.'};}
+            return renamed;
+        }
         case 'files_delete': return ws.remove(input.id,input.revision);
         case 'image_info': return services.images.info(ws,input.id);
         case 'image_process': return services.images.process(ws,input);

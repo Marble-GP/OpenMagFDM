@@ -344,6 +344,26 @@ use the separate `/mcp` listener. Old POST `/api/solve`, `/api/solve-stream`,
 compatibility; prefer `load-field`. `/api/get-material-image` returns 410 in
 shared mode; use workspace-scoped image routes.
 
+### Assistant
+
+| Method / path | Input / effect |
+|---|---|
+| `GET /api/helper/status` | Settings, models, what is installed, download progress |
+| `PUT /api/helper/settings` | `{enabled?,model?}`; administrator |
+| `POST` / `DELETE /api/helper/install` | Start / stop the download; administrator |
+| `DELETE /api/helper/models/:id` | Remove a downloaded model; administrator |
+| `GET /api/helper/manual?document=...&section=...` | A section of the manuals |
+| `POST /api/helper/chat` | `{userId,text,conversation?}`; a stream of events |
+| `POST /api/helper/decisions` | `{userId,conversation,decisions:{<request id>:true/false}}`; a stream of events |
+| `DELETE /api/helper/conversations/:id` | `{userId}`; forget a conversation |
+
+The streams are `text/event-stream`, one JSON object with a `type` in each
+`data:` line. The first event, `conversation`, has the id for the next message.
+`approval` events describe operations that wait for a decision; `waiting` ends the
+stream until then. Other streams end with `done`, `stopped` or `error`. Closing
+the connection stops the answer. While one is written, others get 409
+`HELPER_BUSY`.
+
 ## 11. Errors and retries
 
 | HTTP | Typical meaning | Action |

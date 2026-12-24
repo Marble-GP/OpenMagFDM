@@ -14,7 +14,7 @@ async function main() {
     const base = path.join(root,'app');
     await fs.mkdir(path.join(base,'webui'),{recursive:true});
     for(const file of ['launcher.js','server.js']) await fs.copyFile(path.join(repo,'webui',file),path.join(base,'webui',file));
-    for(const dir of ['automation','public']) await fs.cp(path.join(repo,'webui',dir),path.join(base,'webui',dir),{recursive:true});
+    for(const dir of ['automation','helper','public']) await fs.cp(path.join(repo,'webui',dir),path.join(base,'webui',dir),{recursive:true});
     for(const file of ['sample_config.yaml','general_materials.yaml']) await fs.copyFile(path.join(repo,file),path.join(base,file));
     const probe = net.createServer().listen(0,'127.0.0.1'); await once(probe,'listening');
     const port = probe.address().port; await new Promise(r=>probe.close(r));

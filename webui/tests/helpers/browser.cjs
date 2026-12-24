@@ -52,7 +52,7 @@ async function stop(child) { if(child.exitCode===null && child.signalCode===null
 async function application(repo, root, env) {
     const base=path.join(root,'app');await fs.mkdir(path.join(base,'webui'),{recursive:true});
     for(const file of ['server.js','launcher.js'])await fs.copyFile(path.join(repo,'webui',file),path.join(base,'webui',file));
-    for(const directory of ['automation','public'])await fs.cp(path.join(repo,'webui',directory),path.join(base,'webui',directory),{recursive:true});
+    for(const directory of ['automation','helper','public'])await fs.cp(path.join(repo,'webui',directory),path.join(base,'webui',directory),{recursive:true});
     for(const file of ['sample_config.yaml','general_materials.yaml'])await fs.copyFile(path.join(repo,file),path.join(base,file));
     const probe=net.createServer().listen(0,'127.0.0.1');await once(probe,'listening');const port=probe.address().port;await new Promise(resolve=>probe.close(resolve));
     const child=spawn(process.execPath,[path.join(base,'webui/launcher.js')],{cwd:base,windowsHide:true,env:{...process.env,PORT:String(port),LOCALAPPDATA:path.join(root,'private'),NODE_PATH:path.join(repo,'webui/node_modules'),...env},stdio:['ignore','pipe','pipe']});

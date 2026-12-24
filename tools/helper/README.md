@@ -1,12 +1,12 @@
 # Helper agent: development tools
 
 The helper answers questions about OpenMagFDM and prepares and runs analyses with a small language model on the user's
-computer. The model is exchangeable: everything talks to it through the OpenAI-compatible chat API. It is work in progress and
-not part of any release.
+computer. The model is exchangeable: everything talks to it through the OpenAI-compatible chat API. The helper itself is in
+`webui/helper`: `service.js` runs it in the server, `routes.js` is its API, `public/js/helper` its page.
 
 | Path | Purpose |
 |---|---|
-| `models.json` | the llama.cpp build and the models of the benchmarks, pinned by revision and SHA-256 |
+| `../../webui/helper/catalog.json` | the llama.cpp build and the models, pinned by revision and SHA-256; those with a tier are offered to users |
 | `fetch.cjs` | downloads them into a folder outside the repository |
 | `eval/cases/` | the questions: `faq`, `absent` (not in the manuals), `yaml`, `tool` |
 | `eval/score.cjs` | scores recorded answers, without a model |

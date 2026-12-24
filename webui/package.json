@@ -47,6 +47,7 @@
     "scripts": [
       "server.js",
       "automation/**/*.js",
+      "helper/**/*.js",
       "public/workspace-core.js",
       "public/yaml-intellisense.js",
       "node_modules/@modelcontextprotocol/server/dist/**/*.cjs",
@@ -54,7 +55,9 @@
       "node_modules/@jimp/**/*.js"
     ],
     "assets": [
-      "public/yaml-schema.json"
+      "public/yaml-schema.json",
+      "helper/catalog.json",
+      "helper/faq.yaml"
     ]
   },
   "allowScripts": {

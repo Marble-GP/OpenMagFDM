@@ -6,7 +6,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { createRequire } = require('node:module');
 const { load: loadCases } = require('./score.cjs');
-const list = require('../models.json');
+const list = require('../../../webui/helper/catalog.json');
 const root = path.join(__dirname, '..', '..', '..'), webui = path.join(root, 'webui');
 const yaml = createRequire(path.join(webui, 'package.json'))('js-yaml');
 const { Retrieval, load, notesOf } = require(path.join(webui, 'helper', 'retrieval.js'));

@@ -5,7 +5,7 @@ async function createFixture({exe,solver}={}){
     const repo=path.resolve(__dirname,'../..'),root=await fs.mkdtemp(path.join(await fs.realpath(os.tmpdir()),'omfdm-console-')),base=path.join(root,'app');
     await fs.mkdir(path.join(base,'webui'),{recursive:true});
     for(const name of ['launcher.js','server.js'])await fs.copyFile(path.join(repo,'webui',name),path.join(base,'webui',name));
-    for(const name of ['automation','public'])await fs.cp(path.join(repo,'webui',name),path.join(base,'webui',name),{recursive:true});
+    for(const name of ['automation','helper','public'])await fs.cp(path.join(repo,'webui',name),path.join(base,'webui',name),{recursive:true});
     for(const name of ['sample_config.yaml','general_materials.yaml'])await fs.copyFile(path.join(repo,name),path.join(base,name));
     const probe=net.createServer().listen(0,'127.0.0.1');await once(probe,'listening');const port=probe.address().port;await new Promise(r=>probe.close(r));
     const env={...process.env,PORT:String(port),HOME:path.join(root,'private'),LOCALAPPDATA:path.join(root,'private'),NODE_PATH:path.join(repo,'webui/node_modules'),OMP_NUM_THREADS:'2'};
