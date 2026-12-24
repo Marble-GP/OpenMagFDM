@@ -260,20 +260,25 @@ function createToolServer(invoke) {
     },input=>invoke(name,input,permission));
     return server;
 }
+// One operation with its permission and its audit record: {data, picture}, or {error} that may be shown to a client.
+async function operate(name,input,permission,actor,services) {
+    try {
+        actor.guard(permission);
+        const {picture,...data}=await execute(name,input,actor,services);
+        services.access.audit(actor,name,input.id||input.jobId||null);
+        return {data,picture};
+    } catch(e) {
+        const code=e instanceof WorkspaceError?e.code:(e.code==='ENOENT'?'NOT_FOUND':'OPERATION_FAILED');
+        services.access.audit(actor,name,input.id||input.jobId||null,code);
+        return {error:{code,message:e instanceof WorkspaceError?e.message:'Operation failed; check the input and local server diagnostics',...(e.applied?{applied:e.applied}:{})}};
+    }
+}
 function serverFor(actor,services) {
     return createToolServer(async(name,input,permission)=>{
-        try {
-            actor.guard(permission);
-            // a picture (PNG) goes into the answer as an image, not into its data
-            const {picture,...data}=await execute(name,input,actor,services);
-            services.access.audit(actor,name,input.id||input.jobId||null);
-            return {content:[{type:'text',text:JSON.stringify(data)},...(picture?[{type:'image',data:picture.toString('base64'),mimeType:'image/png'}]:[])],structuredContent:data};
-        } catch(e) {
-            const code=e instanceof WorkspaceError?e.code:(e.code==='ENOENT'?'NOT_FOUND':'OPERATION_FAILED');
-            const data={error:{code,message:e instanceof WorkspaceError?e.message:'Operation failed; check the input and local server diagnostics',...(e.applied?{applied:e.applied}:{})}};
-            services.access.audit(actor,name,input.id||input.jobId||null,code);
-            return {isError:true,content:[{type:'text',text:JSON.stringify(data)}],structuredContent:data};
-        }
+        const {data,picture,error}=await operate(name,input,permission,actor,services);
+        if(error)return {isError:true,content:[{type:'text',text:JSON.stringify({error})}],structuredContent:{error}};
+        // a picture (PNG) goes into the answer as an image, not into its data
+        return {content:[{type:'text',text:JSON.stringify(data)},...(picture?[{type:'image',data:picture.toString('base64'),mimeType:'image/png'}]:[])],structuredContent:data};
     });
 }
-module.exports={definitions,outputs,execute,createToolServer,serverFor,template,femSummary};
+module.exports={definitions,outputs,execute,operate,createToolServer,serverFor,template,femSummary};

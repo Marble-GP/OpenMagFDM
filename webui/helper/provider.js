@@ -20,6 +20,15 @@ const request = (url, { method, headers, body, signal }) => new Promise((resolve
     sent.end(body);
 });
 
+// What llama-server needs for thinking: false, true (without a limit) or the most tokens to think. Where the limit cuts a
+// thought off, the model reads THOUGHT_ENOUGH as its own last words and answers. Without thinking the limit is 0: the template's
+// switch alone does not keep Gemma 4 from thinking when a tool or a form of the answer is prescribed.
+const THOUGHT_ENOUGH = '\n\nThat is enough thinking. I answer now with what the given text says.\n';
+const thinkingOptions = thinking => ({
+    chat_template_kwargs: { enable_thinking: !!thinking },
+    ...(!thinking ? { thinking_budget_tokens: 0 } : Number.isInteger(thinking) ? { thinking_budget_tokens: thinking, reasoning_budget_message: THOUGHT_ENOUGH } : {})
+});
+
 // The tools of webui/automation/tools.js as function definitions.
 function functionsOf(definitions, z, names) {
     return definitions.filter(([name]) => !names || names.includes(name)).map(([name, , description, shape]) => {
@@ -59,7 +68,7 @@ class ChatProvider {
             model: this.model, messages, temperature, seed, max_tokens: maxTokens,
             ...(tools?.length ? { tools, tool_choice: toolChoice ?? 'auto' } : {}),
             ...(schema ? { response_format: { type: 'json_schema', json_schema: { name: 'answer', strict: true, schema } } } : {}),
-            chat_template_kwargs: { enable_thinking: thinking }
+            ...thinkingOptions(thinking)
         }, signal);
         const choice = data.choices?.[0], message = choice?.message;
         if (!message) throw error('HELPER_MODEL', 'The model server sent no answer');
@@ -74,4 +83,4 @@ class ChatProvider {
         return data.data.sort((a, b) => a.index - b.index).map(item => item.embedding);
     }
 }
-module.exports = { ChatProvider, functionsOf, toolCall };
+module.exports = { ChatProvider, functionsOf, toolCall, request, thinkingOptions, THOUGHT_ENOUGH };

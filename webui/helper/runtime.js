@@ -15,8 +15,9 @@ async function freePort() {
     await new Promise(resolve => server.close(resolve));
     return port;
 }
-function argumentsOf({ model, port, context = 16384, gpuLayers = 'auto', threads, embedding = false, idleSeconds, adapter }) {
-    return ['--model', model, '--host', '127.0.0.1', '--port', String(port), '--ctx-size', String(context), '--parallel', '1', '--gpu-layers', String(gpuLayers),
+function argumentsOf({ model, port, context = 16384, gpuLayers = 'auto', threads, embedding = false, idleSeconds, adapter, cacheMib = 512 }) {
+    // cacheMib: earlier prompts kept in memory. llama-server would take up to 8 GiB for them, more than the model itself.
+    return ['--model', model, '--host', '127.0.0.1', '--port', String(port), '--ctx-size', String(context), '--parallel', '1', '--cache-ram', String(cacheMib), '--gpu-layers', String(gpuLayers),
         '--offline', '--no-ui', ...(threads ? ['--threads', String(threads)] : []), ...(idleSeconds ? ['--sleep-idle-seconds', String(idleSeconds)] : []),
         ...(adapter ? ['--lora', adapter] : []), // An embedding needs its whole text in one physical batch (512 tokens unless set).
         ...(embedding ? ['--embeddings', '--batch-size', String(context), '--ubatch-size', String(context)] : ['--jinja'])];
