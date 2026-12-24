@@ -107,7 +107,7 @@ export function openPlotConfigModal() {
             html += `
                 <!-- Z-axis (colorscale) range -->
                 <div class="config-row">
-                    <label>Color scale:</label>
+                    <label>Colour scale:</label>
                     <input type="radio" name="zRange_${plotId}" value="auto" ${!config.zRange || config.zRange === 'auto' ? 'checked' : ''}
                            onchange="toggleRangeInputs('${plotId}', 'z', 'auto')">
                     <label>Auto</label>
@@ -123,7 +123,7 @@ export function openPlotConfigModal() {
 
                 <!-- Colorscale theme -->
                 <div class="config-row">
-                    <label>Color theme:</label>
+                    <label>Colour theme:</label>
                     ${plotColorPicker(plotId, config.colorscale)}
                 </div>
             `;

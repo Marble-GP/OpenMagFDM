@@ -1,13 +1,14 @@
 'use strict';
 const test=require('node:test'),assert=require('node:assert/strict'),fs=require('node:fs'),vm=require('node:vm');
-const {declarations,moduleScript,files:uiModules,load}=require('./helpers/ui-source.cjs');
+const {declarations,evaluate,moduleScript,files:uiModules,load}=require('./helpers/ui-source.cjs');
 function fixture(files) {
     const elements={fileManagerStatus:{},userFilesList:{},deleteSelectedUserFilesBtn:{},userFileSelectedCount:{},selectAllUserFiles:{}};
     for (const id of ['fileEditDialog','fileEditTitle','fileEditCategory','fileEditName','fileEditRenameField','fileEditDescriptionField','fileEditHelp','fileEditSave','fileEditCancel','fileEditClose','fileEditDiscard','fileEditNewName','fileEditDescription','fileEditStatus','fileManagerSearch']) elements[id]={value:'',dataset:{},hidden:false,setAttribute(k,v){this[k]=v;},focus(){this.focused=true;},setSelectionRange(){},showModal(){this.open=true;},close(){this.open=false;}};
-    const state={userId:'alice',userFiles:files,userFileSelection:new Set()};
+    const state={userId:'alice',userFiles:files,userFileSelection:new Set(),results:[]};
     const context=vm.createContext({AppState:state,document:{getElementById:id=>elements[id],querySelectorAll:()=>[],querySelector:()=>elements.fileEditCancel},console,AbortSignal,performance,
         WorkspaceCore:require('../public/workspace-core'),confirm:()=>true,fmtBytes:String,
         refreshResultsList:async()=>{},refreshConfigList:async()=>{},refreshImageList:async()=>{},clearFilePreview(){},recordMetric(){},Workbench:{refresh(){}},ResultImprovements:{syncDescription(){},rename(){}},setTimeout:fn=>{fn();}});
+    evaluate(context,'core/names.js');
     vm.runInContext(moduleScript('files/file-manager.js')+'\n'+declarations('escapeHtml','workspaceFileMeta','uploadModel'),context);
     return {context,state,elements};
 }
@@ -217,7 +218,7 @@ test('combined edit retries only the unsaved description after a successful rena
     await f.context.fileManagerEdit({closest:()=>({dataset:{category:'results',name:'old'}})});
     f.elements.fileEditNewName.value='new';f.elements.fileEditDescription.value='new notes';await f.context.saveFileEditor();
     assert.equal(f.elements.fileEditDialog.open,true);assert.equal(f.elements.fileEditName.textContent,'new');
-    assert.match(f.elements.fileEditStatus.textContent,/Name saved. Description was not saved/);
+    assert.match(f.elements.fileEditStatus.textContent,/The name is saved, the notes are not\. Description write failed\. Your/);
     failDescription=false;await f.context.saveFileEditor();
     assert.deepEqual(writes.map(w=>w.url),['/api/user-files/rename','/api/user-outputs/new/description','/api/user-outputs/new/description']);
     assert.equal(writes[0].body.revision,'file-r1');assert.equal(writes[2].body.expectedRevision,'notes-r1');
@@ -227,8 +228,11 @@ test('combined edit retries only the unsaved description after a successful rena
 test('3D models are listed with download and the 3D view, and an upload confirms a replacement',async()=>{
     const f=fixture([{category:'models',name:'motor.step'}]);
     const model=f.context.userFileHtml({category:'models',kind:'model',name:'motor.step',size:3}),result=f.context.userFileHtml({category:'results',kind:'result3d',name:'run',steps:2});
-    assert.match(model,/3D models/);assert.match(model,/fileManagerDownload/);for(const html of [model,result])assert.match(html,/fileManagerOpen\(this\)">Show in 3D</);
-    assert.match(result,/3D, 2 step/);assert.match(f.context.userFileHtml({category:'results',kind:'result',name:'run'}),/Preview/);
+    assert.match(model,/fileManagerDownload/);assert.doesNotMatch(result,/fileManagerDownload/);for(const html of [model,result])assert.match(html,/fileManagerOpen\(this\)">Show in 3D</);
+    assert.match(result,/run, 2 steps</);assert.match(result,/>3D, 0/);
+    const made=f.context.userFileHtml({category:'results',kind:'result',name:'output_webui_'+'0'.repeat(8)+'-0000-0000-0000-'+'0'.repeat(12),config:'<b>.yaml',finished:'2020-01-02T03:04:05',steps:1});
+    assert.match(made,/user-file-name">&lt;b&gt;\.yaml, 2 Jan 2020 03:04, 1 step</);
+    assert.match(f.context.userFileHtml({category:'results',kind:'result',name:'run'}),/Preview/);
     assert.match(f.context.fileRenameError({category:'models',name:'motor.step'},'motor.msh'),/extension/);
     assert.equal(f.context.fileRenameError({category:'models',name:'motor.step'},'motor2.STEP'),'');
     const calls=[],questions=[];let listed=0;

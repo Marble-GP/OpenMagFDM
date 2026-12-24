@@ -103,7 +103,7 @@ test('a page does not pull in the scripts of another page', () => {
     assert.deepEqual(modules.get('shell/helper-button.js').dynamic, ['helper/panel.js']);
     assert.deepEqual(outside('helper/panel.js', /^(pages|run|results|plots|files|view3d)\/|^config\/(?!documents)/), []);
     assert.deepEqual(outside('main.js', /^(pages|run|results|plots|files|helper)\/|^config\/(?!documents)/), []);
-    assert.deepEqual(outside('pages/config.js', /^(run|plots|files)\/|dashboard|load-result|playback/), []);
+    assert.deepEqual(outside('pages/config.js', /^(run|files)\/|^plots\/(?!plot-style)|dashboard|load-result|playback/), []);
     assert.deepEqual(outside('pages/run.js', /^(results|plots|files)\/|^config\/(?!documents)/), []);
     assert.deepEqual(outside('pages/results.js', /^(run|files)\/|^config\/(?!documents)/), []);
     assert.deepEqual(outside('pages/files.js', /^run\/(?!image-list)|^config\/(?!documents)|dashboard|load-result|playback/), []);

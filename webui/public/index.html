@@ -3,1171 +3,102 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>OpenMagFDM - Integrated Environment</title>
+    <title>OpenMagFDM</title>
 
     <!-- Scripts are ES modules: js/main.js starts the application, js/router.js loads the
          modules and libraries of a page on its first visit. -->
     <link rel="stylesheet" href="/vendor/gridstack.min.css" />
     <link rel="stylesheet" href="/vendor/gridstack-extra.min.css" />
 
-    <style>
-        * {
-            margin: 0;
-            padding: 0;
-            box-sizing: border-box;
-        }
-
-        body {
-            font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
-            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
-            min-height: 100vh;
-            padding: 20px;
-        }
-
-        .container {
-            max-width: 1800px;
-            margin: 0 auto;
-            background: white;
-            border-radius: 15px;
-            box-shadow: 0 20px 60px rgba(0, 0, 0, 0.3);
-            overflow: hidden;
-            display: flex;
-            flex-direction: column;
-            height: calc(100vh - 40px);
-        }
-
-        /* Header */
-        header {
-            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
-            color: white;
-            padding: 20px 30px;
-            text-align: center;
-        }
-
-        header h1 {
-            font-size: 2rem;
-            margin-bottom: 5px;
-        }
-
-        header p {
-            font-size: 0.9rem;
-            opacity: 0.9;
-        }
-
-        /* Tabs */
-        .tabs {
-            display: flex;
-            background: #f8f9fa;
-            border-bottom: 2px solid #dee2e6;
-        }
-
-        .tab {
-            flex: 1;
-            padding: 15px;
-            text-align: center;
-            cursor: pointer;
-            border: none;
-            background: #f8f9fa;
-            color: #495057;
-            font-size: 1rem;
-            font-weight: 500;
-            transition: all 0.3s ease;
-            border-bottom: 3px solid transparent;
-        }
-
-        .tab:hover {
-            background: #e9ecef;
-        }
-
-        .tab.active {
-            background: white;
-            color: #667eea;
-            border-bottom-color: #667eea;
-        }
-
-        /* Tab Content */
-        .tab-content {
-            display: none;
-            flex: 1;
-            overflow: auto;
-            padding: 20px;
-        }
-
-        .tab-content.active {
-            display: block;
-        }
-
-        /* Config Editor Tab */
-        .config-section {
-            max-width: 1200px;
-            margin: 0 auto;
-        }
-
-        .config-section h2 {
-            color: #667eea;
-            margin-bottom: 15px;
-            padding-bottom: 10px;
-            border-bottom: 2px solid #e9ecef;
-        }
-
-        .yaml-editor {
-            width: 100%;
-            height: 600px;
-            border: 1px solid #dee2e6;
-            border-radius: 5px;
-            font-size: 14px;
-        }
-
-        /* Ace Editor specific styles */
-        .ace_editor {
-            font-family: 'Monaco', 'Menlo', 'Ubuntu Mono', 'Consolas', monospace !important;
-            font-size: 14px !important;
-        }
-
-        .button-group {
-            margin-top: 15px;
-            display: flex;
-            gap: 10px;
-        }
-
-        button {
-            padding: 10px 20px;
-            border: none;
-            border-radius: 5px;
-            font-size: 1rem;
-            cursor: pointer;
-            transition: all 0.3s ease;
-        }
-
-        .btn-primary {
-            background: #667eea;
-            color: white;
-        }
-
-        .btn-primary:hover {
-            background: #5568d3;
-        }
-
-        .btn-secondary {
-            background: #6c757d;
-            color: white;
-        }
-
-        .btn-secondary:hover {
-            background: #5a6268;
-        }
-
-        .btn-danger {
-            background: #dc3545;
-            color: white;
-            border: none;
-            padding: 10px 20px;
-            border-radius: 5px;
-            cursor: pointer;
-            font-size: 1rem;
-            transition: background 0.3s;
-        }
-
-        .btn-danger:hover {
-            background: #c82333;
-        }
-
-        /* Run & Preview Tab */
-        .run-section {
-            max-width: 1400px;
-            margin: 0 auto;
-            display: grid;
-            grid-template-columns: 1fr 1fr;
-            gap: 20px;
-        }
-
-        .panel {
-            background: #f8f9fa;
-            padding: 20px;
-            border-radius: 10px;
-            border: 1px solid #dee2e6;
-        }
-
-        .panel h3 {
-            color: #667eea;
-            margin-bottom: 15px;
-            font-size: 1.2rem;
-        }
-
-        .file-upload {
-            border: 2px dashed #dee2e6;
-            border-radius: 5px;
-            padding: 30px;
-            text-align: center;
-            cursor: pointer;
-            transition: all 0.3s ease;
-        }
-
-        .file-upload:hover {
-            border-color: #667eea;
-            background: #f0f2ff;
-        }
-
-        .preview-image {
-            max-width: 100%;
-            max-height: 400px;
-            border-radius: 5px;
-            margin-top: 15px;
-        }
-
-        /* The input-image ruler wrapper must be a bounded viewport.  Without
-           an explicit min-content reset, the percentage-sized zoom stage can
-           feed the image's intrinsic dimensions back into the grid track,
-           making the preview grow on every layout pass. */
-        #inputImageRulerWrap {
-            width: 100%;
-            max-width: 100%;
-            min-width: 0;
-            min-height: 0;
-            grid-template-columns: 34px minmax(0, 1fr) !important;
-            grid-template-rows: 20px minmax(120px, 400px) !important;
-            overflow: hidden;
-        }
-        #inputImageRulerWrap > * {
-            min-width: 0;
-            min-height: 0;
-        }
-        #inputImageZoomContainer {
-            width: 100%;
-            min-width: 0;
-            min-height: 120px;
-            height: clamp(120px, 45vh, 400px);
-            max-height: 400px;
-        }
-        #inputImageZoomStage {
-            min-width: 0;
-            min-height: 0;
-            overflow: hidden;
-        }
-        #inputImageZoomStage > #uploadedImage {
-            display: block;
-            width: auto;
-            height: auto;
-            max-width: 100%;
-            max-height: 100%;
-            min-width: 0;
-            min-height: 0;
-        }
-
-        .result-grid {
-            display: grid;
-            grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
-            gap: 15px;
-            margin-top: 15px;
-        }
-
-        .result-plot {
-            background: white;
-            padding: 10px;
-            border-radius: 5px;
-            border: 1px solid #dee2e6;
-            height: 400px;
-            min-height: 300px;
-            max-height: 50vh;
-        }
-
-        /* Dashboard Tab */
-        .dashboard-container {
-            height: 100%;
-            display: flex;
-            flex-direction: row;
-        }
-
-        /* Widget Palette */
-        .widget-palette {
-            width: 280px;
-            background: white;
-            border-right: 1px solid #e0e0e0;
-            overflow-y: auto;
-            padding: 15px;
-            flex-shrink: 0;
-        }
-
-        .widget-palette h3 {
-            font-size: 1rem;
-            margin-bottom: 15px;
-            color: #667eea;
-            border-bottom: 2px solid #667eea;
-            padding-bottom: 8px;
-        }
-
-        .palette-section {
-            margin-bottom: 20px;
-        }
-
-        .palette-section-title {
-            font-size: 0.85rem;
-            font-weight: 600;
-            color: #666;
-            margin-bottom: 8px;
-            text-transform: uppercase;
-            letter-spacing: 0.5px;
-        }
-
-        .palette-item {
-            background: #f8f9fa;
-            border: 2px solid #dee2e6;
-            border-radius: 8px;
-            padding: 12px;
-            margin-bottom: 8px;
-            cursor: move;
-            transition: all 0.2s;
-            display: flex;
-            align-items: center;
-            gap: 8px;
-            user-select: none;
-        }
-
-        .palette-item:hover {
-            background: #e9ecef;
-            border-color: #667eea;
-            transform: translateY(-2px);
-            box-shadow: 0 4px 8px rgba(102, 126, 234, 0.2);
-        }
-
-        .palette-item.dragging {
-            opacity: 0.5;
-        }
-
-        .palette-icon {
-            font-size: 1.2rem;
-        }
-
-        .palette-name {
-            font-size: 0.9rem;
-            font-weight: 500;
-        }
-
-        /* Dashboard Canvas */
-        .dashboard-canvas {
-            flex: 1;
-            padding: 15px;
-            overflow: auto;
-            background: #f5f7fa;
-            display: flex;
-            flex-direction: column;
-        }
-
-        .dashboard-controls {
-            background: white;
-            padding: 15px;
-            border-radius: 8px;
-            margin-bottom: 15px;
-            display: flex;
-            gap: 10px;
-            flex-wrap: wrap;
-            align-items: center;
-            box-shadow: 0 2px 4px rgba(0,0,0,0.1);
-        }
-
-        .grid-stack {
-            flex: 1;
-            background: transparent;
-            min-height: 400px;
-        }
-
-        .grid-stack-item-content {
-            background: white;
-            border-radius: 8px;
-            box-shadow: 0 2px 8px rgba(0,0,0,0.1);
-            overflow: hidden;
-            display: flex;
-            flex-direction: column;
-            height: 100%;
-        }
-
-        .plot-header {
-            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
-            color: white;
-            padding: 10px 15px;
-            display: flex;
-            justify-content: space-between;
-            align-items: center;
-            font-weight: 600;
-            font-size: 0.9rem;
-        }
-
-        .plot-controls {
-            display: flex;
-            gap: 5px;
-        }
-
-        .plot-controls button {
-            background: rgba(255,255,255,0.2);
-            border: none;
-            color: white;
-            padding: 2px 8px;
-            border-radius: 3px;
-            cursor: pointer;
-            font-size: 0.85rem;
-        }
-
-        .plot-controls button:hover {
-            background: rgba(255,255,255,0.3);
-        }
-
-        .plot-container {
-            flex: 1;
-            overflow: auto;
-            padding: 10px;
-        }
-
-        .empty-canvas {
-            text-align: center;
-            padding: 60px 20px;
-            color: #999;
-        }
-
-        .empty-canvas-icon {
-            font-size: 4rem;
-            margin-bottom: 20px;
-        }
-
-        .empty-canvas-text {
-            font-size: 1.2rem;
-            margin-bottom: 10px;
-        }
-
-        .empty-canvas-hint {
-            font-size: 0.9rem;
-            color: #bbb;
-        }
-
-        /* Utility Classes */
-        .hidden {
-            display: none !important;
-        }
-
-        .status-message {
-            padding: 10px;
-            margin: 10px 0;
-            border-radius: 5px;
-            font-size: 0.9rem;
-        }
-
-        .status-success {
-            background: #d4edda;
-            color: #155724;
-            border: 1px solid #c3e6cb;
-        }
-
-        .status-error {
-            background: #f8d7da;
-            color: #721c24;
-            border: 1px solid #f5c6cb;
-        }
-
-        .status-warning {
-            background: #fff3cd;
-            color: #856404;
-            border: 1px solid #ffeeba;
-        }
-
-        .status-info {
-            background: #d1ecf1;
-            color: #0c5460;
-            border: 1px solid #bee5eb;
-        }
-
-        /* File Manager Styles */
-        .file-manager-container {
-            display: flex;
-            gap: 20px;
-            height: 100%;
-            overflow: hidden;
-        }
-
-        .file-list-panel {
-            flex: 0 0 600px;
-            max-width: 600px;
-            overflow-y: auto;
-            padding-right: 10px;
-        }
-
-        .file-preview-panel {
-            flex: 1;
-            background: #f8f9fa;
-            border-radius: 10px;
-            padding: 20px;
-            overflow-y: auto;
-        }
-
-        .btn-delete {
-            background: #dc3545;
-            color: white;
-            border: none;
-            padding: 8px 15px;
-            border-radius: 5px;
-            cursor: pointer;
-            font-size: 0.9rem;
-            transition: all 0.2s ease;
-        }
-
-        .btn-delete:hover {
-            background: #c82333;
-        }
-
-        .btn-delete:active {
-            background: #bd2130;
-        }
-
-        .btn-small {
-            padding: 5px 10px;
-            font-size: 0.8125rem;
-        }
-
-        .user-files-toolbar {
-            display: flex;
-            gap: 8px;
-            align-items: center;
-            flex-wrap: wrap;
-            margin-bottom: 12px;
-        }
-
-        .user-files-select-all {
-            display: inline-flex;
-            gap: 6px;
-            align-items: center;
-            padding: 7px 9px;
-            border: 1px solid #ced4da;
-            border-radius: 4px;
-            background: #fff;
-            cursor: pointer;
-            user-select: none;
-        }
-
-        .user-files-select-all input,
-        .user-file-checkbox {
-            width: 17px;
-            height: 17px;
-            margin: 0;
-            cursor: pointer;
-        }
-
-        .user-file-item {
-            background: #f8f9fa;
-            border: 1px solid #dee2e6;
-            border-radius: 6px;
-            padding: 11px 12px;
-            margin-bottom: 8px;
-            display: flex;
-            gap: 10px;
-            align-items: center;
-        }
-
-        .user-file-item:hover {
-            background: #eef4ff;
-            border-color: #90caf9;
-        }
-
-        .user-file-icon {
-            width: 30px;
-            text-align: center;
-            font-size: 1.15rem;
-        }
-
-        .user-file-info {
-            min-width: 0;
-            flex: 1;
-        }
-
-        .user-file-name {
-            font-weight: 600;
-            overflow-wrap: anywhere;
-        }
-
-        .user-file-meta {
-            color: #6c757d;
-            font-size: 0.8125rem;
-            margin-top: 3px;
-        }
-
-        .user-file-actions {
-            display: flex;
-            gap: 5px;
-            flex-wrap: wrap;
-            justify-content: flex-end;
-        }
-
-        .file-category-heading {
-            margin: 16px 0 7px;
-            padding-bottom: 5px;
-            border-bottom: 1px solid #dee2e6;
-            color: #495057;
-            font-size: 0.92rem;
-        }
-
-        /* Modal Styles */
-        .modal {
-            position: fixed;
-            top: 0;
-            left: 0;
-            width: 100%;
-            height: 100%;
-            background: rgba(0,0,0,0.5);
-            display: flex;
-            justify-content: center;
-            align-items: center;
-            z-index: 10000;
-        }
-
-        .modal-content {
-            background: white;
-            border-radius: 8px;
-            box-shadow: 0 4px 20px rgba(0,0,0,0.3);
-            display: flex;
-            flex-direction: column;
-        }
-
-        .modal-header {
-            display: flex;
-            justify-content: space-between;
-            align-items: center;
-            padding: 20px;
-            border-bottom: 1px solid #e0e0e0;
-        }
-
-        .modal-header h3 {
-            margin: 0;
-        }
-
-        .modal-body {
-            padding: 20px;
-            flex: 1;
-            overflow-y: auto;
-        }
-
-        .modal-footer {
-            padding: 15px 20px;
-            border-top: 1px solid #e0e0e0;
-            display: flex;
-            justify-content: flex-end;
-            gap: 10px;
-        }
-
-        .plot-config-item {
-            margin-bottom: 25px;
-            padding: 15px;
-            border: 1px solid #e0e0e0;
-            border-radius: 5px;
-            background: #f8f9fa;
-        }
-
-        .flux-filter-controls { border: 1px solid #cbd9e4; border-radius: 8px; padding: 12px; margin-top: 12px; min-width: 0; }
-        .flux-filter-controls legend { font-weight: 600; padding: 0 6px; }
-        .flux-filter-controls .config-row { flex-wrap: wrap; }
-        .flux-filter-controls select { max-width: 100%; }
-        .flux-filter-help { color: #526477; font-size: 13px; line-height: 1.5; margin: 8px 0; }
-        .flux-filter-error { color: #b42338; font-size: 13px; margin: 4px 0; }
-        .plot-config-item h4 {
-            margin: 0 0 15px 0;
-            color: #333;
-        }
-
-        .config-row {
-            display: flex;
-            align-items: center;
-            margin-bottom: 12px;
-            gap: 10px;
-        }
-
-        .config-row label {
-            min-width: 100px;
-            font-weight: 500;
-        }
-
-        .config-row input[type="radio"] {
-            margin-right: 5px;
-        }
-
-        .config-row input[type="number"] {
-            width: 100px;
-            padding: 5px;
-            border: 1px solid #ccc;
-            border-radius: 3px;
-        }
-
-        .config-row input[type="number"]:disabled {
-            background: #e9ecef;
-            color: #6c757d;
-        }
-
-        .config-row select {
-            padding: 5px 10px;
-            border: 1px solid #ccc;
-            border-radius: 3px;
-            background: white;
-        }
-
-        /* Custom Select Dropdown Styles */
-        .custom-select {
-            position: relative;
-            user-select: none;
-        }
-
-        .custom-select-trigger {
-            padding: 8px 12px;
-            border: 1px solid #dee2e6;
-            border-radius: 3px;
-            background: white;
-            cursor: pointer;
-            display: flex;
-            justify-content: space-between;
-            align-items: center;
-            min-height: 38px;
-        }
-
-        .custom-select-trigger:hover {
-            border-color: #adb5bd;
-        }
-
-        .custom-select.open .custom-select-trigger {
-            border-color: #007bff;
-        }
-
-        .custom-select-arrow {
-            font-size: 0.7em;
-            color: #6c757d;
-            transition: transform 0.2s;
-        }
-
-        .custom-select.open .custom-select-arrow {
-            transform: rotate(180deg);
-        }
-
-        .custom-select-options {
-            position: absolute;
-            top: 100%;
-            left: 0;
-            right: 0;
-            max-height: 300px;
-            overflow-y: auto;
-            background: white;
-            border: 1px solid #dee2e6;
-            border-radius: 3px;
-            box-shadow: 0 4px 6px rgba(0, 0, 0, 0.1);
-            z-index: 1000;
-            display: none;
-            margin-top: 2px;
-        }
-
-        .custom-select.open .custom-select-options {
-            display: block;
-        }
-
-        .custom-select-option {
-            padding: 10px 12px;
-            cursor: pointer;
-            transition: background-color 0.15s;
-        }
-
-        .custom-select-option:hover {
-            background-color: #f8f9fa;
-        }
-
-        .custom-select-option.selected {
-            background-color: #e7f3ff;
-        }
-
-        .custom-select-option-main {
-            font-size: 14px;
-            color: #212529;
-            margin-bottom: 2px;
-        }
-
-        .custom-select-option-description {
-            font-size: 13px;
-            color: #6c757d;
-            font-style: italic;
-        }
-
-        /* Library Manager Modal tabs */
-        .lib-tab {
-            background: none;
-            border: none;
-            padding: 8px 16px;
-            cursor: pointer;
-            border-bottom: 2px solid transparent;
-            font-size: 0.9rem;
-            color: #495057;
-        }
-        .lib-tab:hover { color: #667eea; }
-        .lib-tab-active {
-            border-bottom-color: #667eea;
-            color: #667eea;
-            font-weight: 600;
-        }
-        .lib-file-item {
-            padding: 7px 10px;
-            border-radius: 4px;
-            cursor: pointer;
-            font-size: 0.85rem;
-            word-break: break-all;
-        }
-        .lib-file-item:hover { background: #f0f4ff; }
-        .lib-file-item.active { background: #e8ecff; color: #3a4ecc; font-weight: 600; }
-
-        /* ============= Polar Preprocess Modal (v1.5) ============= */
-        .polar-preview-pane {
-            flex: 0 0 60%;
-            background: #222;
-            display: flex;
-            flex-direction: column;
-            align-items: stretch;
-            position: relative;
-            overflow: hidden;
-        }
-        .polar-view-tabs {
-            display: flex;
-            align-items: center;
-            gap: 4px;
-            padding: 6px 10px;
-            background: #1a1a1a;
-            border-bottom: 1px solid #333;
-            flex-shrink: 0;
-        }
-        .polar-view-tab {
-            padding: 4px 12px;
-            font-size: 0.82rem;
-            border: 1px solid #444;
-            background: #2a2a2a;
-            color: #ccc;
-            border-radius: 4px;
-            cursor: pointer;
-        }
-        .polar-view-tab:hover { background: #333; }
-        .polar-view-tab.polar-view-tab-active {
-            background: #667eea;
-            color: #fff;
-            border-color: #667eea;
-        }
-        .polar-preview-container {
-            position: relative;
-            flex: 1;
-            min-height: 0;
-            width: 100%;
-            display: flex;
-            align-items: center;
-            justify-content: center;
-            outline: none;
-            overflow: hidden;
-            /* Hard repaint boundary: without it, panning the transformed
-               zoom-stage can leave stale pixel rows/columns on the container
-               background (Chromium damage-tracking miss). */
-            contain: paint;
-        }
-        .polar-preview-container:focus {
-            box-shadow: inset 0 0 0 2px #667eea;
-        }
-        /* The zoom stage holds the image + overlay; CSS transform is applied
-           here so wheel-zoom and middle-button-drag-pan don't disturb the
-           outer container, and the SVG getScreenCTM() inversion still gives
-           correct image-pixel coords for handle hit-tests. */
-        .zoom-stage {
-            position: relative;
-            width: 100%;
-            height: 100%;
-            display: flex;
-            align-items: center;
-            justify-content: center;
-            transform-origin: 0 0;
-            transform: translate(0px, 0px) scale(1);
-            /* Phase E.1: image-rendering MUST live on the transformed
-               element (Chromium reads the property from the layer that
-               carries the transform, not from the <img> child). Both
-               the image and its zoom-stage parent receive the hint so
-               cascading the high-quality keyword wins everywhere. */
-            image-rendering: auto;
-            image-rendering: smooth;
-            image-rendering: high-quality;
-            /* Phase E.1: `will-change: transform` promoted the stage to
-               its own GPU layer; the layer was then rasterised at the
-               base scale and the GPU sampler subsequently upscaled the
-               raster with what amounted to a nearest filter on the
-               user's display. Removing the hint lets Chromium re-paint
-               at the current scale on every wheel-zoom, producing a
-               proper bicubic result at the cost of marginally slower
-               redraws (well within an interactive budget for the size
-               of preview images involved). */
-        }
-        .zoom-indicator {
-            position: absolute;
-            bottom: 6px;
-            right: 8px;
-            background: rgba(0,0,0,0.5);
-            color: #fff;
-            font-size: 0.8125rem;
-            padding: 2px 7px;
-            border-radius: 10px;
-            font-family: monospace;
-            pointer-events: none;
-            opacity: 0;
-            transition: opacity 0.25s;
-        }
-        .zoom-indicator.visible { opacity: 1; }
-        .panning { cursor: grabbing !important; }
-
-        /* ============ AA noise warning banner in Detect Colors modal ============ */
-        .noisy-banner {
-            display: flex !important;
-            gap: 12px;
-            align-items: center;
-            background: #fff3cd;
-            color: #856404;
-            border: 1px solid #ffeeba;
-            border-radius: 6px;
-            padding: 10px 12px;
-            margin-bottom: 12px;
-            font-size: 0.85rem;
-        }
-        .noisy-banner[style*="display: none"] { display: none !important; }
-        .noisy-banner-text { flex: 1; line-height: 1.45; }
-
-        /* ============ Uniform-colour Filter modal (Phase 5c.2) ============ */
-        .qfilter-pane {
-            flex: 0 0 60%;
-            background: #222;
-            display: flex;
-            align-items: center;
-            justify-content: center;
-            position: relative;
-            overflow: hidden;
-        }
-        .qfilter-control-pane {
-            flex: 0 0 40%;
-            overflow-y: auto;
-            background: #fff;
-            padding: 18px 20px;
-            font-size: 0.88rem;
-        }
-        .qfilter-section { margin-bottom: 14px; }
-        .qfilter-section h4 { margin: 0 0 6px 0; font-size: 0.88rem; color: #495057; }
-        .qfilter-slider-row {
-            display: grid;
-            grid-template-columns: 110px 1fr 60px;
-            gap: 8px;
-            align-items: center;
-            margin-bottom: 6px;
-        }
-        .qfilter-slider-row > label { font-size: 0.83rem; }
-        .qfilter-slider-row input[type=range] { width: 100%; }
-        .qfilter-slider-row input[type=number] { width: 100%; padding: 3px 5px; font-size: 0.83rem; }
-        #qfilterTargetChips {
-            display: flex;
-            flex-wrap: wrap;
-            gap: 5px;
-            min-height: 28px;
-        }
-        .qfilter-chip {
-            display: inline-flex;
-            align-items: center;
-            gap: 4px;
-            background: #f8f9fa;
-            border-radius: 4px;
-            padding: 3px 6px;
-            font-family: monospace;
-            font-size: 0.8125rem;
-        }
-        .qfilter-chip-swatch {
-            width: 16px; height: 16px;
-            border: 1px solid #ced4da;
-            border-radius: 2px;
-            flex-shrink: 0;
-        }
-        #qfilterStatus { font-size: 0.8125rem; color: #6c757d; min-height: 1.2em; }
-        #polarSourceImg,
-        #polarWarpImg {
-            max-width: 100%;
-            max-height: 100%;
-            object-fit: contain;
-            user-select: none;
-            -webkit-user-drag: none;
-            display: block;
-            background: #2a2a2a;
-            /* Phase D.6: at >2x CSS transform scale Chromium otherwise
-               falls back to a low-quality (nearest-neighbour-ish) sampler
-               when the stage is GPU-composited via will-change: transform,
-               producing a chunky pixelated look on CAD screenshots. The
-               progressive fallback chain pins us to bicubic / bilinear
-               instead, in priority order: high-quality (L4), smooth (L4),
-               auto (legacy). The last keyword that the engine recognises
-               wins, so older Chrome / Safari fall through to auto. */
-            image-rendering: auto;
-            image-rendering: smooth;
-            image-rendering: high-quality;
-        }
-        /* Phase D.6: same high-quality interpolation for the uniform-
-           colour filter preview which shares the same zoom-stage pattern. */
-        #qfilterPreviewImg {
-            image-rendering: auto;
-            image-rendering: smooth;
-            image-rendering: high-quality;
-        }
-        #polarOverlay {
-            position: absolute;
-            top: 0; left: 0;
-            width: 100%; height: 100%;
-            pointer-events: auto;
-            cursor: default;
-        }
-        #polarOverlay .handle {
-            cursor: grab;
-        }
-        #polarOverlay .handle:active { cursor: grabbing; }
-        #polarOverlay .handle-center { fill: #e53935; stroke: #fff; stroke-width: 1.5; }
-        #polarOverlay .handle-inner  { fill: #26c6da; stroke: #fff; stroke-width: 1.5; }
-        #polarOverlay .handle-outer  { fill: #9ccc65; stroke: #fff; stroke-width: 1.5; }
-        #polarOverlay .handle-theta  { fill: #ffb300; stroke: #fff; stroke-width: 1.5; }
-        #polarOverlay .guide-inner   { fill: none; stroke: #26c6da; stroke-width: 1.8; stroke-dasharray: 6,4; }
-        #polarOverlay .guide-airgap  { fill: none; stroke: #ffeb3b; stroke-width: 2.2; stroke-dasharray: 9,5; opacity: 0.9; }
-        #polarOverlay .guide-outer   { fill: none; stroke: #9ccc65; stroke-width: 2; }
-        #polarOverlay .guide-theta   { stroke: #ffb300; stroke-width: 1.8; }
-        #polarOverlay .guide-period  { stroke: rgba(255,255,255,0.35); stroke-width: 1; stroke-dasharray: 2,3; }
-        #polarOverlay .center-cross  { stroke: #e53935; stroke-width: 1.5; }
-        .polar-loading-overlay {
-            position: absolute;
-            top: 0; left: 0; right: 0; bottom: 0;
-            background: rgba(0,0,0,0.45);
-            color: #fff;
-            display: flex;
-            align-items: center;
-            justify-content: center;
-            font-size: 1.1rem;
-            display: none;
-        }
-        .polar-loading-overlay.active { display: flex; }
-
-        .polar-control-pane {
-            flex: 0 0 40%;
-            overflow-y: auto;
-            padding: 14px 16px;
-            background: #fafbfc;
-            border-left: 1px solid #e0e0e0;
-        }
-        .polar-section { margin-bottom: 14px; padding: 10px 12px; background: #fff; border-radius: 6px; border: 1px solid #e6e8eb; }
-        .polar-section-title { font-weight: 600; font-size: 0.88rem; color: #3a4ecc; margin-bottom: 6px; }
-        .polar-status-text { font-size: 0.82rem; color: #495057; line-height: 1.45; margin-bottom: 6px; }
-        .polar-input-grid {
-            display: grid;
-            grid-template-columns: 5em 1fr 2.2em;
-            gap: 4px 6px;
-            align-items: center;
-            font-size: 0.84rem;
-        }
-        .polar-input-grid label { color: #495057; }
-        .polar-input-grid input[type="number"] {
-            padding: 3px 6px;
-            border: 1px solid #ced4da;
-            border-radius: 3px;
-            font-size: 0.82rem;
-        }
-        .polar-input-grid .polar-unit { color: #868e96; font-size: 0.8125rem; }
-        .polar-mini-btn { padding: 4px 10px; font-size: 0.8125rem; margin-top: 6px; }
-        .polar-thumb-wrap {
-            position: relative;
-            width: 160px;
-            height: 160px;
-            background: #222;
-            border-radius: 4px;
-            display: flex;
-            align-items: center;
-            justify-content: center;
-        }
-        #polarPreviewThumb { display: block; max-width: 100%; max-height: 100%; }
-        .polar-dirty-badge {
-            position: absolute;
-            top: 4px; left: 4px;
-            background: #fff3cd;
-            color: #856404;
-            border: 1px solid #ffeaa7;
-            border-radius: 10px;
-            padding: 2px 8px;
-            font-size: 0.8125rem;
-            display: none;
-        }
-        .polar-dirty-badge.active { display: inline-block; }
-    </style>
+    <link rel="stylesheet" href="/theme.css">
     <link rel="stylesheet" href="/workspace.css">
-    <link rel="stylesheet" href="/mcp-panel.css">
+    <link rel="stylesheet" href="/tools.css">
     <link rel="stylesheet" href="/helper.css">
 </head>
 <body>
     <div class="container">
-        <!-- Header -->
         <header>
-            <div class="workspace-brand"><small>Magnetic analysis workspace</small><h1>OpenMagFDM</h1></div>
-            <div class="workspace-user">Field analysis<br>Workspace: <span id="userIdDisplay"></span></div>
+            <h1>OpenMagFDM</h1>
+            <div class="workspace-user" id="workspaceUser">Workspace <span id="userIdDisplay"></span></div>
         </header>
 
-        <!-- Tabs Navigation -->
-        <div class="tabs" role="tablist" aria-label="Analysis workflow">
-            <a class="tab" role="tab" id="nav-config" aria-controls="tab-config" aria-selected="false" data-tab="config" href="/config">01 · Configuration<small>YAML, materials & validation</small></a>
-            <a class="tab" role="tab" id="nav-run" aria-controls="tab-run" aria-selected="false" data-tab="run" href="/run">02 · Model & Run<small>Prepare inputs & calculate</small></a>
-            <a class="tab" role="tab" id="nav-jobs" aria-controls="tab-jobs" aria-selected="false" data-tab="jobs" href="/jobs">03 · Jobs<small>Queue, progress &amp; history</small></a>
-            <a class="tab" role="tab" id="nav-dashboard" aria-controls="tab-dashboard" aria-selected="false" data-tab="dashboard" href="/results">04 · Results<small>Fields, waveforms & inspection</small></a>
-            <a class="tab" role="tab" id="nav-view3d" aria-controls="tab-view3d" aria-selected="false" data-tab="view3d" href="/view3d">05 · 3D View<small>Models, meshes &amp; 3D fields</small></a>
-            <a class="tab" role="tab" id="nav-files" aria-controls="tab-files" aria-selected="false" data-tab="files" href="/files">06 · Files<small>Manage, import & export</small></a>
-            <a class="tab" role="tab" id="nav-integrations" aria-controls="tab-integrations" aria-selected="false" data-tab="integrations" href="/integrations">07 · Help &amp; Integrations<small>Local MCP connections &amp; activity</small></a>
-        </div>
-        <div class="workspace-context" aria-label="Current workspace context">
-            <strong id="workspaceConfig">Loading configuration…</strong>
-            <span id="workspaceSaved" role="status">Loading</span>
-            <span id="workspaceImage">No image selected</span>
-            <a id="workspaceRun" href="/jobs" onclick="switchTab('jobs'); return false;">Connecting…</a>
-            <span id="workspaceResult">No result loaded</span>
+        <!-- Pages of the work, then those that manage it -->
+        <nav class="tabs" role="tablist" aria-label="Pages" aria-orientation="vertical">
+            <a class="tab" role="tab" id="nav-config" aria-controls="tab-config" aria-selected="false" data-tab="config" href="/config">Configuration</a>
+            <a class="tab" role="tab" id="nav-run" aria-controls="tab-run" aria-selected="false" data-tab="run" href="/run">Model &amp; Run</a>
+            <a class="tab" role="tab" id="nav-jobs" aria-controls="tab-jobs" aria-selected="false" data-tab="jobs" href="/jobs">Jobs</a>
+            <a class="tab" role="tab" id="nav-dashboard" aria-controls="tab-dashboard" aria-selected="false" data-tab="dashboard" href="/results">Results</a>
+            <a class="tab" role="tab" id="nav-view3d" aria-controls="tab-view3d" aria-selected="false" data-tab="view3d" href="/view3d">3D View</a>
+            <a class="tab" role="tab" id="nav-files" aria-controls="tab-files" aria-selected="false" data-tab="files" href="/files">Files</a>
+            <a class="tab" role="tab" id="nav-integrations" aria-controls="tab-integrations" aria-selected="false" data-tab="integrations" href="/integrations">Help &amp; Integrations</a>
+        </nav>
+        <!-- What is open now. An empty part takes no room. -->
+        <div class="workspace-context" aria-label="What is open">
+            <strong id="workspaceConfig">Loading…</strong>
+            <span id="workspaceSaved" role="status"></span>
+            <span id="workspaceImage"></span>
+            <span id="workspaceResult"></span>
+            <a id="workspaceRun" href="/jobs" onclick="switchTab('jobs'); return false;"></a>
         </div>
 
         <div id="pageNotice" class="page-notice" role="status">Loading…</div>
         <div id="mcpExternalChanges" class="mcp-external" role="status" hidden></div>
 
-        <!-- Help and local agent connection management -->
         <div class="tab-content" id="tab-integrations">
-            <h2>Local agent connections</h2>
-            <p class="page-intro">MCP lets an agent operate this workspace. Connections stay on this PC; permissions never grant access to another user's files.</p>
+            <h2 class="visually-hidden">Help &amp; Integrations</h2>
+            <section class="panel" id="manuals" aria-labelledby="manualsHeading">
+                <h3 id="manualsHeading">Manuals</h3>
+                <p id="manualStatus" role="status"></p>
+                <ul id="manualList" class="manual-list"></ul>
+                <div id="manualReader" class="manual-reader" hidden>
+                    <nav aria-label="Contents"><a href="/integrations">All manuals</a><ul id="manualContents"></ul></nav>
+                    <article id="manualText" class="manual-text"></article>
+                </div>
+            </section>
+            <div id="integrationsRest">
+            <h3 class="page-heading">Connections of local agents</h3>
+            <p class="page-intro">With MCP, an agent on this PC can work in this workspace: read files, write configurations, start analyses. It can never reach the files of another user.</p>
             <div id="mcpMessage" role="status" aria-live="polite"></div>
-            <section class="workspace-card" id="mcpPairSection">
-                <h3>1. Pair this browser</h3>
-                <p>Copy the confirmation code from the OpenMagFDM server window. To retrieve a fresh code, run the same executable with <code>--mcp-admin-code</code>. Pairing only unlocks management; it does not enable MCP.</p>
+            <section class="panel" id="mcpPairSection">
+                <h3>Pair this browser</h3>
+                <p>Copy the confirmation code from the window of the OpenMagFDM server. For a new code, run the same executable with <code>--mcp-admin-code</code>. Pairing only opens the settings below; it does not switch MCP on.</p>
                 <form id="mcpPairForm" class="mcp-row"><label>Confirmation code <input id="mcpPairCode" type="password" autocomplete="off" required></label><label><input id="mcpRemember" type="checkbox"> Trust this browser for 30 days (private computer only)</label><button class="btn-primary" type="submit">Pair browser</button></form>
             </section>
             <div id="mcpManagement" hidden>
-                <section class="workspace-card">
-                    <h3>Local startup settings</h3>
-                    <p id="mcpBrowserStatus"></p><button id="mcpForgetBrowser" class="btn-secondary">Forget this browser</button>
-                    <p>Forgetting this browser does not revoke agent connections or stop analyses.</p>
-                    <p id="mcpSolverStatus" role="status"></p>
-                    <form id="mcpSolverForm" class="mcp-row"><label>Solver executable — full path <input id="mcpSolverPath" type="text" placeholder="Empty = automatic detection"></label><button type="submit" class="btn-primary">Save for next startup</button></form>
-                    <p>Automatic detection checks beside the server, build/Release, then build. SOLVER_PATH overrides this setting. Only select a trusted executable. Restart the server after saving, when no analyses are running.</p>
-                </section>
-                <section class="workspace-card">
-                    <h3>2. Enable local access</h3>
+                <section class="panel">
+                    <h3>Access</h3>
                     <p id="mcpListenerStatus" role="status"></p>
                     <form id="mcpSettingsForm" class="mcp-row"><label><input id="mcpEnabled" type="checkbox"> Enable MCP</label><label>Port <input id="mcpPort" type="number" min="1024" max="65535" value="3001" required></label><button class="btn-primary" type="submit">Apply</button></form>
-                    <p>ON/OFF is remembered after restart. Turning MCP OFF blocks agent access but keeps running analyses alive. Stop them explicitly below if needed.</p>
+                    <p>The setting is kept when the server restarts. Switching MCP off stops the access of agents, not the analyses that they have started; those are cancelled on the page Jobs.</p>
                 </section>
-                <section class="workspace-card">
-                    <h3>3. Create a connection</h3>
-                    <form id="mcpCreateForm"><div class="mcp-row"><label>Connection name <input id="mcpConnectionName" maxlength="80" required placeholder="Local analysis agent"></label><span>Assigned workspace: <strong id="mcpAssignedUser"></strong></span></div>
+                <section class="panel"><h3>Connections</h3><div id="mcpConnections"></div></section>
+                <section class="panel">
+                    <h3>New connection</h3>
+                    <form id="mcpCreateForm"><div class="mcp-row"><label>Name <input id="mcpConnectionName" maxlength="80" required placeholder="Local analysis agent"></label><span>Assigned workspace: <strong id="mcpAssignedUser"></strong></span></div>
                         <fieldset id="mcpPermissions"><legend>Allowed operations</legend></fieldset>
-                        <p class="mcp-warning">Delete permanently removes files, without a recycle bin or an approval dialog. Replace permits overwriting an unchanged revision. Grant these only when needed.</p>
+                        <p class="mcp-warning">“Permanently delete” removes files at once: there is no recycle bin and nobody is asked. “Replace existing files” allows overwriting. Allow these only when an agent needs them.</p>
                         <button type="submit" class="btn-primary">Create connection</button>
                     </form>
-                    <div id="mcpNewSecret" hidden><label>Token — shown only now. Store it in your client's secret/header settings, not in a URL.<textarea id="mcpToken" readonly rows="2" autocomplete="off"></textarea></label><button id="mcpHideSecret" class="btn-secondary">Clear token from this page</button></div>
+                    <div id="mcpNewSecret" hidden><label>Token, shown only now. Keep it in the secret or header settings of your client, not in a URL.<textarea id="mcpToken" readonly rows="2" autocomplete="off"></textarea></label><button id="mcpHideSecret" class="btn-secondary">Clear token from this page</button></div>
                 </section>
-                <section class="workspace-card"><h3>Connections</h3><div id="mcpConnections"></div></section>
-                <section class="workspace-card"><h3>4. Configure your client</h3><p>HTTP clients: use the local URL and an Authorization header with <code>Bearer &lt;token&gt;</code>. stdio clients: copy the command/arguments shown below. Keep OpenMagFDM running. A bridge does not start a second server or re-enable access.</p>
+                <section class="panel"><h3>Settings for your client</h3><p>Choose “Settings” at a connection, or create one: its settings appear here. A client that uses HTTP needs the local URL and an Authorization header with <code>Bearer &lt;token&gt;</code>; a client that uses stdio needs the command with its arguments. The server must stay running: the bridge does not start one.</p>
                     <textarea id="mcpSetup" readonly rows="8" aria-label="Client connection settings"></textarea><button id="mcpCopySetup" class="btn-secondary">Copy settings</button>
-                    <p>Use Test on a connection to exercise HTTP authentication and a read-only workspace request. Client-specific configuration files are never modified automatically.</p>
+                    <p>“Test” at a connection tries the sign-in over HTTP and reads the workspace. The files of your client are never changed.</p>
+                </section>
+                <section class="panel">
+                    <h3>This server</h3>
+                    <p id="mcpSolverStatus" role="status"></p>
+                    <form id="mcpSolverForm" class="mcp-row"><label class="grow">Solver executable, full path <input id="mcpSolverPath" type="text" placeholder="Empty: found automatically"></label><button type="submit" class="btn-primary">Save for the next start</button></form>
+                    <p>Found automatically beside the server, in build/Release, then in build. SOLVER_PATH has priority over this setting. Choose only an executable that you trust, and restart the server when no analysis is running.</p>
+                    <p id="mcpBrowserStatus"></p><button id="mcpForgetBrowser" class="btn-secondary">Forget this browser</button>
+                    <p>Agents and analyses go on when the browser is forgotten.</p>
                 </section>
             </div>
-            <section class="workspace-card"><h3>Workspace activity</h3><p>Saved-file changes are reported here. Your editor draft and current image are never replaced automatically. Reload a changed file explicitly; a stale save is rejected.</p><button id="mcpRefreshActivity" class="btn-secondary">Refresh activity</button><div id="mcpActivity" aria-live="polite"></div></section>
+            <section class="panel"><h3>Activity in this workspace</h3><p>What agents have done to the files. Your text in the editor and the image on the page are never replaced by it.</p><button id="mcpRefreshActivity" class="btn-secondary">Refresh</button><div id="mcpActivity" aria-live="polite"></div></section>
+            </div>
         </div>
         <div class="tab-content" id="tab-view3d">
+            <h2 class="visually-hidden">3D View</h2>
             <div class="view3d">
                 <div class="view3d-bar">
                     <label for="view3dSource">Show</label>
@@ -1231,8 +162,8 @@
                     <p id="view3dHint" class="view3d-hint">Choose a 3D result or a model file above. A finished 3D analysis is also opened by “Show in 3D” on the Jobs page.</p>
                 </div>
                 <div class="view3d-details" id="view3dDetails" hidden>
-                    <section class="workspace-card" id="view3dQuality" aria-labelledby="view3dQualityHeading">
-                        <h2 id="view3dQualityHeading">Mesh</h2>
+                    <section class="panel" id="view3dQuality" aria-labelledby="view3dQualityHeading">
+                        <h3 id="view3dQualityHeading">Mesh</h3>
                         <p id="view3dMeshText" class="page-intro"></p>
                         <div id="view3dQualityBody">
                             <div class="view3d-filter">
@@ -1243,12 +174,12 @@
                             </div>
                             <div id="view3dHistogram"></div>
                             <div id="view3dGroups"></div>
-                            <h3>Worst elements</h3>
+                            <h4>Worst elements</h4>
                             <div id="view3dWorst"></div>
                         </div>
                     </section>
-                    <section class="workspace-card" id="view3dRun" aria-labelledby="view3dRunHeading">
-                        <h2 id="view3dRunHeading">Analysis</h2>
+                    <section class="panel" id="view3dRun" aria-labelledby="view3dRunHeading">
+                        <h3 id="view3dRunHeading">Analysis</h3>
                         <dl id="view3dRunData" class="view3d-data"></dl>
                         <ul id="view3dWarnings" class="view3d-warnings"></ul>
                         <div id="view3dTorque"></div>
@@ -1257,14 +188,15 @@
             </div>
         </div>
         <div class="tab-content" id="tab-jobs">
-            <p class="page-intro">Analyses of workspace <strong id="jobsWorkspace"></strong>, started here or by a connected agent. They go on when this page is closed. <span id="jobsConnection" role="status"></span></p>
+            <h2 class="visually-hidden">Jobs</h2>
+            <p id="jobsConnection" role="status"></p>
             <div id="jobsMessage" class="jobs-message" role="status"></div>
             <div class="jobs-layout">
                 <div>
-                    <section class="workspace-card" aria-labelledby="jobsRunningHeading">
-                        <h2 id="jobsRunningHeading">Running <span id="jobsSlots" class="jobs-count"></span></h2>
+                    <section class="panel" aria-labelledby="jobsRunningHeading">
+                        <h3 id="jobsRunningHeading">Running <span id="jobsSlots" class="jobs-count"></span></h3>
                         <div id="jobsRunning"></div>
-                        <p id="jobsRunningEmpty">No analysis is running.</p>
+                        <p id="jobsRunningEmpty">No analysis is running. One that runs goes on when this page is closed.</p>
                         <details id="jobsSettings">
                             <summary>Analyses at the same time: <strong id="jobsSettingsSummary">…</strong></summary>
                             <form id="jobsSettingsForm" class="jobs-settings">
@@ -1276,9 +208,9 @@
                             <p id="jobsSettingsHint"></p>
                         </details>
                     </section>
-                    <section class="workspace-card" aria-labelledby="jobsWaitingHeading">
+                    <section class="panel" aria-labelledby="jobsWaitingHeading">
                         <div class="jobs-heading">
-                            <h2 id="jobsWaitingHeading">Queue <span id="jobsWaitingCount" class="jobs-count"></span></h2>
+                            <h3 id="jobsWaitingHeading">Queue <span id="jobsWaitingCount" class="jobs-count"></span></h3>
                             <button class="btn-secondary" id="jobsHold" hidden title="Waiting jobs do not start until the queue is resumed">Hold queue</button>
                             <button class="btn-primary" id="jobsResume" hidden>Resume queue</button>
                             <button class="btn-secondary" id="jobsCancelWaiting" hidden>Cancel all waiting</button>
@@ -1286,459 +218,341 @@
                         <ol id="jobsWaiting" class="jobs-waiting"></ol>
                         <p id="jobsWaitingEmpty">Nothing is waiting. Start analyses in Model &amp; Run; those beyond the limit wait here.</p>
                     </section>
-                    <section class="workspace-card" aria-labelledby="jobsFinishedHeading">
-                        <h2 id="jobsFinishedHeading">Finished</h2>
+                    <section class="panel" aria-labelledby="jobsFinishedHeading">
+                        <h3 id="jobsFinishedHeading">Finished</h3>
                         <div class="jobs-table-wrap" id="jobsFinishedTable" hidden><table class="jobs-table"><thead><tr><th>Analysis</th><th>Outcome</th><th>Finished</th><th>Actions</th></tr></thead><tbody id="analysisJobs"></tbody></table></div>
                         <p id="jobsFinishedEmpty">No finished jobs.</p>
                         <div class="button-group" id="jobsPager" hidden><button class="btn-secondary" id="jobsPrevious">Previous</button><span id="jobsPage" role="status"></span><button class="btn-secondary" id="jobsNext">Next</button></div>
-                        <div class="button-group"><label for="jobsHistoryPeriod">Delete records of finished jobs:</label>
+                        <div class="button-group"><label for="jobsHistoryPeriod">Delete the records of finished analyses:</label>
                             <select id="jobsHistoryPeriod"><option value="hour">Last hour</option><option value="day">Last 24 hours</option><option value="week">Last 7 days</option><option value="month">Last 30 days</option><option value="older-month">Older than 30 days</option><option value="all">All time</option></select>
                             <button class="btn-secondary" id="jobsClearHistory">Delete records…</button>
                         </div>
                     </section>
                 </div>
-                <section class="workspace-card jobs-log" id="jobLogPanel" aria-labelledby="jobLogTitle" hidden>
-                    <div class="jobs-heading"><h2 id="jobLogTitle">Log</h2><button class="btn-secondary" id="jobLogCopy">Copy</button><button class="btn-secondary" id="jobLogClose">Close</button></div>
+                <section class="panel jobs-log" id="jobLogPanel" aria-labelledby="jobLogTitle" hidden>
+                    <div class="jobs-heading"><h3 id="jobLogTitle">Log</h3><button class="btn-secondary" id="jobLogCopy">Copy</button><button class="btn-secondary" id="jobLogClose">Close</button></div>
                     <p id="jobDetails" role="status"></p>
                     <pre id="solverOutput" class="job-log" tabindex="0"></pre>
                 </section>
             </div>
         </div>
         <div class="tab-content" id="tab-config">
+            <h2 class="visually-hidden">Configuration</h2>
             <div class="config-section">
-                <h2>YAML Configuration</h2>
-                <p class="page-intro">Define the model, review inline diagnostics, then prepare the image in Model &amp; Run. Ctrl/Cmd + S saves your changes.</p>
-                <div class="button-group">
-                    <span id="configPickerLabel">Config File:</span>
+                <div class="page-bar">
+                    <span id="configPickerLabel" class="visually-hidden">Configuration file</span>
                     <div id="configSelectContainer" class="custom-select file-picker">
                         <button type="button" class="custom-select-trigger" id="configSelectTrigger" aria-haspopup="listbox" aria-expanded="false" aria-controls="configSelectOptions" aria-labelledby="configPickerLabel configSelectDisplay">
                             <span id="configSelectDisplay">sample_config.yaml</span>
-                            <span class="custom-select-arrow" aria-hidden="true">▼</span>
+                            <span class="custom-select-arrow" aria-hidden="true"></span>
                         </button>
                         <div class="custom-select-options" id="configSelectOptions" role="listbox" aria-labelledby="configPickerLabel"></div>
                     </div>
-                    <select id="configFileSelect" onchange="loadSelectedConfig()" hidden aria-label="Config File">
+                    <select id="configFileSelect" onchange="loadSelectedConfig()" hidden aria-label="Configuration file">
                         <option value="sample_config.yaml">sample_config.yaml</option>
                     </select>
-                    <button class="btn-danger" onclick="deleteConfig()">Delete</button>
-                    <button class="btn-primary" onclick="saveConfig()">Save</button>
-                    <button class="btn-secondary" onclick="saveConfigAs()">Save As...</button>
-                    <select id="template3dSelect" class="btn-secondary" aria-label="New 3D configuration" title="A new configuration for the 3D solver (experimental)" onchange="newFrom3dTemplate(this)">
-                        <option value="">New 3D configuration…</option>
-                        <option value="machine">Rotating machine from a section (runs as it is)</option>
-                        <option value="cad">Whole 3D CAD model (to fill in)</option>
-                    </select>
-                    <span style="margin-left: 12px; padding-left: 12px; border-left: 1px solid #dee2e6;
-                                display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap;">
-                        <button class="btn-secondary" onclick="openLibraryManager()">Material Library Manager</button>
-                        <!-- Backup import/export moved to the File Manager tab. -->
-                        <span id="activeLibraryBadge" style="display: none; background: #e3f2fd; border: 1px solid #90caf9;
-                              border-radius: 12px; padding: 3px 10px; font-size: 0.82rem; color: #1565c0; white-space: nowrap;">
-                            Library: <strong id="activeLibraryName"></strong>
-                            <button onclick="clearActiveLibrary()" style="background: none; border: none; cursor: pointer;
-                                    color: #1565c0; font-size: 0.9rem; margin-left: 4px; padding: 0;">×</button>
-                        </span>
-                    </span>
+                    <button class="btn-primary" onclick="saveConfig()" title="Ctrl or Cmd + S">Save</button>
+                    <details class="menu" id="configNew">
+                        <summary>New</summary>
+                        <div class="menu-panel">
+                            <button onclick="saveConfigAs()">Copy of this one…</button>
+                            <h3>3D (experimental)</h3>
+                            <button onclick="newFrom3dTemplate('machine')">Rotating machine from a section…</button>
+                            <button onclick="newFrom3dTemplate('cad')">Whole CAD model, to fill in…</button>
+                        </div>
+                    </details>
+                    <button class="btn-secondary" onclick="openLibraryManager()">Materials…</button>
+                    <span id="activeLibraryBadge" class="badge" style="display: none;">Library: <strong id="activeLibraryName"></strong>
+                        <button onclick="clearActiveLibrary()" class="btn-plain" aria-label="Do not use this material library">×</button></span>
+                    <details class="menu">
+                        <summary>More</summary>
+                        <div class="menu-panel">
+                            <button onclick="saveConfigAs()">Save as…</button>
+                            <button class="btn-danger" onclick="deleteConfig()">Delete this file…</button>
+                        </div>
+                    </details>
+                    <span id="configStatus" role="status"></span>
+                    <button class="btn-secondary page-bar-end" onclick="switchTab('run')">Go to Model &amp; Run</button>
                 </div>
-                <div class="editor-workspace">
-                    <div id="yamlEditor" class="yaml-editor" aria-label="Analysis YAML editor"></div>
-                    <aside class="problems-panel" aria-label="Configuration diagnostics">
-                        <h3>Problems <span id="problemCount"></span></h3>
-                        <p>Click an item to jump to its source. Formula values and external files still require solver-side checks.</p>
-                        <div id="workspaceProblems"></div>
-                        <button class="btn-primary" onclick="switchTab('run')">Review model &amp; run →</button>
-                    </aside>
-                </div>
-                <div id="configStatus" style="margin-top: 10px;"></div>
+                <details class="problems" id="problemsPanel" data-tone="ok">
+                    <summary><strong id="problemCount">No problems found</strong> <span id="problemFirst"></span></summary>
+                    <div id="workspaceProblems"></div>
+                    <p>Values of formulas and the files that the configuration names are checked by the solver only.</p>
+                </details>
+                <div id="yamlEditor" class="yaml-editor" aria-label="Analysis YAML editor"></div>
             </div>
         </div>
 
-        <!-- Tab 2: Run & Preview -->
         <div class="tab-content" id="tab-run">
-            <section class="workspace-card" aria-labelledby="reviewHeading">
-                <h2 id="reviewHeading">Execution review</h2>
-                <p id="workspaceReviewNote">Authored settings, before formula evaluation.</p>
-                <dl class="review-grid" id="workspaceReview"></dl>
-                <button class="btn-secondary" onclick="switchTab('config')">Edit configuration</button>
-            </section>
+            <h2 class="visually-hidden">Model &amp; Run</h2>
             <div class="run-section">
-                <!-- Left Panel of a 3D configuration: its model files -->
-                <div class="panel only-3d">
-                    <h3>3D model</h3>
+                <!-- A 3D configuration: its model files -->
+                <section class="panel only-3d" aria-labelledby="model3dHeading">
+                    <div class="page-bar">
+                        <h3 id="model3dHeading">3D model</h3>
+                        <button class="btn-secondary" onclick="document.getElementById('uploadModel3dInput').click()" title="A polygon section or part data (.json), a section image (.png, .jpg, .bmp), a CAD model (.step, .iges, .brep, .stl) or a Gmsh mesh (.msh)">Upload model or image…</button>
+                    </div>
                     <p class="page-intro">The files the configuration names, from this workspace's 3D models and images.</p>
                     <ul id="model3dFiles" class="jobs-waiting"></ul>
                     <p id="model3dEmpty" class="page-intro">The configuration names no model yet: section.polygons, section.image.file, section.cad.file, mesh_3d.cad or mesh_3d.msh.</p>
-                    <button class="btn-secondary" onclick="document.getElementById('uploadModel3dInput').click()" title="A polygon section or part data (.json), a section image (.png, .jpg, .bmp), a CAD model (.step, .iges, .brep, .stl) or a Gmsh mesh (.msh)">Upload model or image</button>
                     <input type="file" id="uploadModel3dInput" accept=".png,.jpg,.jpeg,.bmp,.json,.step,.stp,.iges,.igs,.brep,.stl,.msh" hidden onchange="uploadModel3d(this)">
                     <div id="model3dStatus"></div>
                     <div id="model3dContents"></div>
                     <p id="model3dSolver" class="page-intro"></p>
-                </div>
+                </section>
 
-                <!-- Left Panel: Image Upload -->
-                <div class="panel only-2d" id="inputImagePanel">
-                    <h3>Input Image</h3>
-                    <div style="margin-bottom: 10px;">
-                        <select id="imageSelect" style="width: 100%; padding: 8px; border: 1px solid #dee2e6; border-radius: 3px;">
-                            <option value="">Select uploaded image...</option>
+                <!-- A 2D configuration: its image -->
+                <section class="panel only-2d" id="inputImagePanel" aria-label="Input image">
+                    <div class="page-bar">
+                        <select id="imageSelect" aria-label="Input image" onchange="loadSelectedImage()">
+                            <option value="">Choose an image…</option>
                         </select>
+                        <button class="btn-secondary" onclick="document.getElementById('imageUpload').click()">Upload…</button>
+                        <details class="menu" id="imageMore" hidden>
+                            <summary>More</summary>
+                            <div class="menu-panel"><button class="btn-danger" onclick="deleteSelectedImage()">Delete this image…</button></div>
+                        </details>
+                        <span id="imageFacts" class="page-bar-end"></span>
                     </div>
-                    <div style="display: flex; gap: 10px; margin-bottom: 10px;">
-                        <button class="btn-secondary" style="flex: 1;" onclick="loadSelectedImage()">Load</button>
-                        <button class="btn-danger" style="flex: 1;" onclick="deleteSelectedImage()">Delete</button>
-                    </div>
-                    <div class="file-upload" onclick="document.getElementById('imageUpload').click()">
-                        <p>Click to upload new image</p>
-                        <p style="font-size: 0.8125rem; color: #6c757d; margin-top: 10px;">PNG format recommended</p>
-                    </div>
-                    <input type="file" id="imageUpload" accept="image/*" style="display: none;" onchange="handleImageUpload(event)">
+                    <button type="button" class="file-upload" id="imageDrop" onclick="document.getElementById('imageUpload').click()">
+                        <strong>Upload the section of your model</strong>
+                        <span>One colour for each material. A PNG drawn without smoothed edges works best.</span>
+                    </button>
+                    <input type="file" id="imageUpload" accept="image/*" hidden onchange="handleImageUpload(event)">
                     <!-- Zoomable input-image viewer with pixel rulers. The wrapper's
                          visibility is synced to the img's 'hidden' class by
-                         initInputImageViewer() (a MutationObserver), so the many
-                         existing show/hide call sites keep working untouched. -->
-                    <div id="inputImageRulerWrap" style="display: none; grid-template-columns: 34px 1fr; grid-template-rows: 20px 1fr; margin-top: 15px;">
-                        <div style="background: #f1f3f5; border: 1px solid #dee2e6; border-right: none; border-bottom: none; border-top-left-radius: 5px;"></div>
-                        <canvas id="inputImageRulerTop" style="width: 100%; height: 20px; display: block; border: 1px solid #dee2e6; border-left: none; border-bottom: none; border-top-right-radius: 5px; background: #f8f9fa;"></canvas>
-                        <canvas id="inputImageRulerLeft" style="width: 34px; height: 100%; display: block; border: 1px solid #dee2e6; border-top: none; border-right: none; border-bottom-left-radius: 5px; background: #f8f9fa;"></canvas>
+                         initInputImageViewer() (a MutationObserver). -->
+                    <div id="inputImageRulerWrap" style="display: none;">
+                        <div class="ruler-corner"></div>
+                        <canvas id="inputImageRulerTop"></canvas>
+                        <canvas id="inputImageRulerLeft"></canvas>
                         <!-- contain:paint gives the browser a hard repaint boundary so
                              panning the transformed stage cannot leave stale pixel
-                             rows/columns on the container background; the image keeps
-                             SQUARE corners here (the .preview-image 5px border-radius
-                             gets magnified by the zoom transform and its rounded clip
-                             also triggered the repaint-residue bug). -->
-                        <div id="inputImageZoomContainer" tabindex="0"
-                             title="Wheel: zoom · Middle-button drag: pan · Double-click: reset"
-                             style="position: relative; overflow: hidden; contain: paint; min-height: 120px; background: #fafafa; border: 1px solid #dee2e6;">
+                             rows/columns on the container background. -->
+                        <div id="inputImageZoomContainer" tabindex="0" title="Wheel: zoom. Middle button: move. Double-click: reset.">
                             <div class="zoom-stage" id="inputImageZoomStage">
-                                <img id="uploadedImage" class="preview-image hidden" alt="Uploaded image" draggable="false" style="margin-top: 0; border-radius: 0;">
+                                <img id="uploadedImage" class="hidden" alt="Input image" draggable="false">
                             </div>
                             <div class="zoom-indicator" id="inputImageZoomIndicator">100%</div>
                         </div>
                     </div>
-                    <!-- AA-noise warning. Populated by checkInputImageNoise()
-                         on every image upload / load. Hidden when uniqueColors
-                         is below the threshold. -->
-                    <div id="inputImageNoiseBanner" class="noisy-banner" style="display: none;">
+                    <!-- AA-noise warning. Populated by checkInputImageNoise() on every image upload / load. -->
+                    <div id="inputImageNoiseBanner" class="noisy-banner" hidden>
                         <div class="noisy-banner-text">
-                            <strong>⚠ The image may contain a lot of noise due to anti-aliasing.</strong>
-                            <span id="inputImageNoiseBannerDetail"></span>
-                            Applying the color uniformization filter can improve analysis quality.
+                            <strong>Smoothed edges.</strong> <span id="inputImageNoiseBannerDetail"></span>
+                            Clean up its colours, so that every pixel belongs to a material.
                         </div>
-                        <button class="btn-primary" onclick="openQuantizeFilterModal()"
-                                style="padding: 6px 12px; white-space: nowrap;">
-                            Open Filter
-                        </button>
+                        <button class="btn-secondary" onclick="openQuantizeFilterModal()">Clean up colours…</button>
                     </div>
-                    <button class="btn-secondary" id="detectColorsBtn"
-                            onclick="detectColors()"
-                            style="width: 100%; margin-top: 10px; display: none;">
-                        Detect Colors &amp; Generate YAML Template
-                    </button>
-                    <button class="btn-secondary" id="quantizeFilterBtn"
-                            onclick="openQuantizeFilterModal()"
-                            style="width: 100%; margin-top: 6px; display: none;">
-                        Apply Color Uniformization Filter
-                    </button>
-                    <button class="btn-secondary" id="polarizeBtn"
-                            onclick="openPolarPreprocessModal()"
-                            style="width: 100%; margin-top: 6px; display: none;">
-                        Polarize Cross-Section
-                    </button>
-                    <button class="btn-secondary" id="cartesianTemplateBtn"
-                            onclick="insertCartesianTemplate()"
-                            style="width: 100%; margin-top: 6px; display: none;"
-                            title="Generate a Cartesian (linear-motor / unwrapped-strip) YAML template directly from this image — no polar detection needed. Emits mesh, periodic-travel / Dirichlet-stack boundary conditions, a commented linear-slide transient skeleton, and the solver defaults.">
-                        Cartesian / Linear Template
-                    </button>
-                    <button class="btn-secondary" id="magPreviewBtn"
-                            onclick="openMagnetizationPreviewModal()"
-                            style="width: 100%; margin-top: 6px; display: none;"
-                            title="Overlay magnetisation vector arrows on the loaded image, computed from the current YAML's materials + magnetization blocks (active material library resolves any preset references).">
-                        Preview Magnetization
-                    </button>
-                    <button class="btn-secondary" id="imagePropsBtn"
-                            onclick="openImagePropertiesModal()"
-                            style="width: 100%; margin-top: 6px; display: none;"
-                            title="Inspect the loaded image: pixel & physical dimensions, colour statistics matched against the current YAML's materials, and a polar / cartesian coordinate-transform preview. Missing YAML fields fall back to sensible defaults.">
-                        Image Properties
-                    </button>
-                </div>
+                    <div class="image-tools" id="imageTools" hidden>
+                        <button class="btn-secondary" id="detectColorsBtn" onclick="detectColors()">Find colours and write YAML…</button>
+                        <button class="btn-secondary" id="quantizeFilterBtn" onclick="openQuantizeFilterModal()" title="Turn the blended colours of smoothed edges into those of the materials">Clean up colours…</button>
+                        <button class="btn-secondary" id="polarizeBtn" onclick="openPolarPreprocessModal()" title="Turn the cross-section of a rotating machine into an image of r and θ, for polar coordinates">Unroll to polar…</button>
+                        <button class="btn-secondary" id="cartesianTemplateBtn" onclick="insertCartesianTemplate()"
+                                title="Write a Cartesian configuration for this image, such as a linear motor or an unrolled strip: mesh, boundaries, a sliding motion as a comment and the solver settings">Write a linear template</button>
+                        <button class="btn-secondary" id="magPreviewBtn" onclick="openMagnetizationPreviewModal()"
+                                title="Draw the magnetization of the configuration's materials as arrows over the image">Show magnetization…</button>
+                        <button class="btn-secondary" id="imagePropsBtn" onclick="openImagePropertiesModal()"
+                                title="Size in pixels and millimetres, the share of each colour and its material, and a view in the other coordinates">Image details…</button>
+                    </div>
+                </section>
 
-                <!-- Right Panel: Solver Control -->
-                <div class="panel">
-                    <h3>Solver Control</h3>
-                    <p class="page-intro only-2d">Run with the saved inputs, then open Results to load data and explore plots.</p>
-                    <p class="page-intro only-3d">Check the configuration, look at the mesh, then run.</p>
-                    <button class="btn-secondary only-2d" onclick="ResultsWorkspace.chooseResult()">Open Results / load data</button>
-
-                    <div class="button-group" style="margin-top: 15px;">
-                        <button class="btn-secondary only-3d" onclick="checkModel3d()" id="checkModel3dBtn" title="Read the configuration and its files as the solver does, without a run">Check configuration</button>
+                <section class="panel run-card" aria-labelledby="runHeading">
+                    <h3 id="runHeading">Run <span id="runConfig"></span></h3>
+                    <p id="workspaceReviewNote" class="run-note" hidden></p>
+                    <dl class="facts" id="workspaceReview"></dl>
+                    <div class="run-buttons">
+                        <button class="btn-secondary only-3d" onclick="checkModel3d()" id="checkModel3dBtn" title="Read the configuration and its files as the solver does, without a run">Check</button>
                         <button class="btn-secondary only-3d" onclick="runMeshOnly()" id="meshOnlyBtn" title="Build and check the mesh and estimate the memory; no fields">Mesh only</button>
-                        <button class="btn-primary" onclick="runSolver()" id="solverBtn">Run Solver</button>
+                        <button class="btn-primary" onclick="runSolver()" id="solverBtn">Run</button>
                     </div>
-                    <div id="solverStatus"></div>
+                    <div id="solverStatus" role="status"></div>
                     <div id="runJobs"></div>
-                    <p id="model3dResult" class="only-3d"></p>
                     <div id="model3dCheck" class="only-3d"></div>
-                    <p><span id="jobsOverview" role="status">Connecting to the job service…</span> <a href="/jobs" onclick="switchTab('jobs'); return false;">Queue, logs and finished jobs</a></p>
+                    <div id="lastRun" class="last-run" hidden></div>
+                    <p id="jobsOverview" role="status"></p>
                     <p id="jobsResultNotice" role="status"></p>
-                </div>
+                </section>
 
-                <!-- Results Preview (Full Width) -->
-                <div class="panel only-2d" style="grid-column: 1 / -1;">
-                    <h3>Quick Preview</h3>
+                <!-- The first step of the loaded result -->
+                <section class="panel run-result" id="resultPreview" aria-labelledby="previewTitle" hidden>
+                    <h3 id="previewTitle">Result</h3>
                     <div class="result-grid" id="previewGrid">
                         <div class="result-plot" id="previewPlot1"></div>
                         <div class="result-plot" id="previewPlot2"></div>
                         <div class="result-plot" id="previewPlot3"></div>
                     </div>
-                </div>
-
-                <!-- Log Output (Full Width) -->
-                <div class="panel" style="grid-column: 1 / -1; display: none;" id="logPanel">
-                    <h3>Solver Log</h3>
-                    <div id="logOutput" style="background: #f8f9fa; padding: 10px; border-radius: 5px; font-family: monospace; font-size: 0.85rem; max-height: 300px; overflow-y: auto; white-space: pre-wrap;"></div>
-                </div>
+                    <details id="logPanel" hidden><summary>Solver log</summary><pre id="logOutput" class="job-log" tabindex="0"></pre></details>
+                </section>
             </div>
         </div>
 
-        <!-- Tab 3: Dashboard -->
         <div class="tab-content" id="tab-dashboard">
-            <section class="workspace-card results-source" aria-labelledby="resultsHeading">
-                <h2 id="resultsHeading">Results</h2>
-                <p>1. Choose a result and load it. 2. Add a plot. 3. Change the field step or explore the timeline.</p>
-                <div class="results-loader">
-                    <div class="results-picker">
-                        <label id="resultPickerLabel">Result to load</label>
-                        <div id="resultSelectContainer" class="custom-select file-picker">
-                            <button type="button" class="custom-select-trigger" id="resultSelectTrigger" aria-haspopup="listbox" aria-expanded="false" aria-controls="resultSelectOptions" aria-labelledby="resultPickerLabel resultSelectDisplay">
-                                <span id="resultSelectDisplay">Select result...</span>
-                                <span class="custom-select-arrow" aria-hidden="true">▼</span>
-                            </button>
-                            <div class="custom-select-options" id="resultSelectOptions" role="listbox" aria-labelledby="resultPickerLabel"></div>
-                        </div>
-                        <select id="resultSelect" style="display: none;" aria-label="Result to load">
-                            <option value="">Select result...</option>
-                        </select>
-                    </div>
-                    <button class="btn-primary" id="loadResultBtn" onclick="loadSelectedResult()" disabled>Load selected</button>
-                    <button class="btn-secondary" id="refreshResultListBtn" onclick="refreshResultsList()">Refresh list</button>
-                    <button class="btn-secondary" id="reloadResultBtn" onclick="reloadLoadedResult()" disabled>Reload loaded data</button>
+            <h2 class="visually-hidden">Results</h2>
+            <div class="page-bar">
+                <span id="resultPickerLabel" class="visually-hidden">Result</span>
+                <div id="resultSelectContainer" class="custom-select file-picker">
+                    <button type="button" class="custom-select-trigger" id="resultSelectTrigger" aria-haspopup="listbox" aria-expanded="false" aria-controls="resultSelectOptions" aria-labelledby="resultPickerLabel resultSelectDisplay">
+                        <span id="resultSelectDisplay">Choose a result</span>
+                        <span class="custom-select-arrow" aria-hidden="true"></span>
+                    </button>
+                    <div class="custom-select-options" id="resultSelectOptions" role="listbox" aria-labelledby="resultPickerLabel"></div>
                 </div>
-                <p id="resultSelectionHint">Selecting a result does not change the plots until you load it.</p>
-                <p id="resultLoadStatus" role="status" aria-live="polite"></p>
-                <section id="resultMemoEditor" class="result-notes" hidden aria-labelledby="resultMemoLabel">
-                    <div class="result-notes-heading"><div><label id="resultMemoLabel" for="resultMemoText">Description</label><p id="resultMemoTitle"></p></div><span class="result-notes-badge" id="resultMemoBadge">Loading</span></div>
-                    <textarea id="resultMemoText" rows="4" maxlength="32768" placeholder="Add context, observations, or notes about this result…" oninput="ResultImprovements.changed()" disabled></textarea>
-                    <div class="result-notes-footer"><span id="resultMemoStatus" role="status" aria-live="polite"></span><div class="button-group">
-                        <button id="resultMemoReload" class="btn-secondary" onclick="ResultImprovements.requestReload()">Reload description</button>
-                        <button id="resultMemoSave" class="btn-primary" onclick="ResultImprovements.save()" disabled>Save description</button>
-                    </div></div>
-                    <div id="resultMemoDiscard" class="file-edit-discard" hidden><p>Reload and discard your unsaved description?</p><div class="button-group"><button class="btn-secondary" onclick="ResultImprovements.keepEditing()">Keep editing</button><button class="btn-danger" onclick="ResultImprovements.requestReload(true)">Discard and reload</button></div></div>
-                    <div class="result-notes-source"><a id="resultOriginalInput" target="_blank" rel="noopener">Original input image (initial state)</a></div>
-                </section>
-                <dl class="results-current">
-                    <div><dt>Loaded result</dt><dd id="loadedResultName">None</dd></div>
-                    <div><dt>Coordinates</dt><dd id="loadedResultCoordinates">—</dd></div>
-                    <div><dt>Requested field step</dt><dd id="loadedResultStep">—</dd></div>
-                </dl>
-                <p class="results-step-hint">Each plot identifies its data source below its title. Timelines show the available series, not just the selected field step. Use Reload loaded data to fetch progress from a running analysis.</p>
-                <details id="resultDisplayOptions" hidden>
-                    <summary>Display options &amp; data format</summary>
-                    <div id="resultMetaBadge"></div>
-                    <div id="polarControls" style="display: none;">
-                        <label><input type="checkbox" id="polarAspectLocked" checked onchange="togglePolarAspectLock(this.checked)"> Lock aspect ratio (XY)</label>
-                        <label><input type="checkbox" id="polarCartesianTransform" onchange="toggleCartesianTransform()"> Cartesian Transform (Arc/Donut view)</label>
-                        <label><input type="checkbox" id="polarFullModel" onchange="toggleFullModel()"> Full Model (×<span id="fullModelMultiplier">N</span>)</label>
-                        <div id="polarInfo"></div>
+                <select id="resultSelect" hidden aria-label="Result">
+                    <option value="">Select result...</option>
+                </select>
+                <button class="btn-secondary" id="resultNotes" aria-expanded="false" aria-controls="resultMemoEditor" onclick="ResultImprovements.toggle()" hidden>Notes</button>
+                <button class="btn-secondary" id="reloadResultBtn" onclick="reloadLoadedResult()" title="Read this result again, for the new steps of an analysis that still runs" disabled>Reload</button>
+                <span id="resultLoadStatus" role="status" aria-live="polite"></span>
+                <button class="btn-secondary" id="resultListRetry" onclick="refreshResultsList()" hidden>Try again</button>
+            </div>
+            <section id="resultMemoEditor" class="result-notes" hidden aria-labelledby="resultMemoLabel">
+                <div class="result-notes-heading"><div><label id="resultMemoLabel" for="resultMemoText">Notes</label><p id="resultMemoTitle"></p></div><span class="badge" id="resultMemoBadge">Loading</span></div>
+                <textarea id="resultMemoText" rows="4" maxlength="32768" placeholder="What this result is about, what you saw" oninput="ResultImprovements.changed()" disabled></textarea>
+                <div class="result-notes-footer"><a id="resultOriginalInput" target="_blank" rel="noopener">Original input image (initial state)</a><span id="resultMemoStatus" role="status" aria-live="polite"></span><div class="button-group">
+                    <button id="resultMemoReload" class="btn-secondary" onclick="ResultImprovements.requestReload()">Reload notes</button>
+                    <button id="resultMemoSave" class="btn-primary" onclick="ResultImprovements.save()" disabled>Save notes</button>
+                </div></div>
+                <div id="resultMemoDiscard" class="file-edit-discard" hidden><p>Reload and discard your unsaved notes?</p><div class="button-group"><button class="btn-secondary" onclick="ResultImprovements.keepEditing()">Keep editing</button><button class="btn-danger" onclick="ResultImprovements.requestReload(true)">Discard and reload</button></div></div>
+            </section>
+            <div class="dashboard-controls">
+                <div id="stepControls" hidden>
+                    <button id="playBtn" class="btn-primary" onclick="playAnimation()">Play</button>
+                    <button id="pauseBtn" class="btn-primary" onclick="pauseAnimation()" style="display: none;">Pause</button>
+                    <input type="range" id="stepSlider" min="1" max="1" value="1" aria-label="Step" oninput="setStep(parseInt(this.value))">
+                    <span class="step-count">Step <span id="currentStep">1</span> of <span id="totalStepsDisplay">1</span></span>
+                    <label>Speed
+                        <select id="animSpeed" title="Speed">
+                            <option value="1000">Slow</option>
+                            <option value="500" selected>Normal</option>
+                            <option value="200">Fast</option>
+                            <option value="100">Very fast</option>
+                        </select>
+                    </label>
+                </div>
+                <div id="polarControls" style="display: none;">
+                    <label title="Draw the model as it is, instead of r over θ"><input type="checkbox" id="polarCartesianTransform" onchange="toggleCartesianTransform()"> Arc view</label>
+                    <label title="Repeat the model over the whole turn"><input type="checkbox" id="polarFullModel" onchange="toggleFullModel()"> Full machine (×<span id="fullModelMultiplier">1</span>)</label>
+                </div>
+                <button class="btn-secondary page-bar-end" onclick="openPlotConfigModal()">Plot settings…</button>
+                <details class="menu menu-right">
+                    <summary>More</summary>
+                    <div class="menu-panel">
+                        <h3>Plots</h3>
+                        <button onclick="showStandardPlots()">Show the standard plots</button>
+                        <button onclick="resetAllPlots()">Reset the zoom of all plots</button>
+                        <button onclick="clearDashboard()">Remove all plots</button>
+                        <label><input type="checkbox" id="polarAspectLocked" checked onchange="togglePolarAspectLock(this.checked)"> Same scale on both axes</label>
+                        <label><input type="checkbox" id="showPlotlyModeBar" onchange="togglePlotlyModeBar(this.checked)"> Toolbar on each plot</label>
+                        <h3>Data</h3>
+                        <button id="refreshResultListBtn" onclick="refreshResultsList()">Refresh the list of results</button>
+                        <button id="preloadBtn" data-keep onclick="preloadAllSteps()">Load all steps into memory</button>
+                        <p id="polarInfo"></p>
+                        <p id="resultMetaBadge"></p>
+                        <details data-keep>
+                            <summary>Memory and drawing speed</summary>
+                            <p id="fieldCacheStatus"></p>
+                            <label>Drawing with <select id="fieldRenderer" onchange="refreshAllPlots()"><option value="auto">Auto (validated legacy)</option><option value="legacy">Legacy</option></select></label>
+                            <label>Minutes <input id="benchmarkMinutes" type="number" min="1" max="30" value="1"></label>
+                            <button onclick="FieldMetrics.benchmark()">Measure step changes</button>
+                            <button id="benchmarkStop" disabled onclick="FieldMetrics.stop()">Stop</button>
+                            <button onclick="FieldMetrics.csv()">Export the times as CSV</button>
+                            <p id="benchmarkStatus" role="status"></p>
+                        </details>
                     </div>
                 </details>
-            </section>
+            </div>
             <div class="dashboard-container">
-                <!-- Widget Palette -->
                 <div class="widget-palette">
+                    <button class="btn-secondary palette-toggle" aria-expanded="false" aria-controls="plotPalette" onclick="togglePalette(this)">Add a plot</button>
                     <h3>Add a plot</h3>
-                    <p class="page-intro">Click, press Enter, or drag a plot onto the canvas.</p>
-
-                    <div class="palette-section">
-                        <div class="palette-section-title">2D Distributions</div>
-                        <div class="palette-item" draggable="true" data-plot-type="az_heatmap">
-                            <span class="palette-name">Az Heatmap</span>
-                        </div>
-                        <div class="palette-item" draggable="true" data-plot-type="b_magnitude">
-                            <span class="palette-name">|B| Distribution</span>
-                        </div>
-                        <div class="palette-item" draggable="true" data-plot-type="h_magnitude">
-                            <span class="palette-name">|H| Distribution</span>
-                        </div>
-                        <div class="palette-item" draggable="true" data-plot-type="mu_distribution">
-                            <span class="palette-name">Permeability</span>
-                        </div>
-                        <div class="palette-item" draggable="true" data-plot-type="energy_density">
-                            <span class="palette-name">Energy Density</span>
-                        </div>
-                        <div class="palette-item" draggable="true" data-plot-type="jz_distribution">
-                            <span class="palette-name">Jz Distribution</span>
-                        </div>
-                    </div>
-
-                    <div class="palette-section">
-                        <div class="palette-section-title">Overlays</div>
-                        <div class="palette-item" draggable="true" data-plot-type="az_boundary">
-                            <span class="palette-name">Field Lines (on Material)</span>
-                        </div>
-                        <div class="palette-item" draggable="true" data-plot-type="az_edge">
-                            <span class="palette-name">Field Lines (on Edge)</span>
-                        </div>
-                        <div class="palette-item" draggable="true" data-plot-type="step_input_image">
-                            <span class="palette-name">Input Image</span>
-                        </div>
+                    <div id="plotPalette">
+                        <h4>Maps</h4>
+                        <div class="palette-item" draggable="true" data-plot-type="b_magnitude">Flux density |B|</div>
+                        <div class="palette-item" draggable="true" data-plot-type="h_magnitude">Field strength |H|</div>
+                        <div class="palette-item" draggable="true" data-plot-type="az_heatmap">Vector potential Az</div>
+                        <div class="palette-item" draggable="true" data-plot-type="jz_distribution">Current density Jz</div>
+                        <div class="palette-item" draggable="true" data-plot-type="mu_distribution">Permeability</div>
+                        <div class="palette-item" draggable="true" data-plot-type="energy_density">Energy density</div>
+                        <h4>On the model</h4>
+                        <div class="palette-item" draggable="true" data-plot-type="az_boundary">Field lines on the materials</div>
+                        <div class="palette-item" draggable="true" data-plot-type="az_edge">Field lines on the edges</div>
+                        <div class="palette-item" draggable="true" data-plot-type="step_input_image">Input image</div>
                         <div class="palette-item" draggable="true" data-plot-type="fem_mesh"
-                             title="FEM results only: triangles over the input image (red = material interfaces, orange = triangles below the angle gate), with the mesh checks and run status.">
-                            <span class="palette-name">FEM Mesh</span>
-                        </div>
-                    </div>
-
-                    <div class="palette-section">
-                        <div class="palette-section-title">Time Series</div>
-                        <div class="palette-item" draggable="true" data-plot-type="force_x_time">
-                            <span class="palette-name">Force X-axis</span>
-                        </div>
-                        <div class="palette-item" draggable="true" data-plot-type="force_y_time">
-                            <span class="palette-name">Force Y-axis</span>
-                        </div>
-                        <div class="palette-item" draggable="true" data-plot-type="torque_time">
-                            <span class="palette-name">Torque</span>
-                        </div>
-                        <div class="palette-item" draggable="true" data-plot-type="energy_time">
-                            <span class="palette-name">Magnetic Energy</span>
-                        </div>
-                        <div class="palette-item" draggable="true" data-plot-type="virtual_work">
-                            <span class="palette-name">Virtual Work</span>
-                        </div>
-                        <div class="palette-item" draggable="true" data-plot-type="flux_linkage_time">
-                            <span class="palette-name">Flux Linkage Timeline</span>
-                        </div>
-                        <div class="palette-item" draggable="true" data-plot-type="back_emf_time">
-                            <span class="palette-name">Back-EMF Timeline</span>
-                        </div>
-                    </div>
-
-                    <div class="palette-section">
-                        <div class="palette-section-title">Interactive</div>
-                        <div class="palette-item" draggable="true" data-plot-type="line_profile">
-                            <span class="palette-name">Line Profile</span>
-                        </div>
-                        <div class="palette-item" draggable="true" data-plot-type="flux_linkage_interactive">
-                            <span class="palette-name">Flux Linkage</span>
-                        </div>
+                             title="FEM results only: triangles over the input image (red = material interfaces, orange = triangles below the angle gate), with the mesh checks and run status.">FEM mesh</div>
+                        <h4>Over the steps</h4>
+                        <div class="palette-item" draggable="true" data-plot-type="torque_time">Torque</div>
+                        <div class="palette-item" draggable="true" data-plot-type="force_x_time">Force X</div>
+                        <div class="palette-item" draggable="true" data-plot-type="force_y_time">Force Y</div>
+                        <div class="palette-item" draggable="true" data-plot-type="flux_linkage_time">Flux linkage</div>
+                        <div class="palette-item" draggable="true" data-plot-type="back_emf_time">Back-EMF</div>
+                        <div class="palette-item" draggable="true" data-plot-type="energy_time">Magnetic energy</div>
+                        <div class="palette-item" draggable="true" data-plot-type="virtual_work">Virtual work (dW/dx)</div>
+                        <h4>Measure in the field</h4>
+                        <div class="palette-item" draggable="true" data-plot-type="line_profile">Line profile</div>
+                        <div class="palette-item" draggable="true" data-plot-type="flux_linkage_interactive">Flux between two points</div>
                     </div>
                 </div>
 
-                <!-- Dashboard Canvas -->
                 <div class="dashboard-canvas">
-                    <div class="dashboard-controls">
-                        <button class="btn-secondary" onclick="clearDashboard()">Clear All</button>
-                        <button class="btn-secondary" onclick="resetAllPlots()">Reset All Zoom</button>
-                        <button class="btn-secondary" onclick="openPlotConfigModal()">Plot Configure</button>
-                        <label style="margin-left: 10px; cursor: pointer;">
-                            <input type="checkbox" id="showPlotlyModeBar" onchange="togglePlotlyModeBar(this.checked)" style="margin-right: 5px;">
-                            Show Plotly Mode Bar
-                        </label>
-                        <div style="flex: 1;"></div>
-
-                        <!-- Animation Controls -->
-                        <button id="playBtn" class="btn-primary" onclick="playAnimation()" style="min-width: 70px;">Play</button>
-                        <button id="pauseBtn" class="btn-secondary" onclick="pauseAnimation()" style="min-width: 70px; display: none;">Pause</button>
-                        <label style="margin-left: 10px;">Speed:
-                            <select id="animSpeed" style="padding: 5px; margin-left: 5px;">
-                                <option value="1000">Slow</option>
-                                <option value="500" selected>Normal</option>
-                                <option value="200">Fast</option>
-                                <option value="100">Very Fast</option>
-                            </select>
-                        </label>
-                        <label>Renderer <select id="fieldRenderer" onchange="refreshAllPlots()"><option value="auto">Auto (validated legacy)</option><option value="legacy">Legacy</option></select></label>
-                        <button id="preloadBtn" class="btn-secondary" onclick="preloadAllSteps()" style="min-width: 100px; margin-left: 10px;">Preload All</button><p id="fieldCacheStatus" role="status"></p>
-                        <label>Benchmark minutes <input id="benchmarkMinutes" type="number" min="1" max="30" value="1" style="width:4em"></label>
-                        <button onclick="FieldMetrics.benchmark()">Measure step changes</button>
-                        <button id="benchmarkStop" disabled onclick="FieldMetrics.stop()">Stop</button>
-                        <button onclick="FieldMetrics.csv()">Export timing CSV</button><span id="benchmarkStatus" role="status"></span>
-
-                        <!-- Step Slider -->
-                        <label style="margin-left: 15px;">Step: <span id="currentStep">1</span>/<span id="totalStepsDisplay">1</span></label>
-                        <input type="range" id="stepSlider" min="1" max="1" value="1" style="width: 200px; margin-left: 10px;" oninput="setStep(parseInt(this.value))">
-                    </div>
                     <div class="empty-canvas" id="emptyCanvas">
-                        <h3 id="resultsEmptyTitle">Load a result to start exploring</h3>
-                        <p id="resultsEmptyHint">Choose a saved result above, or run an analysis to create one.</p>
+                        <h3 id="resultsEmptyTitle">Loading…</h3>
+                        <p id="resultsEmptyHint"></p>
                         <div class="button-group">
-                            <button class="btn-primary" id="resultsEmptyLoad" onclick="ResultsWorkspace.chooseResult()">Choose a result</button>
-                            <button class="btn-primary" id="resultsEmptyAdd" onclick="addPlotWidget('b_magnitude', 0, 0, 6, 3)" hidden>Add |B| distribution</button>
-                            <button class="btn-secondary" onclick="switchTab('run')">Go to Run &amp; Preview</button>
-                            <button class="btn-secondary" onclick="switchTab('files')">Open File Manager / import</button>
+                            <button class="btn-primary" id="resultsEmptyLoad" onclick="ResultsWorkspace.chooseResult()" hidden>Choose a result</button>
+                            <button class="btn-primary" id="resultsEmptyAdd" onclick="showStandardPlots()" hidden>Show the standard plots</button>
+                            <button class="btn-primary" id="resultsEmptyRun" onclick="switchTab('run')" hidden>Go to Model &amp; Run</button>
+                            <button class="btn-secondary" id="resultsEmptyImport" onclick="switchTab('files')" hidden>Open Files</button>
                         </div>
                     </div>
-                    <div class="grid-stack" id="dashboard-grid">
-                    </div>
+                    <div class="grid-stack" id="dashboard-grid"></div>
                 </div>
             </div>
         </div>
 
-        <!-- Tab 4: File Manager -->
         <div class="tab-content" id="tab-files">
+            <h2 class="visually-hidden">Files</h2>
             <div class="file-manager-container">
                 <!-- All user-owned files live here: YAML, input images,
                      material libraries, 3D models, and completed analysis results. -->
                 <div class="file-list-panel">
-                    <h2>File Manager</h2>
-                    <p style="color: #666; margin-bottom: 12px;">
-                        User: <strong id="fileManagerUserId"></strong>
-                    </p>
-                    <div class="user-files-toolbar">
-                        <button class="btn-primary" onclick="refreshUserFiles()">Refresh</button>
-                        <label class="user-files-select-all">
-                            <input type="checkbox" id="selectAllUserFiles"
-                                   onchange="toggleAllUserFiles(this.checked)">
-                            Select all
-                        </label>
-                        <button class="btn-delete" id="deleteSelectedUserFilesBtn"
-                                onclick="deleteSelectedUserFiles()" disabled>Delete selected...</button>
-                        <button class="btn-secondary" onclick="openBackupModal()">Export selected…</button>
-                        <button class="btn-secondary" id="importBackupButton" onclick="document.getElementById('importDataInput').click()">Import backup</button>
-                        <input type="file" id="importDataInput" accept=".zip,application/zip,application/json,.json"
-                               style="display:none" onchange="importUserData(this)">
-                        <button class="btn-secondary" id="uploadModelButton" title="A polygon section (.json), CAD model or Gmsh mesh for 3D analyses" onclick="document.getElementById('uploadModelInput').click()">Upload 3D model</button>
-                        <input type="file" id="uploadModelInput" accept=".json,.step,.stp,.iges,.igs,.brep,.stl,.msh"
-                               style="display:none" onchange="uploadModelFile(this)">
-                        <select id="fileManagerFilter" onchange="renderUserFiles()" style="padding: 7px; border:1px solid #dee2e6; border-radius:4px;">
-                            <option value="all">All file types</option>
-                            <option value="configs">YAML configs</option>
+                    <div class="page-bar">
+                        <input type="search" id="fileManagerSearch" aria-label="Search files by name" placeholder="Search by name" oninput="renderUserFiles()">
+                        <select id="fileManagerFilter" aria-label="Kind of file" onchange="renderUserFiles()">
+                            <option value="all">All files</option>
+                            <option value="configs">Configurations</option>
                             <option value="images">Input images</option>
                             <option value="libraries">Material libraries</option>
                             <option value="models">3D models</option>
-                            <option value="results">Analysis results</option>
+                            <option value="results">Results</option>
                         </select>
-                        <span id="userFileSelectedCount" style="color:#666; font-size:0.9rem;">0 selected</span>
-                        <input type="search" id="fileManagerSearch" aria-label="Search files by name" placeholder="Search filenames…" oninput="renderUserFiles()">
                         <select id="fileManagerSort" aria-label="Sort files" onchange="renderUserFiles()">
-                            <option value="modified">Recently modified</option><option value="name">Name A–Z</option><option value="size">Largest first</option>
+                            <option value="modified">Newest first</option><option value="name">By name</option><option value="size">Largest first</option>
                         </select>
+                        <button class="btn-secondary page-bar-end" id="uploadModelButton" title="A polygon section (.json), CAD model or Gmsh mesh for 3D analyses" onclick="document.getElementById('uploadModelInput').click()">Upload 3D model…</button>
+                        <button class="btn-secondary" id="importBackupButton" onclick="document.getElementById('importDataInput').click()">Import backup…</button>
+                        <button class="btn-secondary" onclick="refreshUserFiles()">Refresh</button>
+                        <input type="file" id="importDataInput" accept=".zip,application/zip,application/json,.json" hidden onchange="importUserData(this)">
+                        <input type="file" id="uploadModelInput" accept=".json,.step,.stp,.iges,.igs,.brep,.stl,.msh" hidden onchange="uploadModelFile(this)">
                     </div>
-                    <div id="fileManagerStatus" role="status" aria-live="polite" style="margin-bottom: 10px; white-space: pre-line;"></div>
+                    <div class="user-files-selection">
+                        <label><input type="checkbox" id="selectAllUserFiles" onchange="toggleAllUserFiles(this.checked)"> Select all</label>
+                        <span id="userFileSelectedCount"></span>
+                        <button class="btn-secondary btn-small" onclick="openBackupModal()">Export…</button>
+                        <button class="btn-danger btn-small" id="deleteSelectedUserFilesBtn" onclick="deleteSelectedUserFiles()" disabled>Delete selected…</button>
+                    </div>
+                    <div id="fileManagerStatus" role="status" aria-live="polite"></div>
                     <div id="fileOperationProgress" class="file-operation-progress" hidden aria-live="polite">
                         <strong id="fileOperationLabel"></strong>
                         <progress id="fileOperationBar" aria-label="File operation progress"></progress>
                     </div>
-                    <div id="userFilesList">
-                        <p style="color: #666;">Loading…</p>
-                    </div>
+                    <div id="userFilesList"><p class="page-intro">Loading…</p></div>
                 </div>
 
-                <!-- Result preview remains available when a result row is opened. -->
-                <div class="file-preview-panel" id="filePreviewPanel" style="display: none;">
-                    <h3>Result Preview</h3>
-                    <div id="previewDescription" style="margin-bottom: 15px; padding: 10px; background: white; border-radius: 5px; border: 1px solid #dee2e6;"></div>
+                <!-- The first step of a result, opened from its row -->
+                <div class="file-preview-panel panel" id="filePreviewPanel" style="display: none;">
+                    <h3 id="filePreviewTitle">Result</h3>
+                    <div id="previewDescription"></div>
                     <div class="result-grid" id="filePreviewGrid">
                         <div class="result-plot" id="filePreviewPlot1"></div>
                         <div class="result-plot" id="filePreviewPlot2"></div>
@@ -1750,9 +564,9 @@
 
     <dialog id="fileEditDialog" class="file-edit-dialog" aria-labelledby="fileEditTitle" oncancel="event.preventDefault(); closeFileEditor()">
         <form onsubmit="event.preventDefault(); saveFileEditor()">
-            <header class="file-edit-header">
-                <div><p class="file-edit-eyebrow">FILE DETAILS</p><h2 id="fileEditTitle">Edit file</h2></div>
-                <button id="fileEditClose" class="file-edit-close btn-secondary" type="button" aria-label="Close file editor" onclick="closeFileEditor()">&times;</button>
+            <header class="modal-header">
+                <h2 id="fileEditTitle">Edit file</h2>
+                <button id="fileEditClose" class="modal-close" type="button" aria-label="Close" onclick="closeFileEditor()">&times;</button>
             </header>
             <div class="file-edit-body">
                 <div class="file-edit-target"><span id="fileEditCategory"></span><strong id="fileEditName"></strong></div>
@@ -1762,8 +576,8 @@
                 </div>
                 <p id="fileEditHelp" class="file-edit-help"></p>
                 <div id="fileEditDescriptionField" class="file-edit-field" hidden>
-                    <label for="fileEditDescription">Description</label>
-                    <textarea id="fileEditDescription" rows="5" maxlength="32768" placeholder="Add context, observations, or notes about this result…" aria-describedby="fileEditStatus" oninput="fileEditorChanged()"></textarea>
+                    <label for="fileEditDescription">Notes</label>
+                    <textarea id="fileEditDescription" rows="5" maxlength="32768" placeholder="What this result is about, what you saw" aria-describedby="fileEditStatus" oninput="fileEditorChanged()"></textarea>
                 </div>
                 <p id="fileEditStatus" class="file-edit-status" role="status" aria-live="polite"></p>
                 <div id="fileEditDiscard" class="file-edit-discard" hidden>
@@ -1771,113 +585,81 @@
                     <div class="button-group"><button class="btn-secondary" type="button" onclick="keepFileEditorChanges()">Keep editing</button><button class="btn-danger" type="button" onclick="closeFileEditor(true)">Discard changes</button></div>
                 </div>
             </div>
-            <footer class="file-edit-footer"><button class="btn-secondary" id="fileEditCancel" type="button" onclick="closeFileEditor()">Cancel</button><button class="btn-primary" id="fileEditSave" type="submit" disabled>Save changes</button></footer>
+            <footer class="modal-footer"><button class="btn-secondary" id="fileEditCancel" type="button" onclick="closeFileEditor()">Cancel</button><button class="btn-primary" id="fileEditSave" type="submit" disabled>Save changes</button></footer>
         </form>
     </dialog>
-    <!-- Plot Configure Modal -->
-    <div id="plotConfigModal" class="modal" style="display: none;">
-        <div class="modal-content" style="max-width: 800px; max-height: 80vh; overflow-y: auto;">
+
+    <div id="plotConfigModal" class="modal" style="display: none;" role="dialog" aria-modal="true" aria-labelledby="plotConfigHeading">
+        <div class="modal-content" style="max-width: 800px;">
             <div class="modal-header">
-                <h3>Plot Configuration</h3>
-                <button onclick="closePlotConfigModal()" style="background: none; border: none; font-size: 1.5rem; cursor: pointer;">&times;</button>
+                <h2 id="plotConfigHeading">Plot settings</h2>
+                <button class="modal-close" aria-label="Close" onclick="closePlotConfigModal()">&times;</button>
             </div>
-            <div class="modal-body" id="plotConfigList">
-                <!-- Dynamic content will be inserted here -->
-            </div>
+            <div class="modal-body" id="plotConfigList"></div>
             <div class="modal-footer">
-                <button class="btn-secondary" onclick="resetAllPlotConfigs()">Reset All to Auto</button>
+                <button class="btn-secondary modal-footer-first" onclick="resetAllPlotConfigs()">Set all to automatic</button>
                 <button class="btn-primary" onclick="applyPlotConfigs()">Apply</button>
             </div>
         </div>
     </div>
 
-    <!-- Detect Colors Modal -->
-    <div id="detectColorsModal" class="modal" style="display: none;">
-        <div class="modal-content" style="max-width: 700px; max-height: 85vh; display: flex; flex-direction: column;">
+    <div id="detectColorsModal" class="modal" style="display: none;" role="dialog" aria-modal="true" aria-labelledby="detectColorsHeading">
+        <div class="modal-content" style="max-width: 760px;">
             <div class="modal-header">
-                <h3>Detected Colors &amp; YAML Template</h3>
-                <button onclick="closeDetectColorsModal()" style="background: none; border: none; font-size: 1.5rem; cursor: pointer;">&times;</button>
+                <h2 id="detectColorsHeading">Colours of the image and their materials</h2>
+                <button class="modal-close" aria-label="Close" onclick="closeDetectColorsModal()">&times;</button>
             </div>
-            <div class="modal-body" style="flex: 1; overflow-y: auto;">
-                <!-- Threshold controls -->
-                <div style="display: flex; gap: 15px; margin-bottom: 12px; align-items: center; flex-wrap: wrap;">
-                    <label style="font-size: 0.85rem;">Rare threshold:
-                        <input type="number" id="detectRareThreshold" value="5" min="0" max="50"
-                               style="width: 60px; padding: 3px 5px; margin-left: 4px;"> %
-                    </label>
-                    <label style="font-size: 0.85rem;">Blend tolerance:
-                        <input type="number" id="detectBlendTolerance" value="8" min="1" max="50"
-                               style="width: 60px; padding: 3px 5px; margin-left: 4px;"> /255
-                    </label>
-                    <button class="btn-secondary" onclick="rerunDetect()" style="padding: 4px 12px; font-size: 0.85rem;">Re-detect</button>
+            <div class="modal-body">
+                <div class="modal-fields">
+                    <label title="Colours that cover less of the image are not materials">Rare below <input type="number" id="detectRareThreshold" value="5" min="0" max="50"> %</label>
+                    <label title="How close a colour must be to the blend of two others to count as a smoothed edge">Blend tolerance <input type="number" id="detectBlendTolerance" value="8" min="1" max="50"> of 255</label>
+                    <button class="btn-secondary btn-small" onclick="rerunDetect()">Find again</button>
                 </div>
-                <!-- Phase D.4: active material library picker. Drives the
-                     per-chip dropdowns below so that detected colors can be
-                     assigned to library presets or to the Coil pseudo-
-                     material. Defaults to AppState.selectedLibrary on
-                     open; per-detection override does not change the
-                     global active library setting. -->
-                <div style="display: flex; align-items: center; gap: 8px; margin-bottom: 12px; font-size: 0.85rem;">
-                    <label for="detectActiveLibrary" style="white-space: nowrap;">Active material library:</label>
-                    <select id="detectActiveLibrary" style="flex: 1; padding: 3px 6px; font-size: 0.85rem;">
-                        <option value="">(none — preset references will fail)</option>
-                    </select>
-                    <button class="btn-secondary" onclick="detectRefreshLibraryList()"
-                            style="padding: 3px 10px; font-size: 0.85rem;"
-                            title="Reload the library list from the server.">↻</button>
+                <!-- The library whose materials the lists below offer. It does not change the
+                     library that the configuration page uses. -->
+                <div class="modal-fields">
+                    <label for="detectActiveLibrary">Material library</label>
+                    <select id="detectActiveLibrary"><option value="">None: materials of a library cannot be chosen</option></select>
+                    <button class="btn-secondary btn-small" onclick="detectRefreshLibraryList()">Refresh</button>
                 </div>
-                <!-- AA-heavy / JPEG-noise warning banner. Shown by JS when
-                     the detected response carries uniqueColors > 1000.    -->
+                <!-- Shown when the image has more than 1000 colours -->
                 <div id="detectNoisyBanner" class="noisy-banner" style="display: none;">
                     <div class="noisy-banner-text">
-                        <strong>⚠ The image may contain a lot of noise due to anti-aliasing. </strong>
+                        <strong>Smoothed edges.</strong>
                         <span id="detectNoisyBannerDetail"></span>
-                        Applying the color uniformization filter can improve analysis quality.
+                        Clean up the colours first, so that every pixel belongs to a material.
                     </div>
-                    <button class="btn-primary" onclick="openQuantizeFilterModal()"
-                            style="padding: 6px 14px; white-space: nowrap;">
-                        Apply Color Uniformization Filter
-                    </button>
+                    <button class="btn-secondary" onclick="openQuantizeFilterModal()">Clean up colours…</button>
                 </div>
-                <!-- Dominant colors grid -->
-                <h4 style="margin: 0 0 8px 0; font-size: 0.9rem;">Detected Colors (dominant)</h4>
-                <div id="detectColorGrid" style="display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 15px;"></div>
-                <!-- AA blends section -->
-                <div id="detectAASection" style="display: none; margin-bottom: 15px;">
-                    <h4 style="margin: 0 0 8px 0; font-size: 0.9rem;">Anti-aliasing Blends (excluded from materials)</h4>
+                <h3>Colours</h3>
+                <div id="detectColorGrid"></div>
+                <div id="detectAASection" style="display: none;">
+                    <h3>Blends at edges, not used as materials</h3>
                     <div id="detectAAList"></div>
                 </div>
-                <!-- YAML template preview -->
-                <h4 style="margin: 0 0 8px 0; font-size: 0.9rem;">Generated YAML Template</h4>
-                <pre id="detectYamlPreview" style="background: #1e1e1e; color: #d4d4d4; padding: 12px;
-                     border-radius: 5px; max-height: 250px; overflow-y: auto; font-size: 0.82rem;
-                     white-space: pre-wrap; margin: 0;"></pre>
+                <h3>YAML</h3>
+                <pre id="detectYamlPreview" class="yaml-preview" tabindex="0"></pre>
             </div>
             <div class="modal-footer">
-                <button class="btn-secondary" onclick="copyDetectedYaml()">Copy to Clipboard</button>
-                <button class="btn-primary" onclick="insertMaterialsSection()">Insert materials: section into Editor</button>
+                <button class="btn-secondary" onclick="copyDetectedYaml()">Copy the YAML</button>
+                <button class="btn-primary" onclick="insertMaterialsSection()">Insert the materials into the configuration</button>
             </div>
         </div>
     </div>
 
-    <!-- Phase I: Magnetisation vector preview overlay -->
-    <div id="magnetizationPreviewModal" class="modal" style="display: none;">
-        <div class="modal-content" style="max-width: 1100px; width: 95%; height: 90vh; max-height: 90vh; display: flex; flex-direction: column;">
+    <div id="magnetizationPreviewModal" class="modal" style="display: none;" role="dialog" aria-modal="true" aria-labelledby="magPreviewHeading">
+        <div class="modal-content modal-tool" style="max-width: 1100px;">
             <div class="modal-header">
-                <h3>Magnetization Preview — vector overlay</h3>
-                <button onclick="closeMagnetizationPreviewModal()" style="background: none; border: none; font-size: 1.5rem; cursor: pointer;">&times;</button>
+                <h2 id="magPreviewHeading">Magnetization</h2>
+                <button class="modal-close" aria-label="Close" onclick="closeMagnetizationPreviewModal()">&times;</button>
             </div>
-            <div class="modal-body" style="display: flex; flex: 1; overflow: hidden; padding: 0;">
-                <!-- Preview pane (left). Reuses .polar-preview-container so the
-                     zoom-pan helper from Phase D.1 applies unchanged. -->
-                <div class="qfilter-pane" style="flex: 1; display: flex; flex-direction: column;">
-                    <div style="flex: 1; min-height: 0; display: grid; grid-template-columns: 34px 1fr; grid-template-rows: 20px 1fr;">
-                        <div style="background: #f1f3f5; border-right: 1px solid #dee2e6; border-bottom: 1px solid #dee2e6;"></div>
-                        <canvas id="magPreviewRulerTop" style="width: 100%; height: 20px; display: block; border-bottom: 1px solid #dee2e6; background: #f8f9fa;"></canvas>
-                        <canvas id="magPreviewRulerLeft" style="width: 34px; height: 100%; display: block; border-right: 1px solid #dee2e6; background: #f8f9fa;"></canvas>
-                        <div class="polar-preview-container" id="magPreviewContainer" tabindex="0"
-                             title="Wheel: zoom · Middle-button drag: pan · Double-click: reset"
-                             style="position: relative; min-height: 0;">
+            <div class="modal-body modal-split">
+                <div class="mag-preview-pane">
+                    <div class="ruler-grid">
+                        <div class="ruler-corner"></div>
+                        <canvas id="magPreviewRulerTop"></canvas>
+                        <canvas id="magPreviewRulerLeft"></canvas>
+                        <div class="polar-preview-container" id="magPreviewContainer" tabindex="0" title="Wheel: zoom. Middle button: move. Double-click: reset.">
                             <div class="zoom-stage" id="magPreviewZoomStage">
                                 <!-- The svg must EXACTLY cover the img: as flex siblings they
                                      laid out side by side, drawing the arrows next to (not on)
@@ -1885,7 +667,7 @@
                                      absolutely-positioned svg stretches over it; with the viewBox
                                      set to the image's natural pixels the mapping is exact. -->
                                 <div style="position: relative; display: inline-block; line-height: 0;">
-                                    <img id="magPreviewImg" draggable="false" alt="magnetization-preview source"/>
+                                    <img id="magPreviewImg" draggable="false" alt="Input image"/>
                                     <svg id="magPreviewOverlay" xmlns="http://www.w3.org/2000/svg" preserveAspectRatio="none"
                                          style="position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none;"></svg>
                                 </div>
@@ -1893,121 +675,90 @@
                             <div class="zoom-indicator" id="magPreviewZoomIndicator">100%</div>
                         </div>
                     </div>
-                    <div id="magPreviewStatus" style="padding: 8px 12px; font-size: 0.83rem; color: #495057; border-top: 1px solid #e9ecef; min-height: 1.4em;"></div>
+                    <div id="magPreviewStatus" class="modal-status"></div>
                 </div>
-                <!-- Sidebar (right) -->
-                <div style="width: 320px; padding: 14px; overflow-y: auto; border-left: 1px solid #e9ecef; background: #f8f9fa; font-size: 0.85rem;">
-                    <h4 style="margin: 0 0 6px 0; font-size: 0.9rem;">Detected magnet materials</h4>
-                    <div id="magPreviewMaterialList" style="margin-bottom: 12px;"></div>
-                    <h4 style="margin: 0 0 6px 0; font-size: 0.9rem;">Sampling</h4>
-                    <label style="display: block; margin-bottom: 6px;">
-                        Grid stride
-                        <input type="number" id="magPreviewStride" value="12" min="2" step="1"
-                               style="width: 60px; padding: 2px 4px; margin-left: 4px;"> px
-                    </label>
-                    <label style="display: block; margin-bottom: 6px;">
-                        Arrow scale
-                        <input type="number" id="magPreviewArrowScale" value="1.0" min="0.1" step="0.1"
-                               style="width: 60px; padding: 2px 4px; margin-left: 4px;">
-                    </label>
-                    <button class="btn-secondary" onclick="renderMagnetizationFieldOverlay()" style="width: 100%; padding: 6px;">Refresh overlay</button>
-                    <div style="margin-top: 12px; color: #6c757d; font-size: 0.8125rem; line-height: 1.5;">
-                        Arrows are sampled on a regular grid in image-pixel coords.
-                        Red = sign +1 (N-out / outward / pole 0 with `direction`); blue = sign −1.
-                        The coordinate model is currently the cartesian save target
-                        (mesh.dx/dy from YAML). Polar warps render in r,θ image coords;
-                        the arrow direction is the M vector in the local rotor frame.
-                    </div>
+                <div class="tool-side">
+                    <h3>Magnets</h3>
+                    <div id="magPreviewMaterialList"></div>
+                    <h3>Arrows</h3>
+                    <label>Every <input type="number" id="magPreviewStride" value="12" min="2" step="1"> px</label>
+                    <label>Length × <input type="number" id="magPreviewArrowScale" value="1.0" min="0.1" step="0.1"></label>
+                    <button class="btn-secondary" onclick="renderMagnetizationFieldOverlay()">Draw again</button>
+                    <p>Red points outward or along the pole's direction, blue against it. On an image unrolled to r and θ the
+                        arrows show the magnetization in the frame of the rotor.</p>
                 </div>
-            </div>
-            <div class="modal-footer">
-                <button class="btn-secondary" onclick="closeMagnetizationPreviewModal()">Close</button>
             </div>
         </div>
     </div>
 
-    <!-- Uniform-colour Filter Modal (Phase 5c.2) -->
-    <div id="quantizeFilterModal" class="modal" style="display: none;">
-        <div class="modal-content" style="max-width: 1150px; width: 95%; height: 88vh; max-height: 88vh; display: flex; flex-direction: column;">
+    <div id="quantizeFilterModal" class="modal" style="display: none;" role="dialog" aria-modal="true" aria-labelledby="qfilterHeading">
+        <div class="modal-content modal-tool" style="max-width: 1150px;">
             <div class="modal-header">
-                <h3>Uniform-colour Filter — preview &amp; apply</h3>
-                <button onclick="closeQuantizeFilterModal()" style="background: none; border: none; font-size: 1.5rem; cursor: pointer;">&times;</button>
+                <h2 id="qfilterHeading">Clean up colours</h2>
+                <button class="modal-close" aria-label="Close" onclick="closeQuantizeFilterModal()">&times;</button>
             </div>
-            <div class="modal-body" style="display: flex; flex: 1; overflow: hidden; padding: 0;">
-                <!-- LEFT: preview -->
+            <div class="modal-body modal-split">
                 <div class="qfilter-pane">
-                    <div class="polar-preview-container" id="qfilterPreviewContainer" tabindex="0"
-                         title="Wheel: zoom · Middle-button drag: pan · Double-click: reset">
+                    <div class="polar-preview-container" id="qfilterPreviewContainer" tabindex="0" title="Wheel: zoom. Middle button: move. Double-click: reset.">
                         <div class="zoom-stage" id="qfilterZoomStage">
-                            <img id="qfilterPreviewImg" draggable="false" alt="filter preview" />
+                            <img id="qfilterPreviewImg" draggable="false" alt="Preview of the cleaned image" />
                         </div>
                         <div class="zoom-indicator" id="qfilterZoomIndicator">100%</div>
-                        <div id="qfilterLoading" class="polar-loading-overlay">Generating preview…</div>
+                        <div id="qfilterLoading" class="polar-loading-overlay">Drawing the preview…</div>
                     </div>
                 </div>
-                <!-- RIGHT: controls -->
-                <div class="qfilter-control-pane">
+                <div class="qfilter-control-pane tool-side">
                     <div class="qfilter-section">
-                        <h4>1. Auto-detect threshold</h4>
+                        <h3>Colours to keep</h3>
                         <div class="qfilter-slider-row">
-                            <label for="qfilterThreshold">rare ≥</label>
-                            <input type="range" id="qfilterThresholdRange" min="0" max="5" step="0.01" value="0.5">
-                            <input type="number" id="qfilterThreshold" min="0" max="5" step="0.01" value="0.5"> %
+                            <label for="qfilterThreshold">Share above %</label>
+                            <input type="range" id="qfilterThresholdRange" min="0" max="5" step="0.01" value="0.5" aria-label="Share above">
+                            <input type="number" id="qfilterThreshold" min="0" max="5" step="0.01" value="0.5">
                         </div>
-                        <div style="font-size: 0.8125rem; color: #6c757d;">
-                            Only colors with coverage above this threshold will be considered for filtering (= "material candidates").
-                        </div>
-                    </div>
-                    <div class="qfilter-section">
-                        <h4>2. Number of Fill Targets</h4>
+                        <p>Only a colour that covers more of the image than this can be a material.</p>
                         <div class="qfilter-slider-row">
-                            <label for="qfilterN">Top N =</label>
-                            <input type="range" id="qfilterNRange" min="2" max="32" step="1" value="8">
+                            <label for="qfilterN">At most</label>
+                            <input type="range" id="qfilterNRange" min="2" max="32" step="1" value="8" aria-label="Most colours to keep">
                             <input type="number" id="qfilterN" min="2" max="32" step="1" value="8">
                         </div>
                         <div class="qfilter-slider-row">
-                            <label for="qfilterMinDist">Minimum Color Distance</label>
-                            <input type="range" id="qfilterMinDistRange" min="0" max="100" step="1" value="30">
+                            <label for="qfilterMinDist">Colour distance</label>
+                            <input type="range" id="qfilterMinDistRange" min="0" max="100" step="1" value="30" aria-label="Least colour distance">
                             <input type="number" id="qfilterMinDist" min="0" max="100" step="1" value="30">
                         </div>
-                        <div style="font-size: 0.8125rem; color: #6c757d;">
-                            The threshold for merging nearby colors (e.g., <code>[255,255,255]</code> and <code>[254,254,254]</code>) into a single color.
-                        </div>
-                        <div class="qfilter-slider-row" style="margin-top: 8px;">
-                            <label for="qfilterDespeckle">Despeckle radius</label>
-                            <input type="range" id="qfilterDespeckleRange" min="0" max="10" step="1" value="1">
-                            <input type="number" id="qfilterDespeckle" min="0" max="10" step="1" value="1">
-                        </div>
-                        <div style="font-size: 0.8125rem; color: #6c757d;">
-                            Spatial majority filter after quantization. 0 = off, 1 = 3×3 (two passes, default), 2 = 5×5, … 10 = 21×21. Removes isolated pixels whose snapped target colour is not present in the neighbourhood.
-                        </div>
-                        <div class="qfilter-slider-row" style="margin-top: 8px;">
-                            <label for="qfilterMinIsland">Min island size</label>
-                            <input type="range" id="qfilterMinIslandRange" min="0" max="50" step="1" value="0">
-                            <input type="number" id="qfilterMinIsland" min="0" max="200" step="1" value="0">
-                        </div>
-                        <div style="font-size: 0.8125rem; color: #6c757d;">
-                            Connected-component shrink. Same-colour regions smaller than this pixel count are dissolved into the local majority colour. 0 disables the pass. Reduces the number of separate islands per material — useful after despeckle to clean up residual fragments.
-                        </div>
+                        <p>Colours closer than this become one, such as <code>[255,255,255]</code> and <code>[254,254,254]</code>.</p>
                     </div>
                     <div class="qfilter-section">
-                        <h4>3. Bilateral pre-filter (edge-preserving smoothing)</h4>
+                        <h3>Specks</h3>
                         <div class="qfilter-slider-row">
-                            <label for="qfilterBilSpace">σ spatial</label>
-                            <input type="range" id="qfilterBilSpaceRange" min="0" max="6" step="0.1" value="0">
+                            <label for="qfilterDespeckle">Radius, px</label>
+                            <input type="range" id="qfilterDespeckleRange" min="0" max="10" step="1" value="1" aria-label="Radius of the speck filter">
+                            <input type="number" id="qfilterDespeckle" min="0" max="10" step="1" value="1">
+                        </div>
+                        <p>A single pixel takes the colour of most of its neighbours. 0 is off, 1 looks at 3 × 3 pixels, 10 at 21 × 21.</p>
+                        <div class="qfilter-slider-row">
+                            <label for="qfilterMinIsland">Smallest area, px</label>
+                            <input type="range" id="qfilterMinIslandRange" min="0" max="50" step="1" value="0" aria-label="Smallest area">
+                            <input type="number" id="qfilterMinIsland" min="0" max="200" step="1" value="0">
+                        </div>
+                        <p>An area of one colour with fewer pixels than this goes to the colour around it. 0 is off.</p>
+                    </div>
+                    <div class="qfilter-section">
+                        <h3>Smoothing before the colours are chosen</h3>
+                        <div class="qfilter-slider-row">
+                            <label for="qfilterBilSpace">Radius σ, px</label>
+                            <input type="range" id="qfilterBilSpaceRange" min="0" max="6" step="0.1" value="0" aria-label="Radius of the smoothing">
                             <input type="number" id="qfilterBilSpace" min="0" max="6" step="0.1" value="0">
                         </div>
                         <div class="qfilter-slider-row">
-                            <label for="qfilterBilColor">σ color</label>
-                            <input type="range" id="qfilterBilColorRange" min="1" max="80" step="1" value="20">
+                            <label for="qfilterBilColor">Colour σ</label>
+                            <input type="range" id="qfilterBilColorRange" min="1" max="80" step="1" value="20" aria-label="Colour range of the smoothing">
                             <input type="number" id="qfilterBilColor" min="1" max="80" step="1" value="20">
                         </div>
-                        <div style="font-size: 0.8125rem; color: #6c757d;">
-                            Applied <em>before</em> quantization. σ-spatial controls the smoothing radius (0 disables the filter), σ-color how aggressively colours across an edge are blocked from contributing. Higher σ-spatial = more JPEG-noise cleanup; lower σ-color = better edge preservation.
-                        </div>
+                        <p>Helps with JPEG images. A larger radius removes more noise (0 is off), a smaller colour range keeps edges sharper.</p>
                     </div>
                     <div class="qfilter-section">
-                        <h4>4. Number of Applied Fill Colors <span id="qfilterTargetCount" style="font-weight: normal; color: #6c757d;"></span></h4>
+                        <h3>Resulting colours <span id="qfilterTargetCount"></span></h3>
                         <div id="qfilterTargetChips"></div>
                     </div>
                     <div class="qfilter-section">
@@ -2015,312 +766,204 @@
                     </div>
                 </div>
             </div>
-            <div class="modal-footer" style="justify-content: space-between;">
-                <span id="qfilterFooterNote" style="font-size: 0.8125rem; color: #6c757d;"></span>
-                <div style="display: flex; gap: 8px;">
-                    <button class="btn-secondary" onclick="closeQuantizeFilterModal()">Cancel</button>
-                    <button class="btn-secondary" id="qfilterAutoTuneBtn"
-                            onclick="runAutoTune()"
-                            title="Optimize rareThreshold / minTargetDist / despeckleRadius / bilateral σ to minimize scattered noise. N is held at the current slider value.">
-                        Auto-tune
-                    </button>
-                    <button class="btn-primary" id="qfilterApplyBtn" onclick="applyQuantizeFilter()">Apply (Replace Image)</button>
-                </div>
+            <div class="modal-footer">
+                <span id="qfilterFooterNote" class="modal-footer-first"></span>
+                <button class="btn-secondary" onclick="closeQuantizeFilterModal()">Cancel</button>
+                <button class="btn-secondary" id="qfilterAutoTuneBtn" onclick="runAutoTune()" title="Look for the settings that leave the fewest scattered pixels. The number of colours stays as it is set.">Choose settings for me</button>
+                <button class="btn-primary" id="qfilterApplyBtn" onclick="applyQuantizeFilter()">Replace the image</button>
             </div>
         </div>
     </div>
 
-    <!-- Material Library Manager Modal -->
-    <div id="libraryManagerModal" class="modal" style="display: none;">
-        <div class="modal-content" style="max-width: 1000px; width: 95%; height: 85vh; max-height: 95vh; display: flex; flex-direction: column;">
+    <div id="libraryManagerModal" class="modal" style="display: none;" role="dialog" aria-modal="true" aria-labelledby="libraryHeading">
+        <div class="modal-content modal-tool" style="max-width: 1000px;">
             <div class="modal-header">
-                <h3>Material Library Manager</h3>
-                <button onclick="closeLibraryManager()" style="background: none; border: none; font-size: 1.5rem; cursor: pointer;">&times;</button>
+                <h2 id="libraryHeading">Material libraries</h2>
+                <button class="modal-close" aria-label="Close" onclick="closeLibraryManager()">&times;</button>
             </div>
-            <div class="modal-body" style="display: flex; gap: 0; padding: 0; flex: 1; overflow: hidden;">
-
-                <!-- Left: file list (Edit tab only) -->
-                <div id="libLeftPanel" style="width: 220px; border-right: 1px solid #dee2e6; padding: 15px;
-                            display: flex; flex-direction: column; gap: 8px; flex-shrink: 0;">
-                    <div style="font-weight: 600; font-size: 0.9rem; margin-bottom: 4px;">Library Files</div>
-                    <div id="libraryFileList" style="flex: 1; overflow-y: auto; min-height: 0;"></div>
-                    <div style="display: flex; gap: 6px; flex-wrap: wrap;">
-                        <button class="btn-secondary" onclick="uploadLibrary()" style="flex: 1; padding: 6px;">Upload</button>
-                        <button class="btn-secondary" onclick="newLibrary()" style="flex: 1; padding: 6px;">New</button>
+            <div class="modal-body modal-split">
+                <!-- the list of files, for the tab Edit only -->
+                <div id="libLeftPanel" class="lib-files">
+                    <div id="libraryFileList"></div>
+                    <div class="button-group">
+                        <button class="btn-secondary" onclick="uploadLibrary()">Upload…</button>
+                        <button class="btn-secondary" onclick="newLibrary()">New…</button>
                     </div>
                     <input type="file" id="libraryUpload" accept=".yaml,.yml" style="display: none;" onchange="handleLibraryUpload(event)">
-                    <div id="libraryListStatus" style="font-size: 0.8125rem; color: #666; min-height: 1em;"></div>
+                    <div id="libraryListStatus" role="status"></div>
                 </div>
-
-                <!-- Right: editor (Edit tab) + BH Curves (B-H tab) -->
-                <div style="flex: 1; display: flex; flex-direction: column; overflow: hidden; min-width: 0;">
-                    <!-- Tab bar -->
-                    <div style="display: flex; border-bottom: 1px solid #dee2e6; padding: 0 10px; flex-shrink: 0;">
+                <div class="lib-main">
+                    <div class="lib-tabs">
                         <button id="libTabEdit" class="lib-tab lib-tab-active" onclick="switchLibTab('edit')">Edit</button>
-                        <button id="libTabBH"   class="lib-tab"               onclick="switchLibTab('bh')">μr-H Curves</button>
+                        <button id="libTabBH"   class="lib-tab"               onclick="switchLibTab('bh')">μr-H curves</button>
                     </div>
-                    <!-- Edit pane -->
-                    <div id="libPaneEdit" style="flex: 1; display: flex; flex-direction: column; overflow: hidden; min-height: 0;">
-                        <div id="libEditFilename" style="padding: 5px 12px; background: #f8f9fa; font-size: 0.8125rem;
-                             color: #666; border-bottom: 1px solid #eee; flex-shrink: 0; font-style: italic;">
-                            No file selected
-                        </div>
-                        <div id="libraryAceEditor" style="flex: 1; min-height: 0;"></div>
+                    <div id="libPaneEdit" class="lib-edit">
+                        <div id="libEditFilename">Choose a file on the left, or make a new one.</div>
+                        <div id="libraryAceEditor"></div>
                     </div>
-                    <!-- μr-H Curves pane: two-column layout (material list | chart) -->
-                    <div id="libPaneBH" style="flex: 1; display: none; min-height: 0; overflow: hidden; flex-direction: row;">
-                        <!-- Material list column -->
-                        <div id="libBHMaterialList"
-                             style="width: 180px; border-right: 1px solid #dee2e6; padding: 10px;
-                                    overflow-y: auto; flex-shrink: 0; font-size: 0.83rem;">
-                        </div>
-                        <!-- Chart column -->
-                        <div style="flex: 1; min-width: 0; padding: 10px;
-                                    display: flex; flex-direction: column; position: relative;">
-                            <div id="libBHToolbar" style="flex-shrink: 0; padding: 0 0 6px 2px;
-                                                           font-size: 0.83rem; color: #495057; display: none;">
-                                <label style="user-select: none; cursor: pointer;">
-                                    <input type="checkbox" id="libBHLogX" checked onchange="onLibBHAxisChange()">
-                                    Log X axis
-                                </label>
+                    <div id="libPaneBH" class="lib-curves" style="display: none;">
+                        <div id="libBHMaterialList"></div>
+                        <div class="lib-chart">
+                            <div id="libBHToolbar" style="display: none;">
+                                <label><input type="checkbox" id="libBHLogX" checked onchange="onLibBHAxisChange()"> Logarithmic X axis</label>
                             </div>
-                            <div id="libBHPlotContainer" style="flex: 1; min-height: 350px;"></div>
+                            <div id="libBHPlotContainer"></div>
                         </div>
                     </div>
                 </div>
             </div>
-            <div class="modal-footer" style="justify-content: space-between;">
-                <div style="display: flex; gap: 8px;">
-                    <button class="btn-danger"    id="libDeleteBtn" onclick="deleteLibrary()"   style="display: none;">Delete File</button>
-                    <button class="btn-secondary" id="libUseBtn"    onclick="setActiveLibrary()" style="display: none;">Use This Library</button>
+            <div class="modal-footer">
+                <button class="btn-danger modal-footer-first" id="libDeleteBtn" onclick="deleteLibrary()" style="display: none;">Delete file…</button>
+                <button class="btn-secondary" id="libUseBtn" onclick="setActiveLibrary()" style="display: none;">Use this library</button>
+                <button class="btn-primary" id="libSaveBtn" onclick="saveLibrary()" style="display: none;">Save</button>
+            </div>
+        </div>
+    </div>
+
+    <div id="backupModal" class="modal" style="display: none;" role="dialog" aria-modal="true" aria-labelledby="backupHeading">
+        <div class="modal-content modal-tool" style="max-width: 680px;">
+            <div class="modal-header">
+                <h2 id="backupHeading">Export files as a .zip</h2>
+                <button class="modal-close" aria-label="Close" onclick="closeBackupModal()">&times;</button>
+            </div>
+            <div class="modal-body backup-body">
+                <p class="page-intro">This workspace belongs to a cookie of this browser, and a workspace that nobody uses for long is removed.
+                    Keep the .zip: “Import backup” brings the files back in any browser.</p>
+                <div class="button-group">
+                    <button class="btn-secondary btn-small" onclick="backupSelectAll(true)">Select all</button>
+                    <button class="btn-secondary btn-small" onclick="backupSelectAll(false)">Select none</button>
+                    <button class="btn-secondary btn-small" onclick="backupSelectAllExceptResults()">All but the results</button>
                 </div>
-                <div style="display: flex; gap: 8px;">
-                    <button class="btn-primary"   id="libSaveBtn"   onclick="saveLibrary()"     style="display: none;">Save</button>
-                    <button class="btn-secondary" onclick="closeLibraryManager()">Close</button>
+                <div id="backupModalList"><p class="page-intro">Loading…</p></div>
+            </div>
+            <div class="modal-footer">
+                <span id="backupModalSummary" class="modal-footer-first"></span>
+                <button class="btn-secondary" onclick="closeBackupModal()">Cancel</button>
+                <button class="btn-primary" id="backupDownloadBtn" onclick="downloadBackup()">Export</button>
+            </div>
+        </div>
+    </div>
+
+    <div id="imagePropsModal" class="modal" style="display: none;" role="dialog" aria-modal="true" aria-labelledby="imagePropsHeading">
+        <div class="modal-content modal-tool" style="max-width: 1100px;">
+            <div class="modal-header">
+                <h2 id="imagePropsHeading">Image details</h2>
+                <button class="modal-close" aria-label="Close" onclick="closeImagePropertiesModal()">&times;</button>
+            </div>
+            <div class="modal-body image-props">
+                <div id="imagePropsDims"></div>
+                <h3>Colours <span id="imagePropsColorSummary"></span></h3>
+                <div id="imagePropsColorTable"></div>
+                <h3>In the other coordinates <span id="imagePropsXformCaption"></span></h3>
+                <div class="image-props-pair">
+                    <figure><canvas id="imagePropsSrcCanvas"></canvas><figcaption>As it is</figcaption></figure>
+                    <figure><canvas id="imagePropsDstCanvas"></canvas><figcaption id="imagePropsDstLabel">Transformed</figcaption></figure>
                 </div>
             </div>
         </div>
     </div>
 
-    <!-- Backup (Export My Data) Modal -->
-    <div id="backupModal" class="modal" style="display: none;">
-        <div class="modal-content" style="max-width: 680px; width: 92%; height: 80vh; max-height: 90vh; display: flex; flex-direction: column;">
+    <div id="polarPreprocessModal" class="modal" style="display: none;" role="dialog" aria-modal="true" aria-labelledby="polarHeading">
+        <div class="modal-content modal-tool" style="max-width: 1200px;">
             <div class="modal-header">
-                <h3>Export My Data (.zip)</h3>
-                <button onclick="closeBackupModal()" style="background: none; border: none; font-size: 1.5rem; cursor: pointer;">&times;</button>
+                <h2 id="polarHeading">Unroll to polar</h2>
+                <button class="modal-close" aria-label="Close" onclick="closePolarPreprocessModal()">&times;</button>
             </div>
-            <div class="modal-body" style="display:flex; flex-direction:column; gap:10px; flex:1; overflow:hidden;">
-                <div style="font-size:0.85rem; color:#555;">
-                    Tick the items to include, then Download. Your content is tied to a browser cookie and pruned after long
-                    inactivity — keep the .zip to restore later (Import Data) on any browser or device.
-                </div>
-                <div style="display:flex; gap:8px; flex-wrap:wrap; align-items:center; font-size:0.85rem;">
-                    <button class="btn-secondary" style="padding:3px 10px;" onclick="backupSelectAll(true)">Select all</button>
-                    <button class="btn-secondary" style="padding:3px 10px;" onclick="backupSelectAll(false)">Clear</button>
-                    <button class="btn-secondary" style="padding:3px 10px;" onclick="backupSelectAllExceptResults()">All except results</button>
-                </div>
-                <div id="backupModalList" style="flex:1; overflow-y:auto; border:1px solid #dee2e6; border-radius:6px; padding:6px 10px;">
-                    <div style="color:#888; padding:12px;">Loading…</div>
-                </div>
-            </div>
-            <div class="modal-footer" style="justify-content: space-between; align-items:center;">
-                <span id="backupModalSummary" style="font-size:0.85rem; color:#555;"></span>
-                <div style="display:flex; gap:8px;">
-                    <button class="btn-secondary" onclick="closeBackupModal()">Cancel</button>
-                    <button class="btn-primary" id="backupDownloadBtn" onclick="downloadBackup()">Download .zip</button>
-                </div>
-            </div>
-        </div>
-    </div>
-
-    <!-- Image Properties Modal -->
-    <div id="imagePropsModal" class="modal" style="display: none;">
-        <div class="modal-content" style="max-width: 1100px; width: 95%; height: 88vh; max-height: 95vh; display: flex; flex-direction: column;">
-            <div class="modal-header">
-                <h3>Image Properties</h3>
-                <button onclick="closeImagePropertiesModal()" style="background: none; border: none; font-size: 1.5rem; cursor: pointer;">&times;</button>
-            </div>
-            <div class="modal-body" style="flex:1; overflow-y:auto; padding:15px; display:flex; flex-direction:column; gap:14px;">
-                <div id="imagePropsDims" style="font-size:0.9rem; line-height:1.7;"></div>
-                <div>
-                    <div style="font-weight:600; margin-bottom:6px;">Colour statistics
-                        <span id="imagePropsColorSummary" style="font-weight:400; color:#6c757d; font-size:0.85rem;"></span>
-                    </div>
-                    <div id="imagePropsColorTable" style="max-height:260px; overflow-y:auto; border:1px solid #dee2e6; border-radius:5px;"></div>
-                </div>
-                <div>
-                    <div style="font-weight:600; margin-bottom:6px;">Coordinate-transform preview
-                        <span id="imagePropsXformCaption" style="font-weight:400; color:#6c757d; font-size:0.85rem;"></span>
-                    </div>
-                    <div style="display:flex; gap:14px; flex-wrap:wrap; align-items:flex-start;">
-                        <div style="text-align:center;">
-                            <div style="font-size:0.8125rem; color:#6c757d; margin-bottom:4px;">As loaded</div>
-                            <canvas id="imagePropsSrcCanvas" style="max-width:340px; max-height:340px; border:1px solid #dee2e6; background:#fafafa;"></canvas>
-                        </div>
-                        <div style="text-align:center;">
-                            <div style="font-size:0.8125rem; color:#6c757d; margin-bottom:4px;" id="imagePropsDstLabel">Transformed</div>
-                            <canvas id="imagePropsDstCanvas" style="max-width:340px; max-height:340px; border:1px solid #dee2e6; background:#fafafa;"></canvas>
-                        </div>
-                    </div>
-                </div>
-            </div>
-            <div class="modal-footer" style="justify-content: flex-end;">
-                <button class="btn-secondary" onclick="closeImagePropertiesModal()">Close</button>
-            </div>
-        </div>
-    </div>
-
-    <!-- Polar Preprocess Modal (v1.5) -->
-    <div id="polarPreprocessModal" class="modal" style="display: none;">
-        <div class="modal-content" style="max-width: 1200px; width: 95%; height: 90vh; max-height: 90vh; display: flex; flex-direction: column;">
-            <div class="modal-header">
-                <h3>Polar Preprocess — Cross-Section Geometry &amp; Symmetry</h3>
-                <button onclick="closePolarPreprocessModal()" style="background: none; border: none; font-size: 1.5rem; cursor: pointer;">&times;</button>
-            </div>
-            <div class="modal-body" style="display: flex; flex: 1; overflow: hidden; padding: 0;">
-                <!-- LEFT: image + SVG overlay (Source) OR warp output -->
+            <div class="modal-body modal-split">
                 <div class="polar-preview-pane">
-                    <!-- Tab bar to switch between the editable source overlay
-                         view and the polar-warped output. Each tab has its
-                         own zoom/pan instance so the user can compare. -->
+                    <!-- The source with its handles, or the unrolled image; each has a zoom of its own. -->
                     <div class="polar-view-tabs">
-                        <button type="button" class="polar-view-tab polar-view-tab-active"
-                                id="polarViewTabSource"
-                                onclick="switchPolarView('source')">Source</button>
-                        <button type="button" class="polar-view-tab"
-                                id="polarViewTabWarp"
-                                onclick="switchPolarView('warp')">Warp output</button>
-                        <span id="polarWarpDimsBadge" style="margin-left: 10px; color:#aaa; font-size:0.8125rem;"></span>
+                        <button type="button" class="polar-view-tab polar-view-tab-active" id="polarViewTabSource" onclick="switchPolarView('source')">Cross-section</button>
+                        <button type="button" class="polar-view-tab" id="polarViewTabWarp" onclick="switchPolarView('warp')">Unrolled</button>
+                        <span id="polarWarpDimsBadge"></span>
                     </div>
-                    <div class="polar-preview-container" id="polarPreviewContainer" tabindex="0"
-                         title="Wheel: zoom around cursor · Middle-button drag: pan · Double-click: reset">
+                    <div class="polar-preview-container" id="polarPreviewContainer" tabindex="0" title="Wheel: zoom. Middle button: move. Double-click: reset.">
                         <div class="zoom-stage" id="polarZoomStage">
-                            <img id="polarSourceImg" draggable="false" alt="source" />
+                            <img id="polarSourceImg" draggable="false" alt="Cross-section" />
                             <svg id="polarOverlay" xmlns="http://www.w3.org/2000/svg" preserveAspectRatio="xMidYMid meet"></svg>
                         </div>
                         <div class="zoom-indicator" id="polarZoomIndicator">100%</div>
-                        <div id="polarPreviewLoading" class="polar-loading-overlay">Detecting…</div>
+                        <div id="polarPreviewLoading" class="polar-loading-overlay">Looking for the centre and the radii…</div>
                     </div>
-                    <div class="polar-preview-container" id="polarWarpContainer" tabindex="0"
-                         style="display: none;"
-                         title="Wheel: zoom around cursor · Middle-button drag: pan · Double-click: reset">
+                    <div class="polar-preview-container" id="polarWarpContainer" tabindex="0" style="display: none;" title="Wheel: zoom. Middle button: move. Double-click: reset.">
                         <div class="zoom-stage" id="polarWarpZoomStage">
-                            <img id="polarWarpImg" draggable="false" alt="polar warp output" />
+                            <img id="polarWarpImg" draggable="false" alt="Unrolled image" />
                         </div>
                         <div class="zoom-indicator" id="polarWarpZoomIndicator">100%</div>
-                        <div id="polarWarpLoading" class="polar-loading-overlay">Warping…</div>
+                        <div id="polarWarpLoading" class="polar-loading-overlay">Unrolling…</div>
                     </div>
                 </div>
-                <!-- RIGHT: control panel -->
-                <div class="polar-control-pane">
-                    <!-- Section 1: Auto-detect status -->
+                <div class="polar-control-pane tool-side">
                     <div class="polar-section">
-                        <div class="polar-section-title">Auto-detect</div>
-                        <div id="polarStatusSummary" class="polar-status-text">—</div>
-                        <button class="btn-secondary polar-mini-btn" id="polarRedetectBtn" onclick="rerunPolarDetect()">Re-detect</button>
+                        <h3>Found in the image</h3>
+                        <div id="polarStatusSummary" class="polar-status-text">…</div>
+                        <button class="btn-secondary btn-small" id="polarRedetectBtn" onclick="rerunPolarDetect()">Find again</button>
                     </div>
-
-                    <!-- Section 2: Center & Radii -->
                     <div class="polar-section">
-                        <div class="polar-section-title">Center &amp; Radii</div>
+                        <h3>Centre and radii</h3>
                         <div class="polar-input-grid">
-                            <label>center x</label><input type="number" id="polarCenterX" step="1" data-pp="center_x"><span class="polar-unit">px</span>
-                            <label>center y</label><input type="number" id="polarCenterY" step="1" data-pp="center_y"><span class="polar-unit">px</span>
-                            <label>r_inner</label><input type="number" id="polarRInner" step="1" min="0" data-pp="r_inner_px"><span class="polar-unit">px</span>
-                            <label>r_outer</label><input type="number" id="polarROuter" step="1" min="1" data-pp="r_outer_px"><span class="polar-unit">px</span>
-                            <label>r_outer (phys)</label><input type="number" id="polarROuterPhys" step="0.001" min="0.001" data-pp="r_outer_physical"><span class="polar-unit">m</span>
+                            <label for="polarCenterX">Centre x</label><input type="number" id="polarCenterX" step="1" data-pp="center_x"><span class="polar-unit">px</span>
+                            <label for="polarCenterY">Centre y</label><input type="number" id="polarCenterY" step="1" data-pp="center_y"><span class="polar-unit">px</span>
+                            <label for="polarRInner">Inner radius</label><input type="number" id="polarRInner" step="1" min="0" data-pp="r_inner_px"><span class="polar-unit">px</span>
+                            <label for="polarROuter">Outer radius</label><input type="number" id="polarROuter" step="1" min="1" data-pp="r_outer_px"><span class="polar-unit">px</span>
+                            <label for="polarROuterPhys">Outer radius in reality</label><input type="number" id="polarROuterPhys" step="0.001" min="0.001" data-pp="r_outer_physical"><span class="polar-unit">m</span>
                         </div>
-                        <!-- Dip candidate dropdown (Phase 5d.2). Populated from
-                             detection.dip_candidates so the user can switch
-                             r_inner between the auto-detected air-gap dips
-                             without typing the value manually. -->
-                        <div class="polar-dip-row" style="display: none; margin-top: 6px; font-size: 0.83rem; align-items: center; gap: 6px;" id="polarDipRow">
-                            <span style="color: #6c757d;" title="Yellow dashed circle on the overlay">Air-gap marker:</span>
-                            <select id="polarDipSelect" style="flex: 1; padding: 3px 5px; font-size: 0.82rem;"></select>
-                            <button type="button" class="btn-secondary" id="polarDipUseAsInnerBtn"
-                                    onclick="useAirGapAsInner()"
-                                    style="padding: 3px 8px; font-size: 0.8125rem;"
-                                    title="Copy the selected air-gap radius into r_inner (the warp will then exclude everything inside).">
-                                → r_inner
-                            </button>
+                        <!-- The air gaps found (detection.dip_candidates): one of them can become the inner radius. -->
+                        <div class="polar-dip-row" style="display: none;" id="polarDipRow">
+                            <label for="polarDipSelect" title="The yellow dashed circle">Air gap</label>
+                            <select id="polarDipSelect"></select>
+                            <button type="button" class="btn-secondary btn-small" id="polarDipUseAsInnerBtn" onclick="useAirGapAsInner()" title="Leave out everything inside this radius">Use as inner radius</button>
                         </div>
-                        <!-- Phase D.3: offset / drag / slide-insertion controls
-                             for the air-gap marker. Visible only when at least
-                             one dip candidate exists AND save target is polar
-                             (slide-region emission is meaningful only in the
-                             polar coordinate system). -->
-                        <div id="polarAirGapTuneRow" style="display: none; margin-top: 6px; font-size: 0.83rem; align-items: center; gap: 10px; flex-wrap: wrap;">
-                            <label style="display: inline-flex; align-items: center; gap: 4px;">
-                                offset
-                                <input type="number" id="polarAirGapOffset" step="1" value="0"
-                                       style="width: 70px; padding: 2px 4px; font-size: 0.82rem;"
-                                       title="Pixels added to the selected dip radius. May be negative. Drag the yellow handle for a visual adjustment.">
-                                <span class="polar-unit">px</span>
-                            </label>
-                            <label style="display: inline-flex; align-items: center; gap: 4px;">
-                                <input type="checkbox" id="polarAirGapAddSlide"
-                                       title="When checked, Insert YAML appends a transient.slides skeleton anchored at this marker.">
-                                Add as slide region
-                            </label>
-                            <span id="polarAirGapSideRow" style="display: none; gap: 6px;">
+                        <!-- Moving the air gap marker, and a sliding region at it: only with an air gap and a polar target. -->
+                        <div id="polarAirGapTuneRow" style="display: none;">
+                            <label>Moved by <input type="number" id="polarAirGapOffset" step="1" value="0" title="Added to the radius of the air gap; may be negative. The yellow handle does the same."> px</label>
+                            <label title="“Insert YAML” then also writes a sliding region (transient.slides) that begins at this radius"><input type="checkbox" id="polarAirGapAddSlide"> Rotor moves here</label>
+                            <span id="polarAirGapSideRow" style="display: none;">
                                 <label><input type="radio" name="polarAirGapSide" value="inside"> inside</label>
                                 <label><input type="radio" name="polarAirGapSide" value="outside"> outside</label>
                             </span>
                         </div>
                     </div>
-
-                    <!-- Section 3: Theta range -->
                     <div class="polar-section">
-                        <div class="polar-section-title">Theta range</div>
-                        <div style="display:flex; gap:12px; margin-bottom:6px;">
-                            <label><input type="radio" name="polarThetaMode" value="full" checked data-pp="is_sector_false"> Full circle</label>
+                        <h3>Angle</h3>
+                        <div class="tool-choices">
+                            <label><input type="radio" name="polarThetaMode" value="full" checked data-pp="is_sector_false"> Whole turn</label>
                             <label><input type="radio" name="polarThetaMode" value="sector" data-pp="is_sector_true"> Sector</label>
                         </div>
                         <div class="polar-input-grid" id="polarSectorInputs" style="display:none;">
-                            <label>θ start</label><input type="number" id="polarThetaStart" step="1" data-pp="theta_start_deg"><span class="polar-unit">deg</span>
-                            <label>θ end</label><input type="number" id="polarThetaEnd" step="1" data-pp="theta_end_deg"><span class="polar-unit">deg</span>
+                            <label for="polarThetaStart">θ from</label><input type="number" id="polarThetaStart" step="1" data-pp="theta_start_deg"><span class="polar-unit">°</span>
+                            <label for="polarThetaEnd">θ to</label><input type="number" id="polarThetaEnd" step="1" data-pp="theta_end_deg"><span class="polar-unit">°</span>
                         </div>
-                        <button class="btn-secondary polar-mini-btn" id="polarSnapSectorBtn" onclick="snapToDetectedPeriod()" disabled>Snap to 1 sector (1/N)</button>
+                        <button class="btn-secondary btn-small" id="polarSnapSectorBtn" onclick="snapToDetectedPeriod()" disabled>One of the N equal sectors</button>
                     </div>
-
-                    <!-- Section 4: Output -->
                     <div class="polar-section">
-                        <div class="polar-section-title">Output</div>
+                        <h3>Unrolled image</h3>
                         <div class="polar-input-grid">
-                            <label>nr</label><input type="number" id="polarNr" step="1" min="2" data-pp="nr"><span class="polar-unit">px</span>
-                            <label>ntheta</label><input type="number" id="polarNtheta" step="1" min="2" data-pp="ntheta"><span class="polar-unit">px</span>
+                            <label for="polarNr">Cells in r</label><input type="number" id="polarNr" step="1" min="2" data-pp="nr"><span class="polar-unit">px</span>
+                            <label for="polarNtheta">Cells in θ</label><input type="number" id="polarNtheta" step="1" min="2" data-pp="ntheta"><span class="polar-unit">px</span>
                         </div>
-                        <div style="margin-top:6px;">
-                            <label><input type="checkbox" id="polarSnapNtheta" data-pp="snap_ntheta" checked> Snap ntheta to N-multiple</label>
-                        </div>
-                        <div style="margin-top:6px; display:flex; gap:12px;">
-                            <label><input type="radio" name="polarROrient" value="horizontal" checked data-pp="r_orientation"> horizontal</label>
-                            <label><input type="radio" name="polarROrient" value="vertical" data-pp="r_orientation"> vertical</label>
+                        <label><input type="checkbox" id="polarSnapNtheta" data-pp="snap_ntheta" checked> Cells in θ a multiple of N</label>
+                        <div class="tool-choices">
+                            <label><input type="radio" name="polarROrient" value="horizontal" checked data-pp="r_orientation"> r across</label>
+                            <label><input type="radio" name="polarROrient" value="vertical" data-pp="r_orientation"> r down</label>
                         </div>
                     </div>
-
-                    <!-- Section 5: Save target -->
                     <div class="polar-section">
-                        <div class="polar-section-title">Save target</div>
-                        <div style="display:flex; flex-direction:column; gap:4px;">
-                            <label><input type="radio" name="polarSaveAs" value="polar" checked data-pp="save_as"> Polar warped image (coord=polar, fills polar_domain)</label>
-                            <label><input type="radio" name="polarSaveAs" value="cartesian" data-pp="save_as"> Original cartesian image (coord=cartesian, fills mesh.dx/dy)</label>
-                        </div>
+                        <h3>Save as</h3>
+                        <label><input type="radio" name="polarSaveAs" value="polar" checked data-pp="save_as"> The unrolled image, with polar coordinates (polar_domain)</label>
+                        <label><input type="radio" name="polarSaveAs" value="cartesian" data-pp="save_as"> The cross-section as it is, with Cartesian coordinates (mesh.dx, mesh.dy)</label>
                     </div>
                 </div>
             </div>
-            <div class="modal-footer" style="display:flex; align-items:center; gap:10px;">
-                <div class="polar-thumb-wrap">
+            <div class="modal-footer">
+                <div class="polar-thumb-wrap modal-footer-first">
                     <canvas id="polarPreviewThumb" width="160" height="160"></canvas>
-                    <div id="polarDirtyBadge" class="polar-dirty-badge">⚠ There are unupdated changes</div>
+                    <div id="polarDirtyBadge" class="polar-dirty-badge">Not up to date</div>
                 </div>
-                <div style="flex:1"></div>
                 <button class="btn-secondary" onclick="closePolarPreprocessModal()">Cancel</button>
-                <button class="btn-secondary" onclick="applyPolarTransform()">Apply Transform</button>
-                <button class="btn-secondary" id="polarSaveImageBtn" onclick="savePolarImage()"
-                        title="Commits the current preview as a permanent file in your uploads. Does not touch the YAML editor.">Save image</button>
-                <button class="btn-primary" id="polarInsertYamlBtn" onclick="insertPolarYaml()"
-                        title="Writes coordinate_system / polar_domain / image_path into the YAML editor. Uses the most recently saved image when available; otherwise the source.">Insert YAML</button>
+                <button class="btn-secondary" onclick="applyPolarTransform()">Update the preview</button>
+                <button class="btn-secondary" id="polarSaveImageBtn" onclick="savePolarImage()" title="Keeps the unrolled image among your images. The configuration does not change.">Save image</button>
+                <button class="btn-primary" id="polarInsertYamlBtn" onclick="insertPolarYaml()" title="Writes coordinate_system, polar_domain and the image into the configuration: the image saved last, else the cross-section.">Insert YAML</button>
             </div>
         </div>
     </div>

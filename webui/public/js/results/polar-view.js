@@ -1,4 +1,5 @@
 // Polar display options.
+import { recall, remember } from '../core/remember.js';
 import { AppState } from '../core/state.js';
 import { updateAllPlots } from './dashboard.js';
 import { calculateFullModelMultiplier } from './polar-transform.js';
@@ -13,6 +14,7 @@ export function updatePolarControls() {
 
     if (!AppState.analysisConditions) {
         polarControls.style.display = 'none';
+        polarInfo.textContent = '';
         return;
     }
 
@@ -21,11 +23,12 @@ export function updatePolarControls() {
 
     if (!isPolar) {
         polarControls.style.display = 'none';
+        polarInfo.textContent = ''; // it stands in the menu, not among the controls
         return;
     }
 
     // Show polar controls
-    polarControls.style.display = 'block';
+    polarControls.style.display = '';
 
     // Calculate full model multiplier from theta_range
     // Check both locations: top-level theta_range and polar.theta_range
@@ -37,14 +40,16 @@ export function updatePolarControls() {
 
     if (multiplier > 1) {
         fullModelMultiplier.textContent = multiplier;
-        polarInfo.textContent = `θ range: ${(thetaRange * 180 / Math.PI).toFixed(1)}° ≈ 2π/${multiplier} → Full model available`;
+        polarInfo.textContent = `The model covers ${(thetaRange * 180 / Math.PI).toFixed(1)}°, 1/${multiplier} of the machine.`;
     } else {
-        fullModelMultiplier.textContent = 'N';
-        polarInfo.textContent = `θ range: ${(thetaRange * 180 / Math.PI).toFixed(1)}° → Full model not available`;
-        // Disable full model checkbox if not available
-        document.getElementById('polarFullModel').disabled = (multiplier === 1);
+        fullModelMultiplier.textContent = '1';
+        polarInfo.textContent = `The model covers ${(thetaRange * 180 / Math.PI).toFixed(1)}°, which is no whole part of a turn: the full machine cannot be drawn.`;
     }
+    document.getElementById('polarFullModel').disabled = multiplier <= 1;
+    if (multiplier <= 1) { AppState.polarFullModel = false; document.getElementById('polarFullModel').checked = false; }
 }
+
+const keepView = () => remember('view', { arc: AppState.polarCartesianTransform, full: AppState.polarFullModel });
 
 /**
  * Toggle cartesian transform for polar coordinates
@@ -52,6 +57,12 @@ export function updatePolarControls() {
 export function toggleCartesianTransform() {
     const checkbox = document.getElementById('polarCartesianTransform');
     AppState.polarCartesianTransform = checkbox.checked;
+    // the full machine is drawn in the arc view only
+    if (!checkbox.checked && AppState.polarFullModel) {
+        AppState.polarFullModel = false;
+        document.getElementById('polarFullModel').checked = false;
+    }
+    keepView();
 
     // Refresh all plots including dashboard
     refreshAllPlots();
@@ -66,7 +77,10 @@ export function togglePolarAspectLock(checked) {
     refreshAllPlots();
 }
 
-export function initPolarAspectLock() {
+export function initPolarView() {
+    const view = recall('view') || {};
+    AppState.polarCartesianTransform = document.getElementById('polarCartesianTransform').checked = view.arc === true;
+    AppState.polarFullModel = document.getElementById('polarFullModel').checked = view.full === true;
     try { AppState.polarAspectLocked = localStorage.getItem('omfdm.polarAspectLocked') !== 'false'; } catch {}
     document.getElementById('polarAspectLocked').checked = AppState.polarAspectLocked;
 }
@@ -83,6 +97,7 @@ export function toggleFullModel() {
         document.getElementById('polarCartesianTransform').checked = true;
         AppState.polarCartesianTransform = true;
     }
+    keepView();
 
     // Refresh all plots including dashboard
     refreshAllPlots();

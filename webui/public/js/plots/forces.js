@@ -116,7 +116,7 @@ export async function renderForceXTime(containerId, step, renderContext = null) 
         }
 
         if (!hasData) {
-            showPlotMessage(container, '<div style="padding: 20px; text-align: center; color: #999;">No Forces data available</div>', renderContext);
+            showPlotMessage(container, '<p class="plot-message">No Forces data available</p>', renderContext);
             return;
         }
 
@@ -226,7 +226,7 @@ export async function renderForceXTime(containerId, step, renderContext = null) 
             return;
         }
         console.error('Force X time plot error:', error);
-        showPlotMessage(container, `<div style="padding: 20px; text-align: center; color: red;">Error: ${error.message}</div>`, renderContext);
+        showPlotMessage(container, `<p class="plot-message" data-state="error">Error: ${error.message}</p>`, renderContext);
     }
 }
 
@@ -249,7 +249,7 @@ export async function renderForceYTime(containerId, step, renderContext = null) 
         }
 
         if (!hasData) {
-            showPlotMessage(container, '<div style="padding: 20px; text-align: center; color: #999;">No Forces data available</div>', renderContext);
+            showPlotMessage(container, '<p class="plot-message">No Forces data available</p>', renderContext);
             return;
         }
 
@@ -351,7 +351,7 @@ export async function renderForceYTime(containerId, step, renderContext = null) 
             return;
         }
         console.error('Force Y time plot error:', error);
-        showPlotMessage(container, `<div style="padding: 20px; text-align: center; color: red;">Error: ${error.message}</div>`, renderContext);
+        showPlotMessage(container, `<p class="plot-message" data-state="error">Error: ${error.message}</p>`, renderContext);
     }
 }
 
@@ -374,7 +374,7 @@ export async function renderTorqueTime(containerId, step, renderContext = null) 
         }
 
         if (!hasData) {
-            showPlotMessage(container, '<div style="padding: 20px; text-align: center; color: #999;">No Forces data available</div>', renderContext);
+            showPlotMessage(container, '<p class="plot-message">No Forces data available</p>', renderContext);
             return;
         }
 
@@ -476,6 +476,6 @@ export async function renderTorqueTime(containerId, step, renderContext = null) 
             return;
         }
         console.error('Torque time plot error:', error);
-        showPlotMessage(container, `<div style="padding: 20px; text-align: center; color: red;">Error: ${error.message}</div>`, renderContext);
+        showPlotMessage(container, `<p class="plot-message" data-state="error">Error: ${error.message}</p>`, renderContext);
     }
 }

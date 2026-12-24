@@ -110,14 +110,15 @@ explicitly terminates them. Use `--no-console` for service deployments.
 
 In current source, Jobs separates the active queue from paged finished history.
 Completed WebUI/MCP jobs refresh the result picker automatically, preserving
-the currently loaded plots. Open a job's results explicitly from its row.
+the currently loaded plots. Results opens where you left it, else with the newest
+result and the usual plots. Open a job's results explicitly from its row.
 
 Jobs continue on the server after a browser reload, tab close or logout.
 Reconnect to restore controls. Stopping the server also stops its solver processes.
 After a server restart, queued jobs are held until `jobs resume <workspace>`.
 
 The solver is detected from standard installation layouts. If necessary, save
-its absolute path in **Help & Integrations → Local startup settings** and restart.
+its absolute path in **Help & Integrations**, section **This server**, and restart.
 
 ## Manuals
 

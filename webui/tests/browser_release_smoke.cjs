@@ -18,7 +18,8 @@ async function browser(exe, label, url, base, root) {
             await visit('/config','config');
             const first = await loadedScripts();
             assert.ok(first.includes('/js/pages/config.js'));
-            assert.deepEqual(first.filter(p=>/^\/js\/(plots|files|run)\/|pages\/(run|results|files)|plotly|gridstack|geotiff/.test(p)),[],'the first page loads its own scripts only');
+            // plot-style.js: the B-H curves of the material library have the look of the plots
+            assert.deepEqual(first.filter(p=>p!=='/js/plots/plot-style.js'&&/^\/js\/(plots|files|run)\/|pages\/(run|results|files)|plotly|gridstack|geotiff/.test(p)),[],'the first page loads its own scripts only');
             for(const [tab,path] of [['jobs','/jobs'],['dashboard','/results'],['view3d','/view3d'],['files','/files'],['integrations','/integrations'],['run','/run']]){
                 await cdp.evaluate(`document.querySelector('.tab[data-tab=${tab}]').click()`);await visit(path,tab);
             }
@@ -43,7 +44,8 @@ async function browser(exe, label, url, base, root) {
         assert.equal(await cdp.evaluate("typeof FieldGPU === 'undefined' && !document.querySelector('#fieldRenderer option[value=gpu]')"),true);
         assert.equal(await cdp.evaluate("switchTab('dashboard').then(()=>document.getElementById('polarAspectLocked').checked)"),true);
         const fixture = await require('../tools/create-mcp-benchmark.cjs').fixture();
-        fixture.model.transient = {enabled:true,enable_sliding:false,total_steps:4,parallel_chunks:1,export_fields:['Az','Mu']};
+        fixture.model.transient = {enabled:true,enable_sliding:false,total_steps:4,parallel_chunks:1,export_fields:['Az','Mu','Forces']};
+        fixture.model.materials.body.calc_force = true;
         for (const directory of ['configs','uploads']) await fs.mkdir(path.join(base,directory,user),{recursive:true});
         await fs.writeFile(path.join(base,'configs',user,'browser.yaml'),require('js-yaml').dump(fixture.model));
         await fs.writeFile(path.join(base,'uploads',user,'browser.png'),fixture.png);
@@ -89,8 +91,12 @@ async function browser(exe, label, url, base, root) {
         await cdp.evaluate("document.getElementById('resultMemoText').value='Browser acceptance description'; ResultImprovements.save()");
         await loadJobResult();
         await until(()=>cdp.evaluate("document.getElementById('resultMemoText').value==='Browser acceptance description'"),`${label} saved description`);
-        await cdp.evaluate("switchTab('dashboard'); addPlotWidget('az_heatmap',0,0,6,3); addPlotWidget('az_boundary',6,0,6,3)");
-        const visiblePlots = "[...document.querySelectorAll('.js-plotly-plot')].filter(p=>p.offsetWidth>100 && p.offsetHeight>100).length>=2";
+        // The first result brings the standard plots; one more is added.
+        const plotTypes = "[...document.querySelectorAll('#dashboard-grid .plot-tile')].map(e=>e.dataset.plotType).join()";
+        await until(async()=>/^b_magnitude,az_boundary,(force_[xy]|torque)_time$/.test(await cdp.evaluate(plotTypes)),`${label} standard plots`);
+        await cdp.evaluate("switchTab('dashboard').then(()=>addPlotWidget('az_heatmap',0,5,6,3))");
+        const shownPlots = await cdp.evaluate(plotTypes); assert.match(shownPlots,/,az_heatmap$/);
+        const visiblePlots = "[...document.querySelectorAll('.js-plotly-plot')].filter(p=>p.offsetWidth>100 && p.offsetHeight>100).length>=4";
         await until(()=>cdp.evaluate(visiblePlots),`${label} visible scalar and field-line plots`);
         const timings=[];
         for(let i=0;i<16;++i){const started=Date.now();await cdp.evaluate(`setStep(${i%4+1})`);await delay(120);assert.ok(await cdp.evaluate(visiblePlots));timings.push(Date.now()-started);}
@@ -98,9 +104,11 @@ async function browser(exe, label, url, base, root) {
         await reload();
         assert.equal(await cdp.evaluate('location.pathname'),'/results');
         assert.equal(await cdp.evaluate("document.getElementById('polarAspectLocked').checked"),false);
-        await loadJobResult();
-        await cdp.evaluate("switchTab('dashboard'); addPlotWidget('az_heatmap',0,0,6,3); addPlotWidget('az_boundary',6,0,6,3)");
+        // The page continues where it was: the same result, the same plots, nothing to press.
         await until(()=>cdp.evaluate(visiblePlots),`${label} visible plots after reload`);
+        assert.equal(await cdp.evaluate('AppState.resultsData.currentResult'),job.resultPath);
+        assert.deepEqual((await cdp.evaluate(plotTypes)).split(',').sort(),shownPlots.split(',').sort());
+        assert.match(await cdp.evaluate("document.getElementById('resultSelect').selectedOptions[0].textContent"),/^browser\.yaml, .*4 steps$/);
         const screenshot = await cdp.send('Page.captureScreenshot',{format:'png'});
         await fs.writeFile(path.join(root,`${label}.png`),Buffer.from(screenshot.data,'base64'));
         // Opened by its URL, the Files page draws a result preview without the Results page.

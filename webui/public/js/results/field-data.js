@@ -32,16 +32,11 @@ export function updateExportFormatBadge() {
     const exp = cond.export || {};
     const fmt = exp.format || 'unknown';
     const prec = exp.precision || 'double';
-    const asyncFlag = exp.async === true ? ' / async' : '';
-    let line = `Source intent: ${fmt} (${prec})${asyncFlag}`;
+    let line = `Fields stored as ${fmt}, ${prec} precision`;
     // If we've already loaded any field, append what the server actually
     // returned (useful when format=both — server picks tiff first).
     const last = AppState.lastFieldMeta;
-    if (last) {
-        if (last && last.format) {
-            line += ` — served: ${last.format} (${last.precision || '?'})`;
-        }
-    }
+    if (last?.format && (last.format !== fmt || last.precision !== prec)) line += `; read as ${last.format}, ${last.precision || 'unknown'} precision`;
     el.textContent = line;
 }
 

@@ -1,9 +1,10 @@
 // Material library manager.
 import { loadBHMaterialList } from './bh-curves.js';
 import { createLibraryCompleter } from './completers.js';
+import { when } from '../core/names.js';
 import { getCookie, setCookie } from '../core/session.js';
 import { AppState } from '../core/state.js';
-import { showStatus } from '../core/ui.js';
+import { fmtBytes, showStatus } from '../core/ui.js';
 import { workspaceFileMeta } from '../core/workspace-files.js';
 
 // Material Library Manager
@@ -164,7 +165,7 @@ async function refreshLibraryList() {
 
         statusEl.textContent = '';
         if (result.libraries.length === 0) {
-            listEl.innerHTML = '<div style="color:#aaa; font-size:0.8125rem; padding:5px;">No files yet</div>';
+            listEl.innerHTML = '<p class="page-intro">No library yet</p>';
             return;
         }
 
@@ -172,7 +173,7 @@ async function refreshLibraryList() {
             const item = document.createElement('div');
             item.className = 'lib-file-item' + (AppState.currentLibraryFile === lib.filename ? ' active' : '');
             item.textContent = lib.filename;
-            item.title = `${(lib.size / 1024).toFixed(1)} KB  ${new Date(lib.modified).toLocaleString()}`;
+            item.title = `${fmtBytes(lib.size)}, ${when(lib.modified)}`;
             item.onclick = () => selectLibraryFile(lib.filename);
             listEl.appendChild(item);
         });

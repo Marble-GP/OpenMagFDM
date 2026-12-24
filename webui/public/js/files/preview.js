@@ -1,6 +1,7 @@
 // Preview of a result in the file manager.
 import { createAbortError } from '../core/abort.js';
 import { loadLibraries } from '../core/libraries.js';
+import { resultLabel } from '../core/names.js';
 import { AppState } from '../core/state.js';
 import { getCoarseningMaskArray } from '../plots/coarsening-mask.js';
 import { loadImageDataUrl } from '../plots/image-tools.js';
@@ -48,9 +49,9 @@ export async function showOutputPreview(folderName) {
     }
 
     clearFilePreview({
-        descriptionHtml: '<em>Loading preview...</em>',
-        plotHtml: '<div style="padding:20px; text-align:center; color:#999;">Loading...</div>',
+        plotHtml: '<p class="plot-message">Loading…</p>',
     });
+    document.getElementById('filePreviewTitle').textContent = resultLabel(`outputs/${AppState.userId}/${folderName}`);
     const controller = new AbortController();
     const resultPath = `outputs/${AppState.userId}/${folderName}`;
     const previewContext = {
@@ -78,17 +79,7 @@ export async function showOutputPreview(folderName) {
         const descResult = await descResponse.json();
         assertCurrent();
 
-        if (descResult.success && descResult.description) {
-            // Escape HTML and convert newlines to <br>
-            const escapedDesc = descResult.description
-                .replace(/&/g, '&amp;')
-                .replace(/</g, '&lt;')
-                .replace(/>/g, '&gt;')
-                .replace(/\n/g, '<br>');
-            descDiv.innerHTML = `<strong>Description:</strong><br>${escapedDesc}`;
-        } else {
-            descDiv.innerHTML = '<em>No description</em>';
-        }
+        descDiv.textContent = descResult.success && descResult.description || '';
 
         // Render preview plots (similar to Run & Preview)
         console.log('Loading preview from:', resultPath);
@@ -123,8 +114,7 @@ export async function showOutputPreview(folderName) {
         console.error('Error loading preview:', error);
         if (AppState.filePreviewController === controller) {
             clearFilePreview({
-                descriptionHtml: '<em style="color:#dc3545;">Error loading preview</em>',
-                plotHtml: '<div style="padding:20px; text-align:center; color:#dc3545;">Preview not available</div>',
+                plotHtml: '<p class="plot-message" data-state="error">There is no preview of this result.</p>',
             });
         }
     }
@@ -177,7 +167,7 @@ async function renderFileManagerPreview(resultPath, analysisConditions, previewC
         if (error && error.name === 'AbortError') throw error;
         console.error('Error loading input image:', error);
         assertCurrent();
-        showPlotMessage(plot1, '<div style="padding: 20px; text-align: center; color: #999;">Input image not available</div>');
+        showPlotMessage(plot1, '<p class="plot-message">Input image not available</p>');
     }
 
     // Plot 2: B magnitude (calculated from Az and Mu)
@@ -247,7 +237,7 @@ async function renderFileManagerPreview(resultPath, analysisConditions, previewC
         if ((error && error.name === 'AbortError') || previewContext.controller.signal.aborted) return;
         console.error('Error calculating B magnitude:', error);
         assertCurrent();
-        showPlotMessage(plot2, '<div style="padding: 20px; text-align: center; color: #999;">B magnitude not available</div>');
+        showPlotMessage(plot2, '<p class="plot-message">B magnitude not available</p>');
     } finally {
         muLease?.release();
         azLease?.release();

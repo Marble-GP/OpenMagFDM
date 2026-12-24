@@ -364,6 +364,6 @@ export async function renderCoarseningMask(containerId, step, renderContext = nu
             return;
         }
         console.error('Coarsening mask load error:', error);
-        showPlotMessage(container, '<div style="padding: 20px; text-align: center; color: #666;">Coarsening mask not available<br><small>(Adaptive mesh may not be enabled for this result)</small></div>', renderContext);
+        showPlotMessage(container, '<p class="plot-message">Coarsening mask not available<br><small>(Adaptive mesh may not be enabled for this result)</small></p>', renderContext);
     }
 }

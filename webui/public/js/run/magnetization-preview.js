@@ -1,6 +1,6 @@
 // Magnetization direction over the input image.
 import { AppState } from '../core/state.js';
-import { showStatus } from '../core/ui.js';
+import { escapeHtml, showStatus } from '../core/ui.js';
 import { attachPixelRulers, attachZoomPan } from './image-viewer.js';
 import { evalMagnetizationDirection, isMagnetMaterial } from './magnetization.js';
 import { evalYamlNumber } from './yaml-templates.js';
@@ -114,27 +114,21 @@ export async function openMagnetizationPreviewModal() {
     // Populate sidebar list
     const matList = document.getElementById('magPreviewMaterialList');
     if (magnetMaterials.length === 0) {
-        matList.innerHTML = '<div style="color:#856404; background:#fff3cd; padding:6px 8px; border-radius:3px;">No magnet materials found in the current YAML (need rgb + magnetization block).</div>';
+        matList.innerHTML = '<p>The configuration has no magnets. A material with rgb and magnetization is one.</p>';
     } else {
         matList.innerHTML = magnetMaterials.map(mm => {
             const hex = '#' + mm.rgb.map(v => v.toString(16).padStart(2, '0')).join('');
             const pat = (mm.magnetization && mm.magnetization.pattern) || '?';
             const warn = mm.unresolvedPreset
-                ? `<div style="color:#856404; background:#fff3cd; border-radius:3px; padding:2px 6px;
-                        font-size:0.8125rem; margin:2px 0 4px 20px;">
-                        preset "${mm.unresolvedPreset}" not found — direction previewed from the inline
-                        pattern; select its material library before running the solver.</div>`
+                ? `<p>The preset “${escapeHtml(mm.unresolvedPreset)}” is not in the material library. The arrows follow the
+                        pattern in the configuration; choose the library before you run the analysis.</p>`
                 : '';
-            return `<div style="display:flex; align-items:center; gap:6px; margin-bottom:4px;">
-                <div style="width:14px; height:14px; background:${hex}; border:1px solid #aaa;"></div>
-                <span style="font-family:monospace; font-size:0.8125rem;">${hex}</span>
-                <span style="color:#495057;">${mm.name}</span>
-                <span style="color:#6c757d;">(${pat})</span>
-            </div>${warn}`;
+            return `<div class="detect-blend"><span class="swatch" style="background:${hex}"></span>
+                <strong>${escapeHtml(mm.name)}</strong> <span>${escapeHtml(pat)}</span></div>${warn}`;
         }).join('');
     }
     document.getElementById('magPreviewStatus').textContent =
-        `coord_system: ${AppState.magPreview.coordSystem}  ·  ${magnetMaterials.length} magnet material(s)`;
+        `${magnetMaterials.length} magnet material${magnetMaterials.length === 1 ? '' : 's'}, ${AppState.magPreview.coordSystem} coordinates`;
     // Show modal + attach zoom-pan (idempotent)
     document.getElementById('magnetizationPreviewModal').style.display = 'flex';
     attachZoomPan(
@@ -142,7 +136,7 @@ export async function openMagnetizationPreviewModal() {
         document.getElementById('magPreviewZoomStage'),
         {
             indicatorEl: document.getElementById('magPreviewZoomIndicator'),
-            onScaleChange: () => { /* arrows are in image-coord space; no rescale needed */ },
+            fitEl: document.getElementById('magPreviewImg'),
         }
     );
     // Pixel rulers tracking the zoom-pan transform (idempotent).
@@ -289,5 +283,5 @@ export function renderMagnetizationFieldOverlay() {
     }
     svg.innerHTML = parts.join('');
     document.getElementById('magPreviewStatus').textContent =
-        `coord_system: ${AppState.magPreview.coordSystem}  ·  ${mats.length} material(s)  ·  ${arrowCount} arrow(s) painted (stride=${stride}px${isPolar ? ', polar' : ''})`;
+        `${mats.length} magnet material${mats.length === 1 ? '' : 's'}, ${AppState.magPreview.coordSystem} coordinates, ${arrowCount} arrows`;
 }

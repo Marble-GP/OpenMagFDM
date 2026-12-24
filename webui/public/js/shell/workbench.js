@@ -1,11 +1,12 @@
 // Header context, editor problems, execution review and the checks before a run.
 import { saveConfig } from '../config/documents.js';
+import { resultLabel } from '../core/names.js';
 import { AppState } from '../core/state.js';
 import { showStatus } from '../core/ui.js';
 import { switchTab } from '../router.js';
 
 export const Workbench = (() => {
-    let mounted = false, refreshTimer, summary = null;
+    let mounted = false, refreshTimer, summary = null, errors = 0;
     const listeners = new Set();
     const el = id => document.getElementById(id);
     const text = (id, value) => { if (el(id) && el(id).textContent !== value) el(id).textContent = value; };
@@ -14,45 +15,38 @@ export const Workbench = (() => {
     function refresh() {
         if (!mounted) return;
         text('workspaceConfig', AppState.loadedConfigFile || 'No configuration');
-        text('workspaceSaved', AppState.configSaving ? 'Saving…' : AppState.configLoadPending ? 'Loading…' : dirty() ? '● Unsaved changes' : 'Saved');
+        text('workspaceSaved', AppState.configSaving ? 'Saving…' : AppState.configLoadPending ? 'Loading…' : dirty() ? 'Unsaved changes' : AppState.loadedConfigFile ? 'Saved' : '');
         el('workspaceSaved').classList.toggle('dirty', dirty());
-        text('workspaceImage', AppState.uploadedImageFilename || 'No image selected');
-        text('workspaceResult', AppState.resultsData.currentResult ? `Result: ${AppState.resultsData.currentResult.split(/[\\/]/).pop()}` : 'No result loaded');
+        // the strip shows what there is; an empty part takes no room
+        text('workspaceImage', AppState.uploadedImageFilename || '');
+        text('workspaceResult', AppState.resultsData.currentResult ? `Result: ${resultLabel(AppState.resultsData.currentResult, { count: false })}` : '');
         const report = inspect(AppState.aceEditor?.getValue() || '');
-        const problems = el('workspaceProblems');
-        problems.replaceChildren();
-        text('problemCount', `(${report.diagnostics.length})`);
-        if (!report.diagnostics.length) { const p = document.createElement('p'); p.textContent = 'No editor issues detected.'; problems.append(p); }
-        report.diagnostics.forEach(d => {
-            const button = document.createElement('button');
-            button.className = `problem-item ${d.type}`;
-            button.textContent = `${d.type === 'error' ? 'Error' : 'Warning'} · Line ${d.row + 1}\n${d.text}`;
-            button.onclick = async () => { if (!await switchTab('config')) return; AppState.aceEditor.gotoLine(d.row + 1, d.column, true); AppState.aceEditor.focus(); };
-            problems.append(button);
-        });
+        drawProblems(report.diagnostics);
+        errors = report.diagnostics.filter(d => d.type === 'error').length;
         const s = report.summary || {}, three = s.engine === 'fem3d';
         summary = report.summary;
         document.body.dataset.dimension = three ? '3' : '2'; // shows the 2D or the 3D parts of the pages
-        if (three) text('workspaceImage', s.modelFiles.map(f => f.id).join(', ') || 'No 3D model named');
-        const values = [
-            ['Configuration', AppState.loadedConfigFile || 'None'],
-            three ? ['3D model', s.modelFiles.map(f => f.id).join(', ') || 'Not named'] : ['Input image', AppState.uploadedImageFilename || 'Not selected'],
-            ['Material library', AppState.selectedLibrary || 'None'], ['Engine', s.engine || '—'], ['Coordinates', s.coordinates || 'Invalid YAML'],
-            ['Nonlinear / method', `${s.nonlinear || '—'} / ${s.solver || '—'}`], ['Outer tolerance', s.tolerance || '—'],
-            ['Transient / steps', `${s.transient || '—'} / ${s.steps || '—'}`], ['Threads / chunks', `${s.threads || '—'} / ${s.chunks || '—'}`],
-        ];
-        if (s.femMesh) values.push(['FEM run', s.femMesh.meshOnly ? 'Mesh only (no solve)' : `Solve${s.femMesh.refinement === 'forces' ? ' + refinement for the forces (automatic)' : s.femMesh.refinement ? ' + adaptive refinement' : ''}`],
-            ['FEM spacing min / max [m]', `${s.femMesh.minSpacing} / ${s.femMesh.maxSpacing}`],
-            ...(s.femMesh.materialSizes ? [['FEM material sizes [m]', s.femMesh.materialSizes]] : []),
-            ['FEM growth ratio', s.femMesh.growth], ['FEM min angle [deg]', s.femMesh.minAngle]);
-        const review = el('workspaceReview'); review.replaceChildren();
-        for (const [label, value] of values) {
-            const group = document.createElement('div'), dt = document.createElement('dt'), dd = document.createElement('dd');
-            dt.textContent = label; dd.textContent = value; group.append(dt, dd); review.append(group);
-        }
-        text('workspaceReviewNote', (dirty() ? 'DRAFT — changes are not saved. Run will ask which version to use. ' : 'Saved editor settings. ') +
-            'Values shown before formula evaluation; this is not a complete physical validation.');
+        if (three) text('workspaceImage', s.modelFiles.map(f => f.id).join(', '));
         for (const listener of listeners) listener();
+    }
+    // One line above the editor: how many problems, and the first of them. The list opens below it.
+    function drawProblems(diagnostics) {
+        const count = type => diagnostics.filter(d => d.type === type).length, warnings = diagnostics.length - count('error');
+        const words = [count('error') && `${count('error')} error${count('error') === 1 ? '' : 's'}`, warnings && `${warnings} warning${warnings === 1 ? '' : 's'}`].filter(Boolean).join(', ');
+        const first = diagnostics.find(d => d.type === 'error') || diagnostics[0];
+        text('problemCount', words || 'No problems found');
+        text('problemFirst', first ? `Line ${first.row + 1}: ${first.text}` : '');
+        const panel = el('problemsPanel');
+        panel.dataset.tone = count('error') ? 'bad' : warnings ? 'warn' : 'ok';
+        if (!first) panel.open = false;
+        el('workspaceProblems').replaceChildren(...diagnostics.map(d => {
+            const button = document.createElement('button');
+            button.type = 'button';
+            button.className = `problem-item ${d.type}`;
+            button.textContent = `Line ${d.row + 1}: ${d.text}`;
+            button.onclick = async () => { if (!await switchTab('config')) return; AppState.aceEditor.gotoLine(d.row + 1, d.column, true); AppState.aceEditor.focus(); };
+            return button;
+        }));
     }
     function schedule() { clearTimeout(refreshTimer); refreshTimer = setTimeout(refresh, 160); }
     const VERSION_TEXTS = {
@@ -100,7 +94,7 @@ export const Workbench = (() => {
         const three = is3d(content);
         if (action !== 'run' && !three) { showStatus('solverStatus', 'This is for 3D configurations (dimension: 3).', 'warning'); return null; }
         if (!three && !AppState.uploadedImageFilename) { showStatus('solverStatus', 'Select an input image first.', 'warning'); return null; }
-        if (action !== 'check' && !report.valid && !confirm('The editor reports configuration errors. Review them in Configuration.\n\nRun this saved file anyway?')) return null;
+        if (action !== 'check' && !report.valid && !confirm('The editor reports configuration errors. See the list of problems under Configuration.\n\nRun this saved file anyway?')) return null;
         return {configFile: file, ...(three ? {} : {imageFile: AppState.uploadedImageFilename}), ...(action === 'mesh' ? {meshOnly: true} : {}), userId: AppState.userId, materialLibraryFile: AppState.selectedLibrary || null};
     }
     function mount() {
@@ -118,5 +112,5 @@ export const Workbench = (() => {
         refresh();
     }
     // the summary of the configuration in the editor, and a listener for every change of it
-    return {mount, refresh, schedule, dirty, prepareRun, summary: () => summary, onChange: listener => listeners.add(listener)};
+    return {mount, refresh, schedule, dirty, prepareRun, summary: () => summary, errors: () => errors, onChange: listener => listeners.add(listener)};
 })();

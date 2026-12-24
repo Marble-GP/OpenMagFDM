@@ -7,8 +7,7 @@ const fs = require('node:fs/promises');
 const { readFileSync } = require('node:fs');
 const path = require('node:path');
 const yaml = require('js-yaml');
-const { headings } = require('../automation/reference');
-const DOCUMENTS = ['CONFIGURATION.md', 'CONFIGURATION_3D.md', 'OPERATIONS.md', 'CLI.md', 'MCP_INTEGRATION.md', 'EMF_FILTER.md', 'REST_API.md'];
+const { headings, MANUALS } = require('../automation/reference');
 const PASSAGE = 600;
 
 // Blocks of a section that stay together: a code block, a paragraph, a list item with its continuation, a table row.
@@ -176,8 +175,8 @@ function contextOf(retrieval, found, { sections = 4, characters = 14000, whole =
     }
     return { text: parts.join('\n\n'), sources };
 }
-async function load(folder, documents = DOCUMENTS) {
+async function load(folder, documents = MANUALS) {
     const texts = await Promise.all(documents.map(document => fs.readFile(path.join(folder, document), 'utf8')));
     return documents.flatMap((document, i) => passagesOf(document, texts[i]));
 }
-module.exports = { Retrieval, load, passagesOf, wordsOf, notesOf, contextOf, DOCUMENTS };
+module.exports = { Retrieval, load, passagesOf, wordsOf, notesOf, contextOf };

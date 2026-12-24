@@ -17,7 +17,7 @@ export async function renderFluxLinkageInteractive(containerId, step, renderCont
 
     const resultPath = renderContext.resultPath;
     if (!resultPath) {
-        showPlotMessage(container, '<div style="padding: 20px; text-align: center; color: red;">No result selected</div>', renderContext);
+        showPlotMessage(container, '<p class="plot-message" data-state="error">No result selected</p>', renderContext);
         return;
     }
     const analysisConditions = AppState.analysisConditions;
@@ -42,7 +42,7 @@ export async function renderFluxLinkageInteractive(containerId, step, renderCont
         );
 
         if (!azData || azData.length === 0) {
-            showPlotMessage(container, '<div style="padding: 20px; text-align: center; color: red;">No data available</div>', renderContext);
+            showPlotMessage(container, '<p class="plot-message" data-state="error">No data available</p>', renderContext);
             return;
         }
 
@@ -59,16 +59,16 @@ export async function renderFluxLinkageInteractive(containerId, step, renderCont
 
         // Create compact control bar (use panel header for mode toggle)
         const controlBar = document.createElement('div');
-        controlBar.style.cssText = 'display: flex; align-items: center; gap: 8px; padding: 4px 8px; background: #f8f8f8; border-bottom: 1px solid #eee; font-size: 13px;';
+        controlBar.className = 'plot-bar';
         controlBar.innerHTML = `
-            <span style="color: #666;">Φ = Az(end) - Az(start)</span>
+            <span>Φ = Az(end) - Az(start)</span>
         `;
         container.appendChild(controlBar);
 
         // Create plot area
         const plotDiv = document.createElement('div');
         plotDiv.id = containerId + '-plot';
-        plotDiv.style.cssText = 'width: 100%; height: calc(100% - 28px);';
+        plotDiv.style.cssText = 'width: 100%; height: calc(100% - 32px);';
         container.appendChild(plotDiv);
 
         // Get input image URL
@@ -255,6 +255,6 @@ export async function renderFluxLinkageInteractive(containerId, step, renderCont
             return;
         }
         console.error('Flux linkage interactive error:', error);
-        showPlotMessage(container, '<div style="padding: 20px; text-align: center; color: red;">Error loading data</div>', renderContext);
+        showPlotMessage(container, '<p class="plot-message" data-state="error">Error loading data</p>', renderContext);
     }
 }

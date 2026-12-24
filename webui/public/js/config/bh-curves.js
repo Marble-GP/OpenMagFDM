@@ -1,6 +1,7 @@
 // B-H and mu_r curves of the active material library.
 import { loadLibraries } from '../core/libraries.js';
 import { AppState } from '../core/state.js';
+import { escapeHtml } from '../core/ui.js';
 import {
     createBHRenderContext, isRenderContextCurrent, newPlotForRender, preparePlotlyContainer,
     showPlotMessage,
@@ -57,9 +58,7 @@ export async function loadBHMaterialList() {
     preparePlotlyContainer(plotEl);
 
     if (!selectedLibrary) {
-        listEl.innerHTML = `<div style="color:#888; font-size:0.82rem; padding:8px; line-height:1.5;">
-            No active library.<br>
-            Open a library file,<br>click <em>Use This Library</em>,<br>then return here.</div>`;
+        listEl.innerHTML = '<p class="page-intro">No library is in use. Open one on the tab Edit and choose “Use this library”.</p>';
         if (AppState.bhListController === listController) {
             AppState.bhListController = null;
         }
@@ -82,13 +81,12 @@ export async function loadBHMaterialList() {
         const names   = Object.keys(presets);
 
         if (names.length === 0) {
-            listEl.innerHTML = '<div style="color:#888; font-size:0.82rem; padding:8px;">No materials in library.</div>';
+            listEl.innerHTML = '<p class="page-intro">This library has no materials.</p>';
             return;
         }
 
         // Header showing which library is active
-        const hdr = document.createElement('div');
-        hdr.style.cssText = 'font-weight:600; font-size:0.8125rem; margin-bottom:8px; color:#495057; word-break:break-all;';
+        const hdr = document.createElement('h3');
         hdr.textContent   = selectedLibrary;
         listEl.appendChild(hdr);
 
@@ -112,8 +110,6 @@ export async function loadBHMaterialList() {
             const item = document.createElement('div');
             item.className  = 'lib-file-item';
             item.dataset.matname = name;
-            item.style.cssText = 'padding:5px 8px; cursor:pointer; border-radius:3px;'
-                               + ' font-size:0.82rem; word-break:break-all; line-height:1.4;';
             item.title = isBH      ? 'B-H curve [[H],[B]]'
                        : isArray   ? 'Array μr(H)'
                        : isFormula ? 'Formula μr($H)'
@@ -123,13 +119,8 @@ export async function loadBHMaterialList() {
 
             // Badge
             const badge = document.createElement('span');
-            badge.style.cssText = 'float:right; font-size:0.8125rem; border-radius:8px; padding:1px 5px; margin-left:4px;'
-                                + (isBH      ? 'background:#fff3cd; color:#856404;'
-                                  : isArray   ? 'background:#d4edda; color:#155724;'
-                                  : isFormula ? 'background:#cce5ff; color:#004085;'
-                                  : isMagnet  ? 'background:#fce4ec; color:#880e4f;'
-                                  : isConst   ? 'background:#f8d7da; color:#721c24;'
-                                  :             'background:#f0f0f0; color:#888;');
+            badge.className = 'quiet';
+            badge.style.float = 'right';
             badge.textContent = isBH      ? 'B-H'
                               : isArray   ? 'arr'
                               : isFormula ? 'fn'
@@ -178,7 +169,7 @@ export async function loadBHMaterialList() {
     } catch (e) {
         if (e && e.name === 'AbortError') return;
         if (isListCurrent()) {
-            listEl.innerHTML = `<div style="color:#c62828; font-size:0.82rem; padding:8px;">Error: ${e.message}</div>`;
+            listEl.innerHTML = `<p class="page-intro">The library could not be read: ${escapeHtml(e.message)}</p>`;
         }
     } finally {
         if (AppState.bhListController === listController) {
@@ -371,8 +362,7 @@ async function renderBHCurveForMaterial(name, props) {
     if (!H_arr || !B_arr) {
         showPlotMessage(
             container,
-            '<div style="color:#888; text-align:center; padding:40px; font-size:0.9rem;">'
-                + 'No plottable B-H / μr data for this material.</div>',
+            '<p class="plot-message">This material has no B-H or μr data to plot.</p>',
             renderContext
         );
         if (toolbar) toolbar.style.display = 'none';
@@ -478,7 +468,7 @@ async function renderBHCurveForMaterial(name, props) {
             if ((error && error.name === 'AbortError') ||
                 !isRenderContextCurrent(renderContext, container)) return;
             console.error('B-H demagnetization plot failed:', error);
-            showPlotMessage(container, '<div style="color:#c62828; padding:40px; text-align:center;">Failed to render B-H plot</div>', renderContext);
+            showPlotMessage(container, '<p class="plot-message" data-state="error">Failed to render B-H plot</p>', renderContext);
         }
         return;
     }
@@ -529,7 +519,7 @@ async function renderBHCurveForMaterial(name, props) {
         if ((error && error.name === 'AbortError') ||
             !isRenderContextCurrent(renderContext, container)) return;
         console.error('B-H plot failed:', error);
-        showPlotMessage(container, '<div style="color:#c62828; padding:40px; text-align:center;">Failed to render B-H plot</div>', renderContext);
+        showPlotMessage(container, '<p class="plot-message" data-state="error">Failed to render B-H plot</p>', renderContext);
         return;
     }
 

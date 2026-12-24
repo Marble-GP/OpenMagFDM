@@ -93,7 +93,7 @@ export async function detectRefreshLibraryList() {
     try {
         const r = await fetch(`/api/material-libraries?userId=${AppState.userId}`).then(r => r.json());
         const libs = (r && Array.isArray(r.libraries)) ? r.libraries : [];
-        sel.innerHTML = '<option value="">(none — preset references will fail)</option>';
+        sel.innerHTML = '<option value="">None, materials from the file only</option>';
         for (const lib of libs) {
             const opt = document.createElement('option');
             opt.value = lib.filename;
@@ -156,7 +156,7 @@ function renderDetectModal(result) {
     const aaTotal = Number(result.aaBlendsTotal) || 0;
     if (unique > 1000) {
         detail.textContent =
-            `(Number of unique colors: ${unique.toLocaleString()} / AA blends: ${aaTotal.toLocaleString()}).`;
+            `The image has ${unique.toLocaleString()} colours, ${aaTotal.toLocaleString()} of them blends at edges.`;
         banner.style.display = 'flex';
     } else {
         banner.style.display = 'none';
@@ -181,18 +181,12 @@ function renderDetectModal(result) {
             const hexA = `#${b.baseA.map(v => v.toString(16).padStart(2, '0')).join('')}`;
             const hexB = `#${b.baseB.map(v => v.toString(16).padStart(2, '0')).join('')}`;
             const row = document.createElement('div');
-            row.style.cssText = 'display:flex; align-items:center; gap:8px; font-size:0.8125rem; margin-bottom:5px;';
+            row.className = 'detect-blend';
             row.innerHTML = `
-                <div style="width:18px; height:18px; background:${hexC}; border:1px solid #ccc; border-radius:2px;"></div>
-                <span style="font-family:monospace;">${hexC}</span>
-                <span style="color:#6c757d;">(${(b.ratio * 100).toFixed(1)}%)</span>
-                <span style="color:#aaa;">≈</span>
-                <div style="width:14px; height:14px; background:${hexA}; border:1px solid #ccc; border-radius:2px;"></div>
-                <span style="font-family:monospace; color:#6c757d;">${hexA}</span>
-                <span style="color:#aaa;">×${(1 - b.t).toFixed(2)} + </span>
-                <div style="width:14px; height:14px; background:${hexB}; border:1px solid #ccc; border-radius:2px;"></div>
-                <span style="font-family:monospace; color:#6c757d;">${hexB}</span>
-                <span style="color:#aaa;">×${b.t.toFixed(2)}</span>
+                <span class="swatch" style="background:${hexC}"></span><code>${hexC}</code>
+                <span>${(b.ratio * 100).toFixed(1)} %, about</span>
+                <span class="swatch" style="background:${hexA}"></span><code>${hexA}</code> <span>× ${(1 - b.t).toFixed(2)} +</span>
+                <span class="swatch" style="background:${hexB}"></span><code>${hexB}</code> <span>× ${b.t.toFixed(2)}</span>
             `;
             aaList.appendChild(row);
         });
@@ -240,7 +234,7 @@ function renderDetectChips() {
         const libProps = presetsAll[assign.kind] || materialsAll[assign.kind] || null;
         const isMagnet = (assign.kind !== 'none' && assign.kind !== 'Coil' && isMagnetMaterial(libProps));
         const item = document.createElement('div');
-        item.style.cssText = 'display:flex; flex-direction:column; gap:6px; background:#f8f9fa; border-radius:4px; padding:6px 8px; font-size:0.8125rem;';
+        item.className = 'detect-item';
         const optsKind = ['<option value="none">(none)</option>',
                           '<option value="Coil">Coil</option>']
             .concat(libNames.map(n => `<option value="${n}">${n}</option>`))
@@ -260,67 +254,65 @@ function renderDetectChips() {
             ['custom',             'custom (Mx, My expressions)'],
         ].map(([v, t]) => `<option value="${v}">${t}</option>`).join('');
         item.innerHTML = `
-          <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
-            <div style="width:20px; height:20px; background:${hex}; border:1px solid #ccc; border-radius:2px; flex-shrink:0;"></div>
-            <span style="font-family:monospace;">${hex}</span>
-            <span style="color:#6c757d;">${(c.ratio * 100).toFixed(1)}%</span>
-            ${isAA ? '<span style="background:#fff3cd; color:#856404; border-radius:10px; padding:1px 6px; font-size:0.8125rem;">AA base</span>' : ''}
-            <select data-detect-hex="${hex}" data-role="kind" style="padding:2px 4px; font-size:0.8125rem;">${optsKind}</select>
-            <span data-coil-extras="${hex}" style="display:none; gap:4px; align-items:center;">
-                <span style="color:#6c757d;">group</span>
-                <select data-detect-hex="${hex}" data-role="coilGroup" style="padding:2px 4px; font-size:0.8125rem;">${groupOpts}</select>
-                <label style="display:inline-flex; align-items:center; gap:2px;"><input type="radio" name="coilSign-${hex}" data-detect-hex="${hex}" data-role="coilSign" value="+"> +</label>
-                <label style="display:inline-flex; align-items:center; gap:2px;"><input type="radio" name="coilSign-${hex}" data-detect-hex="${hex}" data-role="coilSign" value="-"> −</label>
+          <div>
+            <span class="swatch" style="background:${hex}"></span>
+            <code>${hex}</code>
+            <span class="quiet">${(c.ratio * 100).toFixed(1)} %</span>
+            ${isAA ? '<span class="badge" title="Blends of this colour were found at its edges">Smoothed edges</span>' : ''}
+            <select aria-label="Material of ${hex}" data-detect-hex="${hex}" data-role="kind">${optsKind}</select>
+            <span data-coil-extras="${hex}" style="display:none; flex-wrap:wrap; gap:4px 10px; align-items:center;">
+                <label>Winding <select data-detect-hex="${hex}" data-role="coilGroup">${groupOpts}</select></label>
+                <label><input type="radio" name="coilSign-${hex}" data-detect-hex="${hex}" data-role="coilSign" value="+"> +</label>
+                <label><input type="radio" name="coilSign-${hex}" data-detect-hex="${hex}" data-role="coilSign" value="-"> −</label>
             </span>
           </div>
-          <div data-magnet-row="${hex}" style="display:none; padding-left:28px; gap:8px; align-items:center; flex-wrap:wrap; font-size:0.8125rem;">
+          <div data-magnet-row="${hex}" style="display:none;">
             <svg class="mag-preview" data-detect-hex="${hex}" width="80" height="80"
                  viewBox="0 0 80 80"
-                 style="border:1px solid #c8c8c8; border-radius:4px; background:#fff; flex-shrink:0;"></svg>
-            <span style="color:#6c757d; font-weight:600;">Magnetization</span>
-            <select data-detect-hex="${hex}" data-role="magPattern" style="padding:2px 4px; font-size:0.8125rem;">${patternOpts}</select>
-            <span data-mag-params="parallel-${hex}" style="display:none; gap:4px; align-items:center;">
-                <label>angle <input type="number" step="1" data-detect-hex="${hex}" data-role="magAngle" style="width:64px; padding:1px 3px;"> deg</label>
+                 style="flex:none;"></svg>
+            <label>Magnetization <select data-detect-hex="${hex}" data-role="magPattern">${patternOpts}</select></label>
+            <span data-mag-params="parallel-${hex}" style="display:none; flex-wrap:wrap; gap:4px 10px; align-items:center;">
+                <label>angle <input type="number" step="1" data-detect-hex="${hex}" data-role="magAngle"> deg</label>
             </span>
-            <span data-mag-params="radial-${hex}" style="display:none; gap:4px; align-items:center;">
-                <label>cx <input type="number" step="0.001" data-detect-hex="${hex}" data-role="magCx" style="width:80px; padding:1px 3px;"> m</label>
-                <label>cy <input type="number" step="0.001" data-detect-hex="${hex}" data-role="magCy" style="width:80px; padding:1px 3px;"> m</label>
+            <span data-mag-params="radial-${hex}" style="display:none; flex-wrap:wrap; gap:4px 10px; align-items:center;">
+                <label>cx <input type="number" step="0.001" data-detect-hex="${hex}" data-role="magCx"> m</label>
+                <label>cy <input type="number" step="0.001" data-detect-hex="${hex}" data-role="magCy"> m</label>
                 <label><input type="radio" name="magDir-${hex}" data-detect-hex="${hex}" data-role="magDir" value="outward"> outward</label>
                 <label><input type="radio" name="magDir-${hex}" data-detect-hex="${hex}" data-role="magDir" value="inward"> inward</label>
             </span>
-            <span data-mag-params="radialArray-${hex}" style="display:none; gap:4px; align-items:center;">
-                <label>p <input type="number" min="1" step="1" data-detect-hex="${hex}" data-role="magPArr" style="width:48px; padding:1px 3px;"></label>
-                <label>cx <input type="number" step="0.001" data-detect-hex="${hex}" data-role="magCxArr" style="width:80px; padding:1px 3px;"> m</label>
-                <label>cy <input type="number" step="0.001" data-detect-hex="${hex}" data-role="magCyArr" style="width:80px; padding:1px 3px;"> m</label>
-                <label>offset <input type="number" step="1" data-detect-hex="${hex}" data-role="magOffsetArr" style="width:64px; padding:1px 3px;"> deg</label>
+            <span data-mag-params="radialArray-${hex}" style="display:none; flex-wrap:wrap; gap:4px 10px; align-items:center;">
+                <label>p <input type="number" min="1" step="1" data-detect-hex="${hex}" data-role="magPArr"></label>
+                <label>cx <input type="number" step="0.001" data-detect-hex="${hex}" data-role="magCxArr"> m</label>
+                <label>cy <input type="number" step="0.001" data-detect-hex="${hex}" data-role="magCyArr"> m</label>
+                <label>offset <input type="number" step="1" data-detect-hex="${hex}" data-role="magOffsetArr"> deg</label>
                 <label><input type="radio" name="magDirArr-${hex}" data-detect-hex="${hex}" data-role="magDirArr" value="outward"> outward</label>
                 <label><input type="radio" name="magDirArr-${hex}" data-detect-hex="${hex}" data-role="magDirArr" value="inward"> inward</label>
             </span>
-            <span data-mag-params="parallelArray-${hex}" style="display:none; gap:4px; align-items:center;">
-                <label>p <input type="number" min="1" step="1" data-detect-hex="${hex}" data-role="magPParr" style="width:48px; padding:1px 3px;"></label>
-                <label title="extra rotation off the sector mid-axis">angle <input type="number" step="1" data-detect-hex="${hex}" data-role="magAngleParr" style="width:64px; padding:1px 3px;"> deg</label>
-                <label>cx <input type="number" step="0.001" data-detect-hex="${hex}" data-role="magCxParr" style="width:80px; padding:1px 3px;"> m</label>
-                <label>cy <input type="number" step="0.001" data-detect-hex="${hex}" data-role="magCyParr" style="width:80px; padding:1px 3px;"> m</label>
-                <label>offset <input type="number" step="1" data-detect-hex="${hex}" data-role="magOffsetParr" style="width:64px; padding:1px 3px;"> deg</label>
+            <span data-mag-params="parallelArray-${hex}" style="display:none; flex-wrap:wrap; gap:4px 10px; align-items:center;">
+                <label>p <input type="number" min="1" step="1" data-detect-hex="${hex}" data-role="magPParr"></label>
+                <label title="extra rotation off the sector mid-axis">angle <input type="number" step="1" data-detect-hex="${hex}" data-role="magAngleParr"> deg</label>
+                <label>cx <input type="number" step="0.001" data-detect-hex="${hex}" data-role="magCxParr"> m</label>
+                <label>cy <input type="number" step="0.001" data-detect-hex="${hex}" data-role="magCyParr"> m</label>
+                <label>offset <input type="number" step="1" data-detect-hex="${hex}" data-role="magOffsetParr"> deg</label>
                 <label><input type="radio" name="magDirParr-${hex}" data-detect-hex="${hex}" data-role="magDirParr" value="outward"> outward</label>
                 <label><input type="radio" name="magDirParr-${hex}" data-detect-hex="${hex}" data-role="magDirParr" value="inward"> inward</label>
             </span>
-            <span data-mag-params="halbach-${hex}" style="display:none; gap:4px; align-items:center;">
-                <label>p <input type="number" min="1" step="1" data-detect-hex="${hex}" data-role="magP" style="width:48px; padding:1px 3px;"></label>
-                <label>offset <input type="number" step="1" data-detect-hex="${hex}" data-role="magOffset" style="width:64px; padding:1px 3px;"> deg</label>
-                <label>cx <input type="number" step="0.001" data-detect-hex="${hex}" data-role="magCx2" style="width:80px; padding:1px 3px;"> m</label>
-                <label>cy <input type="number" step="0.001" data-detect-hex="${hex}" data-role="magCy2" style="width:80px; padding:1px 3px;"> m</label>
+            <span data-mag-params="halbach-${hex}" style="display:none; flex-wrap:wrap; gap:4px 10px; align-items:center;">
+                <label>p <input type="number" min="1" step="1" data-detect-hex="${hex}" data-role="magP"></label>
+                <label>offset <input type="number" step="1" data-detect-hex="${hex}" data-role="magOffset"> deg</label>
+                <label>cx <input type="number" step="0.001" data-detect-hex="${hex}" data-role="magCx2"> m</label>
+                <label>cy <input type="number" step="0.001" data-detect-hex="${hex}" data-role="magCy2"> m</label>
             </span>
-            <span data-mag-params="polar-${hex}" style="display:none; gap:4px; align-items:center;">
-                <label>p <input type="number" min="1" step="1" data-detect-hex="${hex}" data-role="magP3" style="width:48px; padding:1px 3px;"></label>
-                <label title="Kn = Fn/Rm (Kano 2025 §3.2). 1.6 ≈ sinusoidal gap density">Kn <input type="number" min="0.1" step="0.1" data-detect-hex="${hex}" data-role="magKn" style="width:60px; padding:1px 3px;"></label>
-                <label>offset <input type="number" step="1" data-detect-hex="${hex}" data-role="magOffset3" style="width:64px; padding:1px 3px;"> deg</label>
-                <label>cx <input type="number" step="0.001" data-detect-hex="${hex}" data-role="magCx3" style="width:80px; padding:1px 3px;"> m</label>
-                <label>cy <input type="number" step="0.001" data-detect-hex="${hex}" data-role="magCy3" style="width:80px; padding:1px 3px;"> m</label>
+            <span data-mag-params="polar-${hex}" style="display:none; flex-wrap:wrap; gap:4px 10px; align-items:center;">
+                <label>p <input type="number" min="1" step="1" data-detect-hex="${hex}" data-role="magP3"></label>
+                <label title="Kn = Fn/Rm (Kano 2025 §3.2). 1.6 ≈ sinusoidal gap density">Kn <input type="number" min="0.1" step="0.1" data-detect-hex="${hex}" data-role="magKn"></label>
+                <label>offset <input type="number" step="1" data-detect-hex="${hex}" data-role="magOffset3"> deg</label>
+                <label>cx <input type="number" step="0.001" data-detect-hex="${hex}" data-role="magCx3"> m</label>
+                <label>cy <input type="number" step="0.001" data-detect-hex="${hex}" data-role="magCy3"> m</label>
             </span>
-            <span data-mag-params="custom-${hex}" style="display:none; gap:4px; align-items:center;">
-                <label>Mx <input type="text" data-detect-hex="${hex}" data-role="magMx" style="width:160px; padding:1px 3px;" placeholder="Hc * cos(2*theta)"></label>
-                <label>My <input type="text" data-detect-hex="${hex}" data-role="magMy" style="width:160px; padding:1px 3px;" placeholder="Hc * sin(2*theta)"></label>
+            <span data-mag-params="custom-${hex}" style="display:none; flex-wrap:wrap; gap:4px 10px; align-items:center;">
+                <label>Mx <input type="text" data-detect-hex="${hex}" data-role="magMx" style="width:180px" placeholder="Hc * cos(2*theta)"></label>
+                <label>My <input type="text" data-detect-hex="${hex}" data-role="magMy" style="width:180px" placeholder="Hc * sin(2*theta)"></label>
             </span>
           </div>
         `;

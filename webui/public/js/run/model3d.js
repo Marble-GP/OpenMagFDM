@@ -6,8 +6,6 @@ import { uploadModel } from '../core/workspace-files.js';
 import { contentsView, node, post, request, table, url } from '../fem3d/api.js';
 import { refreshImageList } from './image-list.js';
 import { actionButton } from '../shell/job-cards.js';
-import { isActive } from '../shell/job-format.js';
-import { JobsPanel } from '../shell/jobs-panel.js';
 import { openView3d } from '../shell/open-view3d.js';
 import { Workbench } from '../shell/workbench.js';
 
@@ -39,20 +37,6 @@ async function showContents(id) {
         const { contents } = await request(url(`/api/models/${encodeURIComponent(id.split('/').pop())}/contents`));
         box.replaceChildren(node('h4', '', `Contents of ${id}`), contentsView(contents));
     } catch (error) { box.replaceChildren(); throw error; }
-}
-
-// The newest finished analysis of the configuration, to look at.
-export function followResults() {
-    let shownJob = null;
-    JobsPanel.subscribe(({ jobs }) => {
-        const job = jobs.filter(j => j.dimension === 3 && j.completed && !isActive(j) && j.configName === AppState.loadedConfigFile)
-            .reduce((newest, j) => !newest || j.finished > newest.finished ? j : newest, null);
-        if ((job?.jobId ?? null) === shownJob) return;
-        shownJob = job?.jobId ?? null;
-        const line = el('model3dResult');
-        line.replaceChildren();
-        if (job) line.append(`${job.meshOnly ? 'Mesh' : 'Results'} of ${job.configName}, ${new Date(job.finished).toLocaleTimeString('en-US')}: `, actionButton('Show in 3D', () => openView3d(job.resultId), report));
-    });
 }
 
 // The files the configuration in the editor names, with their state in the workspace.

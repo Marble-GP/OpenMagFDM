@@ -141,7 +141,7 @@ test('actual Ace adapter delegates completions and change diagnostics', async ()
     const context = vm.createContext({
         AppState: {}, OpenMagYaml: api, jsyaml: yaml, console,
         fetch: async () => ({json: async () => schema}),
-        ace: {edit: () => editor, require() {}},
+        ace: {edit: () => editor, require() {}}, ResizeObserver: class {observe() {}},
         addContextSnippets() {}, initMaterialSwatches: () => { swatches = true; },
     });
     vm.runInContext(declarations('initializeConfigEditor', 'validateYAML'), context);

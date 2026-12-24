@@ -49,7 +49,7 @@ function createCard(job, { cancel, showLog, onError }) {
         root,
         update(next, now) {
             setText(kind, [next.dimension === 3 ? '3D' : '2D', next.meshOnly ? 'mesh only' : '', next.imageName || next.modelName || '', next.source && next.source !== 'WebUI' ? `by ${next.source}` : '']
-                .filter(Boolean).join(' · '));
+                .filter(Boolean).join(', '));
             const fresh = badge(next);
             if (fresh.textContent !== shown.textContent) { shown.replaceWith(fresh); shown = fresh; }
             setText(activity, jobActivity(next));
@@ -58,7 +58,7 @@ function createCard(job, { cancel, showLog, onError }) {
             const failed = next.activity?.notConverged || 0;
             warning.hidden = !failed;
             setText(warning, failed ? `${failed} step${failed === 1 ? '' : 's'} did not converge` : '');
-            setText(times, [jobTimes(next, now), next.activity?.steps > 1 ? `${next.progress} %` : ''].filter(Boolean).join(' · '));
+            setText(times, [jobTimes(next, now), next.activity?.steps > 1 ? `${next.progress} %` : ''].filter(Boolean).join(', '));
             stop.hidden = next.status === 'cancelling';
         },
     };

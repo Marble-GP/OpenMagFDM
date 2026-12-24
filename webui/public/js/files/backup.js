@@ -2,6 +2,7 @@
 import { refreshConfigList } from '../config/documents.js';
 import { ApiSession } from '../core/api-session.js';
 import { AppState } from '../core/state.js';
+import { resultName } from '../core/names.js';
 import { escapeHtml, fmtBytes } from '../core/ui.js';
 import {
     fileManagerStatus, fileOperationProgress, refreshUserFiles, updateUserFileSelectionControls,
@@ -17,8 +18,8 @@ import { refreshResultsList } from '../shell/result-list.js';
 // results) to include in a .zip backup, with per-file sizes, a running total,
 // and incremental rendering so a large results tree stays responsive. ----
 const BACKUP_CAT_LABEL = {
-    configs: 'Configs', images: 'Uploaded images',
-    libraries: 'Material libraries', models: '3D models', results: 'Analysis results',
+    configs: 'Configurations', images: 'Input images',
+    libraries: 'Material libraries', models: '3D models', results: 'Results',
 };
 
 const BACKUP_RENDER_BATCH = 150;
@@ -27,19 +28,19 @@ export async function openBackupModal() {
     if (!AppState.userId) { fileManagerStatus('No user session yet', 'error'); return; }
     const modal = document.getElementById('backupModal');
     const list = document.getElementById('backupModalList');
-    list.innerHTML = '<div style="color:#888; padding:12px;">Loading…</div>';
+    list.innerHTML = '<p class="page-intro">Loading…</p>';
     modal.style.display = 'flex';
     let manifest;
     try {
         manifest = await fetch(`/api/backup-manifest?userId=${encodeURIComponent(AppState.userId)}`).then(r => r.json());
         if (!manifest.success) throw new Error(manifest.error || 'failed');
     } catch (err) {
-        list.innerHTML = `<div style="color:#c00; padding:12px;">Failed to list your content: ${escapeHtml(err.message)}</div>`;
+        list.innerHTML = `<p class="page-intro">The files could not be listed: ${escapeHtml(err.message)}</p>`;
         return;
     }
     // Build the flat model: ordered rows (category headers + items), a size map,
     // per-category entry lists, and a selection Set (default = all but results).
-    const rows = [], sizeByEntry = new Map(), catItems = {};
+    const rows = [], sizeByEntry = new Map(), catItems = {}, folderItems = {};
     const selected = new Set();
     let totalSize = 0, totalCount = 0;
     for (const cat of Object.keys(BACKUP_CAT_LABEL)) {
@@ -47,22 +48,31 @@ export async function openBackupModal() {
         catItems[cat] = [];
         if (!files.length) continue;
         rows.push({ type: 'header', cat });
+        let folder = null;
         for (const f of files) {
             const entry = `${cat}/${f.path}`;
+            // the files of a result, under its name
+            if (cat === 'results' && f.path.includes('/') && folder !== f.path.split('/')[0]) {
+                folder = f.path.split('/')[0];
+                const result = (AppState.userFiles || []).find(file => file.category === 'results' && file.name === folder);
+                folderItems[folder] = [];
+                rows.push({ type: 'folder', folder, title: result ? resultName(result) : folder });
+            }
             rows.push({ type: 'item', cat, entry, size: f.size });
             sizeByEntry.set(entry, f.size);
             catItems[cat].push(entry);
+            if (folder) folderItems[folder].push(entry);
             totalSize += f.size; totalCount++;
             if (cat !== 'results') selected.add(entry);   // results default OFF (large)
         }
     }
-    AppState.backup = { rows, sizeByEntry, catItems, selected, totalSize, totalCount, rendered: 0 };
+    AppState.backup = { rows, sizeByEntry, catItems, folderItems, selected, totalSize, totalCount, rendered: 0 };
     list.innerHTML = '';
     list.onscroll = () => {
         if (list.scrollTop + list.clientHeight >= list.scrollHeight - 120) backupRenderMore();
     };
     if (totalCount === 0) {
-        list.innerHTML = '<div style="color:#888; padding:12px;">No saved content yet.</div>';
+        list.innerHTML = '<p class="page-intro">There is nothing to export yet.</p>';
     } else {
         backupRenderMore();
     }
@@ -81,20 +91,29 @@ function backupRenderMore() {
         if (row.type === 'header') {
             const items = b.catItems[row.cat];
             const catSize = items.reduce((s, e) => s + (b.sizeByEntry.get(e) || 0), 0);
-            const h = document.createElement('div');
-            h.style.cssText = 'margin:8px 0 4px; padding-top:6px; border-top:1px solid #eee; font-weight:600; font-size:0.85rem; display:flex; align-items:center; gap:6px;';
+            const h = document.createElement('label');
+            h.className = 'backup-group';
             h.innerHTML =
                 `<input type="checkbox" data-cat-header="${row.cat}" onchange="backupToggleCategory('${row.cat}', this.checked)"> ` +
-                `${BACKUP_CAT_LABEL[row.cat]} <span style="color:#888; font-weight:400;">(${items.length} file(s), ${fmtBytes(catSize)})</span>`;
+                `${BACKUP_CAT_LABEL[row.cat]} <span>${items.length} file${items.length === 1 ? '' : 's'}, ${fmtBytes(catSize)}</span>`;
             frag.appendChild(h);
+        } else if (row.type === 'folder') {
+            const items = b.folderItems[row.folder];
+            const label = document.createElement('label');
+            label.className = 'backup-group backup-folder';
+            label.innerHTML =
+                `<input type="checkbox" data-folder="${escapeHtml(row.folder)}" onchange="backupToggleFolder(this)"> ` +
+                `${escapeHtml(row.title)} <span>${items.length} file${items.length === 1 ? '' : 's'}, ${fmtBytes(items.reduce((s, e) => s + (b.sizeByEntry.get(e) || 0), 0))}</span>`;
+            frag.appendChild(label);
         } else {
             const label = document.createElement('label');
-            label.style.cssText = 'display:flex; align-items:center; gap:8px; font-size:0.82rem; padding:1px 0 1px 18px;';
-            const shown = row.entry.slice(row.cat.length + 1);
+            label.className = 'backup-item';
+            const path = row.entry.slice(row.cat.length + 1);
+            const shown = row.cat === 'results' ? path.slice(path.indexOf('/') + 1) : path;
             label.innerHTML =
                 `<input type="checkbox" data-entry="${escapeHtml(row.entry)}" ${b.selected.has(row.entry) ? 'checked' : ''} onchange="backupToggleItem(this)"> ` +
-                `<span style="flex:1; word-break:break-all;">${escapeHtml(shown)}</span>` +
-                `<span style="color:#888; white-space:nowrap;">${fmtBytes(row.size)}</span>`;
+                `<span>${escapeHtml(shown)}</span>` +
+                `<span>${fmtBytes(row.size)}</span>`;
             frag.appendChild(label);
         }
     }
@@ -107,6 +126,16 @@ export function backupToggleItem(cb) {
     const b = AppState.backup; if (!b) return;
     const entry = cb.getAttribute('data-entry');
     if (cb.checked) b.selected.add(entry); else b.selected.delete(entry);
+    backupSyncHeaderChecks();
+    backupUpdateSummary();
+}
+
+export function backupToggleFolder(cb) {
+    const b = AppState.backup; if (!b) return;
+    for (const e of b.folderItems[cb.dataset.folder]) { if (cb.checked) b.selected.add(e); else b.selected.delete(e); }
+    document.querySelectorAll('#backupModalList input[data-entry]').forEach(item => {
+        if (item.dataset.entry.startsWith(`results/${cb.dataset.folder}/`)) item.checked = cb.checked;
+    });
     backupSyncHeaderChecks();
     backupUpdateSummary();
 }
@@ -144,13 +173,12 @@ export function backupSelectAllExceptResults() {
     backupUpdateSummary();
 }
 
-// Reflect per-category selection state on the (rendered) header checkboxes:
+// Reflect the selection of each category and result on the (rendered) header checkboxes:
 // checked = all selected, unchecked = none, indeterminate = partial.
 function backupSyncHeaderChecks() {
     const b = AppState.backup; if (!b) return;
-    document.querySelectorAll('#backupModalList input[data-cat-header]').forEach(h => {
-        const cat = h.getAttribute('data-cat-header');
-        const items = b.catItems[cat] || [];
+    document.querySelectorAll('#backupModalList input[data-cat-header], #backupModalList input[data-folder]').forEach(h => {
+        const items = h.dataset.folder ? b.folderItems[h.dataset.folder] : b.catItems[h.getAttribute('data-cat-header')] || [];
         const sel = items.filter(e => b.selected.has(e)).length;
         h.checked = sel === items.length && items.length > 0;
         h.indeterminate = sel > 0 && sel < items.length;
@@ -162,7 +190,7 @@ function backupUpdateSummary() {
     let selSize = 0;
     for (const e of b.selected) selSize += (b.sizeByEntry.get(e) || 0);
     document.getElementById('backupModalSummary').textContent =
-        `Selected ${b.selected.size} / ${b.totalCount} file(s), ${fmtBytes(selSize)} of ${fmtBytes(b.totalSize)}`;
+        `${b.selected.size} of ${b.totalCount} files selected, ${fmtBytes(selSize)} of ${fmtBytes(b.totalSize)}`;
     const btn = document.getElementById('backupDownloadBtn');
     if (btn) btn.disabled = b.selected.size === 0;
 }

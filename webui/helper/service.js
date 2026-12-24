@@ -7,7 +7,7 @@ const path = require('node:path');
 const yaml = require('js-yaml');
 const { Workspace, WorkspaceError, fail } = require('../automation/workspace');
 const { operate } = require('../automation/tools');
-const { manualFolder, headings } = require('../automation/reference');
+const { manualFolder, headings, readManual } = require('../automation/reference');
 const settings = require('./settings');
 const models = require('./models');
 const devices = require('./devices');
@@ -270,9 +270,7 @@ class HelperService {
     }
     // A section of the manuals that an answer names.
     async manual(document, section) {
-        const { DOCUMENTS } = require('./retrieval');
-        if (!DOCUMENTS.includes(document)) fail('NOT_FOUND', 'There is no such manual', 404);
-        const text = (await fs.readFile(path.join(await manualFolder(this.base), document), 'utf8')).replace(/\r\n/g, '\n'), found = headings(text).find(heading => heading.section === section);
+        const text = await readManual(this.base, document), found = headings(text).find(heading => heading.section === section);
         if (!found) fail('NOT_FOUND', 'There is no such section', 404);
         return { document, section, content: text.slice(found.start, found.end).trim() };
     }

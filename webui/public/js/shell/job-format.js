@@ -20,7 +20,8 @@ export function jobState(job) {
 }
 
 export function duration(milliseconds) {
-    const seconds = Math.max(0, Math.round(milliseconds / 1000));
+    if (milliseconds < 1000) return 'under 1 s';
+    const seconds = Math.round(milliseconds / 1000);
     if (seconds < 60) return `${seconds} s`;
     const minutes = Math.floor(seconds / 60);
     return minutes < 60 ? `${minutes} min ${seconds % 60} s` : `${Math.floor(minutes / 60)} h ${minutes % 60} min`;
@@ -40,7 +41,7 @@ export function jobActivity(job) {
     else if (a.phase === 'Solving') parts.push('Solving');
     if (a.iteration !== null) parts.push(`iteration ${a.iteration}${a.residual === null ? '' : `, residual ${short(a.residual)}`}`);
     if (a.torque !== null) parts.push(`last torque ${short(a.torque)} N·m`);
-    return parts.join(' · ');
+    return parts.join(', ');
 }
 
 // now: the server's clock [ms]
@@ -48,10 +49,10 @@ export function jobTimes(job, now) {
     if (!job.started) return '';
     const elapsed = `${duration(now - Date.parse(job.started))} elapsed`;
     const left = job.activity?.remainingSeconds;
-    return left === null || left === undefined ? elapsed : `${elapsed} · about ${duration(left * 1000)} left`;
+    return left === null || left === undefined ? elapsed : `${elapsed}, about ${duration(Math.max(1, left) * 1000)} left`;
 }
 
-// One line for the header of every page.
+// One line for the header of every page, '' when nothing runs or waits.
 export function summary(jobs, now) {
     const running = jobs.filter(isRunning), waiting = jobs.filter(isWaiting), parts = [];
     if (running.length) {
@@ -63,5 +64,5 @@ export function summary(jobs, now) {
     const held = waiting.filter(j => j.status === 'held').length;
     if (waiting.length > held) parts.push(`${waiting.length - held} waiting`);
     if (held) parts.push(`${held} on hold`);
-    return parts.join(' · ') || 'No analysis running';
+    return parts.join(', ');
 }

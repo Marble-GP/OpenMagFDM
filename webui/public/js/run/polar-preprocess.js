@@ -167,16 +167,13 @@ export async function openPolarPreprocessModal() {
 // counts distinct RGB values, no AA blend classification). If the count
 // exceeds the noisy threshold an inline banner appears in the Input
 // Image panel, independent of any other modal so the user sees it the
-// moment they pick the image. The "Apply Color Uniformization Filter"
-// button is exposed regardless so the user can also pre-emptively run
-// the filter on borderline images.
+// moment they pick the image. "Clean up colours" is offered regardless,
+// for borderline images.
 export async function checkInputImageNoise(filename) {
     const banner = document.getElementById('inputImageNoiseBanner');
     const detail = document.getElementById('inputImageNoiseBannerDetail');
-    const filterBtn = document.getElementById('quantizeFilterBtn');
-    if (!banner || !filterBtn) return;
-    banner.style.display = 'none';
-    filterBtn.style.display = 'none';
+    if (!banner) return;
+    banner.hidden = true;
     if (!filename) return;
     try {
         const res = await fetch('/api/preprocess-filter/quick-stats', {
@@ -185,13 +182,9 @@ export async function checkInputImageNoise(filename) {
             body: JSON.stringify({ userId: AppState.userId, filename }),
         }).then(r => r.json());
         if (!res.success) return;
-        filterBtn.style.display = 'block';
         if (res.looks_noisy) {
-            if (detail) {
-                detail.textContent =
-                    ` (Unique color count: ${Number(res.unique_colors).toLocaleString()}).`;
-            }
-            banner.style.display = 'flex';
+            if (detail) detail.textContent = `The image has ${Number(res.unique_colors).toLocaleString()} colours.`;
+            banner.hidden = false;
         }
     } catch (err) {
         // Best-effort: stay silent on failure (the rest of the app still
@@ -307,26 +300,26 @@ export function airGapEffectiveR() {
 function renderPolarStatusSummary(errMsg) {
     const el = document.getElementById('polarStatusSummary');
     if (errMsg) {
-        el.textContent = `Detection error: ${errMsg}`;
+        el.textContent = `Nothing was found: ${errMsg}`;
         return;
     }
     const det = AppState.polarPreprocess.detection;
-    if (!det) { el.textContent = '—'; return; }
+    if (!det) { el.textContent = ''; return; }
     const per = det.periodicity || {};
     const gray = per.grayscale || {};
     const rgb = per.rgb || {};
     const lines = [];
-    lines.push(`shape: ${det.shape}  center: (${det.center_x}, ${det.center_y})  r=[${det.r_inner_px}, ${det.r_outer_px}]`);
-    if (det.hough) lines.push(`Hough gain: ${det.hough.gain > 99 ? '>99' : det.hough.gain.toFixed(2)}x`);
-    const gN = gray.n_fold != null ? `N≈${gray.n_fold} (int ${gray.n_integer})` : '—';
-    const rN = rgb.n_fold  != null ? `N≈${rgb.n_fold} (int ${rgb.n_integer})`   : '—';
-    lines.push(`periodicity grayscale: ${gN}`);
-    lines.push(`periodicity rgb     : ${rN}`);
+    lines.push(`Outline ${det.shape}, centre (${det.center_x}, ${det.center_y}), radii ${det.r_inner_px} to ${det.r_outer_px} px`);
+    if (det.hough) lines.push(`Circles stand out by ${det.hough.gain > 99 ? 'more than 99' : det.hough.gain.toFixed(2)} times`);
+    const gN = gray.n_fold != null ? `N ≈ ${gray.n_fold} (${gray.n_integer})` : 'none';
+    const rN = rgb.n_fold  != null ? `N ≈ ${rgb.n_fold} (${rgb.n_integer})` : 'none';
+    lines.push(`Equal sectors by brightness: ${gN}`);
+    lines.push(`Equal sectors by colour: ${rN}`);
     const grp = per.grouped;
     if (grp && grp.n_fold != null) {
-        lines.push(`periodicity grouped : N≈${grp.n_fold} (int ${grp.n_integer})`);
+        lines.push(`Equal sectors by groups of colours: N ≈ ${grp.n_fold} (${grp.n_integer})`);
     }
-    if (per.recommended_ntheta) lines.push(`recommended ntheta: ${per.recommended_ntheta}`);
+    if (per.recommended_ntheta) lines.push(`Suggested cells in θ: ${per.recommended_ntheta}`);
     // Phase 5f edge-case hints. These surface once per detection in the
     // auto-detect status block so the user has the relevant warning
     // right where they read the rest of the detection summary.
@@ -334,12 +327,12 @@ function renderPolarStatusSummary(errMsg) {
     const W = pp.imageNaturalWidth || det.image_width || 0;
     const H = pp.imageNaturalHeight || det.image_height || 0;
     if (W * H > 4_000_000) {
-        lines.push(`<span style="color:#8a6d3b">⚠ large image (${W}×${H}) — preview warp may take 1–2 s per change.</span>`);
+        lines.push(`The image is large (${W} × ${H}): each preview may take 1 to 2 s.`);
     }
     if (det.shape === 'rectangular') {
         lines.push(
-            `<span style="color:#8a6d3b">ℹ rectangular stator — r_inner is seeded from the Hough rotor lock-on; ` +
-            `verify it traces the actual rotor surface and adjust manually if needed.</span>`);
+            'The stator is rectangular. The inner radius comes from the circles of the rotor: check that it follows the ' +
+            'surface of the rotor, and set it by hand if it does not.');
     }
     el.innerHTML = lines.map(s => `<div>${s}</div>`).join('');
     // Enable sector snap button if N is detected
@@ -667,10 +660,9 @@ function renderPolarDipDropdown() {
         return;
     }
     row.style.display = 'flex';
-    const opts = ['<option value="0">— none (marker off) —</option>']
+    const opts = ['<option value="0">none</option>']
         .concat(list.map((c, i) => {
-            const marker = (i === 0) ? '★' : ' ';
-            return `<option value="${c.r}">${marker} r=${c.r}  ratio=${c.ratio.toFixed(2)}  score=${c.score}</option>`;
+            return `<option value="${c.r}" title="Ratio ${c.ratio.toFixed(2)}, score ${c.score}">at ${c.r} px${i === 0 ? ', the clearest' : ''}</option>`;
         }));
     sel.innerHTML = opts.join('');
     const cur = AppState.polarPreprocess.current;

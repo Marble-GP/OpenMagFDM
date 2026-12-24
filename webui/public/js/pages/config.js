@@ -13,6 +13,7 @@ import {
 import { newFrom3dTemplate } from '../config/template3d.js';
 import { initCustomSelect } from '../core/custom-select.js';
 import { loadLibraries } from '../core/libraries.js';
+import { recall } from '../core/remember.js';
 import { AppState } from '../core/state.js';
 import { Workbench } from '../shell/workbench.js';
 
@@ -29,6 +30,8 @@ export async function init() {
         { sync: () => syncConfigPicker(), choose: loadSelectedConfig });
     syncConfigPicker(true);
     await refreshConfigList();
+    const select = document.getElementById('configFileSelect'), last = recall('config');
+    if ([...select.options].some(option => option.value === last)) select.value = last;
     await loadConfig();
     Workbench.mount();
     await restoreActiveLibrary();

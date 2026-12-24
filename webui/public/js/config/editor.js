@@ -54,6 +54,9 @@ export async function initializeConfigEditor() {
     // Initial validation
     validateYAML(editor);
 
+    // Ace measures its container only when it is told to: the window, the assistant and the list of problems change it.
+    new ResizeObserver(() => editor.resize()).observe(editor.container);
+
     // Phase D.5: inline colour swatches next to material-name lines.
     initMaterialSwatches(editor);
 }

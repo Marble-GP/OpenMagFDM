@@ -55,11 +55,11 @@
   ja: [3D 解析に必要なメモリはどう見積もられますか?, '解く前に fem_report.json の estimate に出ます。memory_gb は上側の見積もりで、実際の最大値はその 1~1.6 分の 1 でした。']
   en: [How is the memory of a 3D run estimated?, 'Before the solve, in estimate of fem_report.json. memory_gb is an upper estimate; measured peaks were 1 to 1.6 times below it.']
 - section: CONFIGURATION_3D / Running
-  ja: [3D の設定ファイルに間違いがないか、計算せずに調べるには?, 'MagFEM3D --check CONFIG.yaml を使います。WebUI では「Check configuration」です。未知のキー、足りないファイル、材料のない部品を報告します。']
-  en: [How do I check a 3D configuration without running it?, 'MagFEM3D --check CONFIG.yaml, or "Check configuration" in the WebUI. It reports unknown keys, missing files and parts without a material.']
+  ja: [3D の設定ファイルに間違いがないか、計算せずに調べるには?, 'MagFEM3D --check CONFIG.yaml を使います。WebUI では Model & Run の「Check」です。未知のキー、足りないファイル、材料のない部品を報告します。']
+  en: [How do I check a 3D configuration without running it?, 'MagFEM3D --check CONFIG.yaml, or "Check" under Model & Run in the WebUI. It reports unknown keys, missing files and parts without a material.']
 - section: CONFIGURATION_3D / In the WebUI
-  ja: [WebUI で 3D 解析を始めるには?, 'Configuration の「New 3D configuration…」でひな形を作り、Model & Run でモデルを確かめて Run Solver を押します。']
-  en: [How do I start a 3D analysis in the WebUI?, 'Create a starter with "New 3D configuration…" under Configuration, look at the model under Model & Run, then press Run Solver.']
+  ja: [WebUI で 3D 解析を始めるには?, 'Configuration のメニュー「New」にある 3D のひな形から設定を作り、Model & Run でモデルを確かめて「Run」を押します。']
+  en: [How do I start a 3D analysis in the WebUI?, 'Create a configuration from a 3D starter in the menu "New" under Configuration, look at the model under Model & Run, then press Run.']
 - section: CONFIGURATION_3D / Top-level structure
   ja: [3D モデルの外側の境界条件は何ですか?, '外周と上下の端面は接線方向の A = 0(磁束が面に平行)です。回転軸は z 軸です。']
   en: [Which boundary condition has the outside of a 3D model?, 'Tangential A = 0 (flux parallel to it) on the outer boundary, bottom and top. The z axis is the rotation axis.']

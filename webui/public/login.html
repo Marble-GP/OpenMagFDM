@@ -1,7 +1,34 @@
-<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>OpenMagFDM — Login</title>
-<body style="font:16px system-ui;max-width:28rem;margin:12vh auto;padding:2rem;background:#f5f7fa;color:#172c41">
-<h1>OpenMagFDM</h1><p>Sign in to the shared server</p><form id="loginForm">
-<label>Username <input name="name" autocomplete="username" required style="display:block;width:100%"></label><br>
-<label>Password <input name="password" type="password" autocomplete="current-password" required style="display:block;width:100%"></label><br>
-<label><input name="remember" type="checkbox">Remember this device for 30 days</label><br><br><button>Sign in</button>
-</form><p id="status" role="status"></p><script src="/login.js"></script></body></html>
+<!doctype html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width,initial-scale=1">
+    <title>Sign in - OpenMagFDM</title>
+    <link rel="stylesheet" href="/theme.css">
+    <style>
+        body { min-height:100dvh; display:grid; grid-template-rows:48px 1fr; }
+        header { display:flex; align-items:center; padding:0 20px; background:var(--header); color:white; }
+        header h1 { font-size:18px; letter-spacing:-.3px; }
+        main { width:min(380px,calc(100vw - 32px)); margin:12dvh auto auto; padding:24px; background:var(--surface); border:1px solid var(--line); border-radius:var(--radius); }
+        form { display:grid; gap:16px; margin-top:18px; }
+        label { display:grid; gap:6px; }
+        label.choice { grid-template-columns:auto 1fr; align-items:center; gap:10px; }
+        button { min-height:42px; font-size:var(--heading); font-weight:600; }
+        #status:not(:empty) { margin-top:14px; padding:8px 12px; border:1px solid var(--bad-line); border-radius:var(--radius); background:var(--bad-soft); color:var(--bad); }
+    </style>
+</head>
+<body>
+    <header><h1>OpenMagFDM</h1></header>
+    <main>
+        <h2>Sign in to this server</h2>
+        <form id="loginForm">
+            <label>Username <input name="name" autocomplete="username" required autofocus></label>
+            <label>Password <input name="password" type="password" autocomplete="current-password" required></label>
+            <label class="choice"><input name="remember" type="checkbox"> Keep me signed in on this device for 30 days</label>
+            <button class="btn-primary">Sign in</button>
+        </form>
+        <p id="status" role="status"></p>
+    </main>
+    <script src="/login.js"></script>
+</body>
+</html>

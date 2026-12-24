@@ -5,10 +5,9 @@ import { post, request, url } from '../fem3d/api.js';
 import { Workbench } from '../shell/workbench.js';
 import { loadConfig, refreshConfigList } from './documents.js';
 
-export async function newFrom3dTemplate(select) {
-    const kind = select.value;
-    select.value = '';
-    if (!kind || AppState.configSaving || AppState.configLoadPending) return;
+/** @param {'machine'|'cad'} kind */
+export async function newFrom3dTemplate(kind) {
+    if (AppState.configSaving || AppState.configLoadPending) return;
     if (Workbench.dirty() && !confirm('Discard unsaved configuration changes and open a new file?')) return;
     const draft = AppState.aceEditor.getValue();
     let name = prompt('Name of the new configuration:', kind === 'machine' ? 'machine_3d.yaml' : 'cad_3d.yaml');

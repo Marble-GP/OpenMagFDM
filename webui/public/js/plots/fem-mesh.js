@@ -81,6 +81,6 @@ export async function renderFemMesh(containerId, step, renderContext = null) {
             discardStaleRender(container, renderContext);
             return;
         }
-        showPlotMessage(container, '<div style="padding: 20px; text-align: center; color: #666;">FEM mesh not available<br><small>(only results of solver.engine: fem have Mesh/mesh.json)</small></div>', renderContext);
+        showPlotMessage(container, '<p class="plot-message">FEM mesh not available<br><small>(only results of solver.engine: fem have Mesh/mesh.json)</small></p>', renderContext);
     }
 }

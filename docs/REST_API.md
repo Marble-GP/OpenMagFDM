@@ -105,7 +105,7 @@ retrieved revision. Use a fresh idempotency key per new analysis, reuse on retry
 | `GET /api/view3d/results/:name/mesh` | query `userId`, `step` of the field files (without it the mesh of a run without fields) | Binary mesh, see below |
 | `GET /api/view3d/results/:name/field` | query `userId,step,field` (`B,H,A,J,M,mu_r,energy_density,B_magnitude`) | float32 values, element by element |
 | `GET /api/view3d/models/:filename` | query `userId` | Binary mesh of a `.json`, `.msh` or CAD model by its parts (CAD runs Gmsh, which ends when the client disconnects; the surfaces are kept, see [Operations](OPERATIONS.md)) |
-| `GET /api/user-files` | query `userId` | `{success,files}` across categories; `kind` is `result3d` for results of the 3D solver |
+| `GET /api/user-files` | query `userId` | `{success,files}` across categories; `kind` is `result3d` for results of the 3D solver; results also have `config,finished` as in `/api/results` |
 | `GET /api/workspace/file` | query `userId,id` | `{success,file}`; absent target is `file:null` |
 | `PUT /api/user-files/rename` | JSON `userId,category,name,newName,revision` | Rename within a category; `{success,file,warning?}` |
 
@@ -196,7 +196,7 @@ Inputs below are query parameters unless specified in the URL.
 
 | Method / path | Input | Response / behavior |
 |---|---|---|
-| `GET /api/results` | `userId` | `{success,results}` with `name,path,steps` |
+| `GET /api/results` | `userId` | `{success,results}`, newest first, with `name,path,steps,config,finished,description` (`config`: name of the configuration or `null`; `finished`: ISO time; `description`: the first 300 characters of the notes) |
 | `GET /api/user-outputs` | `userId` | `{success,outputs}` including sizes |
 | `GET /api/detect-steps` | `result` | `{success,steps,hasTiff,hasCsv}`; deduplicates CSV/TIFF steps |
 | `GET /api/load-field` | `result,file,prefer?` | Raw TIFF or decoded CSV JSON |

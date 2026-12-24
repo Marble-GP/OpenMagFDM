@@ -1,6 +1,7 @@
 // The assistant: a conversation at the right edge of every page (its place there: shell/helper-button.js). What it wants to
 // change is shown as a request, and only the server carries it out, exactly as shown, after the user's approval.
 import { loadConfig, refreshConfigList, saveConfig, syncConfigPicker } from '../config/documents.js';
+import { render as formatted } from '../core/markdown.js';
 import { AppState } from '../core/state.js';
 import { ensurePage, switchTab } from '../router.js';
 import { JobsPanel } from '../shell/jobs-panel.js';
@@ -41,12 +42,12 @@ export const HelperPanel = (() => {
     }
     async function manual({ document: name, section }) {
         const dialog = element('dialog', { className: 'workspace-dialog helper-manual' }), shut = element('button', { type: 'button', className: 'btn-secondary', text: 'Close', onclick: () => dialog.close() });
-        dialog.append(element('h2', { text: `${name} › ${section}` }), element('pre', { text: 'Loading…' }), element('div', { className: 'button-group' }, shut));
+        dialog.append(element('h2', { text: `${section}, ${name}` }), element('div', { className: 'manual-text', text: 'Loading…' }), element('div', { className: 'button-group' }, shut));
         dialog.addEventListener('close', () => dialog.remove(), { once: true });
         document.body.append(dialog);
         dialog.showModal();
         const text = await ask(`manual?${new URLSearchParams({ document: name, section })}`).then(({ content }) => content, error => error.message);
-        dialog.querySelector('pre').textContent = text;
+        dialog.querySelector('.manual-text').replaceChildren(...formatted(text, target => /^https?:/.test(target) ? target : null));
     }
     // What is open in the editor goes with every message, up to the size that the server takes; it decides whether the message
     // is about it.

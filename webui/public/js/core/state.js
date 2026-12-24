@@ -27,6 +27,7 @@ export const AppState = {
     currentStep: 1,
     totalSteps: 1,
     resultsData: {},
+    results: [],  // The saved results: {name, path, steps, config, finished, description}
     gridStack: null,
     aceEditor: null,  // Ace Editor instance
     yamlSchema: null,  // YAML schema for autocomplete

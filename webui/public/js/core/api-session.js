@@ -1,4 +1,4 @@
-// Login session of a shared server: adds the CSRF header to fetch, shows the account bar.
+// Login session of a shared server: adds the CSRF header to fetch, shows the account in the header.
 
 export const ApiSession = (() => {
     const originalFetch = window.fetch.bind(window);
@@ -26,34 +26,42 @@ export const ApiSession = (() => {
         if(response.status===401&&session.mode==='shared')login();
         return response;
     };
+    const node=(tag,text,className)=>{const element=document.createElement(tag);if(text!==undefined)element.textContent=text;if(className)element.className=className;return element;};
+    // On a shared server the header has the workspaces of the user and their account.
     function mount(){
         const session=identity;if(session.mode!=='shared')return;
-        const bar=document.createElement('div');bar.style.cssText='padding:8px;background:#e9f0f6';
-        const label=document.createElement('span');label.textContent=`${session.name} (${session.role}) `;bar.append(label);
-        const select=document.createElement('select');for(const workspace of session.workspaces){const option=document.createElement('option');option.value=workspace;option.textContent=workspace;select.append(option);}select.value=session.workspace;
-        select.onchange=()=>{sessionStorage.setItem('omfdm.workspace',select.value);location.reload();};bar.append(select);
-        const logout=document.createElement('button');logout.textContent='Logout';logout.onclick=async()=>{await fetch('/api/auth/logout',{method:'POST'});location.replace('/login.html');};bar.append(logout);
-        const change=document.createElement('button');change.textContent='Change password';bar.append(change);
-        const form=document.createElement('form');form.hidden=true;
-        const inputs=[];
-        for(const [labelText,autocomplete] of [['Current password','current-password'],['New password (12+ characters)','new-password'],['Repeat new password','new-password']]){
-            const label=document.createElement('label');label.textContent=labelText+' ';
-            const input=document.createElement('input');input.type='password';input.autocomplete=autocomplete;input.required=true;label.append(input);form.append(label);inputs.push(input);
+        const parts=[];
+        if(session.workspaces.length>1){
+            const choice=node('label','Workspace '),select=node('select');select.title='Workspace';
+            for(const workspace of session.workspaces){const option=node('option',workspace);option.value=workspace;select.append(option);}
+            select.value=session.workspace;
+            select.onchange=()=>{sessionStorage.setItem('omfdm.workspace',select.value);location.reload();};
+            choice.append(select);parts.push(choice);
+        }else parts.push(node('span',session.workspace?`Workspace ${session.workspace}`:'No workspace assigned. Ask the administrator.'));
+        const menu=node('details',undefined,'menu menu-right'),panel=node('div',undefined,'menu-panel');
+        menu.append(node('summary',session.name),panel);
+        const change=node('button','Change password…'),form=node('form',undefined,'account-form'),inputs=[];
+        change.type='button';change.dataset.keep='';form.hidden=true;
+        for(const [labelText,autocomplete] of [['Current password','current-password'],['New password (12 characters or more)','new-password'],['New password again','new-password']]){
+            const label=node('label',labelText),input=node('input');
+            input.type='password';input.autocomplete=autocomplete;input.required=true;label.append(input);form.append(label);inputs.push(input);
         }
-        const save=document.createElement('button');save.type='submit';save.textContent='Save and sign out';form.append(save);
-        const status=document.createElement('span');status.setAttribute('role','status');form.append(status);bar.append(form);
+        const save=node('button','Save and sign out','btn-primary'),status=node('p');
+        save.type='submit';save.dataset.keep='';status.setAttribute('role','status');form.append(save,status);
         change.onclick=()=>{form.hidden=!form.hidden;if(!form.hidden)inputs[0].focus();};
         form.onsubmit=async event=>{
-            event.preventDefault();if(inputs[1].value!==inputs[2].value){status.textContent='Passwords differ';return;}
+            event.preventDefault();if(inputs[1].value!==inputs[2].value){status.textContent='The two new passwords differ.';return;}
             save.disabled=true;status.textContent='Saving…';
             try {
                 const response=await fetch('/api/auth/password',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({currentPassword:inputs[0].value,password:inputs[1].value})});
-                const data=await response.json();if(!response.ok)throw Error(data.error||'Password change failed');
+                const data=await response.json();if(!response.ok)throw Error(data.error||'The password was not changed');
                 inputs.forEach(input=>input.value='');location.replace('/login.html');
             }catch(error){status.textContent=error.message;}finally{save.disabled=false;}
         };
-        if(!session.workspace){const info=document.createElement('strong');info.textContent=' No workspace assigned. Ask the administrator.';bar.append(info);}
-        document.body.prepend(bar);
+        const logout=node('button','Sign out');logout.type='button';
+        logout.onclick=async()=>{await fetch('/api/auth/logout',{method:'POST'});location.replace('/login.html');};
+        panel.append(node('p',`Signed in as ${session.name}, ${session.role}`),change,form,logout);
+        document.getElementById('workspaceUser').replaceChildren(...parts,menu);
     }
     return {ready,mount,get identity(){return identity;}};
 })();

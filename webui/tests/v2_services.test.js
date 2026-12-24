@@ -29,6 +29,8 @@ test('shared sessions enforce workspace ownership, CSRF, disable and restart per
         assert.equal(response.status,302);assert.equal(response.headers.get('location'),target);
     }
     assert.equal((await fetch(url+'/js/main.js',{redirect:'manual'})).status,401);
+    // The login page gets its style sheet before the login (404: this app has no static files).
+    assert.equal((await fetch(url+'/theme.css',{redirect:'manual'})).status,404);
     const login=await fetch(url+'/api/auth/login',{method:'POST',headers:{'Content-Type':'application/json',Origin:origin},body:JSON.stringify({name:'alice',password:'correct horse battery',remember:true})});
     assert.equal(login.status,200);assert.match(login.headers.get('set-cookie'),/HttpOnly; Secure; SameSite=Strict/);
     const cookie=login.headers.get('set-cookie').split(';')[0];

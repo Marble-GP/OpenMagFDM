@@ -96,12 +96,11 @@ export const JobsPanel = (() => {
         return [...active.values(), ...finished.filter(j => !active.has(j.jobId))];
     }
     function render() {
-        const { jobs, counts } = state, now = Date.now() + state.clock;
+        const { jobs } = state, now = Date.now() + state.clock;
         text('workspaceRun', summary(jobs, now));
         drawCards?.(jobs, now);
         const waiting = jobs.filter(isWaiting).length;
-        text('jobsOverview', !counts.active ? 'No analysis is running or waiting.'
-            : waiting ? `${waiting} waiting in the queue.` : 'The queue is empty.');
+        text('jobsOverview', waiting ? `${waiting} ${waiting === 1 ? 'analysis waits' : 'analyses wait'} in the queue.` : '');
         for (const listener of listeners) listener(state);
     }
     async function refresh() {

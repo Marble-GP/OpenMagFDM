@@ -34,7 +34,7 @@ start
 ```
 
 Ordinary sessions expire after eight idle hours or 24 hours total. Explicitly
-choosing Remember this device allows up to 30 days. Logout, password changes
+choosing Remember this device allows up to 30 days. Signing out, password changes
 and account disabling invalidate sessions. Regular users access assigned
 workspaces; administrators access all. Unassigned workspaces are not exposed
 to regular users. Disabling retains data and running analyses while blocking

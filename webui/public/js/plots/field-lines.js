@@ -252,7 +252,7 @@ export async function renderAzBoundary(containerId, step, renderContext = null) 
             return;
         }
         console.error('Field Lines + Material Image render error:', error);
-        showPlotMessage(container, `<p style="padding:20px; color:red;">Error: ${error.message}</p>`, renderContext);
+        showPlotMessage(container, `<p class="plot-message" data-state="error">Error: ${error.message}</p>`, renderContext);
     }
 }
 
@@ -474,7 +474,7 @@ export async function renderAzEdge(containerId, step, renderContext = null) {
             return;
         }
         console.error('Field Lines + Edge render error:', error);
-        showPlotMessage(container, `<p style="padding:20px; color:red;">Error: ${error.message}</p>`, renderContext);
+        showPlotMessage(container, `<p class="plot-message" data-state="error">Error: ${error.message}</p>`, renderContext);
     }
 }
 
