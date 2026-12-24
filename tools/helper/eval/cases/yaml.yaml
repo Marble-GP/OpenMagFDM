@@ -1,0 +1,213 @@
+# Configurations to write. fragment: a part of one; solver: MagFEM3D --check reads the answer too.
+- id: cartesian-iron
+  split: dev
+  lang: ja
+  question: |
+    直交座標の静解析の設定ファイル全体を書いてください。画素は0.1 mm角、四辺はすべてAz=0の固定境界です。
+    画像の白 (255,255,255) は空気、灰色 (128,128,128) は比透磁率2000の鉄 (名前は iron) で、鉄に働く力も計算します。
+  source: {doc: CONFIGURATION.md, section: Coordinates and boundaries}
+  expect:
+    values: {coordinate_system: cartesian, mesh.dx: 0.0001, mesh.dy: 0.0001, boundary_conditions.left.type: dirichlet, boundary_conditions.right.type: dirichlet, boundary_conditions.top.type: dirichlet, boundary_conditions.bottom.type: dirichlet, materials.iron.rgb: [128, 128, 128], materials.iron.mu_r: 2000, materials.iron.calc_force: true, 'materials.*.rgb': [255, 255, 255]}
+  reference: |
+    ```yaml
+    coordinate_system: cartesian
+    mesh: { dx: 0.1e-3, dy: 0.1e-3 }
+    boundary_conditions:
+      left: { type: dirichlet, value: 0.0 }
+      right: { type: dirichlet, value: 0.0 }
+      top: { type: dirichlet, value: 0.0 }
+      bottom: { type: dirichlet, value: 0.0 }
+    materials:
+      air: { rgb: [255, 255, 255], mu_r: 1.0, jz: 0.0 }
+      iron: { rgb: [128, 128, 128], mu_r: 2000, calc_force: true }
+    ```
+- id: polar-full
+  split: test
+  lang: ja
+  question: |
+    極座標の設定ファイル全体を書いてください。半径は20 mmから80 mm、画像の横方向が半径、周方向は1周です。
+    内側と外側はAz=0、周方向は周期境界、材料は白い空気だけで構いません。
+  source: {doc: CONFIGURATION.md, section: Coordinates and boundaries}
+  expect:
+    values: {coordinate_system: polar, polar_domain.r_start: 0.02, polar_domain.r_end: 0.08, polar_domain.r_orientation: horizontal, polar_domain.theta_range: 6.283185307179586, polar_boundary_conditions.inner.type: dirichlet, polar_boundary_conditions.outer.type: dirichlet, polar_boundary_conditions.theta_min: {type: periodic, value: 1}, polar_boundary_conditions.theta_max: {type: periodic, value: 1}, 'materials.*.rgb': [255, 255, 255]}
+  reference: |
+    ```yaml
+    coordinate_system: polar
+    polar_domain: { r_start: 0.02, r_end: 0.08, r_orientation: horizontal, theta_range: 2*pi }
+    polar_boundary_conditions:
+      inner: { type: dirichlet, value: 0.0 }
+      outer: { type: dirichlet, value: 0.0 }
+      theta_min: { type: periodic, value: 1.0 }
+      theta_max: { type: periodic, value: 1.0 }
+    materials:
+      air: { rgb: [255, 255, 255], mu_r: 1.0 }
+    ```
+- id: polar-antiperiodic
+  split: test
+  lang: ja
+  question: 4極機の1極分 (90度) だけを反周期境界で解きます。polar_domain と polar_boundary_conditions の部分だけ書いてください。半径は10 mmから50 mmです。
+  source: {doc: CONFIGURATION.md, section: Coordinates and boundaries}
+  expect:
+    fragment: true
+    values: {polar_domain.r_start: 0.01, polar_domain.r_end: 0.05, polar_domain.theta_range: 1.5707963267948966, polar_boundary_conditions.theta_min: {type: periodic, value: -1}, polar_boundary_conditions.theta_max: {type: periodic, value: -1}}
+  reference: |
+    ```yaml
+    polar_domain: { r_start: 0.01, r_end: 0.05, r_orientation: horizontal, theta_range: pi/2 }
+    polar_boundary_conditions:
+      inner: { type: dirichlet, value: 0.0 }
+      outer: { type: dirichlet, value: 0.0 }
+      theta_min: { type: periodic, value: -1.0 }
+      theta_max: { type: periodic, value: -1.0 }
+    ```
+- id: magnet
+  split: test
+  lang: en
+  question: Write only the materials entry for a magnet named magnet_n. Its colour in the image is red (255, 0, 0), the remanence 1.2 T, the recoil permeability 1.05, and it is magnetised in parallel at 90 degrees. Its force is wanted.
+  source: {doc: CONFIGURATION.md, section: 'Materials, presets and magnetisation'}
+  expect:
+    fragment: true
+    values: {materials.magnet_n.rgb: [255, 0, 0], materials.magnet_n.mu_r: 1.05, materials.magnet_n.magnetization.Br: 1.2, materials.magnet_n.magnetization.pattern: parallel, materials.magnet_n.magnetization.angle: 90, materials.magnet_n.calc_force: true}
+  reference: |
+    ```yaml
+    materials:
+      magnet_n:
+        rgb: [255, 0, 0]
+        mu_r: 1.05
+        magnetization: { Br: 1.2, pattern: parallel, angle: 90 }
+        calc_force: true
+    ```
+- id: nonlinear
+  split: test
+  lang: ja
+  question: 非線形解析を有効にする nonlinear_solver の部分を書いてください。Newton-Krylov、許容誤差1e-3、最大150反復、Anderson加速はなしです。
+  source: {doc: CONFIGURATION.md, section: Nonlinear solver}
+  expect:
+    fragment: true
+    values: {nonlinear_solver.enabled: true, nonlinear_solver.solver_type: newton-krylov, nonlinear_solver.max_iterations: 150, nonlinear_solver.tolerance: 0.001}
+    wrong: {nonlinear_solver.anderson.enabled: true}
+  reference: |
+    ```yaml
+    nonlinear_solver:
+      enabled: true
+      solver_type: newton-krylov
+      max_iterations: 150
+      tolerance: 1.0e-3
+      anderson: { enabled: false }
+    ```
+- id: rotation
+  split: test
+  lang: ja
+  question: 極座標の解析で、半径50 mmから90 mmの帯を1ステップに1度ずつ、90ステップ回します。transient の部分を書いてください。半径は画像の横方向です。
+  source: {doc: CONFIGURATION.md, section: Transient motion}
+  expect:
+    fragment: true
+    values: {transient.enabled: true, transient.enable_sliding: true, transient.total_steps: 90, transient.slides.0.direction: vertical, transient.slides.0.region_start: 0.05, transient.slides.0.region_end: 0.09}
+    wrong: {transient.slides.0.kind: rectangle}
+    any: [{transient.slides.0.angle_rad: 0.017453292519943295}, {transient.slides.0.angle_deg: 1}]
+  reference: |
+    ```yaml
+    transient:
+      enabled: true
+      enable_sliding: true
+      total_steps: 90
+      slides:
+        - { name: rotor, kind: band, direction: vertical, region_start: 0.05, region_end: 0.09, angle_deg: 1.0 }
+    ```
+- id: fem-mesh-only
+  split: test
+  lang: en
+  question: Write the solver block that uses the 2D FEM engine, only builds and checks the mesh, and has element sizes from 0.1 mm at interfaces to 1 mm inside the regions.
+  source: {doc: CONFIGURATION.md, section: Solver engine (FDM or FEM)}
+  expect:
+    fragment: true
+    values: {solver.engine: fem, solver.fem.mesh_only: true, solver.fem.mesh.min_spacing: 0.0001, solver.fem.mesh.max_spacing: 0.001}
+  reference: |
+    ```yaml
+    solver:
+      engine: fem
+      fem:
+        mesh: { min_spacing: 0.0001, max_spacing: 0.001 }
+        mesh_only: true
+    ```
+- id: flux-linkage
+  split: dev
+  lang: ja
+  question: 材料 coil_U_pos と coil_U_neg から、名前 phase_U の鎖交磁束を出力する設定を書いてください。
+  source: {doc: CONFIGURATION.md, section: 'Force, flux and output'}
+  expect:
+    fragment: true
+    values: {flux_linkage.0: {name: phase_U, material_a: coil_U_pos, material_b: coil_U_neg}}
+  reference: |
+    ```yaml
+    flux_linkage:
+      - { name: phase_U, material_a: coil_U_pos, material_b: coil_U_neg }
+    ```
+- id: phase-current
+  split: test
+  lang: ja
+  question: |
+    電流密度の振幅が5 A/mm^2で、12ステップで1周期の余弦波になるコイル材料 coil_A (色は255,0,0) を書いてください。
+    位相は0度から始めます。振幅とステップ数は variables の J_peak と N_step で定義します。
+  source: {doc: CONFIGURATION.md, section: Compatibility and units}
+  expect:
+    fragment: true
+    runtime: {step: 2}
+    values: {variables.J_peak: 5.0e+6, variables.N_step: 12, materials.coil_A.rgb: [255, 0, 0], materials.coil_A.jz: 2.5e+6}
+  reference: |
+    ```yaml
+    variables: { J_peak: 5.0e6, N_step: 12 }
+    materials:
+      coil_A: { rgb: [255, 0, 0], mu_r: 1.0, jz: "$J_peak*cos(2*pi*$step/$N_step)" }
+    ```
+- id: repair
+  split: test
+  lang: ja
+  question: |
+    次の設定はエラーになります。誤りを直した全体を書いてください。境界条件の意図は変えないでください。
+    ```yaml
+    coordinate_system: cartesian
+    mesh: { dx: 0.5e-3, dy: 0.5e-3 }
+    boundary_conditions:
+      left: { type: neuman }
+      right: { type: neumann }
+      top: { type: periodic, value: 1.0 }
+      bottom: { type: dirichlet, value: 0.0 }
+    materials:
+      air: { rgb: [255, 255, 255], mu_r: 1.0 }
+    ```
+    上下は周期境界のつもりです。
+  source: {doc: CONFIGURATION.md, section: Coordinates and boundaries}
+  expect:
+    values: {coordinate_system: cartesian, mesh.dx: 0.0005, boundary_conditions.left.type: neumann, boundary_conditions.right.type: neumann, boundary_conditions.top.type: periodic, boundary_conditions.bottom.type: periodic, boundary_conditions.bottom.value: 1, materials.air.mu_r: 1}
+  reference: |
+    ```yaml
+    coordinate_system: cartesian
+    mesh: { dx: 0.5e-3, dy: 0.5e-3 }
+    boundary_conditions:
+      left: { type: neumann }
+      right: { type: neumann }
+      top: { type: periodic, value: 1.0 }
+      bottom: { type: periodic, value: 1.0 }
+    materials:
+      air: { rgb: [255, 255, 255], mu_r: 1.0 }
+    ```
+- id: edit-3d
+  split: test
+  lang: ja
+  template: fem3d
+  question: 上の3Dの設定を、積厚40 mm(2層のまま)、1ステップ2度で45ステップに変えた全体を書いてください。ほかは変えません。
+  source: {doc: CONFIGURATION_3D.md, section: Stack}
+  expect:
+    solver: true
+    unchanged: true
+    values: {dimension: 3, stack.z0: 0, stack.z1: 0.04, stack.layers: 2, transient.total_steps: 45, transient.slides.0.angle_deg: 2, gap_band.sectors: 360, section.polygons: models/example_machine.json}
+- id: magnet-3d
+  split: test
+  lang: ja
+  template: fem3d
+  question: 上の3Dの設定で、磁石の残留磁束密度を1.25 T、リコイル比透磁率を1.04に変え、磁石と鉄に働く力も出力するようにした全体を書いてください。ほかは変えません。
+  source: {doc: CONFIGURATION_3D.md, section: Forces}
+  expect:
+    solver: true
+    unchanged: true
+    values: {dimension: 3, materials.magnet.magnetization.Br: 1.25, materials.magnet.mu_r: 1.04, materials.magnet.calc_force: true, materials.iron.calc_force: true, stack.z1: 0.01}

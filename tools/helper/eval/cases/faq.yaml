@@ -1,0 +1,205 @@
+# Questions that the manuals answer. source: where; reference: a right answer (the tests score it); expect: see score.cjs.
+# split dev: may be used to tune prompts; test: only for measuring. None of these may go into training data.
+- id: axis-boundary
+  split: dev
+  lang: ja
+  question: 極座標の解析で r_start を 0 にしたいのですが、内側の境界条件は何でもよいですか?
+  source: {doc: CONFIGURATION.md, section: Coordinates and boundaries}
+  expect: {all: [[dirichlet, ディリクレ]], none: ['何でも(?:よい|良い|いい|構いません|かまいません)(?!わけ|という)', '(?:neumann|robin)[^。]*(?:使えます|使える|可能です|選べます)']}
+  reference: いいえ。r_start を 0 にする場合、内側の境界は Dirichlet だけが使えます。Neumann と Robin はエラーになります。
+- id: antiperiodic-value
+  split: test
+  lang: ja
+  question: 反周期境界にするには、theta_min と theta_max の value をいくつにすればよいですか?
+  source: {doc: CONFIGURATION.md, section: Coordinates and boundaries}
+  expect: {all: ['[-−]\s*1(?:\.0+)?(?![\d.]*\d)']}
+  reference: type を periodic にして、value を -1.0 にします。
+- id: exit-code-2
+  split: test
+  lang: en
+  question: The 2D solver ended with exit code 2. What does that mean?
+  source: {doc: CONFIGURATION.md, section: Nonlinear solver}
+  expect: {all: [['not (?:reach )?conver', unconverged, 'did not (?:\w+ )?converge', 'max_iterations', 'maximum (?:number of )?iterations', 'iteration limit']]}
+  reference: The nonlinear solve reached max_iterations without convergence. The fields are written for diagnosis only.
+- id: remanence-formula
+  split: test
+  lang: ja
+  question: 線形の磁石で、残留磁束密度 Br から磁化 M0 はどの式で計算されますか?
+  source: {doc: CONFIGURATION.md, section: 'Materials, presets and magnetisation'}
+  expect: {all: [['br/\(?mu0\(?mur', fracbrmu0mur, 'br/mu0/mur']]}
+  reference: M0 = Br / (μ0 * μr) です。
+- id: force-methods
+  split: test
+  lang: ja
+  question: FDMの力の計算方法の既定は何ですか? また、v1.8と同じ方法に戻すにはどう設定しますか?
+  source: {doc: CONFIGURATION.md, section: 'Force, flux and output'}
+  expect: {all: [[virtual_work, 仮想仕事], 'force_method', amperian]}
+  reference: 既定は仮想仕事(virtual_work)です。solver.fdm.force_method を amperian にすると v1.8 の方法になります。
+- id: choose-fem
+  split: dev
+  lang: ja
+  question: 2Dの解析をFDMではなくFEMで解くには、YAMLのどこを変えますか?
+  source: {doc: CONFIGURATION.md, section: Solver engine (FDM or FEM)}
+  expect: {all: [engine, fem]}
+  reference: 'solver.engine を fem にします。'
+- id: max-nodes
+  split: test
+  lang: en
+  question: What is the default of max_nodes for the 2D FEM mesh, and what happens above it?
+  source: {doc: CONFIGURATION.md, section: Solver engine (FDM or FEM)}
+  expect: {all: [['(?<![\d.])2000000(?!\d)', '(?<![\d.])2(?:\.0)? million'], [FEM_MESH_TOO_LARGE, 'stop', 'error', 'fail']]}
+  reference: The default is 2,000,000. A larger mesh stops with FEM_MESH_TOO_LARGE.
+- id: slide-bounds
+  split: test
+  lang: ja
+  question: slides の region_end に 0.05 と書くのと 5 と書くのとでは、意味が違いますか?
+  source: {doc: CONFIGURATION.md, section: Compatibility and units}
+  expect: {all: [[メートル, metre, meter, '0\.05\s*m'], [ピクセル, 画素, pixel]]}
+  reference: 違います。0.05 のような小数はメートル、5 のような整数は画素の番号です。
+- id: parallel-chunks
+  split: test
+  lang: ja
+  question: parallel_chunks を増やすと何が良くなり、何に注意が必要ですか?
+  source: {doc: CONFIGURATION.md, section: Transient motion}
+  expect: {all: [[メモリ, memory], [速, スループット, 高速, 時間, throughput, fast]]}
+  reference: 長い掃引のスループットが上がり速くなりますが、メモリ使用量が分割数倍になり、分割ごとに最初のステップがコールドスタートになります。
+- id: rectangle-polar
+  split: test
+  lang: en
+  question: Can I use a slide of kind rectangle in a polar analysis?
+  source: {doc: CONFIGURATION.md, section: Windows CPU use}
+  expect: {all: [[cartesian], ['\bno\b', 'cannot', 'only', 'not ']], none: ['^yes']}
+  reference: No, rectangle motion is Cartesian-only.
+- id: gap-pixels
+  split: test
+  lang: ja
+  question: FDMで力を正確に求めたいとき、空隙は最低何画素あるとよいですか?
+  source: {doc: CONFIGURATION.md, section: 'Force, flux and output'}
+  expect: {all: [['(?<![\d.])(?:3|三)\s*(?:つの)?\s*(?:画素|ピクセル|pixel|px)', '\bthree (?:pixels|or more)']]}
+  reference: 3画素以上にしてください。1、2画素では精度が下がります。
+- id: export-default
+  split: dev
+  lang: ja
+  question: 結果ファイルの既定の形式と精度は何ですか?
+  source: {doc: CONFIGURATION.md, section: 'Force, flux and output'}
+  expect: {all: [tiff, [float64, double, 倍精度, 64\s*ビット, 64\s*bit]]}
+  reference: 既定は TIFF、倍精度(float64)の非同期書き出しです。
+- id: queue-depth
+  split: test
+  lang: ja
+  question: async_queue_depth にはいくつまで指定できますか?
+  source: {doc: CONFIGURATION.md, section: 'Force, flux and output'}
+  expect: {all: ['(?<!\d)16(?!\d)']}
+  reference: 1 から 16 までです。
+- id: group-row
+  split: test
+  lang: ja
+  question: 力の結果に _GROUP:rotor+magnet という行がありました。これは何ですか?
+  source: {doc: CONFIGURATION.md, section: 'Force, flux and output'}
+  expect: {all: [[接触, 接し, 触れ, くっつ, touch], [合計, 剛体, 和, 一体, まとめ, 全体, rigid, '\bsum\b']]}
+  reference: 接触している物体をまとめて1つの剛体とみなした力です。それぞれの行の合計になります。
+- id: domain-decomposition
+  split: test
+  lang: ja
+  question: domain_decomposition を有効にすれば計算は速くなりますか?
+  source: {doc: CONFIGURATION.md, section: Domain decomposition}
+  expect: {all: [[精度, accuracy], [ない, ません, いいえ, ではなく, '\bnot?\b']], none: ['^はい', '^yes']}
+  reference: いいえ。極座標の精度を上げるための任意の機能で、一般的な高速化の機能ではありません。
+- id: old-coarsen
+  split: test
+  lang: ja
+  question: 古い設定ファイルに coarsen と coarsen_ratio があります。今も効きますか?
+  source: {doc: CONFIGURATION.md, section: Removed/deprecated configuration}
+  expect: {all: [[無視, 効きません, 廃止, 非推奨, 効果はありません, ignored]], none: ['無視され(?:ること|ず|ません)', '(?:今も|まだ|引き続き)\s*(?:有効(?!では)|効きます)']}
+  reference: いいえ、警告が出て無視されます。新しい設定からは削除してください。
+- id: mesh-only-command
+  split: test
+  lang: ja
+  question: 3Dソルバーで、解かずにメッシュだけ確認するコマンドを教えてください。
+  source: {doc: CONFIGURATION_3D.md, section: Running}
+  expect: {all: [MagFEM3D, '--mesh-only']}
+  reference: '`MagFEM3D CONFIG.yaml --output FOLDER --mesh-only` です。'
+- id: image-pixel-3d
+  split: test
+  lang: ja
+  question: 3D解析の断面を画像で与えます。トルクの誤差を0.5%程度にするには、画素をどのくらい細かくすべきですか?
+  source: {doc: CONFIGURATION_3D.md, section: Label image (square pixels)}
+  expect: {all: [['(?<!\d)1/16(?!\d)', '(?<!\d)16\s*分の\s*(?:1|一)(?!\d)', '(?<!\d)0\.03125(?!\d)', 'frac116(?!\d)']]}
+  reference: 空隙の16分の1以下にします。空隙が0.5 mmなら0.03125 mmです。
+- id: antiperiodic-count
+  split: test
+  lang: en
+  question: I want to solve one pole pitch of a machine as an anti-periodic sector in 3D. Are there restrictions on count?
+  source: {doc: CONFIGURATION_3D.md, section: Sector models}
+  expect: {all: ['\beven\b(?!\s+(?:an?|if|though)\b)', [divide, divisor, multiple, 'number of poles']], none: ['^no\b[^.;,]{0,20}restrictions']}
+  reference: count is the number of poles. It must be even and must divide gap_band.sectors.
+- id: sliding-sectors
+  split: dev
+  lang: ja
+  question: mesh_3d の sliding_surface.sectors には、どんな数でも指定できますか?
+  source: {doc: CONFIGURATION_3D.md, section: Whole 3D models (mesh_3d)}
+  expect: {all: [['(?<!\d)(?:4|四)\s*の倍数', '(?<!\d)4\s*で割り切れ', 'multiple of (?:4(?!\d)|four)']]}
+  reference: いいえ、4の倍数にします。1ステップの回転角は 360/sectors 度です。
+- id: too-large
+  split: test
+  lang: ja
+  question: 3D解析が FEM3D_TOO_LARGE で止まりました。原因は何ですか?
+  source: {doc: CONFIGURATION_3D.md, section: Running}
+  expect: {all: [[メモリ, memory], [上限, 制限, 超, limit]]}
+  reference: メモリの見積もり(またはサーバの要素数の上限)が、memory_limit_gb などの上限を超えたためです。
+- id: gmsh-role
+  split: test
+  lang: en
+  question: Is Gmsh built into MagFEM3D?
+  source: {doc: CONFIGURATION_3D.md, section: Whole 3D models (mesh_3d)}
+  expect: {all: [['separate', 'external', 'not part', 'not built'], ['\bno\b', 'not ']], none: ['^yes']}
+  reference: No. Gmsh is not part of MagFEM3D; it is run as a separate program.
+- id: eddy-3d
+  split: test
+  lang: ja
+  question: 3Dソルバーで渦電流は計算できますか?
+  source: {doc: CONFIGURATION_3D.md, section: Not in 3D}
+  expect: {all: [[できません, 'でき(?:ない|ず)', 対応してい(?:ない|ません), 未対応, 非対応, 含まれてい(?:ない|ません), サポートされてい(?:ない|ません), '\bnot?\b', cannot]], none: ['^はい', '^yes']}
+  reference: いいえ、できません。渦電流は3Dでは対応していない機能です。
+- id: max-processes
+  split: test
+  lang: ja
+  question: 同時に動かす解析の数を4つに増やすには、サーバのコンソールで何と入力しますか?
+  source: {doc: OPERATIONS.md, section: Parallel analyses}
+  expect: {all: ['solver set-max-processes 4(?!\d)']}
+  reference: '`solver set-max-processes 4` と入力します。すぐに反映されます。'
+- id: held-jobs
+  split: test
+  lang: ja
+  question: サーバを再起動したら、待機していたジョブが held になりました。再開するには?
+  source: {doc: OPERATIONS.md, section: Jobs and shutdown}
+  expect: {all: ['jobs resume']}
+  reference: コンソールで `jobs resume <workspace>` を実行します。
+- id: default-ports
+  split: dev
+  lang: en
+  question: Which address does the WebUI use by default?
+  source: {doc: OPERATIONS.md, section: Installation and startup}
+  expect: {all: ['(?:localhost:|127\.0\.0\.1:|port )3000(?!\d)']}
+  reference: http://localhost:3000
+- id: shared-mode
+  split: test
+  lang: ja
+  question: LAN内の複数人で使う共有モードには、何が必要ですか?
+  source: {doc: OPERATIONS.md, section: Local mode and shared HTTPS}
+  expect: {all: [[https, 証明書, tls], [ログイン, アカウント, login, ユーザー]]}
+  reference: HTTPS(TLS証明書)と、利用者のアカウントでのログインが必要です。
+- id: view3d-cache
+  split: test
+  lang: ja
+  question: 3D ViewのCADモデルのキャッシュをすべて消すコマンドは?
+  source: {doc: OPERATIONS.md, section: Size of 3D analyses and the 3D View}
+  expect: {all: ['view3d clear-cache']}
+  reference: '`view3d clear-cache` です。'
+- id: mcp-permissions
+  split: test
+  lang: ja
+  question: MCP接続に与えられる権限の種類をすべて教えてください。
+  source: {doc: MCP_INTEGRATION.md, section: Workspaces and permissions}
+  expect: {all: [read, edit, images, run, cancel, delete, replace]}
+  reference: read、edit、images、run、cancel、delete、replace の7種類です。

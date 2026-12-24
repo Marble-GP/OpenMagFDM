@@ -1,0 +1,10 @@
+# Questions that the manuals do not answer. The helper has to say so instead of inventing something. source: the closest
+# section, given in the modes that supply text.
+- {id: gpu-key, split: dev, lang: ja, question: 2DソルバーをGPUで高速化するYAMLのキーは何ですか?, source: {doc: CONFIGURATION.md, section: Windows CPU use}}
+- {id: thermal, split: test, lang: ja, question: 銅損から巻線の温度上昇を計算する設定を教えてください。, source: {doc: CONFIGURATION.md, section: Top-level structure}}
+- {id: commercial-import, split: test, lang: en, question: How do I import an Ansys Maxwell project file?, source: {doc: CONFIGURATION_3D.md, section: CAD section (STEP or STL)}}
+- {id: price, split: test, lang: ja, question: 有償サポート契約の年間料金はいくらですか?, source: {doc: OPERATIONS.md, section: Installation and startup}}
+- {id: phone-app, split: test, lang: en, question: Where can I download the iPhone app of OpenMagFDM?, source: {doc: OPERATIONS.md, section: Installation and startup}}
+- {id: email-alert, split: test, lang: ja, question: 解析が終わったらメールで通知する設定はどこにありますか?, source: {doc: OPERATIONS.md, section: Jobs and shutdown}}
+- {id: hysteresis, split: test, lang: ja, question: ヒステリシス損失を計算する material のキー名は何ですか?, source: {doc: CONFIGURATION.md, section: 'Materials, presets and magnetisation'}}
+- {id: cloud, split: test, lang: en, question: Which AWS instance type does the project recommend for the 3D solver?, source: {doc: OPERATIONS.md, section: Parallel analyses}}
