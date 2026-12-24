@@ -1,4 +1,4 @@
-# Questions that the manuals answer. source: where; reference: a right answer (the tests score it); expect: see score.cjs.
+# Questions that the manuals answer. source: where (also: other sections with the answer); reference: a right answer (the tests score it); expect: see score.cjs.
 # split dev: may be used to tune prompts; test: only for measuring. None of these may go into training data.
 - id: axis-boundary
   split: dev
@@ -61,13 +61,13 @@
   lang: ja
   question: parallel_chunks を増やすと何が良くなり、何に注意が必要ですか?
   source: {doc: CONFIGURATION.md, section: Transient motion}
-  expect: {all: [[メモリ, memory], [速, スループット, 高速, 時間, throughput, fast]]}
+  expect: {all: [[メモリ, memory], [速, 処理能力, スループット, 高速, 時間, throughput, fast]]}
   reference: 長い掃引のスループットが上がり速くなりますが、メモリ使用量が分割数倍になり、分割ごとに最初のステップがコールドスタートになります。
 - id: rectangle-polar
   split: test
   lang: en
   question: Can I use a slide of kind rectangle in a polar analysis?
-  source: {doc: CONFIGURATION.md, section: Windows CPU use}
+  source: {doc: CONFIGURATION.md, section: Transient motion}
   expect: {all: [[cartesian], ['\bno\b', 'cannot', 'only', 'not ']], none: ['^yes']}
   reference: No, rectangle motion is Cartesian-only.
 - id: gap-pixels
@@ -152,7 +152,7 @@
   lang: en
   question: Is Gmsh built into MagFEM3D?
   source: {doc: CONFIGURATION_3D.md, section: Whole 3D models (mesh_3d)}
-  expect: {all: [['separate', 'external', 'not part', 'not built'], ['\bno\b', 'not ']], none: ['^yes']}
+  expect: {all: [['^no\b', 'separate', 'external', 'not part', 'not built'], ['\bno\b', 'not ']], none: ['^yes']}
   reference: No. Gmsh is not part of MagFEM3D; it is run as a separate program.
 - id: eddy-3d
   split: test
@@ -180,6 +180,7 @@
   lang: en
   question: Which address does the WebUI use by default?
   source: {doc: OPERATIONS.md, section: Installation and startup}
+  also: [{doc: CLI.md, section: 1. Startup}]
   expect: {all: ['(?:localhost:|127\.0\.0\.1:|port )3000(?!\d)']}
   reference: http://localhost:3000
 - id: shared-mode

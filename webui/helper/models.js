@@ -35,11 +35,29 @@ async function installed(directory, entry, { verify = false } = {}) {
     if (await sizeOf(file) !== entry.size) return null;
     return !verify || (await digest(file)).digest('hex') === entry.sha256 ? file : null;
 }
-async function download(directory, entry, { signal, onProgress = () => {}, fetch = globalThis.fetch, freeBytes } = {}) {
-    const target = modelPath(directory, entry), part = `${target}.part`;
-    const ready = await installed(directory, entry, { verify: true });
+// One download of a file at a time: two would write into the same part. The lock holds the process id, so that one left
+// behind by a process that ended does not count.
+async function lock(file) {
+    for (let attempt = 0; ; attempt++) {
+        try { await fs.writeFile(file, String(process.pid), { flag: 'wx' }); return () => fs.rm(file, { force: true }); }
+        catch (e) { if (e.code !== 'EEXIST') throw e; }
+        const owner = Number(await fs.readFile(file, 'utf8').catch(() => ''));
+        let alive = !owner; // still being written, or just removed
+        if (owner) try { process.kill(owner, 0); alive = true; } catch (e) { alive = e.code === 'EPERM'; }
+        if (alive || attempt) throw error('MODEL_BUSY', `Another download of this model is running; if there is none, delete ${file}`);
+        await fs.rm(file, { force: true });
+    }
+}
+async function download(directory, entry, options = {}) {
+    const target = modelPath(directory, entry), ready = await installed(directory, entry, { verify: true });
     if (ready) return ready;
     await fs.mkdir(path.dirname(target), { recursive: true });
+    const unlock = await lock(`${target}.lock`);
+    try { return await installed(directory, entry, { verify: true }) ?? await fetchFile(target, entry, options); }
+    finally { await unlock(); }
+}
+async function fetchFile(target, entry, { signal, onProgress = () => {}, fetch = globalThis.fetch, freeBytes }) {
+    const part = `${target}.part`;
     let have = await sizeOf(part) ?? 0;
     if (have > entry.size) { await fs.rm(part); have = 0; }
     const free = freeBytes ?? await fs.statfs(path.dirname(target)).then(s => s.bavail * s.bsize);

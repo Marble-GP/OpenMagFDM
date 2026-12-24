@@ -18,7 +18,8 @@ async function freePort() {
 function argumentsOf({ model, port, context = 16384, gpuLayers = 'auto', threads, embedding = false, idleSeconds, adapter }) {
     return ['--model', model, '--host', '127.0.0.1', '--port', String(port), '--ctx-size', String(context), '--parallel', '1', '--gpu-layers', String(gpuLayers),
         '--offline', '--no-ui', ...(threads ? ['--threads', String(threads)] : []), ...(idleSeconds ? ['--sleep-idle-seconds', String(idleSeconds)] : []),
-        ...(adapter ? ['--lora', adapter] : []), ...(embedding ? ['--embeddings'] : ['--jinja'])];
+        ...(adapter ? ['--lora', adapter] : []), // An embedding needs its whole text in one physical batch (512 tokens unless set).
+        ...(embedding ? ['--embeddings', '--batch-size', String(context), '--ubatch-size', String(context)] : ['--jinja'])];
 }
 async function start({ executable, startTimeoutMs = 180000, signal, spawn: run = spawn, ...options }) {
     const port = options.port ?? await freePort(), apiKey = crypto.randomBytes(24).toString('base64url');

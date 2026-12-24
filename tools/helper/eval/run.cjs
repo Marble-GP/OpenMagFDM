@@ -1,10 +1,10 @@
 'use strict';
 // Measures a model on the cases of this folder.
-//   node tools/helper/eval/run.cjs --files DIR --model NAME [--mode raw|oracle] [--out DIR] [--solver3d EXE]
+//   node tools/helper/eval/run.cjs --files DIR --model NAME [--mode raw|oracle|search] [--out DIR] [--solver3d EXE]
 //        [--kind faq,yaml] [--split dev|test] [--id NAME,...] [--thinking] [--context N] [--cpu]
 //   node tools/helper/eval/run.cjs --score FILE [--solver3d EXE]     scores recorded answers again
 // --files: the folder of fetch.cjs. raw: the question alone. oracle: with the manual's section that answers it, the best
-// that a search can do. Another server than llama-server: --url BASE [--name MODEL], its key in HELPER_API_KEY.
+// that a search can do. search: with what the search of the helper finds. Another server than llama-server: --url BASE [--name MODEL], its key in HELPER_API_KEY.
 const fs = require('node:fs');
 const path = require('node:path');
 const { createRequire } = require('node:module');
@@ -16,6 +16,7 @@ const { definitions } = require(path.join(webui, 'automation', 'tools.js'));
 const { headings, machineTemplate } = require(path.join(webui, 'automation', 'reference.js'));
 const { ChatProvider, functionsOf } = require(path.join(webui, 'helper', 'provider.js'));
 const { start } = require(path.join(webui, 'helper', 'runtime.js'));
+const { contextOf } = require(path.join(webui, 'helper', 'retrieval.js'));
 const { installed } = require(path.join(webui, 'helper', 'models.js'));
 
 const BASE = 'You are the assistant of OpenMagFDM, a magnetic field solver (2D finite differences and finite elements, 3D finite elements) that is configured with YAML files. Answer in the language of the question, briefly and exactly.';
@@ -32,7 +33,7 @@ function sectionText({ doc, section }) {
     if (!found) throw Error(`${doc} has no section "${section}"`);
     return text.slice(found.start, found.end).trim();
 }
-function messagesOf(test, mode) {
+function messagesOf(test, mode, found) {
     const system = { role: 'system', content: PROMPTS[test.kind] };
     if (test.messages) {
         let id = 0;
@@ -42,6 +43,7 @@ function messagesOf(test, mode) {
     }
     const parts = [];
     if (mode === 'oracle' && test.source) parts.push(`From the manual ${test.source.doc}:\n\n${sectionText(test.source)}\n\n---`);
+    if (mode === 'search' && found?.text) parts.push(`From the manuals:\n\n${found.text}\n\n---`);
     if (test.template) parts.push(`\`\`\`yaml\n${machineTemplate().content}\`\`\``);
     return [system, { role: 'user', content: [...parts, test.question].join('\n\n') }];
 }
@@ -66,12 +68,20 @@ async function main() {
     const options = { solver3d: value('--solver3d') };
     if (value('--score')) return report(JSON.parse(fs.readFileSync(value('--score'), 'utf8')), options);
     const mode = value('--mode') ?? 'raw', name = value('--url') ? value('--name') ?? value('--model') ?? 'default' : value('--model'), files = value('--files');
-    if (!['raw', 'oracle'].includes(mode)) throw Error('--mode is raw or oracle');
+    if (!['raw', 'oracle', 'search'].includes(mode)) throw Error('--mode is raw, oracle or search');
+    if (mode === 'search' && !files) throw Error('--mode search needs --files DIR for the embedding model');
     const only = (key, of) => { const wanted = value(key)?.split(','); return test => !wanted || wanted.includes(test[of]); };
     const tests = load().filter(only('--kind', 'kind')).filter(only('--split', 'split')).filter(only('--id', 'id'));
     if (!tests.length) throw Error('No case is selected');
     // A solver that does not start must show now, not after the last answer.
     if (options.solver3d && tests.some(test => test.expect?.solver)) check3d(machineTemplate().content, options.solver3d);
+    // The search is done first and its model stopped: only one model is in memory while the answers are timed.
+    const found = new Map();
+    if (mode === 'search') {
+        const { retrieval, stop } = await require('./search.cjs').open(files);
+        try { for (const test of tests) if (test.question) found.set(test.id, contextOf(retrieval, await retrieval.search(test.question, { limit: 8 }))); }
+        finally { await stop(); }
+    }
     let server = null, provider;
     if (value('--url')) provider = new ChatProvider({ baseURL: value('--url'), apiKey: process.env.HELPER_API_KEY, model: value('--name') });
     else {
@@ -90,13 +100,13 @@ async function main() {
         for (const test of tests) {
             const began = performance.now();
             let answer;
-            try { answer = await provider.chat({ messages: messagesOf(test, mode), tools: test.kind === 'tool' ? tools : undefined, thinking: record.thinking, maxTokens: record.thinking ? 6000 : test.kind === 'yaml' ? (test.template ? 2500 : 1200) : 700 }); }
+            try { answer = await provider.chat({ messages: messagesOf(test, mode, found.get(test.id)), tools: test.kind === 'tool' ? tools : undefined, thinking: record.thinking, maxTokens: record.thinking ? 6000 : test.kind === 'yaml' ? (test.template ? 2500 : 1200) : 700 }); }
             catch (e) {
                 // Only what the model server answered counts for the model; without a connection the measurement ends.
                 if (!String(e.code).startsWith('HELPER_')) { failure = Error(`No answer to ${test.id}, the measurement is incomplete: ${e.message || e.code}`); break; }
                 answer = { error: e.message };
             }
-            record.answers.push({ id: test.id, seconds: (performance.now() - began) / 1000, ...answer });
+            record.answers.push({ id: test.id, seconds: (performance.now() - began) / 1000, ...(found.has(test.id) ? { sources: found.get(test.id).sources } : {}), ...answer });
         }
     } finally { await server?.stop(); }
     if (value('--out') && record.answers.length) {

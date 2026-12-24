@@ -45,6 +45,20 @@ test('a model download is checked, kept apart by its contents and continued', as
     await download(dir, ENTRY, { fetch: whole });
     assert.deepEqual(await fs.readFile(file), DATA);
 });
+test('a model is downloaded once at a time, and a lock left behind does not count', async t => {
+    const dir = await folder(t), file = modelPath(dir, ENTRY);
+    let go;
+    const slow = download(dir, ENTRY, { fetch: () => new Promise(resolve => { go = () => resolve(response(DATA)); }) });
+    while (!go) await new Promise(resolve => setImmediate(resolve));
+    await assert.rejects(download(dir, ENTRY, { fetch: () => assert.fail('no second request') }), { code: 'MODEL_BUSY' });
+    go();
+    assert.equal(await slow, file);
+    assert.deepEqual(await fs.readdir(path.dirname(file)), [ENTRY.file]);
+    await fs.rm(file);
+    await fs.writeFile(`${file}.lock`, '2147483646');
+    await download(dir, ENTRY, { fetch: async () => response(DATA) });
+    assert.deepEqual(await fs.readFile(file), DATA);
+});
 test('a wrong, short or oversized model file is not installed', async t => {
     const dir = await folder(t), file = modelPath(dir, ENTRY), other = Buffer.from(DATA);
     other[7] ^= 1;
