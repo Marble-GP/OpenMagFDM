@@ -1,10 +1,12 @@
 'use strict';
 // Runs a case through the helper's agent (webui/helper/agent.js) in a workspace that exists only here: nothing is read from
 // or written to a real one, and what would wait for the user is recorded, not carried out.
+const fs = require('node:fs');
 const path = require('node:path');
 const { check3d } = require('./score.cjs');
 const webui = path.join(__dirname, '..', '..', '..', 'webui');
 const { Helper, Conversation, queryOf } = require(path.join(webui, 'helper', 'agent.js'));
+const { yamlIn } = require(path.join(webui, 'helper', 'tools.js'));
 const { Policy } = require(path.join(webui, 'helper', 'policy.js'));
 const { machineTemplate } = require(path.join(webui, 'automation', 'reference.js'));
 
@@ -35,15 +37,29 @@ function workspace(test) {
 }
 // The first message of a case, and what the agent searches for.
 const messageOf = test => [test.template && `\`\`\`yaml\n${machineTemplate().content}\`\`\``, test.question ?? test.messages.find(({ role }) => role === 'user').content].filter(Boolean).join('\n\n');
-const searchOf = test => queryOf(messageOf(test));
+// As on the page, where a configuration is always open: the one that the case is about, or else one that has nothing to do
+// with it. What the editor shows is no longer in the message, unless the message tells what to do with that text.
+const SAMPLE = path.join(webui, '..', 'sample_config.yaml');
+function openIn(test) {
+    const text = messageOf(test), yaml = test.kind === 'tool' ? undefined : yamlIn(text);
+    return { text: yaml === undefined ? text : text.replace(/```(ya?ml)?[ \t]*\r?\n[\s\S]*?```/gi, '').trim(), editor: { name: 'current.yaml', yaml: yaml ?? fs.readFileSync(SAMPLE, 'utf8').replace(/\r\n/g, '\n'), saved: true } };
+}
+const begun = (test, editor) => editor ? openIn(test) : { text: messageOf(test) };
+const searchOf = (test, editor) => queryOf(begun(test, editor).text);
+// The searches of all cases done beforehand, with and without the 3D manual: what the agent then gets as its retrieval.
+async function searched(retrieval, tests, editor) {
+    const found = new Map(), key = (text, without = '') => `${without}\n${text}`;
+    for (const test of tests) for (const without of [undefined, 'CONFIGURATION_3D.md']) { const text = searchOf(test, editor); found.set(key(text, without), await retrieval.search(text, { limit: 8, without })); }
+    return { passages: retrieval.passages, search: async (text, { without } = {}) => found.get(key(text, without)) };
+}
 // {content, toolCalls, draft, events}: toolCalls are the operations that ran or were presented to the user.
-async function ask(test, { server, retrieval, thinking = false, solver3d }) {
-    const { log, operate } = workspace(test);
+async function ask(test, { server, retrieval, thinking = false, solver3d, editor = false }) {
+    const { log, operate } = workspace(test), open = begun(test, editor);
     const helper = new Helper({ server, retrieval, operate, limits: { thinking, ...(thinking === true ? { answer: 6000 } : {}) }, policy: new Policy({ delete: 'ask' }), check3d: solver3d && (content => check3d(content, solver3d)) });
     const conversation = new Conversation('user_example');
     let content = '', reasoning = '', sources = [], steps = 0, task, end;
     const tools = [], started = performance.now(), at = {};
-    for await (const event of helper.send(conversation, messageOf(test))) {
+    for await (const event of helper.send(conversation, open.text, { editor: open.editor })) {
         at[event.type] ??= (performance.now() - started) / 1000;
         if (event.type === 'text') content += event.text;
         else if (event.type === 'thinking') reasoning += event.text;
@@ -55,6 +71,6 @@ async function ask(test, { server, retrieval, thinking = false, solver3d }) {
         else if (event.type === 'approval') log.push({ name: event.tool, arguments: event.input, waits: true });
         end = event;
     }
-    return { task, content, reasoning, sources, toolCalls: log, tools, steps, draft: conversation.draft, end: end.type, reason: end.reason, usage: end.usage, first: at };
+    return { task, content, reasoning, sources, toolCalls: log, tools, steps, draft: conversation.draft, own: conversation.origin !== null, end: end.type, reason: end.reason, usage: end.usage, first: at };
 }
-module.exports = { ask, searchOf };
+module.exports = { ask, searched };

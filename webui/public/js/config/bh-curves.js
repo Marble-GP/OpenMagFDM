@@ -88,7 +88,7 @@ export async function loadBHMaterialList() {
 
         // Header showing which library is active
         const hdr = document.createElement('div');
-        hdr.style.cssText = 'font-weight:600; font-size:0.8rem; margin-bottom:8px; color:#495057; word-break:break-all;';
+        hdr.style.cssText = 'font-weight:600; font-size:0.8125rem; margin-bottom:8px; color:#495057; word-break:break-all;';
         hdr.textContent   = selectedLibrary;
         listEl.appendChild(hdr);
 
@@ -123,7 +123,7 @@ export async function loadBHMaterialList() {
 
             // Badge
             const badge = document.createElement('span');
-            badge.style.cssText = 'float:right; font-size:0.68rem; border-radius:8px; padding:1px 5px; margin-left:4px;'
+            badge.style.cssText = 'float:right; font-size:0.8125rem; border-radius:8px; padding:1px 5px; margin-left:4px;'
                                 + (isBH      ? 'background:#fff3cd; color:#856404;'
                                   : isArray   ? 'background:#d4edda; color:#155724;'
                                   : isFormula ? 'background:#cce5ff; color:#004085;'
@@ -426,21 +426,21 @@ async function renderBHCurveForMaterial(name, props) {
             { x: x_data[0], y: y_data[0], xref: 'x', yref: 'y',
               text: `Br ≈ ${Br_demag.toFixed(3)} T`,
               showarrow: true, arrowhead: 2, ax: -50, ay: -20,
-              font: { color: '#e05252', size: 11 } },
+              font: { color: '#e05252', size: 12 } },
             { x: Math.abs(Hcb_demag), y: 0,
               xref: 'x', yref: 'y',
               text: `Hcb = ${(Math.abs(Hcb_demag) / 1000).toFixed(0)} kA/m`,
               showarrow: true, arrowhead: 2, ax: 30, ay: -25,
-              font: { color: '#555', size: 11 } }
+              font: { color: '#555', size: 12 } }
         ] : [
             { x: 0, y: Br_demag, xref: 'x', yref: 'y',
               text: `Br = ${Br_demag.toFixed(3)} T`,
               showarrow: true, arrowhead: 2, ax: 40, ay: -20,
-              font: { color: '#e05252', size: 11 } },
+              font: { color: '#e05252', size: 12 } },
             { x: Hcb_demag, y: 0, xref: 'x', yref: 'y',
               text: `Hcb = ${(Math.abs(Hcb_demag) / 1000).toFixed(0)} kA/m`,
               showarrow: true, arrowhead: 2, ax: 30, ay: -25,
-              font: { color: '#555', size: 11 } }
+              font: { color: '#555', size: 12 } }
         ];
 
         try {

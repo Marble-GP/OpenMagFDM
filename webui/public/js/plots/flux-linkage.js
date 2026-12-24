@@ -186,7 +186,7 @@ async function renderFluxTimeline(containerId, step, renderContext, derivative) 
             yaxis: {title: derivative ? '-dΦ/dstep [Wb/m per step]' : 'Φ [Wb/m]', zeroline: true, tickformat: '.2e'},
             legend: {orientation: 'h', x: 0, y: -.18}, showlegend: true, hovermode: 'closest',
             annotations: note ? [{xref: 'paper', yref: 'paper', x: 0, y: 1.04, xanchor: 'left', yanchor: 'bottom', showarrow: false,
-                align: 'left', font: {size: 10, color: '#526477'}, text: noteLines.map(escapeHtml).join('<br>')}] : []
+                align: 'left', font: {size: 12, color: '#526477'}, text: noteLines.map(escapeHtml).join('<br>')}] : []
         };
         if (Array.isArray(config.xRange)) layout.xaxis.range = config.xRange;
         if (Array.isArray(config.yRange)) layout.yaxis.range = config.yRange;

@@ -59,7 +59,7 @@ export async function renderFluxLinkageInteractive(containerId, step, renderCont
 
         // Create compact control bar (use panel header for mode toggle)
         const controlBar = document.createElement('div');
-        controlBar.style.cssText = 'display: flex; align-items: center; gap: 8px; padding: 4px 8px; background: #f8f8f8; border-bottom: 1px solid #eee; font-size: 11px;';
+        controlBar.style.cssText = 'display: flex; align-items: center; gap: 8px; padding: 4px 8px; background: #f8f8f8; border-bottom: 1px solid #eee; font-size: 13px;';
         controlBar.innerHTML = `
             <span style="color: #666;">Φ = Az(end) - Az(start)</span>
         `;
@@ -157,7 +157,7 @@ export async function renderFluxLinkageInteractive(containerId, step, renderCont
             margin: { l: 50, r: 20, t: 30, b: 50 },
             title: {
                 text: statusText,
-                font: { size: 11, color: statusColor }
+                font: { size: 12, color: statusColor }
             },
             xaxis: { title: 'X [mm]', range: xRangeToUse },
             yaxis: { title: 'Y [mm]', range: yRangeToUse },

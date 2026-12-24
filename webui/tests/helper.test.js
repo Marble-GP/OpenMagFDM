@@ -10,7 +10,8 @@ const { once, EventEmitter } = require('node:events');
 const { PassThrough } = require('node:stream');
 const z = require('zod');
 const { definitions } = require('../automation/tools');
-const { checkEntry, modelPath, installed, download } = require('../helper/models');
+const { checkEntry, modelPath, installed, download, repository } = require('../helper/models');
+const { diagnose, fitOf, onCard } = require('../helper/devices');
 const { ChatProvider, functionsOf, toolCall } = require('../helper/provider');
 const { start, argumentsOf } = require('../helper/runtime');
 const evaluation = path.join(__dirname, '..', '..', 'tools', 'helper', 'eval');
@@ -75,10 +76,54 @@ test('a wrong, short or oversized model file is not installed', async t => {
     await assert.rejects(download(dir, ENTRY, { freeBytes: 1e9, fetch: () => assert.fail('no request without room') }), { code: 'MODEL_DISK' });
     assert.equal(await installed(dir, ENTRY), null);
 });
+test('checking a file that is there can be stopped', async t => {
+    const dir = await folder(t), stop = new AbortController();
+    await download(dir, ENTRY, { fetch: async () => response(DATA) });
+    stop.abort();
+    await assert.rejects(download(dir, ENTRY, { signal: stop.signal, fetch: () => assert.fail('no request') }), { name: 'AbortError' });
+});
 test('a model entry names one file of one commit', () => {
     checkEntry(ENTRY);
     for (const change of [{ repo: '../x' }, { repo: 'a/b/c' }, { repo: 'a/..' }, { revision: 'main' }, { file: '../model.gguf' }, { file: 'x/model.gguf' }, { file: 'model.exe' }, { size: 0 }, { size: 1.5 }, { sha256: 'abc' }])
         assert.throws(() => checkEntry({ ...ENTRY, ...change }), { code: 'MODEL_ENTRY' }, JSON.stringify(change));
+});
+test('a repository offers its models for conversations, in one piece and without registration', async () => {
+    const lfs = { sha256: 'b'.repeat(64) }, found = { sha: 'a'.repeat(40), gated: false, cardData: { license: 'mit' }, gguf: { chat_template: 'x' }, siblings: ['m-Q8_0.gguf', 'm-Q4_0.gguf', 'mmproj-m.gguf', 'mtp-m.gguf', 'MTP/m.gguf', 'm-00001-of-00002.gguf', 'README.md'].map((rfilename, k) => ({ rfilename, size: 100 - k, lfs })) }, asked = [];
+    const get = (body, status = 200) => name => repository(name, { fetch: async url => { asked.push(url); return response(typeof body === 'string' ? body : JSON.stringify(body), { status }); } });
+    assert.deepEqual(await get(found)('https://huggingface.co/someone/m-GGUF/'), { repo: 'someone/m-GGUF', revision: 'a'.repeat(40), license: 'mit', files: [{ file: 'm-Q4_0.gguf', size: 99, sha256: lfs.sha256 }, { file: 'm-Q8_0.gguf', size: 100, sha256: lfs.sha256 }] });
+    assert.deepEqual(asked, ['https://huggingface.co/api/models/someone/m-GGUF?blobs=true']);
+    for (const [body, status, message] of [[{ error: 'Invalid username or password.' }, 401, /no public repository/], ['<html>', 503, /answered 503/], [{ ...found, gated: 'manual' }, 200, /registration/], [{ ...found, gguf: { causal: false, chat_template: 'x' } }, 200, /not a model for conversations/], [{ ...found, siblings: [] }, 200, /no GGUF file/]])
+        await assert.rejects(get(body, status)('someone/m'), error => error.code === 'MODEL_LOOKUP' && error.statusCode >= 400 && message.test(error.message), String(message));
+    for (const name of ['', 'm', '../..', 'a/b/c', 'https://example.org/a/b', 'a/b?x=1']) await assert.rejects(get(found)(name), { code: 'MODEL_LOOKUP', statusCode: 400 }, name);
+    assert.equal(asked.length, 6, 'nothing is asked for a name that is none');
+    await assert.rejects(repository('a/b', { fetch: async () => { throw Error('offline'); } }), { code: 'MODEL_LOOKUP', statusCode: 502 });
+});
+const GIB = 1024 ** 3, adapter = (name, vendor, more) => ({ name, place: `PCI\\VEN_${vendor}&DEV_2786&SUBSYS_1`, version: '1.2', date: '2025-01-31', code: 0, own: null, ...more });
+// What this computer would answer: the devices llama.cpp lists, and those that Windows knows.
+const computer = (devices, adapters, status = 0) => diagnose('C:/x/llama-server.exe', { platform: 'win32', execute: async file => file.endsWith('llama-server.exe') ? { status, stdout: `Available devices:\n${devices}` } : { status: 0, stdout: JSON.stringify(adapters) } });
+test('the diagnosis tells which graphics processors can be used and why others cannot', async t => {
+    if (process.platform !== 'win32') { const before = process.env.SystemRoot; process.env.SystemRoot = 'C:/Windows'; t.after(() => { if (before === undefined) delete process.env.SystemRoot; else process.env.SystemRoot = before; }); }
+    const CARD = '  Vulkan0: NVIDIA GeForce RTX 4070 (12281 MiB, 11200 MiB free)\n', NONE = '  (none)\n', card = more => adapter('NVIDIA GeForce RTX 4070', '10DE', more), told = async (...of) => { const { state, problems } = await computer(...of); return [state, ...problems.map(({ name, fault }) => `${name}: ${fault}`)]; };
+    assert.deepEqual(await computer(CARD, [card({ own: 12 * GIB })]), { state: 'usable', library: null, devices: [{ name: 'NVIDIA GeForce RTX 4070', total: 12281 * 1024 ** 2, free: 11200 * 1024 ** 2, own: 12 * GIB }], problems: [] });
+    assert.deepEqual((await computer(NONE, [adapter('Intel(R) HD Graphics 4000', '8086')])).problems, [{ maker: 'Intel', page: 'https://www.intel.com/content/www/us/en/support/detect.html', name: 'Intel(R) HD Graphics 4000', version: '1.2', date: '2025-01-31', code: 0, fault: 'unsuitable' }]);
+    assert.deepEqual(await told(NONE, [adapter('Microsoft Basic Display Adapter', '1002')]), ['attention', 'AMD graphics (device 2786): missing']);
+    assert.deepEqual(await told(NONE, [card({ name: null, code: 28 })]), ['attention', 'NVIDIA graphics (device 2786): missing']);
+    assert.deepEqual(await told(NONE, [card({ code: 43 })]), ['attention', 'NVIDIA GeForce RTX 4070: faulty']);
+    // Beside a usable one: only what Windows itself reports.
+    assert.deepEqual(await told(CARD, [card(), adapter('AMD Radeon(TM) Graphics', '1002')]), ['usable']);
+    assert.deepEqual(await told(CARD, [card(), adapter('AMD Radeon(TM) Graphics', '1002', { code: 22 })]), ['usable', 'AMD Radeon(TM) Graphics: disabled']);
+    assert.deepEqual(await told(NONE, [{ ...adapter('Microsoft Remote Display Adapter', '10DE'), place: 'SWD\\REMOTE' }]), ['none']);
+    assert.deepEqual([(await computer('', [], 3221225781)).library?.startsWith('https://learn.microsoft.com/'), (await computer('', [], 5)).library], [true, null]);
+    // Without the answer of Windows the one of llama.cpp counts; other systems have only that one.
+    assert.equal((await diagnose('C:/x/llama-server.exe', { platform: 'win32', execute: async file => ({ status: 0, stdout: file.endsWith('llama-server.exe') ? CARD : 'Access denied' }) })).state, 'usable');
+    const linux = stdout => diagnose('/x/llama-server', { platform: 'linux', execute: async file => { assert.equal(file, '/x/llama-server'); return { status: 0, stdout }; } });
+    assert.equal((await linux(NONE)).state, 'none');
+    assert.deepEqual((await linux(`${CARD}  Vulkan1: NVIDIA Tegra Orin (100 MiB, 90 MiB free)\n  Vulkan2: AMD Radeon RX 7900 (100 MiB, 90 MiB free)\n`)).devices.map(({ own }) => own), [12281 * 1024 ** 2, null, null]);
+});
+test('where a model of a size runs', () => {
+    const on = (total, own) => ({ devices: total ? [{ total: total * GIB, free: total * GIB, own: own === null ? null : own * GIB }] : [] }), fit = (found, size, memory) => fitOf(found, { size: size * GIB, needed: (size + 1.5) * GIB }, memory * GIB);
+    assert.deepEqual([fit(on(16, 2), 5, 32), fit(on(16, 2), 16.5, 32), fit(on(24, 24), 17, 16), fit(on(12, 12), 17, 16), fit(on(12, 12), 17, 6), fit(on(0), 5, 16), fit(on(0), 5, 8), fit(on(8, null), 5, 16), fit(on(24, null), 17, 16)], ['graphics', 'partly', 'graphics', 'partly', 'none', 'processor', 'none', 'graphics', 'graphics']);
+    assert.deepEqual([onCard(on(12, 12), 5 * GIB) / GIB, onCard(on(12, 12), 17 * GIB) / GIB, onCard(on(16, 2), 5 * GIB), onCard(on(16, null), 5 * GIB), onCard(on(0), 5 * GIB)], [5, 12, 0, 0, 0]);
 });
 test('the models of the benchmarks are complete entries', () => {
     const { models, runtime } = require('../helper/catalog.json');

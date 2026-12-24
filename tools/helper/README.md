@@ -22,7 +22,8 @@ node tools/helper/eval/run.cjs --score ../ai_models/results/FILE.json --solver3d
 
 `--mode raw` gives the question alone, `--mode oracle` also the section of the manual that answers it: the best that a search
 in the manuals can do. `--mode search` gives what the search of the helper finds. `--mode agent` goes through the helper's
-agent with its tools. `--thinking 512` lets the model think before it answers, at most 512 tokens.
+agent with its tools; with `--editor` a configuration is open, as on the page: the one that the case is about, or an unrelated
+one. `--thinking 512` lets the model think before it answers, at most 512 tokens.
 
 The agent (`webui/helper/agent.js`) runs on the AI SDK (`ai`), always against the given model server. Operations that change
 something wait for the user; `webui/helper/policy.js` holds the approvals, one operation each, once. After an update of the

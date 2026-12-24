@@ -181,7 +181,7 @@ function renderDetectModal(result) {
             const hexA = `#${b.baseA.map(v => v.toString(16).padStart(2, '0')).join('')}`;
             const hexB = `#${b.baseB.map(v => v.toString(16).padStart(2, '0')).join('')}`;
             const row = document.createElement('div');
-            row.style.cssText = 'display:flex; align-items:center; gap:8px; font-size:0.8rem; margin-bottom:5px;';
+            row.style.cssText = 'display:flex; align-items:center; gap:8px; font-size:0.8125rem; margin-bottom:5px;';
             row.innerHTML = `
                 <div style="width:18px; height:18px; background:${hexC}; border:1px solid #ccc; border-radius:2px;"></div>
                 <span style="font-family:monospace;">${hexC}</span>
@@ -240,7 +240,7 @@ function renderDetectChips() {
         const libProps = presetsAll[assign.kind] || materialsAll[assign.kind] || null;
         const isMagnet = (assign.kind !== 'none' && assign.kind !== 'Coil' && isMagnetMaterial(libProps));
         const item = document.createElement('div');
-        item.style.cssText = 'display:flex; flex-direction:column; gap:6px; background:#f8f9fa; border-radius:4px; padding:6px 8px; font-size:0.8rem;';
+        item.style.cssText = 'display:flex; flex-direction:column; gap:6px; background:#f8f9fa; border-radius:4px; padding:6px 8px; font-size:0.8125rem;';
         const optsKind = ['<option value="none">(none)</option>',
                           '<option value="Coil">Coil</option>']
             .concat(libNames.map(n => `<option value="${n}">${n}</option>`))
@@ -264,21 +264,21 @@ function renderDetectChips() {
             <div style="width:20px; height:20px; background:${hex}; border:1px solid #ccc; border-radius:2px; flex-shrink:0;"></div>
             <span style="font-family:monospace;">${hex}</span>
             <span style="color:#6c757d;">${(c.ratio * 100).toFixed(1)}%</span>
-            ${isAA ? '<span style="background:#fff3cd; color:#856404; border-radius:10px; padding:1px 6px; font-size:0.75rem;">AA base</span>' : ''}
-            <select data-detect-hex="${hex}" data-role="kind" style="padding:2px 4px; font-size:0.78rem;">${optsKind}</select>
+            ${isAA ? '<span style="background:#fff3cd; color:#856404; border-radius:10px; padding:1px 6px; font-size:0.8125rem;">AA base</span>' : ''}
+            <select data-detect-hex="${hex}" data-role="kind" style="padding:2px 4px; font-size:0.8125rem;">${optsKind}</select>
             <span data-coil-extras="${hex}" style="display:none; gap:4px; align-items:center;">
                 <span style="color:#6c757d;">group</span>
-                <select data-detect-hex="${hex}" data-role="coilGroup" style="padding:2px 4px; font-size:0.78rem;">${groupOpts}</select>
+                <select data-detect-hex="${hex}" data-role="coilGroup" style="padding:2px 4px; font-size:0.8125rem;">${groupOpts}</select>
                 <label style="display:inline-flex; align-items:center; gap:2px;"><input type="radio" name="coilSign-${hex}" data-detect-hex="${hex}" data-role="coilSign" value="+"> +</label>
                 <label style="display:inline-flex; align-items:center; gap:2px;"><input type="radio" name="coilSign-${hex}" data-detect-hex="${hex}" data-role="coilSign" value="-"> −</label>
             </span>
           </div>
-          <div data-magnet-row="${hex}" style="display:none; padding-left:28px; gap:8px; align-items:center; flex-wrap:wrap; font-size:0.78rem;">
+          <div data-magnet-row="${hex}" style="display:none; padding-left:28px; gap:8px; align-items:center; flex-wrap:wrap; font-size:0.8125rem;">
             <svg class="mag-preview" data-detect-hex="${hex}" width="80" height="80"
                  viewBox="0 0 80 80"
                  style="border:1px solid #c8c8c8; border-radius:4px; background:#fff; flex-shrink:0;"></svg>
             <span style="color:#6c757d; font-weight:600;">Magnetization</span>
-            <select data-detect-hex="${hex}" data-role="magPattern" style="padding:2px 4px; font-size:0.78rem;">${patternOpts}</select>
+            <select data-detect-hex="${hex}" data-role="magPattern" style="padding:2px 4px; font-size:0.8125rem;">${patternOpts}</select>
             <span data-mag-params="parallel-${hex}" style="display:none; gap:4px; align-items:center;">
                 <label>angle <input type="number" step="1" data-detect-hex="${hex}" data-role="magAngle" style="width:64px; padding:1px 3px;"> deg</label>
             </span>

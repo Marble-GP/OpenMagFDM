@@ -81,10 +81,10 @@ export async function renderLineProfile(containerId, step, renderContext = null)
 
         // Create compact control bar (use panel header for mode toggle)
         const controlBar = document.createElement('div');
-        controlBar.style.cssText = 'display: flex; align-items: center; gap: 8px; padding: 4px 8px; background: #f8f8f8; border-bottom: 1px solid #eee; font-size: 11px;';
+        controlBar.style.cssText = 'display: flex; align-items: center; gap: 8px; padding: 4px 8px; background: #f8f8f8; border-bottom: 1px solid #eee; font-size: 13px;';
         controlBar.innerHTML = `
             <span style="color: #666;">Display:</span>
-            <select id="${containerId}-field-select" style="padding: 2px 4px; font-size: 11px; border: 1px solid #ccc; border-radius: 3px;" onchange="setLineProfileField('${containerId}', this.value)">
+            <select id="${containerId}-field-select" style="padding: 2px 4px; font-size: 13px; border: 1px solid #ccc; border-radius: 3px;" onchange="setLineProfileField('${containerId}', this.value)">
                 <option value="az" ${state.displayField === 'az' ? 'selected' : ''}>Az [Wb/m]</option>
                 <option value="mu" ${state.displayField === 'mu' ? 'selected' : ''}>μ [H/m]</option>
                 <option value="bn" ${state.displayField === 'bn' ? 'selected' : ''}>Bn [T]</option>
@@ -166,7 +166,7 @@ export async function renderLineProfile(containerId, step, renderContext = null)
             width: (size.width / 2) - 5,
             height: size.height - 30,
             margin: { l: 50, r: 10, t: 25, b: 40 },
-            title: { text: statusText, font: { size: 10, color: statusColor } },
+            title: { text: statusText, font: { size: 12, color: statusColor } },
             xaxis: { title: 'X [mm]', range: xRangeToUse },
             yaxis: { title: 'Y [mm]', range: yRangeToUse },
             images: [{
@@ -314,7 +314,7 @@ export async function renderLineProfile(containerId, step, renderContext = null)
                 width: (size.width / 2) - 5,
                 height: size.height - 40,
                 margin: { l: 60, r: 20, t: 30, b: 40 },
-                title: { text: 'Line Profile', font: { size: 11 } },
+                title: { text: 'Line Profile', font: { size: 12 } },
                 xaxis: { title: 'Distance [mm]' },
                 yaxis: { title: yLabel },
                 showlegend: false

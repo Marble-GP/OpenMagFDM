@@ -195,22 +195,32 @@ after 30 days without use. A deleted model may stay there until then;
 
 ## Assistant
 
-The Assistant button in the header opens a conversation with a small language
-model. It answers questions from these manuals, writes and changes YAML
-configurations, and works with the files, analyses and results of the workspace.
+The assistant is a conversation with a small language model at the right edge of
+every page. × closes it, and the Assistant strip along the right edge of the
+window opens it again. It answers questions from these manuals, writes and
+changes YAML configurations, and works with the files, analyses and results of
+the workspace.
 The model runs on the computer of the server: questions and files are not sent to
 other services. Its answers can be wrong; the sections of the manuals that it was
 given are named below each answer.
 
 It is off until an administrator (in local mode: anybody at this computer) turns
-it on in the WebUI or with `helper enable`. Then the WebUI offers the download,
-which needs the Internet once:
+it on in the WebUI or with `helper enable`. Then the WebUI offers the downloads,
+which need the Internet once: first llama.cpp, which finds out what the computer
+can do, then the model.
 
 | Part | Source | Size |
 |---|---|---|
-| Gemma 4 E4B (recommended) or E2B (quicker, more often wrong) | huggingface.co/google | 5.2 GB or 3.3 GB |
-| EmbeddingGemma 2, for the search in the manuals | huggingface.co/ggml-org | 0.3 GB |
 | llama.cpp, which runs the models | github.com/ggml-org | 31 MB |
+| EmbeddingGemma 2, for the search in the manuals | huggingface.co/ggml-org | 0.3 GB |
+| One of: Gemma 4 E4B (recommended) | huggingface.co/google | 5.2 GB |
+| Gemma 4 E2B (quicker but more often wrong) | huggingface.co/google | 3.3 GB |
+| Gemma 4 12B, 26B A4B or 31B | huggingface.co/google | 7.0, 14.4 or 17.7 GB |
+
+The list of models tells for each whether it suits the computer and how it did in
+a test with OpenMagFDM. "Add another model" takes any model for conversations in
+the GGUF format, by the name of its repository at Hugging Face. Add only those of
+publishers you trust; nobody has tested them with OpenMagFDM.
 
 Every file is fixed by its version and checked by SHA-256. An interrupted
 download continues where it stopped. The files are kept outside the program
@@ -219,18 +229,37 @@ account, so a new version of OpenMagFDM finds them again; `helper set-folder`
 chooses another place. llama.cpp is downloaded only on Windows x64. On other
 systems install `llama-server` and give its path with `helper set-runtime`.
 
-E4B needs about 7 GB of free memory while it is loaded, E2B about 5 GB. It is
-loaded with the first message and leaves the memory after 5 minutes without one
-(`helper set-idle-minutes`). It writes one answer at a time for the whole server.
-A graphics processor is used when there is one; without it answers take longer.
+A model needs its size and 1.5 GB of free memory while it is loaded: E4B about
+7 GB, E2B about 5 GB. It is loaded with the first message and leaves the memory
+after 5 minutes without one (`helper set-idle-minutes`). It writes one answer at a
+time for the whole server.
 
-What the assistant may do:
+### Graphics processor
 
-- Reading and checking happen at once. Saving, renaming, starting, stopping and
-  resuming wait for Approve on the page, which shows what will be done. A request
-  is valid for 10 minutes and carried out once.
-- It cannot delete files or replace existing ones. A changed configuration is
-  saved under a new name, or put into the editor and saved there.
+The assistant uses a graphics processor with Vulkan of NVIDIA, AMD or Intel.
+Without one the processor does the work, and an answer takes minutes. An
+administrator sees under Settings which devices are ready. For one that is in the
+computer but cannot be used, it tells the reason (no driver, a fault, disabled in
+Windows, or a driver without Vulkan) and the steps, with a link to the driver page
+of its maker. OpenMagFDM never installs a driver itself. After the installation
+restart the computer and choose "Check again". On systems other than Windows only
+the usable devices are listed.
+
+### What the assistant may do
+
+- It reads the configuration in the editor, with changes that are not saved, when
+  a message is about it. The line below the message names the file.
+- It never writes into the editor by itself. A change is shown as the lines
+  before and after, with Apply, Apply and save, and Refuse; one Undo takes an
+  applied change back. A new configuration is shown whole and saved under a name
+  of your choice.
+- Reading and checking files happens at once. Saving, renaming, starting, stopping
+  and resuming wait for Approve on the page, which shows what will be done. A
+  request is valid for 10 minutes and carried out once.
+- An analysis runs with the saved file. The assistant does not start one while the
+  editor has changes of that file that are not saved. A 2D analysis also needs an
+  input image of the workspace: name it in the message.
+- It cannot delete files or replace existing ones.
 - It works only in the user's workspace. Its operations are in the activity list
   as `Helper`.
 

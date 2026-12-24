@@ -150,7 +150,7 @@ export function attachPixelRulers({ topCanvas, leftCanvas, containerEl, stageEl,
         const pEnd = Math.min(naturalLen, fromScreen(axisLen));
         ctx.strokeStyle = '#adb5bd';
         ctx.fillStyle = '#495057';
-        ctx.font = '9px monospace';
+        ctx.font = '11px monospace';
         ctx.lineWidth = 1;
         ctx.beginPath();
         for (let p = pStart; p <= pEnd + 1e-9; p += minor) {

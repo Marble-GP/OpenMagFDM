@@ -121,13 +121,13 @@ export async function openMagnetizationPreviewModal() {
             const pat = (mm.magnetization && mm.magnetization.pattern) || '?';
             const warn = mm.unresolvedPreset
                 ? `<div style="color:#856404; background:#fff3cd; border-radius:3px; padding:2px 6px;
-                        font-size:0.75rem; margin:2px 0 4px 20px;">
+                        font-size:0.8125rem; margin:2px 0 4px 20px;">
                         preset "${mm.unresolvedPreset}" not found — direction previewed from the inline
                         pattern; select its material library before running the solver.</div>`
                 : '';
             return `<div style="display:flex; align-items:center; gap:6px; margin-bottom:4px;">
                 <div style="width:14px; height:14px; background:${hex}; border:1px solid #aaa;"></div>
-                <span style="font-family:monospace; font-size:0.78rem;">${hex}</span>
+                <span style="font-family:monospace; font-size:0.8125rem;">${hex}</span>
                 <span style="color:#495057;">${mm.name}</span>
                 <span style="color:#6c757d;">(${pat})</span>
             </div>${warn}`;

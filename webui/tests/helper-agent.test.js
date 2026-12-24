@@ -6,7 +6,7 @@ const http = require('node:http');
 const { once } = require('node:events');
 const { Helper, Conversation, stuck, queryOf } = require('../helper/agent');
 const { Policy, Approvals } = require('../helper/policy');
-const { applyEdits } = require('../helper/edits');
+const { applyEdits, changes } = require('../helper/edits');
 const { TOOLS, offered, problemsOf, yamlIn } = require('../helper/tools');
 const { languageModel } = require('../helper/model');
 const { Retrieval } = require('../helper/retrieval');
@@ -15,17 +15,18 @@ const { machineTemplate } = require('../automation/reference');
 const REVISION = 'a'.repeat(64), OTHER = 'b'.repeat(64);
 let number = 0;
 const call = (name, args, id = `call_${++number}`) => ({ id, type: 'function', function: { name, arguments: typeof args === 'string' ? args : JSON.stringify(args) } });
-// task: how the server sorts every message; those requests are counted apart. script: one entry per request: {thinks, text, calls}, 'hang', {status, error}. The last one repeats.
-async function world(t, script, { task = 'operation', policy, limits, files = {}, approvals } = {}) {
-    const sorting = [], seen = [], log = [], stored = new Map(Object.entries(files));
+// task: how the server sorts every message; those requests are counted apart. own: whether a message is about the open file. script: one entry per request: {thinks, text, calls}, 'hang', {status, error}. The last one repeats.
+async function world(t, script, { task = 'operation', own = true, policy, limits, files = {}, approvals } = {}) {
+    const sorting = [], concerning = [], seen = [], log = [], stored = new Map(Object.entries(files));
     const server = http.createServer(async (request, response) => {
         let body = '';
         for await (const chunk of request) body += chunk;
         body = JSON.parse(body);
-        if (/^Sort the last message/.test(body.messages[0].content)) {
-            sorting.push(body);
+        const concerns = /has a file (of their own )?open/.test(body.messages[0].content);
+        if (concerns || /^Sort the last message/.test(body.messages[0].content)) {
+            (concerns ? concerning : sorting).push(body);
             response.writeHead(200, { 'content-type': 'application/json' });
-            return response.end(JSON.stringify({ id: 's', object: 'chat.completion', created: 1, model: 'm', choices: [{ index: 0, message: { role: 'assistant', content: task }, finish_reason: 'stop' }] }));
+            return response.end(JSON.stringify({ id: 's', object: 'chat.completion', created: 1, model: 'm', choices: [{ index: 0, message: { role: 'assistant', content: concerns ? own ? 'file' : 'manual' : task }, finish_reason: 'stop' }] }));
         }
         seen.push(body);
         const next = script.length > 1 ? script.shift() : script[0];
@@ -54,11 +55,12 @@ async function world(t, script, { task = 'operation', policy, limits, files = {}
     const helper = new Helper({ server: { baseURL: `http://127.0.0.1:${server.address().port}/v1`, apiKey: 'k' }, retrieval, operate, policy, limits, approvals });
     const conversation = new Conversation('user_a');
     const all = async stream => { const events = []; for await (const event of stream) events.push(event); return events; };
-    return { helper, conversation, sorting, seen, log, stored, changes: () => log.filter(([, , permission]) => permission !== 'read'), say: (text, options) => all(helper.send(conversation, text, options)), decide: decisions => all(helper.decide(conversation, decisions)) };
+    return { helper, conversation, sorting, concerning, seen, log, stored, changes: () => log.filter(([, , permission]) => permission !== 'read'), say: (text, options) => all(helper.send(conversation, text, options)), decide: decisions => all(helper.decide(conversation, decisions)) };
 }
 const last = events => events.at(-1), asked = events => events.filter(({ type }) => type === 'approval'), told = seen => JSON.stringify(seen.at(-1).messages);
 const DRAFT = call('yaml_draft', { start: 'cartesian', edits: [{ path: 'mesh.dx', value: 1e-4 }] });
-const save = () => call('yaml_save', { id: 'configs/new.yaml' });
+const save = (id = 'configs/new.yaml') => call('yaml_save', { id });
+const OPEN = Object.freeze({ name: 'motor.yaml', yaml: 'mesh: { dx: 0.1e-3, dy: 0.1e-3 }  # size\n', saved: true }), drafts = events => events.filter(({ type }) => type === 'draft');
 
 test('a question is answered from the manuals, with its sources and its thoughts apart', async t => {
     const w = await world(t, [{ thinks: 'The text says metres.', text: 'In metres.' }, { text: 'Yes.' }], { task: 'question' });
@@ -227,6 +229,118 @@ test('the YAML in a message is the draft that is changed', async t => {
     assert.ok(properties(w.seen[2]).start.enum.includes('draft'));
     assert.equal(w.conversation.draft, 'mesh:\n  dx: 0.001\n  dy: 0.001\n', 'the second call of a turn goes on with the first');
 });
+test('what is open in the editor is changed by a proposal, never by the assistant itself', async t => {
+    const edit = value => ({ calls: [call('yaml_draft', { edits: [{ path: 'mesh.dx', value }] }), ] }), w = await world(t, [edit(2e-4), { calls: [save('configs/motor.yaml')] }, edit(3e-4), { text: 'Coarser.' }], { task: 'configuration' });
+    const events = await w.say('dx 0.2 mm and save', { editor: OPEN });
+    assert.deepEqual(drafts(events), [false, true].map(wanted => ({ type: 'draft', yaml: 'mesh: {dx: 0.0002, dy: 0.1e-3} # size\n', name: 'motor.yaml', changes: [{ sign: '-', text: 'mesh: { dx: 0.1e-3, dy: 0.1e-3 }  # size' }, { sign: '+', text: 'mesh: {dx: 0.0002, dy: 0.1e-3} # size' }], save: wanted })));
+    // The turn ends with the proposal: the model would only say that it is saved.
+    assert.deepEqual([asked(events), w.changes(), last(events).type, w.seen.length], [[], [], 'done', 2]);
+    assert.match(told(w.seen.slice(0, 1)), /configs\/motor\.yaml in the editor:[\s\S]*dx: 0\.1e-3/);
+    assert.deepEqual(Object.keys(w.seen[0].tools.find(entry => entry.function.name === 'yaml_draft').function.parameters.properties), ['edits']);
+    // It waits for the user: the next message goes on with it, as long as the editor has what it is a change of.
+    assert.equal(drafts(await w.say('rather 0.3', { editor: OPEN })).at(-1).yaml, 'mesh: {dx: 0.0003, dy: 0.1e-3} # size\n');
+    assert.match(told(w.seen), /waits for the user/);
+    const draft = async (editor, refused) => { w.conversation.draft = 'mesh: {dx: 9}\n'; w.conversation.origin = OPEN; w.helper.look(w.conversation, editor, refused); return w.conversation.draft; };
+    assert.equal(await draft(OPEN, false), 'mesh: {dx: 9}\n');
+    for (const [editor, refused] of [[OPEN, true], [{ ...OPEN, yaml: 'mesh: {}\n' }, false], [{ ...OPEN, name: 'b.yaml' }, false], [{ ...OPEN, yaml: 'mesh: {dx: 9}\n' }, false], [null, false]]) assert.equal(await draft(editor, refused), undefined, JSON.stringify([editor, refused]));
+});
+test('after a draft was saved, a change of the open file starts from the open file', async t => {
+    const edit = input => ({ calls: [call('yaml_draft', input)] }), dx = value => [{ path: 'mesh.dx', value }];
+    const script = () => [edit({ start: 'empty', edits: dx(1) }), { calls: [save()] }, { text: 'Saved.' }, edit({ edits: dx(2) }), { text: 'Changed.' }];
+    for (const kept of [true, false]) {
+        const w = await world(t, script(), { task: 'configuration', own: true });
+        w.helper.concerns = async text => text !== 'a new one';
+        const [request] = asked(await w.say('a new one', { editor: OPEN }));
+        await w.decide({ [request.id]: kept });
+        // A draft that was not saved still waits, and the user goes on with it.
+        assert.deepEqual(drafts(await w.say('set dx to 2', { editor: OPEN })).map(({ name, yaml }) => [name, yaml]), [kept ? ['motor.yaml', 'mesh: {dx: 2, dy: 0.1e-3} # size\n'] : [null, 'mesh:\n  dx: 2\n']]);
+    }
+});
+test('a question sees the open configuration only when it is about it', async t => {
+    for (const own of [true, false]) {
+        const w = await world(t, [{ text: 'It is 0.1 mm.' }], { task: 'question', own });
+        await w.say('How fine is it?', { editor: { ...OPEN, yaml: `${OPEN.yaml}mash: 1\n`, saved: false } });
+        assert.equal(/not saved[\s\S]*mash: 1[\s\S]*The checks found:[\s\S]*mash/.test(told(w.seen)), own);
+        assert.equal(w.conversation.draft, undefined);
+    }
+});
+test('a question about the open file reads that file, not the YAML pasted into an earlier message', async t => {
+    const w = await world(t, [{ text: 'A mesh.' }, { text: 'It is 0.1 mm.' }], { task: 'question', own: true });
+    await w.say('What is this?\n```yaml\nmesh: {dx: 7, dy: 7}\n```', { editor: OPEN });
+    await w.say('How fine is my open file?', { editor: OPEN });
+    assert.match(told(w.seen.slice(-1)), /configs\/motor\.yaml in the editor:[\s\S]*dx: 0\.1e-3/);
+    assert.doesNotMatch(told(w.seen.slice(-1)), /The draft that the user is looking at/);
+});
+test('whether a request is about the open file is decided with a view of what is in it', async t => {
+    const w = await world(t, []), yaml = 'dimension: 3\nstack: {z1: 1}\nmaterials: {iron: {mu_r: 5}, magnet: {}}\n';
+    for (const [task, text] of [['configuration', yaml], ['question', yaml], ['configuration', 'a: [']]) assert.equal(await w.helper.concerns('Give the iron 2000.', task, undefined, text), true);
+    // For a question the names would only distract, and a file that cannot be read has none.
+    const [seen, ...without] = w.concerning.map(({ messages }) => messages.at(-1).content);
+    assert.match(seen, /^The open file is a 3D model\. Its parts: dimension, stack, materials\. Its materials: iron, magnet\.\n\nLast message:\nGive the iron/);
+    for (const text of without) assert.match(text, /^Last message:/);
+});
+test('a mapping goes into the one that is there, unless it is of another type', () => {
+    const iron = 'materials:\n  iron: {rgb: [1, 2, 3], mu_r: 1500} # M400\n';
+    assert.equal(applyEdits(iron, { edits: [{ path: 'materials.iron', value: { calc_force: true, mu_r: 900 } }] }), 'materials:\n  iron: {rgb: [1, 2, 3], mu_r: 900, calc_force: true} # M400\n');
+    assert.equal(applyEdits(iron, { edits: [{ path: 'materials', value: { iron: { rgb: [4, 5, 6] }, air: { mu_r: 1 } } }] }), 'materials:\n  iron: {rgb: [4, 5, 6], mu_r: 1500} # M400\n  air:\n    mu_r: 1\n');
+    assert.equal(applyEdits('left: {type: dirichlet, value: 1}\n', { edits: [{ path: 'left', value: { type: 'neumann' } }] }), 'left:\n  type: neumann\n');
+    assert.equal(applyEdits('left: {type: dirichlet, value: 1}\n', { edits: [{ path: 'left', value: {} }] }), 'left: {}\n');
+});
+test('a draft tells of values that look like a wrong unit', async t => {
+    const edits = [{ path: 'polar_domain', value: { theta_range: 2 } }, { path: 'materials.coil.jz', value: 3.5e-6 }, { path: 'materials.pm.magnetization.angle', value: 'pi/2' }];
+    const right = [{ path: 'polar_domain.theta_range', value: '2*pi' }, { path: 'materials.coil.jz', value: 3.5e6 }, { path: 'materials.pm.magnetization.angle', value: 90 }];
+    const w = await world(t, [{ calls: [call('yaml_draft', { start: 'empty', edits })] }, { calls: [call('yaml_draft', { start: 'draft', edits: right })] }, { text: 'Done.' }], { task: 'configuration' });
+    await w.say('write it');
+    const results = w.seen.at(-1).messages.filter(message => message.role === 'tool').map(message => JSON.stringify(message.content));
+    assert.match(results[0], /2 rad is 114\.59 degrees[\s\S]*A\/m\^2[\s\S]*in degrees, not in radians/);
+    assert.doesNotMatch(results[1], /114|next to nothing|not in radians/);
+    // Sectors that people do use, written as numbers.
+    for (const degrees of [30, 45, 22.5, 360 / 7, 360]) {
+        const w = await world(t, [{ calls: [call('yaml_draft', { start: 'empty', edits: [{ path: 'polar_domain.theta_range', value: degrees * Math.PI / 180 }] })] }, { text: 'Done.' }], { task: 'configuration' });
+        await w.say('write it');
+        assert.doesNotMatch(told(w.seen.slice(-1)), /Is that what the user wants/, String(degrees));
+    }
+});
+test('results of a turn stay within the context of the model', async t => {
+    const id = k => ({ calls: [call('results_table', { id: `results/r${k}/a.csv` })] }), w = await world(t, [id(1), id(2), id(3), { text: 'Compared.' }]);
+    const rows = Array.from({ length: 50 }, (_, i) => Array.from({ length: 20 }, (_, k) => Math.sin(i * k + 1).toExponential(6)));
+    w.helper.operate = async () => ({ data: { row: 0, column: 0, rows, nextRow: 50 } });
+    assert.equal(last(await w.say('compare the tables')).type, 'done');
+    const results = w.seen.at(-1).messages.filter(({ role }) => role === 'tool').map(({ content }) => content.length);
+    assert.equal(results.length, 3);
+    assert.ok(results[0] > 7000, 'one table comes as before');
+    assert.ok(results[1] + results[2] < 4000, String(results));
+});
+test('the status of the workspace tells the solvers however many jobs there are', async t => {
+    const w = await world(t, [{ calls: [call('workspace_status', {})] }, { text: 'Yes.' }]);
+    const jobs = Array.from({ length: 40 }, (_, k) => ({ jobId: String(k), resultPath: 'x'.repeat(500) }));
+    w.helper.operate = async () => ({ data: { workspace: 'user_a', permissions: [], jobs, solver2d: { available: true }, solver3d: { available: true, version: '1.8.0' } } });
+    await w.say('is there a 3D solver?');
+    const { content } = w.seen.at(-1).messages.find(({ role }) => role === 'tool');
+    assert.match(content, /solver3d/);
+    assert.match(content, /"jobsTotal":40/);
+});
+test('a 2D analysis is not proposed without its image', async t => {
+    const files = { 'configs/a.yaml': { revision: REVISION, content: 'coordinate_system: polar\n' }, 'configs/b.yaml': { revision: REVISION, content: 'dimension: 3\n' } }, start = config => ({ calls: [call('analysis_start', { config })] });
+    const w = await world(t, [start('configs/a.yaml'), start('configs/b.yaml')], { files });
+    assert.deepEqual(asked(await w.say('run them')).map(({ input }) => input.config.id), ['configs/b.yaml']);
+    assert.match(told(w.seen), /configs\/a\.yaml is a 2D configuration and needs image/);
+});
+test('an analysis does not start with another configuration than the user sees', async t => {
+    const files = { 'configs/motor.yaml': { revision: REVISION }, 'configs/b.yaml': { revision: OTHER }, 'images/a.png': { revision: REVISION } }, run = config => ({ calls: [call('analysis_start', { config, image: 'images/a.png' })] });
+    const w = await world(t, [run('configs/motor.yaml'), run('configs/b.yaml')], { files });
+    assert.deepEqual(asked(await w.say('run', { editor: { ...OPEN, saved: false } })).map(({ input }) => input.config.id), ['configs/b.yaml']);
+    assert.match(told(w.seen), /NOT_SAVED: configs\/motor\.yaml has changes/);
+    const changed = await world(t, [{ calls: [call('yaml_draft', { edits: [{ path: 'mesh.dx', value: 1 }] })] }, run('configs/motor.yaml'), { text: 'Apply it first.' }], { files, task: 'configuration' });
+    assert.deepEqual(asked(await changed.say('dx 1 and run', { editor: OPEN })), []);
+    assert.match(told(changed.seen), /only proposed/);
+    const later = await world(t, [run('configs/motor.yaml'), { text: 'Apply it first.' }], { files });
+    Object.assign(later.conversation, { draft: 'mesh: {dx: 1}\n', origin: OPEN });
+    assert.deepEqual(asked(await later.say('run', { editor: OPEN })), [], 'a proposal of an earlier message still waits');
+    assert.match(told(later.seen), /only proposed/);
+    const same = await world(t, [run('configs/motor.yaml')], { files });
+    assert.equal(asked(await same.say('run', { editor: OPEN })).length, 1);
+});
 test('calls of one step work on one draft, and it is saved only when it is finished', async t => {
     const files = { 'configs/a.yaml': { revision: REVISION, content: 'mesh: {dx: 1, dy: 1}\n' } }, edit = (key, value) => call('yaml_draft', { start: 'file', file: 'configs/a.yaml', edits: [{ path: `mesh.${key}`, value }] });
     const w = await world(t, [{ calls: [edit('dx', 5), edit('dy', 6), save()] }, { calls: [save()] }, { text: 'Saved.' }], { files });
@@ -260,6 +374,11 @@ test('long turns, long drafts and long manual sections are shortened, not lost',
     d.conversation.draft = `a: ${'x'.repeat(90000)}\n`;
     await d.say('go on').catch(() => {});
     assert.ok(told(d.seen).length < 20000);
+    const o = await world(t, [{ text: 'It is 0.1 mm.' }], { task: 'question' }), long = { ...OPEN, yaml: `# ${'x'.repeat(20000)}\n${OPEN.yaml}` };
+    o.conversation.turns = Array.from({ length: 10 }, () => [{ role: 'user', content: 'q' }, { role: 'assistant', content: 'z'.repeat(1000) }]);
+    await o.say('How fine is it?', { editor: long });
+    assert.ok(told(o.seen).length < 17000, 'a long configuration takes its room from the history');
+    assert.ok(o.seen.at(-1).messages.length > 2, 'the last turns stay');
     const manual = TOOLS.find(({ name }) => name === 'config_reference').fit({ content: 'm'.repeat(9000), nextOffset: null }, { offset: 100 });
     assert.deepEqual([manual.content.length, manual.nextOffset], [6000, 6100]);
 });
@@ -280,6 +399,21 @@ test('the search can be stopped, and a lost connection is known as one', async t
     await assert.rejects(async () => { for await (const event of nobody.send(new Conversation('user_a'), 'hello')) assert.ok(event); }, e => e.code === 'HELPER_MODEL' && disconnected(e));
     const broken = await world(t, [{ status: 500, error: 'out of memory' }]);
     await assert.rejects(broken.say('a'), e => !disconnected(e));
+});
+test('the 3D manual and starters are there only for what is 3D', async t => {
+    const w = await world(t, [{ calls: [DRAFT] }, { text: 'Done.' }], { task: 'configuration', own: false }), without = [], { search } = w.helper.retrieval;
+    w.helper.retrieval.search = function (text, options) { without.push(options.without); return search.call(this, text, options); };
+    const three = [['a plate of 40 mm', OPEN], ['極座標の4極機、各ステップ1度', OPEN], ['a 3D machine', OPEN], ['軸長 30 mm の回転機', OPEN], ['from the STEP file', null], ['a plate', { ...OPEN, yaml: 'dimension: 3\n' }]];
+    for (const [text, editor] of three) { w.conversation.draft = undefined; await w.say(text, { editor }); }
+    const first = w.seen.filter(({ messages }) => messages.at(-1).role === 'user').map(({ tools }) => tools.find(entry => entry.function.name === 'yaml_draft').function.parameters.properties.start.enum.includes('fem3d'));
+    assert.deepEqual(first, [false, false, true, true, true, true]);
+    assert.deepEqual(without, first.map(is => is ? undefined : 'CONFIGURATION_3D.md'));
+});
+test('a Japanese message gets a Japanese answer, whatever stands around it', async t => {
+    const w = await world(t, [{ text: 'はい。' }], { task: 'question' });
+    await w.say('単位は何ですか?', { editor: OPEN });
+    await w.say('Which unit?\n```yaml\na: 1 # メートル\n```');
+    assert.deepEqual(w.seen.map(({ messages }) => /Answer in Japanese\.$/.test(messages[0].content)), [true, false]);
 });
 test('a request behind a long pasted file is sorted by the request', async t => {
     const w = await world(t, [{ text: 'Fine.' }]);
@@ -321,14 +455,30 @@ test('edits change values and keep the rest', () => {
     applyEdits('', { edits: [{ path: '__proto__.polluted', value: true }] });
     assert.equal({}.polluted, undefined);
 });
+test('lines without a change stay as they are written, and the changed ones are shown', () => {
+    const text = 'mesh:   { dx: 1,  dy: 1 }   # size\r\nlist: [ 1, 2 ]\r\na: 1\r\nb: 1\r\nc: 1\r\nd: 1\r\ne: 1\r\nf:  1\r\n', after = applyEdits(text, { edits: [{ path: 'mesh.dx', value: 5 }, { path: 'g', value: 'x' }] });
+    assert.equal(after, 'mesh: {dx: 5, dy: 1} # size\r\nlist: [ 1, 2 ]\r\na: 1\r\nb: 1\r\nc: 1\r\nd: 1\r\ne: 1\r\nf:  1\r\ng: x\r\n');
+    assert.deepEqual(changes(text, after).map(({ sign, text: line }) => `${sign}${line}`), ['-mesh:   { dx: 1,  dy: 1 }   # size', '+mesh: {dx: 5, dy: 1} # size', ' list: [ 1, 2 ]', ' a: 1', '…', ' e: 1', ' f:  1', '+g: x']);
+    // A long file with comments, as Windows and as other systems write it: nothing but the changed line.
+    const sample = require('node:fs').readFileSync(require('node:path').join(__dirname, '..', '..', 'sample_config.yaml'), 'utf8').replace(/\r\n/g, '\n');
+    for (const end of ['\n', '\r\n']) {
+        const file = sample.replaceAll('\n', end), made = applyEdits(file, { edits: [{ path: 'polar_domain.r_end', value: 0.35 }] });
+        assert.equal(made, file.replace('r_end: 0.3', 'r_end: 0.35'));
+        assert.deepEqual(changes(file, made).filter(({ sign }) => /[+-]/.test(sign)).map(({ text: line }) => line.trim()), ['r_end: 0.3', 'r_end: 0.35']);
+    }
+    // The spaces of a text belong to its meaning.
+    assert.equal(applyEdits('a: "x  y"\nb: 1\n', { edits: [{ path: 'a', value: 'x y' }] }), 'a: x y\nb: 1\n');
+    assert.deepEqual(changes('a: 1\n', 'a: 1\n'), []);
+});
 test('a number as a key of a mapping is found', () => {
+    assert.equal(applyEdits("m:\n  '1': 2\n  b: 3\n", { drop: ['m.1'] }), 'm:\n  b: 3\n');
     assert.equal(applyEdits('materials:\n  1: {mu_r: 2}\n', { edits: [{ path: 'materials.1.mu_r', value: 3 }] }), 'materials:\n  1: {mu_r: 3}\n');
 });
 test('a renamed file keeps its extension, and an analysis may take a material library', async () => {
-    const tool = name => TOOLS.find(entry => entry.name === name), call = async (_, { id }) => ({ id, revision: REVISION });
+    const tool = name => TOOLS.find(entry => entry.name === name), call = async (_, { id }) => ({ id, revision: REVISION }), context = { call, conversation: {}, turn: {} };
     await assert.rejects(tool('files_rename').prepare({ id: 'configs/a.yaml', targetId: 'configs/b' }, { call }), { code: 'INVALID_INPUT' });
     assert.equal((await tool('files_rename').prepare({ id: 'results/run_1.5', targetId: 'results/b' }, { call })).targetId, 'results/b');
-    for (const name of ['analysis_start', 'analysis_check']) assert.deepEqual((await tool(name).prepare({ config: 'configs/a.yaml', library: 'libraries/l.yaml' }, { call })).library, { id: 'libraries/l.yaml', revision: REVISION });
+    for (const name of ['analysis_start', 'analysis_check']) assert.deepEqual((await tool(name).prepare({ config: 'configs/a.yaml', library: 'libraries/l.yaml' }, context)).library, { id: 'libraries/l.yaml', revision: REVISION });
 });
 test('the tools of the helper', () => {
     const names = offered(new Policy()).map(({ name }) => name);
@@ -342,7 +492,8 @@ test('the tools of the helper', () => {
     assert.match(problemsOf('solver: {threads: 6}\n').problems.join(), /solver\.threads.* omp\.threads\?/);
     assert.match(problemsOf('export: {fields: [Az]}\n').problems.join(), /transient\.export_fields\?/);
     assert.match(problemsOf('materials: {coil: {rgb: [1, 2, 3], jz: "$rotor_angle"}}\n').problems.join(), /only in 3D/);
-    assert.deepEqual(problemsOf('solver_3d: {newton: {max_iterations: 50}}\nmaterials: {coil: {jz: $rotor_angle}}\n'), { three: false, problems: [] }, 'a part of a 3D configuration');
+    assert.deepEqual(problemsOf('solver_3d: {newton: {max_iterations: 50}}\nmaterials: {coil: {jz: $rotor_angle}}\n'), { three: false, part3d: true, problems: [] }, 'a part of a 3D configuration');
+    assert.deepEqual(problemsOf('coordinate_system: cartesian\nmesh: {dx: 1, dy: 1, width: 3}\nsection: {image: {}}\n').problems.map(problem => problem.split(':')[0]).sort(), ['mesh.width', 'section'], 'a 2D configuration with a 3D block is a 2D one');
     assert.deepEqual(['a: [1\n', '', '- 1\n', 'variables: 3\n'].map(text => typeof problemsOf(text).problems.length), Array(4).fill('number'));
     assert.match(problemsOf('nonlinear_solver: {tolerance: 1.0e-3}\n').problems.join(), /enabled is not set/);
     assert.equal(yamlIn('a\n```yaml\nx: 1\n```\n```\nlonger: 2\n```'), 'longer: 2\n');

@@ -10,6 +10,7 @@ const { operate } = require('../automation/tools');
 const { manualFolder, headings } = require('../automation/reference');
 const settings = require('./settings');
 const models = require('./models');
+const devices = require('./devices');
 const { catalog } = settings;
 
 const EMBEDDING = 'embeddinggemma-2';
@@ -17,6 +18,8 @@ const CONTEXT = 16384;
 const PER_WORKSPACE = 5, FORGET_MS = 2 * 60 * 60 * 1000;
 // Beside the model itself: its working memory and the search model.
 const RESERVE = 1.5 * 1024 ** 3;
+// Reading a large model from a slow disk takes longer than the usual limit for a start: 50 MB/s at least.
+const startTime = size => Math.max(180000, size / 50000);
 const gigabytes = bytes => (bytes / 1e9).toFixed(1);
 const until = (signal, work) => !signal ? work : new Promise((resolve, reject) => {
     const leave = () => reject(signal.reason);
@@ -27,11 +30,12 @@ const until = (signal, work) => !signal ? work : new Promise((resolve, reject) =
 
 class HelperService {
     // automation: async () => the initialised automation runtime, whose operations the helper uses with the rights of its user
-    constructor(base, { automation, start = options => require('./runtime').start(options), get = models, freeMemory = os.freemem, now = Date.now } = {}) {
-        Object.assign(this, { base, automation, start, get, freeMemory, now });
+    constructor(base, { automation, start = options => require('./runtime').start(options), get = models, diagnose = devices.diagnose, freeMemory = os.freemem, memory = os.totalmem(), now = Date.now } = {}) {
+        Object.assign(this, { base, automation, start, get, look: diagnose, freeMemory, memory, now });
         this.conversations = new Map();
         this.children = new Set();
         this.current = null; this.opening = null; this.leaving = null; this.turning = null; this.task = null; this.timer = null; this.closed = false;
+        this.found = null; this.looking = null;
         // The server may end without close(): the models must not stay behind in memory.
         this.lastResort = () => { for (const child of this.children) try { child.kill(); } catch {} };
         process.once('exit', this.lastResort);
@@ -44,28 +48,43 @@ class HelperService {
     }
     async status() {
         const values = this.settings(), { enabled, model, folder, runtime } = values, directory = this.models(folder);
-        const present = async id => Boolean(await this.get.installed(directory, catalog.models[id]));
-        const list = await Promise.all(Object.entries(settings.offered).map(async ([id, { name, tier, size, repo, license }]) =>
-            ({ id, name, tier, size, repo, license, memory: size + RESERVE, installed: await present(id) })));
-        const asset = models.assetOf(catalog.runtime), program = Boolean(await this.runtime(values)), search = await present(EMBEDDING), { size, repo } = catalog.models[EMBEDDING];
+        const present = async entry => Boolean(await this.get.installed(directory, entry)), { found } = this;
+        const list = await Promise.all(Object.entries(settings.choices(values)).map(async ([id, entry]) => {
+            const { name, tier = null, tested = null, size, repo, license } = entry, needed = size + RESERVE;
+            return { id, name, tier, tested, added: Object.hasOwn(values.added, id), size, repo, license, memory: needed, fit: found && devices.fitOf(found, { size, needed }, this.memory), installed: await present(entry) };
+        }));
+        const asset = models.assetOf(catalog.runtime), program = Boolean(await this.runtime(values)), search = await present(catalog.models[EMBEDDING]), { size, repo } = catalog.models[EMBEDDING];
         return {
-            enabled, model, models: list,
+            enabled, model, models: list.sort((a, b) => a.added - b.added || a.size - b.size), devices: found,
             // what a download would bring besides the model
             parts: [{ id: 'runtime', name: `llama.cpp ${catalog.runtime.version}`, size: asset?.size ?? null, source: 'github.com/ggml-org/llama.cpp', installed: program, own: Boolean(runtime) }, { id: EMBEDDING, name: 'Search model', size, source: `huggingface.co/${repo}`, installed: search }],
             installed: program && search && list.find(({ id }) => id === model).installed,
             running: Boolean(this.current), busy: Boolean(this.turning), install: this.task && { ...this.task.told }
         };
     }
+    // Looks which graphics processors can be used, for status(); needs the program.
+    async diagnose() {
+        const executable = await this.runtime();
+        if (!executable) fail('HELPER_NOT_INSTALLED', 'llama.cpp finds out what this computer can do: download it first', 409);
+        const work = this.looking ??= this.look(executable);
+        try {
+            const found = await work;
+            // After a change of the settings (changed()) the answer may be about another llama-server.
+            if (this.looking === work) this.found = found;
+            return found;
+        } finally { if (this.looking === work) this.looking = null; }
+    }
     // ---- downloads ----
-    // Starts to get what the chosen model needs; status() tells how far it is.
-    install() {
+    // Starts to get what the chosen model needs, or only the program; status() tells how far it is.
+    install({ only } = {}) {
         if (this.closed) fail('NOT_READY', 'The server is stopping', 503);
         if (this.task?.told.active) fail('HELPER_BUSY', 'A download is running already', 409);
-        const { model, folder, runtime } = this.settings(), directory = this.models(folder), cancel = new AbortController(), { signal } = cancel;
+        const values = this.settings(), { model, folder, runtime } = values, directory = this.models(folder), cancel = new AbortController(), { signal } = cancel;
         const jobs = [
             ...(runtime ? [] : [['llama.cpp', models.assetOf(catalog.runtime)?.size ?? 0, options => this.get.installRuntime(folder, catalog.runtime, options)]]),
-            ...[EMBEDDING, model].map(id => [catalog.models[id].name, catalog.models[id].size, options => this.get.download(directory, catalog.models[id], options)])
+            ...(only === 'runtime' ? [] : [catalog.models[EMBEDDING], settings.choices(values)[model]]).map(entry => [entry.name, entry.size, options => this.get.download(directory, entry, options)])
         ];
+        if (!jobs.length) return;
         const told = { active: true, model, what: jobs[0][0], done: 0, total: jobs.reduce((sum, [, size]) => sum + size, 0), error: null, cancelled: false };
         const work = (async () => {
             let before = 0;
@@ -86,10 +105,26 @@ class HelperService {
     }
     async cancelInstall() { const { task } = this; task?.cancel.abort(); await task?.work; }
     async remove(id) {
-        if (!Object.hasOwn(settings.offered, id)) fail('NOT_FOUND', 'There is no such model', 404);
+        const values = this.settings(), { [id]: own, ...added } = values.added, entry = Object.hasOwn(settings.choices(values), id) && settings.choices(values)[id];
+        if (!entry) fail('NOT_FOUND', 'There is no such model', 404);
         if (this.task?.told.active) fail('HELPER_BUSY', 'A download is running', 409);
-        if (id === this.settings().model) { if (this.turning) fail('HELPER_BUSY', 'The helper is answering', 409); await this.release(); }
-        await fs.rm(path.dirname(this.get.modelPath(this.models(), catalog.models[id])), { recursive: true, force: true });
+        if (id === values.model) { if (this.turning) fail('HELPER_BUSY', 'The helper is answering', 409); await this.release(); }
+        await fs.rm(path.dirname(this.get.modelPath(this.models(), entry)), { recursive: true, force: true });
+        // One that was added leaves the list too.
+        if (own) await settings.save(this.base, { added, ...(id === values.model ? { model: null } : {}) });
+    }
+    // What a repository at Hugging Face has to offer, and one of its files for the list. It is downloaded only when chosen.
+    async repository(name) {
+        const { files, ...found } = await this.get.repository(name);
+        return { ...found, files: files.map(({ file, size }) => ({ file, size, fit: this.found && devices.fitOf(this.found, { size, needed: size + RESERVE }, this.memory) })) };
+    }
+    async add(name, file) {
+        const { repo, revision, license, files } = await this.get.repository(name), chosen = files.find(entry => entry.file === file);
+        if (!chosen) fail('NOT_FOUND', `${repo} has no such file`, 404);
+        const values = this.settings(), known = settings.choices(values), id = file.slice(0, -'.gguf'.length).toLowerCase();
+        if (Object.values(known).some(({ sha256 }) => sha256 === chosen.sha256)) fail('INVALID_INPUT', `${file} is in the list already`);
+        if (Object.hasOwn(known, id) || Object.hasOwn(catalog.models, id)) fail('INVALID_INPUT', `Another model in the list has the name ${id}: remove it first`);
+        await settings.save(this.base, { added: { ...values.added, [id]: { name: file.slice(0, -'.gguf'.length), license, repo, revision, ...chosen } } });
     }
     // ---- the model servers ----
     async open(signal) {
@@ -105,11 +140,15 @@ class HelperService {
         return until(signal, this.opening.work);
     }
     async load(signal) {
-        const values = this.settings(), { model, folder, idleMinutes } = values, directory = this.models(folder), entry = catalog.models[model], search = catalog.models[EMBEDDING];
+        const values = this.settings(), { model, folder, idleMinutes } = values, directory = this.models(folder), entry = settings.choices(values)[model], search = catalog.models[EMBEDDING];
         const [executable, chatFile, searchFile] = await Promise.all([this.runtime(values), this.get.installed(directory, entry), this.get.installed(directory, search)]);
         if (!executable || !chatFile || !searchFile) fail('HELPER_NOT_INSTALLED', 'The files of the helper are not complete: download them first', 409);
         // macOS counts only untouched memory as free, which says nothing about what a program can get.
-        const free = this.freeMemory(), needed = entry.size + RESERVE;
+        const free = this.freeMemory();
+        let needed = entry.size + RESERVE;
+        // What goes to the memory of a graphics card does not need the computer's. Looked at anew: the last diagnosis may be
+        // from a time when a model was in that memory.
+        if (process.platform !== 'darwin' && free < needed) needed -= devices.onCard(await this.diagnose(), entry.size);
         if (process.platform !== 'darwin' && free < needed) fail('HELPER_MEMORY', `${entry.name} needs about ${gigabytes(needed)} GB of free memory; ${gigabytes(free)} GB are free. Close other programs, wait for running analyses, or choose a smaller model`, 503);
         const failed = new AbortController(), either = AbortSignal.any([signal, failed.signal]), begun = [];
         const begin = options => {
@@ -125,7 +164,7 @@ class HelperService {
         };
         try {
             const manuals = await manualFolder(this.base), { Retrieval, load, notesOf } = require('./retrieval'), { ChatProvider } = require('./provider');
-            const chat = begin({ model: chatFile, context: CONTEXT }), provider = new ChatProvider(await begin({ model: searchFile, context: 4096, embedding: true }));
+            const chat = begin({ model: chatFile, context: CONTEXT, startTimeoutMs: startTime(entry.size) }), provider = new ChatProvider(await begin({ model: searchFile, context: 4096, embedding: true }));
             const retrieval = new Retrieval(await load(manuals), { notes: notesOf(), embed: (input, stop) => provider.embed(input, stop) });
             await retrieval.prepare({ cache: path.join(folder, 'cache', 'manual-vectors.json'), model: search.sha256, signal: either });
             const server = await chat, current = { servers: await Promise.all(begun) };
@@ -161,6 +200,7 @@ class HelperService {
     async changed() {
         const { enabled } = this.settings();
         this.turning?.abort();
+        this.found = this.looking = null; // another llama-server may see other devices
         if (!enabled) { await this.cancelInstall(); this.conversations.clear(); }
         await this.release();
     }
@@ -210,7 +250,7 @@ class HelperService {
     forget(user, id) { if (this.conversations.get(id)?.conversation.user === user) this.conversations.delete(id); }
     // One turn: a message (text) or the answers to its requests (decisions). Gives {events}, the events of agent.js and
     // before them conversation {id} and starting; throws at once when the turn cannot begin.
-    async turn(user, { conversation: id, text, decisions }, signal) {
+    async turn(user, { conversation: id, text, decisions, editor, refused }, signal) {
         if (!this.settings().enabled) fail('HELPER_DISABLED', 'The helper is turned off', 403);
         if (this.closed) fail('NOT_READY', 'The server is stopping', 503);
         if (this.turning) fail('HELPER_BUSY', 'The helper is answering another message; try again in a moment', 409);
@@ -224,7 +264,7 @@ class HelperService {
                 let current;
                 try { current = await service.open(either); }
                 catch (e) { if (!either.aborted) throw e; yield { type: 'stopped', reason: 'user' }; return; }
-                yield* decisions === undefined ? current.helper.send(conversation, text, { signal: either }) : current.helper.decide(conversation, decisions, { signal: either });
+                yield* decisions === undefined ? current.helper.send(conversation, text, { signal: either, editor, refused }) : current.helper.decide(conversation, decisions, { signal: either });
             } finally { if (service.turning === stop) service.turning = null; service.rest(); }
         })() };
     }

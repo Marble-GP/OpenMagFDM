@@ -1,26 +1,26 @@
-// The assistant: a conversation at the right edge of every page. What it wants to change is shown as a request, and only
-// the server carries it out, exactly as shown, after the user's approval.
-import { refreshConfigList, syncConfigPicker } from '../config/documents.js';
+// The assistant: a conversation at the right edge of every page (its place there: shell/helper-button.js). What it wants to
+// change is shown as a request, and only the server carries it out, exactly as shown, after the user's approval.
+import { loadConfig, refreshConfigList, saveConfig, syncConfigPicker } from '../config/documents.js';
 import { AppState } from '../core/state.js';
 import { ensurePage, switchTab } from '../router.js';
 import { JobsPanel } from '../shell/jobs-panel.js';
 import { Workbench } from '../shell/workbench.js';
-import { activity, described, element, showAnswer, stoppedText } from './answers.js';
+import { activity, described, element, showAnswer, showChanges, stoppedText } from './answers.js';
 import { setupView } from './setup.js';
 import { ask, turn } from './stream.js';
 
 const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
 export const HelperPanel = (() => {
-    let opener = null, status = null, conversation, working = null, requests = null, settingUp = false, polling = null, stoppedAt = 0;
+    let place = null, status = null, conversation, working = null, requests = null, settingUp = false, polling = null, stoppedAt = 0, seen = true, proposed = null, refused = false;
     const title = element('strong', { id: 'helperTitle', text: 'Assistant' }), model = element('small');
     const button = (text, onclick, label) => element('button', { type: 'button', className: 'btn-secondary', text, onclick, ...(label ? { title: label, ariaLabel: label } : {}) });
     const fresh = button('New', () => void begin(), 'Begin a new conversation'), settings = button('Settings', () => { settingUp = !settingUp; render(); });
     const log = element('div', { className: 'helper-log', role: 'log', tabIndex: 0, ariaLabel: 'Conversation' });
-    const setup = element('div');
+    const setup = element('div', { className: 'helper-settings' });
     const input = element('textarea', { rows: 3, placeholder: 'Ask about OpenMagFDM, or say what to do', ariaLabel: 'Message to the assistant' });
-    const withEditor = element('input', { type: 'checkbox' }), send = element('button', { type: 'submit', className: 'btn-primary', text: 'Send' });
-    const form = element('form', { className: 'helper-form' }, input, element('div', {}, element('label', { title: 'Sends the text of the editor with the message, also what is not saved' }, withEditor, ' With the configuration in the editor'), send));
-    const root = element('aside', { id: 'helperPanel', className: 'helper-panel', hidden: true }, element('div', { className: 'helper-head' }, element('span', {}, title, model), fresh, settings, button('×', () => close(), 'Close the assistant')), setup, log, form);
+    const reads = element('span', { className: 'helper-reads' }), send = element('button', { type: 'submit', className: 'btn-primary', text: 'Send' });
+    const form = element('form', { className: 'helper-form' }, input, element('div', {}, reads, send));
+    const root = element('aside', { id: 'helperPanel', className: 'helper-panel', hidden: true }, element('div', { className: 'helper-head' }, element('span', {}, title, model), fresh, settings, element('button', { type: 'button', className: 'helper-close', text: '×', title: 'Close', ariaLabel: 'Close the assistant', onclick: () => place.close() })), setup, log, form);
     root.setAttribute('aria-labelledby', title.id);
 
     // ---- the conversation ----
@@ -33,8 +33,9 @@ export const HelperPanel = (() => {
     async function begin() {
         const old = conversation;
         working?.abort();
-        conversation = undefined; requests = null;
+        conversation = undefined; requests = null; proposed = null; refused = false;
         welcome();
+        render();
         input.focus();
         if (old) await ask(`conversations/${old}`, 'DELETE', { userId: AppState.userId }).catch(() => {});
     }
@@ -47,23 +48,72 @@ export const HelperPanel = (() => {
         const text = await ask(`manual?${new URLSearchParams({ document: name, section })}`).then(({ content }) => content, error => error.message);
         dialog.querySelector('pre').textContent = text;
     }
-    async function toEditor(yaml, note) {
-        try {
-            await ensurePage('config');
-            const editor = AppState.aceEditor;
-            if (AppState.configSaving || AppState.configLoadPending) { note.textContent = 'Wait until the configuration is loaded or saved.'; return; }
-            if (editor.getValue() !== yaml && !confirm(`Replace the text in the editor (${AppState.loadedConfigFile || 'no file'}) with the draft? Nothing is saved; Undo in the editor brings the text back.`)) return;
-            editor.setValue(yaml, -1);
-            await switchTab('config');
-            note.textContent = 'In the editor, not saved. "Save" would replace the open file; "Save As" makes a new one.';
-        } catch (error) { note.textContent = error.message; }
+    // What is open in the editor goes with every message, up to the size that the server takes; it decides whether the message
+    // is about it.
+    function open() {
+        const name = AppState.loadedConfigFile, yaml = AppState.aceEditor?.getValue();
+        return name && yaml !== undefined && !AppState.configLoadPending && new Blob([yaml]).size <= 100 * 1024 ? { name, yaml, saved: !Workbench.dirty() } : null;
     }
-    function draftCard() {
-        let yaml = '';
-        const text = element('pre'), note = element('small', { role: 'status' });
-        const card = element('details', { className: 'helper-card', open: true }, element('summary', { text: 'Draft, not saved' }), text, element('div', { className: 'button-group' },
-            button('Copy', () => navigator.clipboard.writeText(yaml).then(() => { note.textContent = 'Copied.'; }, () => { note.textContent = 'The browser did not allow it.'; })), button('Put into the editor', () => void toEditor(yaml, note))), note);
-        return { card, show(content) { yaml = text.textContent = content; } };
+    // ---- drafts: nothing of them is in the editor or in a file before the user says so ----
+    // sent: what was open when the message was written, the text that a change is about.
+    function draftCard(sent) {
+        let event = null, decided = false;
+        const heading = element('h3'), extent = element('small'), text = element('pre', { className: 'helper-draft' }), note = element('p', { role: 'status' }), name = element('input', { type: 'text', ariaLabel: 'File name', value: 'new_config.yaml' });
+        const buttons = element('div', { className: 'button-group', hidden: true }), card = element('section', { className: 'helper-card helper-request', ariaLabel: 'Proposed configuration' }, heading, extent, text, buttons, note);
+        const end = words => { decided = true; buttons.remove(); note.textContent = words; if (proposed === self) proposed = null; render(); };
+        const act = (label, primary, work) => element('button', { type: 'button', className: primary ? 'btn-primary' : 'btn-secondary', text: label, onclick: async () => {
+            for (const one of buttons.querySelectorAll('button')) one.disabled = true;
+            note.textContent = '';
+            try { const words = await work(); if (words) end(words); } catch (error) { note.textContent = error.message; }
+            for (const one of buttons.querySelectorAll('button')) one.disabled = false;
+        } });
+        async function apply(save) {
+            const now = open();
+            if (AppState.configSaving || !now) throw new Error('Wait until the configuration is loaded or saved.');
+            if (now.name !== sent.name || now.yaml !== sent.yaml) throw new Error(`The editor has changed since you asked. Ask again, so that nothing of it is lost.`);
+            await switchTab('config');
+            const editor = AppState.aceEditor, whole = new (ace.require('ace/range').Range)(0, 0, editor.session.getLength(), 0);
+            // One step for Undo, unlike a new text for the editor.
+            editor.session.replace(whole, event.yaml);
+            if (!save) return 'Applied in the editor, not saved. Undo there takes it back.';
+            if (!await saveConfig()) return 'Applied in the editor, but it could not be saved: see the message below the editor.';
+            return `Applied and saved in ${sent.name}.`;
+        }
+        async function create() {
+            const file = /\.ya?ml$/i.test(name.value.trim()) ? name.value.trim() : `${name.value.trim()}.yaml`;
+            const response = await fetch('/api/config', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ file, userId: AppState.userId, content: event.yaml, expectedRevision: null }) }), result = await response.json();
+            if (response.status === 409) throw new Error(`${file} exists already: choose another name.`);
+            if (!response.ok) throw new Error(result.error || 'The file could not be saved.');
+            await refreshConfigList();
+            await switchTab('config');
+            const select = document.getElementById('configFileSelect');
+            select.value = file;
+            return await loadConfig() ? `Saved as ${file} and opened in the editor.` : `Saved as ${file}. The editor kept what it had.`;
+        }
+        const refuse = () => { refused = true; return 'Refused. Nothing was changed.'; };
+        const self = {
+            card,
+            changesOpen: () => Boolean(event.name),
+            show(next) {
+                event = { ...next, save: next.save || event?.save };
+                heading.textContent = event.name ? `Change ${event.name}` : 'New configuration';
+                if (event.name && event.changes) extent.textContent = showChanges(text, event.changes);
+                else { extent.textContent = ''; text.textContent = event.yaml; }
+            },
+            // The answer is complete: now the user can decide. A change that changes nothing needs no decision.
+            finish() {
+                if (event.name && event.yaml === sent?.yaml) { card.remove(); return; }
+                proposed = self;
+                // The decision is the last thing to read, whatever the answer says about it.
+                const sources = card.parentElement?.querySelector('.helper-sources');
+                if (sources) sources.before(card); else card.parentElement?.append(card);
+                note.textContent = event.name ? 'Nothing has been changed yet.' : 'It is not saved yet.';
+                buttons.append(...(event.name ? [act('Apply', !event.save, () => apply(false)), act('Apply and save', event.save, () => apply(true))] : [name, act('Save and open', true, create)]), act('Refuse', false, async () => refuse()));
+                buttons.hidden = false;
+            },
+            drop() { if (!decided) end('Replaced by what came after it. Nothing was changed.'); }
+        };
+        return self;
     }
     // The cards of the requests of one turn; they are answered together.
     function requestCards(events) {
@@ -99,6 +149,7 @@ export const HelperPanel = (() => {
         if (/^analysis_(start|cancel|resume)$/.test(name)) void JobsPanel.refresh();
     }
     // text: what the user wrote, asked: the requests that were answered; both come back when the server could not begin.
+    let editorThen = null; // what was open at the last message; the answers to its requests go on with it
     const NOT_BEGUN = ['HELPER_BUSY', 'HELPER_MEMORY', 'HELPER_NOT_INSTALLED', 'HELPER_RUNTIME'];
     async function run(path, body, { text: before, asked } = {}) {
         const answer = element('div', { className: 'helper-answer' }), line = element('p', { className: 'helper-activity', role: 'status' }), thoughts = element('pre'), thinking = element('details', { className: 'helper-thoughts', hidden: true }, element('summary', { text: 'Thoughts' }), thoughts);
@@ -112,7 +163,7 @@ export const HelperPanel = (() => {
         render();
         const show = event => {
             if (event.type === 'error' && !begun) throw Object.assign(new Error(event.message), { code: event.code });
-            if (!['conversation', 'starting'].includes(event.type)) begun = true;
+            if (!begun && !['conversation', 'starting'].includes(event.type)) { begun = true; if (body.refused) refused = false; }
             const next = activity(event), follow = atEnd();
             if (next && next !== doing) { doing = next; tell(); }
             switch (event.type) {
@@ -132,15 +183,15 @@ export const HelperPanel = (() => {
                     break;
                 case 'picture': answer.append(element('img', { alt: `Picture from ${event.tool}`, src: `data:image/png;base64,${event.png}` })); break;
                 case 'draft':
-                    if (!draft) { draft = draftCard(); answer.append(draft.card); }
-                    draft.show(event.yaml);
+                    if (!draft) { proposed?.drop(); refused = false; draft = draftCard(body.editor ?? editorThen); answer.append(draft.card); }
+                    draft.show(event);
                     break;
                 case 'approval': waiting.push(event); break;
                 case 'waiting': ended = true; answer.append(...requestCards(waiting)); break;
                 case 'done':
                     ended = true;
                     if (!event.documented) note('The manuals do not tell this, as far as the assistant found.');
-                    if (sources?.length) answer.append(element('div', { className: 'helper-sources' }, 'Manuals: ', ...sources.map(source => element('button', { type: 'button', text: source.section, title: source.document, onclick: () => void manual(source) }))));
+                    if (sources?.length) answer.append(element('div', { className: 'helper-sources' }, 'From the manuals:', element('ul', {}, ...sources.map(source => element('li', {}, element('button', { type: 'button', text: source.section, title: source.document, onclick: () => void manual(source) }))))));
                     break;
                 case 'stopped': ended = true; note(stoppedText(event.reason)); break;
                 case 'error': ended = true; note(event.message, 'helper-error'); break;
@@ -167,7 +218,11 @@ export const HelperPanel = (() => {
         } finally {
             clearInterval(clock);
             line.remove();
+            // A draft can be decided about however the turn ended, unless a new conversation took its place. When the model asked
+            // to save a new configuration, that request is the one to answer.
+            if (draft && answer.isConnected && (draft.changesOpen() || !waiting.some(({ tool }) => tool === 'yaml_write'))) draft.finish();
             if (working === controller) working = null;
+            if (root.hidden) seen = false;
             render();
         }
     }
@@ -175,23 +230,25 @@ export const HelperPanel = (() => {
         if (working) { stoppedAt = performance.now(); working.abort(); return; }
         const text = input.value.trim();
         if (!text) return;
-        const yaml = withEditor.checked ? AppState.aceEditor?.getValue() : undefined;
         if (!conversation) log.replaceChildren();
         requests?.forEach(({ drop }) => drop());
         requests = null;
-        add(log, element('div', { className: 'helper-question', text: yaml ? `${text}\n\n(with ${AppState.loadedConfigFile || 'the text'} from the editor)` : text }));
+        add(log, element('div', { className: 'helper-question', text }));
         input.value = '';
-        withEditor.checked = false;
-        void run('chat', { text: yaml ? `${text}\n\n\`\`\`yaml\n${yaml.replace(/\n*$/, '\n')}\`\`\`` : text }, { text });
+        const editor = editorThen = open();
+        void run('chat', { text, ...(editor ? { editor } : {}), ...(refused ? { refused } : {}) }, { text });
     }
     form.addEventListener('submit', event => { event.preventDefault(); submit(); });
     // Enter sends, but not the one that ends a Japanese conversion.
     input.addEventListener('keydown', event => { if (event.key === 'Enter' && !event.shiftKey && !event.isComposing && event.keyCode !== 229) { event.preventDefault(); if (!working) submit(); } });
-    root.addEventListener('keydown', event => { if (event.key === 'Escape' && !event.isComposing) close(); });
+    root.addEventListener('keydown', event => { if (event.key === 'Escape' && !event.isComposing && !place.docked()) place.close(); });
 
     // ---- the panel ----
+    const tellOpen = () => { const editor = open(); reads.textContent = editor ? `Reads ${editor.name} in the editor` : ''; };
     function render() {
         if (!status) return;
+        tellOpen();
+        place.tell(requests || proposed ? 'Needs your approval' : working ? 'Answering' : seen ? '' : 'Answer ready', Boolean(requests || proposed));
         const ready = status.enabled && status.installed && !settingUp;
         model.textContent = status.enabled ? status.models.find(({ id }) => id === status.model).name : '';
         setup.hidden = ready; log.hidden = form.hidden = fresh.hidden = !ready;
@@ -199,7 +256,10 @@ export const HelperPanel = (() => {
         settings.disabled = Boolean(working);
         settings.textContent = settingUp ? 'Back' : 'Settings';
         send.textContent = working ? 'Stop' : 'Send';
-        if (!ready) setup.replaceChildren(setupView(status, { update, done: () => { settingUp = false; render(); input.focus(); } }));
+        if (ready) return;
+        const chosen = 'input[name=helperModel]:checked', choosing = document.activeElement?.name === 'helperModel';
+        setup.replaceChildren(setupView(status, { update, done: () => { settingUp = false; render(); input.focus(); } }));
+        if (choosing) setup.querySelector(chosen)?.focus({ preventScroll: true });
     }
     function update(next) {
         const installing = status?.install?.active;
@@ -211,22 +271,16 @@ export const HelperPanel = (() => {
         if (next.install?.active && !root.hidden) polling = setTimeout(() => void refresh(), 1000);
     }
     const refresh = () => ask('status').then(update, () => { if (status?.install?.active && !root.hidden) polling = setTimeout(() => void refresh(), 3000); });
-    function shown(open) {
-        root.hidden = !open;
-        document.body.classList.toggle('helper-open', open);
-        opener.setAttribute('aria-expanded', String(open));
-        // The editor and the plots take their width from the page.
-        window.dispatchEvent(new Event('resize'));
-    }
-    function close() { clearTimeout(polling); shown(false); opener.focus(); }
-    async function toggle(from) {
-        opener = from;
-        if (!root.isConnected) { document.body.append(root); welcome(); }
-        if (!root.hidden) return close();
+    // ---- its place in the window ----
+    // It must not show an old state: opened() ends when the server has told the present one.
+    async function opened() {
+        if (!log.childElementCount) welcome();
         update(await ask('status'));
-        shown(true);
-        if (status.install?.active) void refresh();
-        (form.hidden ? setup.querySelector('button, input') : input)?.focus();
+        seen = true;
+        render();
+        if (status.install?.active) polling = setTimeout(() => void refresh(), 1000);
     }
-    return { toggle };
+    const closed = () => clearTimeout(polling);
+    const focus = () => (form.hidden ? setup.querySelector('button, input') : input)?.focus({ preventScroll: true });
+    return { root, connect: value => { place = value; Workbench.onChange(tellOpen); }, opened, closed, focus };
 })();

@@ -164,7 +164,7 @@ async function refreshLibraryList() {
 
         statusEl.textContent = '';
         if (result.libraries.length === 0) {
-            listEl.innerHTML = '<div style="color:#aaa; font-size:0.8rem; padding:5px;">No files yet</div>';
+            listEl.innerHTML = '<div style="color:#aaa; font-size:0.8125rem; padding:5px;">No files yet</div>';
             return;
         }
 

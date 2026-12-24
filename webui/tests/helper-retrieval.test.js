@@ -40,6 +40,11 @@ test('Search by words without an embedding model, by meaning with one', async ()
     assert.equal((await retrieval.search(`${'a: 1\n'.repeat(5000)}which magnet`))[0].section, 'Parts');
     assert.ok(asked.length < 4200, 'a long question is cut to what the model takes');
 });
+test('A document can be left out of the search, its FAQ entries too', async () => {
+    const retrieval = new Retrieval(['A.md', 'B.md'].map((document, k) => ({ id: String(k), document, section: 'Mesh', path: ['Mesh'], text: 'mesh size' })), { notes: [{ note: true, document: 'B.md', section: 'Mesh', title: 'FAQ', text: 'mesh size' }] });
+    assert.equal((await retrieval.search('mesh size')).length, 3);
+    assert.deepEqual((await retrieval.search('mesh size', { without: 'B.md' })).map(({ document }) => document), ['A.md']);
+});
 test('The vectors are kept in a file and made anew when texts or model change', async t => {
     const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'retrieval-')), cache = path.join(folder, 'a', 'vectors.json');
     t.after(() => fs.rmSync(folder, { recursive: true, force: true }));

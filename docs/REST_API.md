@@ -348,17 +348,27 @@ shared mode; use workspace-scoped image routes.
 
 | Method / path | Input / effect |
 |---|---|
-| `GET /api/helper/status` | Settings, models, what is installed, download progress |
+| `GET /api/helper/status` | Settings, models, what is installed, download progress; for an administrator the last diagnosis in `devices` |
 | `PUT /api/helper/settings` | `{enabled?,model?}`; administrator |
-| `POST` / `DELETE /api/helper/install` | Start / stop the download; administrator |
-| `DELETE /api/helper/models/:id` | Remove a downloaded model; administrator |
+| `POST` / `DELETE /api/helper/install` | Start / stop the download of what the chosen model needs, with `{only:"runtime"}` of llama.cpp alone; administrator |
+| `POST /api/helper/devices` | Look which graphics processors can be used; the status with `devices` and a `fit` for each model; administrator |
+| `GET /api/helper/repository?name=<owner/name>` | The GGUF files of a repository at Hugging Face; administrator |
+| `POST /api/helper/models` | `{repo,file}`; add one of them to the list; administrator |
+| `DELETE /api/helper/models/:id` | Remove a downloaded model, an added one from the list too; administrator |
 | `GET /api/helper/manual?document=...&section=...` | A section of the manuals |
-| `POST /api/helper/chat` | `{userId,text,conversation?}`; a stream of events |
+| `POST /api/helper/chat` | `{userId,text,conversation?,editor?,refused?}`; a stream of events |
 | `POST /api/helper/decisions` | `{userId,conversation,decisions:{<request id>:true/false}}`; a stream of events |
 | `DELETE /api/helper/conversations/:id` | `{userId}`; forget a conversation |
 
+Every `POST` needs a JSON body with `Content-Type: application/json`, `{}` when there is
+nothing to tell.
+
 The streams are `text/event-stream`, one JSON object with a `type` in each
 `data:` line. The first event, `conversation`, has the id for the next message.
+`editor` is the open configuration, `{name,yaml,saved}` with at most 100 KiB, and
+`refused: true` tells that the user did not want the last draft. A `draft` event
+has a proposed configuration in `yaml`; when it changes the open file, `name` and
+the lines in `changes` tell what. Nothing is written until the client does it.
 `approval` events describe operations that wait for a decision; `waiting` ends the
 stream until then. Other streams end with `done`, `stopped` or `error`. Closing
 the connection stops the answer. While one is written, others get 409

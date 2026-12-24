@@ -10,7 +10,7 @@ const { execFile } = require('node:child_process');
 const { promisify } = require('node:util');
 
 const HOST = 'https://huggingface.co';
-const error = (code, message) => Object.assign(Error(message), { code });
+const error = (code, message, statusCode) => Object.assign(Error(message), { code, statusCode });
 
 // Throws unless the entry names exactly one file of one revision; a catalogue comes from the network.
 function checkEntry(entry) {
@@ -32,10 +32,10 @@ async function digest(file, hash = crypto.createHash('sha256'), signal) {
     return hash;
 }
 // Whether the file is there; with verify also whether its contents are the expected ones.
-async function installed(directory, entry, { verify = false } = {}) {
+async function installed(directory, entry, { verify = false, signal } = {}) {
     const file = modelPath(directory, entry);
     if (await sizeOf(file) !== entry.size) return null;
-    return !verify || (await digest(file)).digest('hex') === entry.sha256 ? file : null;
+    return !verify || (await digest(file, undefined, signal)).digest('hex') === entry.sha256 ? file : null;
 }
 // One download of a file at a time: two would write into the same part. The lock holds the process id, so that one left
 // behind by a process that ended does not count. held: those of this process, as a new one may get the id of the last (in a
@@ -60,11 +60,12 @@ async function writeLock(file, busy) {
     }
 }
 async function download(directory, entry, options = {}) {
-    const target = modelPath(directory, entry), ready = await installed(directory, entry, { verify: true });
+    // Reading a large file for its checksum takes long: the signal ends that too.
+    const check = { verify: true, signal: options.signal }, target = modelPath(directory, entry), ready = await installed(directory, entry, check);
     if (ready) return ready;
     await fs.mkdir(path.dirname(target), { recursive: true });
     const unlock = await lock(`${target}.lock`);
-    try { return await installed(directory, entry, { verify: true }) ?? await fetchFile(target, entry, options); }
+    try { return await installed(directory, entry, check) ?? await fetchFile(target, entry, options); }
     finally { await unlock(); }
 }
 async function fetchFile(target, entry, { signal, onProgress = () => {}, fetch = globalThis.fetch, freeBytes }) {
@@ -104,6 +105,28 @@ async function fetchFile(target, entry, { signal, onProgress = () => {}, fetch =
     await fs.rename(part, target);
     return target;
 }
+// ---- models that an administrator adds ----
+// What a public repository has to offer: {repo, revision, license, files: [{file, size, sha256}]}, the smallest file first.
+async function repository(name, { fetch = globalThis.fetch, signal = AbortSignal.timeout(20000) } = {}) {
+    const repo = String(name).trim().replace(/^https:\/\/huggingface\.co\//, '').replace(/\/+$/, '');
+    if (!/^[\w.-]{1,96}\/[\w.-]{1,96}$/.test(repo) || repo.split('/').some(part => /^\.+$/.test(part))) throw error('MODEL_LOOKUP', 'Give the name of a repository, as in google/gemma-4-E4B-it-qat-q4_0-gguf', 400);
+    let response, found;
+    try {
+        response = await fetch(`${HOST}/api/models/${repo}?blobs=true`, { signal });
+        found = await response.json();
+    } catch { throw error('MODEL_LOOKUP', response ? `Hugging Face answered ${response.status}` : 'huggingface.co cannot be reached from this computer', 502); }
+    if ([401, 403, 404].includes(response.status)) throw error('MODEL_LOOKUP', `Hugging Face has no public repository ${repo}`, 404);
+    if (!response.ok) throw error('MODEL_LOOKUP', `Hugging Face answered ${response.status}`, 502);
+    if (found.gated) throw error('MODEL_LOOKUP', `${repo} gives its files only after a registration at Hugging Face; choose one without it`, 409);
+    if (found.gguf?.causal === false || (found.gguf && !found.gguf.chat_template)) throw error('MODEL_LOOKUP', `${repo} is not a model for conversations`, 409);
+    // Not the parts for pictures and for guessing ahead, and nothing that is cut into several files.
+    const files = (found.siblings ?? []).filter(({ rfilename }) => /\.gguf$/.test(rfilename) && !/^(mmproj|mtp)-|-\d{5}-of-\d{5}\./i.test(rfilename)).flatMap(({ rfilename: file, size, lfs }) => {
+        try { checkEntry({ repo, revision: found.sha, file, size, sha256: lfs?.sha256 }); return [{ file, size, sha256: lfs.sha256 }]; } catch { return []; }
+    }).sort((a, b) => a.size - b.size);
+    if (!files.length) throw error('MODEL_LOOKUP', `${repo} has no GGUF file in one piece; look for a repository whose name ends with GGUF`, 409);
+    const license = found.cardData?.license;
+    return { repo, revision: found.sha, license: typeof license === 'string' ? license.slice(0, 60) : 'no license given', files };
+}
 // ---- the program that runs the models ----
 const WINDOWS = process.platform === 'win32';
 const assetOf = runtime => runtime.assets[`${process.platform}-${process.arch}`] ?? null;
@@ -134,4 +157,4 @@ async function installRuntime(directory, runtime, { extract = unpack, ...options
         await unlock();
     }
 }
-module.exports = { checkEntry, modelPath, modelURL, installed, download, assetOf, runtimePath, runtimeInstalled, installRuntime };
+module.exports = { checkEntry, modelPath, modelURL, installed, download, repository, assetOf, runtimePath, runtimeInstalled, installRuntime };

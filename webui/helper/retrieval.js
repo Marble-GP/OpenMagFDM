@@ -127,13 +127,14 @@ class Retrieval {
             await fs.rename(temporary, cache);
         } catch { await fs.rm(temporary, { force: true }).catch(() => {}); }
     }
-    async search(question, { limit = 6, signal } = {}) {
+    // without: a document that is left out.
+    async search(question, { limit = 6, without, signal } = {}) {
         const rankings = this.weights.words || !this.vectors ? [{ scores: this.words.scores(question), weight: this.weights.words || 1 }] : [];
         if (this.vectors) {
             const query = unit((await this.embed([this.form.query(shortened(question))], signal))[0]);
             rankings.push({ scores: this.vectors.map(vector => dot(vector, query)), weight: this.weights.meaning });
         }
-        return fuse(rankings).slice(0, limit).map(({ i, score }) => ({ ...this.entries[i], score, ...(this.entries[i].passage === undefined ? {} : this.passages[this.entries[i].passage]) }));
+        return fuse(rankings).filter(({ i }) => !without || (this.entries[i].document ?? this.passages[this.entries[i].passage].document) !== without).slice(0, limit).map(({ i, score }) => ({ ...this.entries[i], score, ...(this.entries[i].passage === undefined ? {} : this.passages[this.entries[i].passage]) }));
     }
 }
 // The FAQ (faq.yaml), an entry for each language: a question finds the one in its own language best.

@@ -103,7 +103,8 @@ defined with a B-H table/formula or the supported `mu_r` forms. The WebUI
 material-library manager merges the selected library before launching the
 solver. Magnetisation patterns include `parallel`, `parallel_array`,
 `halbach_continuous`, `polar_anisotropy`, and `custom`; consult autocomplete
-for the pattern-specific parameters.
+for the pattern-specific parameters. `magnetization.angle` is in degrees, unlike
+`theta_range`, which is in radians.
 
 A magnet follows `B = mu0 * mu_r * (H + M0)` with its linear (recoil) `mu_r`.
 `Br` is the remanence (`B = Br` at `H = 0`), so `M0 = Br / (mu0 * mu_r)`; `Hc`

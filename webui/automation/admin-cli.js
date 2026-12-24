@@ -195,7 +195,7 @@ async function command(base,args,{password:askPassword=password,live=false}={}) 
             await helper.save(base,{[keys[command]]:value==='default'?null:command==='set-idle-minutes'?Number(value):value});
         }
         const values=helper.of(base),models=[];
-        for(const [id,entry] of Object.entries(helper.offered))models.push(`${id} (${(entry.size/1e9).toFixed(1)} GB, ${await installed(path.join(values.folder,'gguf'),entry)?'downloaded':'not downloaded'})`);
+        for(const [id,entry] of Object.entries(helper.choices(values)))models.push(`${id} (${(entry.size/1e9).toFixed(1)} GB, ${await installed(path.join(values.folder,'gguf'),entry)?'downloaded':'not downloaded'})`);
         console.log(JSON.stringify({...values,models},null,2));
         if(act)console.log(live?'Saved and applied. The WebUI downloads a missing model when asked to.':'Saved. Restart the server.');
         return;

@@ -44,6 +44,13 @@ export function described({ tool, input }) {
     return { title: TITLES[tool] ?? tool, facts, content };
 }
 
+// The changed lines of a draft, as in a comparison of two files; the signs are text, so that colour is not all there is.
+export function showChanges(target, lines) {
+    target.replaceChildren(...lines.map(({ sign, text }) => element('span', { className: { '+': 'added', '-': 'removed', '…': 'gap' }[sign] ?? '', text: `${sign} ${text}` })));
+    const count = sign => lines.filter(line => line.sign === sign).length;
+    return `${count('+')} added, ${count('-')} removed`;
+}
+
 const STOPPED = {
     user: 'Stopped.', time: 'Stopped: the answer took too long.', steps: 'Stopped: the assistant did not come to an end. Ask for a smaller step.',
     repetition: 'Stopped: the assistant repeated itself. Try other words.', length: 'The answer was cut off at its greatest length.',

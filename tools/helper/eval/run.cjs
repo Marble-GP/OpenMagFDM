@@ -1,10 +1,11 @@
 'use strict';
 // Measures a model on the cases of this folder.
 //   node tools/helper/eval/run.cjs --files DIR --model NAME [--mode raw|oracle|search|agent] [--out DIR] [--solver3d EXE]
-//        [--kind faq,yaml] [--split dev|test] [--id NAME,...] [--thinking [TOKENS]] [--context N] [--cpu]
+//        [--kind faq,yaml] [--split dev|test] [--id NAME,...] [--thinking [TOKENS]] [--context N] [--cpu] [--editor]
 //   node tools/helper/eval/run.cjs --score FILE [--solver3d EXE]     scores recorded answers again
 // --files: the folder of fetch.cjs. raw: the question alone. oracle: with the manual's section that answers it, the best
 // that a search can do. search: with what the search of the helper finds. agent: through the helper's agent with its tools, in a made-up workspace. Another server than llama-server: --url BASE [--name MODEL], its key in HELPER_API_KEY.
+// --editor, with agent: a configuration is open in the editor, as on the page; YAML of a case is there and not in its message.
 // --thinking: the model thinks before it answers, at most TOKENS tokens when they are given.
 const fs = require('node:fs');
 const path = require('node:path');
@@ -52,7 +53,7 @@ const quantile = (values, q) => values.length ? [...values].sort((a, b) => a - b
 function report(record, options) {
     const scored = record.answers.map(answer => ({ answer, test: load().find(test => test.id === answer.id) })).filter(({ test }) => test)
         .map(({ answer, test }) => ({ test, answer, ...score(test, answer, options) }));
-    console.log(`\n${record.model}, ${record.mode}${record.thinking ? `, thinking${record.thinking === true ? '' : ` up to ${record.thinking} tokens`}` : ''}${record.cpu ? ', CPU' : ''}`);
+    console.log(`\n${record.model}, ${record.mode}${record.thinking ? `, thinking${record.thinking === true ? '' : ` up to ${record.thinking} tokens`}` : ''}${record.editor ? ', editor' : ''}${record.cpu ? ', CPU' : ''}`);
     for (const entry of scored) if (!entry.pass) console.log(`  FAIL ${entry.test.kind}/${entry.test.id}: ${entry.notes.join('; ').slice(0, 400)}`);
     const summary = {};
     for (const kind of KINDS) {
@@ -79,12 +80,12 @@ async function main() {
     // A solver that does not start must show now, not after the last answer.
     if (options.solver3d && tests.some(test => test.expect?.solver)) check3d(machineTemplate().content, options.solver3d);
     // The search is done first and its model stopped: only one model is in memory while the answers are timed.
-    const found = new Map(), passages = [];
+    const found = new Map();
+    let retrievalOf = null;
     if (mode === 'agent') {
         const { retrieval, stop } = await require('./search.cjs').open(files);
-        try { for (const test of tests) { const text = require('./agent.cjs').searchOf(test); found.set(text, await retrieval.search(text, { limit: 8 })); } }
+        try { retrievalOf = await require('./agent.cjs').searched(retrieval, tests, flag('--editor')); }
         finally { await stop(); }
-        passages.push(...retrieval.passages);
     }
     if (mode === 'search') {
         const { retrieval, stop } = await require('./search.cjs').open(files);
@@ -102,14 +103,14 @@ async function main() {
         server = await start({ executable, model, context: Number(value('--context') ?? 16384), gpuLayers: flag('--cpu') ? 0 : 'auto' });
         provider = new ChatProvider({ baseURL: server.baseURL, apiKey: server.apiKey });
     }
-    const record = { model: name, mode, thinking: flag('--thinking') && (/^[1-9]\d*$/.test(value('--thinking')) ? Number(value('--thinking')) : true), cpu: flag('--cpu'), runtime: list.runtime.version, date: new Date().toISOString(), answers: [] };
+    const record = { model: name, mode, thinking: flag('--thinking') && (/^[1-9]\d*$/.test(value('--thinking')) ? Number(value('--thinking')) : true), cpu: flag('--cpu'), runtime: list.runtime.version, ...(flag('--editor') ? { editor: true } : {}), date: new Date().toISOString(), answers: [] };
     const tools = functionsOf(definitions, z);
     let failure = null;
     try {
         for (const test of tests) {
             const began = performance.now();
             let answer;
-            try { answer = mode === 'agent' ? await require('./agent.cjs').ask(test, { server: { baseURL: provider.baseURL, apiKey: provider.apiKey, model: provider.model }, retrieval: { passages, search: async text => found.get(text) }, thinking: record.thinking, solver3d: options.solver3d }) : await provider.chat({ messages: messagesOf(test, mode, found.get(test.id)), tools: test.kind === 'tool' ? tools : undefined, thinking: record.thinking, maxTokens: record.thinking === true ? 6000 : record.thinking + (test.kind === 'yaml' ? (test.template ? 2500 : 1200) : 700) }); }
+            try { answer = mode === 'agent' ? await require('./agent.cjs').ask(test, { server: { baseURL: provider.baseURL, apiKey: provider.apiKey, model: provider.model }, retrieval: retrievalOf, thinking: record.thinking, solver3d: options.solver3d, editor: flag('--editor') }) : await provider.chat({ messages: messagesOf(test, mode, found.get(test.id)), tools: test.kind === 'tool' ? tools : undefined, thinking: record.thinking, maxTokens: record.thinking === true ? 6000 : record.thinking + (test.kind === 'yaml' ? (test.template ? 2500 : 1200) : 700) }); }
             catch (e) {
                 // Only what the model server answered counts for the model; without a connection the measurement ends.
                 if (!String(e.code).startsWith('HELPER_') || disconnected(e)) { failure = Error(`No answer to ${test.id}, the measurement is incomplete: ${e.message || e.code}`); break; }
@@ -120,7 +121,7 @@ async function main() {
     } finally { await server?.stop(); }
     if (value('--out') && record.answers.length) {
         fs.mkdirSync(value('--out'), { recursive: true });
-        const file = path.join(value('--out'), `${name.replace(/[^\w.-]+/g, '_')}-${mode}${record.thinking ? `-thinking${record.thinking === true ? '' : record.thinking}` : ''}${record.cpu ? '-cpu' : ''}-${record.date.replace(/[:.]/g, '')}.json`);
+        const file = path.join(value('--out'), `${name.replace(/[^\w.-]+/g, '_')}-${mode}${record.thinking ? `-thinking${record.thinking === true ? '' : record.thinking}` : ''}${record.editor ? '-editor' : ''}${record.cpu ? '-cpu' : ''}-${record.date.replace(/[:.]/g, '')}.json`);
         fs.writeFileSync(file, JSON.stringify(record, null, 1));
         console.log(file);
     }

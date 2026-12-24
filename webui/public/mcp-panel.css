@@ -13,7 +13,7 @@
 #mcpMessage { padding:10px 0; white-space:pre-wrap; overflow-wrap:anywhere; }
 .mcp-connection,.mcp-job { border-top:1px solid var(--line); padding:12px 0; overflow-wrap:anywhere; }
 .mcp-actions { display:flex; gap:8px; flex-wrap:wrap; margin:8px 0; }
-#mcpActivity ul { font-size:12px; line-height:1.6; padding-left:20px; }
+#mcpActivity ul { font-size:13px; line-height:1.6; padding-left:20px; }
 #tab-integrations [hidden] { display:none!important; }
 .mcp-external { border:1px solid #dfb65e; background:#fff8e6; padding:12px; margin:12px 0; color:#624800; }
 .mcp-external[hidden] { display:none!important; }
