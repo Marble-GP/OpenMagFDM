@@ -888,9 +888,10 @@ const upload = multer({ storage, limits: {fileSize: MAX_IMAGE_SIZE, files: 1, fi
 // MAX_FILE_SIZE (100KB) を別途強制するので、この上限緩和による回帰はない。
 app.use(express.json({ limit: '25mb' }));
 accounts.install(app);
+const pages = require('./automation/pages');
 app.use(async(req,res,next)=>{
     try {
-        if(req.query.result) {
+        if(req.query.result && !pages.includes(req.path.replace(/\/$/,''))) { // a page's own query (/view3d?result=NAME) is for its script
             const result = resolveResultDirectory(req.query.result);
             const file = req.query.file;
             if(file) require('./automation/workspace').segments(file);
@@ -4296,7 +4297,7 @@ app.put('/api/material-libraries/:filename', async (req, res) => {
 
 // Delete a library file
 // ルートと各ページのURLへのアクセス
-app.get(['/', ...require('./automation/pages')], (req, res) => {
+app.get(['/', ...pages], (req, res) => {
     res.sendFile(path.join(PUBLIC_DIR, 'index.html'));
 });
 
