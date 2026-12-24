@@ -208,17 +208,6 @@ transient:
 - `parallel_chunks: 2..4` improves long-sweep throughput but creates one cold
   first step per chunk and multiplies memory use by the chunk count.
 
-## Windows CPU use
-
-The packaged Windows solver uses the current MSVC OpenMP runtime. Sparse AMG
-matrix-vector products are usually limited by memory bandwidth, so all logical
-processors need not remain at 100%. In automatic mode OpenMagFDM uses physical
-cores on Windows; `omp.threads` or `OMP_NUM_THREADS` can override this. On the
-12-core/24-thread Ryzen reference machine, 12 threads completed the 1.34M-DOF
-nonlinear step about 5% faster than 24 threads. For long independent sweeps,
-`parallel_chunks: 2..4` is normally a larger throughput improvement than forcing
-SMT, at the cost of multiplying solver memory use.
-
 Rectangle motion is Cartesian-only:
 
 ```yaml
@@ -230,6 +219,17 @@ slides:
     dy: "$speed*sin(2*pi*$step/$N_step)"
     vacuum_rgb: [255, 255, 255]
 ```
+
+## Windows CPU use
+
+The packaged Windows solver uses the current MSVC OpenMP runtime. Sparse AMG
+matrix-vector products are usually limited by memory bandwidth, so all logical
+processors need not remain at 100%. In automatic mode OpenMagFDM uses physical
+cores on Windows; `omp.threads` or `OMP_NUM_THREADS` can override this. On the
+12-core/24-thread Ryzen reference machine, 12 threads completed the 1.34M-DOF
+nonlinear step about 5% faster than 24 threads. For long independent sweeps,
+`parallel_chunks: 2..4` is normally a larger throughput improvement than forcing
+SMT, at the cost of multiplying solver memory use.
 
 ## Domain decomposition
 
