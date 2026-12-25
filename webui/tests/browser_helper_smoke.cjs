@@ -11,12 +11,26 @@ const argument = key => { const k = process.argv.indexOf(key); return k < 0 ? nu
 const repository = path.resolve(__dirname, '../..');
 
 const ready = { role: 'assistant', content: null, tool_calls: [{ id: 'c', type: 'function', function: { name: 'ready', arguments: '{"number":7}' } }] };
-const answer = (body, message) => body.stream ? { parts: ['Lengths are given in **metres**: ', '`dr` and `r_start` too.'], usage: { prompt_tokens: 5200, completion_tokens: 40 } }
+// What the model does when it is told to: [the words of the message, its task, the tool, its input].
+const ORDERS = [
+    ['Write a configuration', 'configuration', 'yaml_draft', { start: 'cartesian', edits: [{ path: 'mesh.dx', value: 0.002 }] }],
+    ['Make dy smaller', 'configuration', 'yaml_draft', { start: 'draft', edits: [{ path: 'mesh.dy', value: 0.0005 }] }],
+    ['Rename the picture', 'operation', 'files_rename', { id: 'images/motor.png', targetId: 'images/rotor.png' }],
+    ['Rename the configuration', 'operation', 'files_rename', { id: 'configs/new_config.yaml', targetId: 'configs/coil.yaml' }]
+];
+const order = text => ORDERS.find(([words]) => text.includes(words));
+function act(body) {
+    const { role, content } = body.messages.at(-1), found = role === 'user' && order(content);
+    if (!found) return role === 'tool' && { parts: ['Done.'] };
+    const [, , name, { start, ...input }] = found, offered = body.tools.find(tool => tool.function.name === name).function.parameters.properties;
+    return { calls: [{ name, input: offered.start ? { start, ...input } : input }] };
+}
+const answer = (body, message) => body.stream ? act(body) || { parts: ['Lengths are given in **metres**: ', '`dr` and `r_start` too.'], usage: { prompt_tokens: 5200, completion_tokens: 40 } }
     : { json: body.tools && body.model !== 'no-tools' ? { ...message(''), choices: [{ index: 0, message: ready, finish_reason: 'tool_calls' }] } : message('ready') };
 
 async function drive(exe, label, artifacts) {
     // The settings of the assistant count for the whole server, so each browser has one of its own.
-    const root = path.join(artifacts, label), service = await standIn({ refuses: ['max_tokens'], names: ['answer-large', 'answer-mini', 'no-tools'], answer });
+    const root = path.join(artifacts, label), service = await standIn({ refuses: ['max_tokens'], names: ['answer-large', 'answer-mini', 'no-tools'], answer, sort: text => order(text)?.[1] ?? 'question', about: text => /^Make/.test(text) ? 'file' : 'manuals' });
     await fs.cp(path.join(repository, 'docs'), path.join(root, 'app', 'docs'), { recursive: true });
     const server = await application(repository, root, {}), { child, cdp } = await launch(exe, path.join(root, 'profile'));
     const { evaluate } = cdp, wait = (expression, what) => until(() => evaluate(expression), `${label}: ${what}`, 20000);
@@ -109,6 +123,37 @@ async function drive(exe, label, artifacts) {
         await wait(`${goes}.includes('localhost')`, 'the new place');
         assert.equal(await evaluate("document.querySelector('.helper-form textarea').value"), 'Is mu_r a formula?');
         assert.match(await say('Is mu_r a formula?'), /metres/);
+
+        // ---- a new configuration, then a change of what the user has made of it ----
+        await say('Write a configuration of a coil');
+        await press('Save and open');
+        await wait("AppState.loadedConfigFile === 'new_config.yaml'", 'the new configuration in the editor');
+        await evaluate("AppState.aceEditor.session.insert({ row: 0, column: 0 }, '# by hand\\n')");
+        await say('Make dy smaller');
+        assert.equal(await evaluate("[...document.querySelectorAll('.helper-request h3')].at(-1).textContent"), 'Change new_config.yaml', 'the change is about the editor');
+        await press('Apply and save');
+        await wait("[...document.querySelectorAll('.helper-request')].at(-1).innerText.includes('Applied and saved')", 'the change');
+        assert.match(await evaluate('AppState.aceEditor.getValue()'), /^# by hand\n[^]*dx: 0\.002[^]*dy: 0\.0005/);
+
+        // ---- the pages go on with what the assistant renames ----
+        await evaluate(`(async () => {
+            const canvas = Object.assign(document.createElement('canvas'), { width: 8, height: 8 }), files = new DataTransfer(), input = document.getElementById('imageUpload');
+            canvas.getContext('2d').fillRect(0, 0, 8, 8);
+            files.items.add(new File([await new Promise(done => canvas.toBlob(done))], 'motor.png', { type: 'image/png' }));
+            await (await import('/js/router.js')).switchTab('run');
+            input.files = files.files;
+            input.dispatchEvent(new Event('change', { bubbles: true }));
+        })()`);
+        await wait("AppState.uploadedImageFilename === 'motor.png'", 'the image');
+        for (const [text, there] of [
+            ['Rename the picture', "AppState.uploadedImageFilename === 'rotor.png' && document.getElementById('imageSelect').value === 'rotor.png'"],
+            ['Rename the configuration', "AppState.loadedConfigFile === 'coil.yaml' && document.getElementById('configFileSelect').value === 'coil.yaml'"]
+        ]) {
+            await say(text);
+            await press('Approve');
+            await wait(there, text);
+            await wait("document.querySelector('.helper-form .btn-primary').textContent === 'Send'", 'the end of the answer');
+        }
 
         // ---- a narrow window, and the end ----
         await size(390, 844);

@@ -371,7 +371,8 @@ nothing to tell.
 The streams are `text/event-stream`, one JSON object with a `type` in each
 `data:` line. The first event, `conversation`, has the id for the next message.
 `editor` is the open configuration, `{name,yaml,saved}` with at most 100 KiB, and
-`refused: true` tells that the user did not want the last draft. A `draft` event
+`refused: true` tells that the last draft no longer counts: the user did not want it,
+or has saved it and works on it in the editor. A `draft` event
 has a proposed configuration in `yaml`; when it changes the open file, `name` and
 the lines in `changes` tell what. Nothing is written until the client does it.
 `approval` events describe operations that wait for a decision; `waiting` ends the

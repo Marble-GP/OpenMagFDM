@@ -41,12 +41,16 @@ function replacing(old, node) {
 }
 const isObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 // A mapping goes into the one that is there: a small model names only what it adds, and the rest would be gone unnoticed.
-// One of another type has other keys and takes the place of the old one.
+// One of another type has other keys and takes the place of the old one. The value null removes a key, also inside a mapping.
+const bare = value => isObject(value) ? Object.fromEntries(Object.entries(value).filter(([, entry]) => entry !== null).map(([name, entry]) => [name, bare(entry)])) : value;
 function put(document, node, key, value) {
     const old = node.get(key, true);
-    if (YAML.isMap(old) && isObject(value) && Object.keys(value).length && !['type', 'pattern', 'kind'].some(name => name in value && old.has(name) && old.get(name) !== value[name])) {
-        for (const [name, entry] of Object.entries(value)) put(document, old, isIndex(name) && !old.has(name) && old.has(Number(name)) ? Number(name) : name, entry);
-    } else node.set(key, replacing(old, nodeOf(document, value)));
+    if (YAML.isMap(old) && isObject(value) && Object.keys(value).length && !['type', 'pattern', 'kind'].some(name => name in value && value[name] !== null && old.has(name) && old.get(name) !== value[name])) {
+        for (const [name, entry] of Object.entries(value)) {
+            const own = isIndex(name) && !old.has(name) && old.has(Number(name)) ? Number(name) : name;
+            if (entry === null) old.delete(own); else put(document, old, own, entry);
+        }
+    } else node.set(key, replacing(old, nodeOf(document, bare(value))));
 }
 function set(document, path, value) {
     const keys = keysOf(path);

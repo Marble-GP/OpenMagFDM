@@ -416,6 +416,12 @@ async function renameWorkspaceFile(target, newName) {
     if (!response.ok || !data.success) throw Error(data.error || 'Rename failed');
     target.name = newName; target.originalName = newName; target.revision = data.file?.revision || target.revision;
     if (workspace !== AppState.userId) return;
+    const complete = await followRename(file, newName);
+    return data.warning || (complete ? '' : 'The file was renamed, but a list could not be refreshed.');
+}
+
+/** The pages go on with a file {category, name} under its new name. False: a list could not be refreshed. */
+export async function followRename(file, newName) {
     const configActive = file.category === 'configs' && AppState.loadedConfigFile === file.name;
     const imageActive = file.category === 'images' && AppState.uploadedImageFilename === file.name;
     const resultPath = AppState.resultsData?.currentResult;
@@ -448,8 +454,7 @@ async function renameWorkspaceFile(target, newName) {
     if (imageActive) { const select=document.getElementById('imageSelect'); select.value=newName; (await import('../run/images.js')).loadSelectedImage(); }
     if (resultActive) { const select=document.getElementById('resultSelect'); select.value=AppState.resultsData.currentResult; updateCustomSelectDisplay(select.value); }
     Workbench.refresh();
-    const warning = data.warning || (refreshed.some(r => r.status === 'rejected') ? 'The file was renamed, but a list could not be refreshed.' : '');
-    return warning;
+    return refreshed.every(r => r.status === 'fulfilled');
 }
 
 export async function fileManagerDelete(button) {

@@ -286,6 +286,11 @@ test('a mapping goes into the one that is there, unless it is of another type', 
     assert.equal(applyEdits('left: {type: dirichlet, value: 1}\n', { edits: [{ path: 'left', value: { type: 'neumann' } }] }), 'left:\n  type: neumann\n');
     assert.equal(applyEdits('left: {type: dirichlet, value: 1}\n', { edits: [{ path: 'left', value: {} }] }), 'left: {}\n');
 });
+test('null removes a key inside a mapping too', () => {
+    const iron = 'materials:\n  iron: {rgb: [1, 2, 3], mu_r: 1500}\n';
+    assert.equal(applyEdits(iron, { edits: [{ path: 'materials.iron', value: { mu_r: null, calc_force: true } }] }), 'materials:\n  iron: {rgb: [1, 2, 3], calc_force: true}\n');
+    assert.equal(applyEdits(iron, { edits: [{ path: 'materials', value: { iron: null, air: { mu_r: 1, jz: null } } }] }), 'materials:\n  air:\n    mu_r: 1\n');
+});
 test('a draft tells of values that look like a wrong unit', async t => {
     const edits = [{ path: 'polar_domain', value: { theta_range: 2 } }, { path: 'materials.coil.jz', value: 3.5e-6 }, { path: 'materials.pm.magnetization.angle', value: 'pi/2' }];
     const right = [{ path: 'polar_domain.theta_range', value: '2*pi' }, { path: 'materials.coil.jz', value: 3.5e6 }, { path: 'materials.pm.magnetization.angle', value: 90 }];

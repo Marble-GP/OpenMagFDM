@@ -1,8 +1,7 @@
 // The assistant: a conversation at the right edge of every page (its place there: shell/helper-button.js). What it wants to
 // change is shown as a request, and only the server carries it out, exactly as shown, after the user's approval.
-import { loadConfig, refreshConfigList, saveConfig, syncConfigPicker } from '../config/documents.js';
+import { loadConfig, refreshConfigList, saveConfig } from '../config/documents.js';
 import { render as formatted } from '../core/markdown.js';
-import { remember } from '../core/remember.js';
 import { AppState } from '../core/state.js';
 import { ensurePage, switchTab } from '../router.js';
 import { JobsPanel } from '../shell/jobs-panel.js';
@@ -91,7 +90,10 @@ export const HelperPanel = (() => {
             await switchTab('config');
             const select = document.getElementById('configFileSelect');
             select.value = file;
-            return await loadConfig() ? `Saved as ${file} and opened in the editor.` : `Saved as ${file}. The editor kept what it had.`;
+            if (!await loadConfig()) return `Saved as ${file}. The editor kept what it had.`;
+            // From now on the editor has it: the server must not go on with its own draft, which misses what the user writes there.
+            refused = true;
+            return `Saved as ${file} and opened in the editor.`;
         }
         const refuse = () => { refused = true; return 'Refused. Nothing was changed.'; };
         const self = {
@@ -136,20 +138,23 @@ export const HelperPanel = (() => {
         requests = cards;
         return cards.map(({ card }) => card);
     }
-    // The file in the editor may have a new name: Save would look for the old one.
-    async function refreshConfigs(asked = []) {
-        await refreshConfigList();
-        const select = document.getElementById('configFileSelect'), there = name => [...select.options].some(({ value }) => value === name);
-        const renamed = asked.find(({ tool, input }) => tool === 'files_rename' && input.id === `configs/${AppState.loadedConfigFile}`)?.input.targetId.slice('configs/'.length);
-        if (!renamed || there(AppState.loadedConfigFile) || !there(renamed)) return;
-        AppState.loadedConfigFile = select.value = renamed;
-        remember('config', renamed);
-        syncConfigPicker();
-        Workbench.refresh();
+    // What is open on the pages may have a new name: Save and Run would look for the old one.
+    async function followRenames(asked = []) {
+        await ensurePage('files');
+        const { followRename, refreshUserFiles } = await import('../files/file-manager.js');
+        await refreshUserFiles({ preserveStatus: true });
+        const there = id => (AppState.userFiles ?? []).some(({ category, name }) => `${category}/${name}` === id);
+        // Of several requests, some may have failed or are still to come.
+        const done = asked.filter(({ tool, input }) => tool === 'files_rename' && !there(input.id) && there(input.targetId));
+        for (const { input: { id, targetId } } of done) {
+            const at = id.indexOf('/') + 1;
+            await followRename({ category: id.slice(0, at - 1), name: id.slice(at) }, targetId.slice(at));
+        }
     }
     // What the assistant changed is shown on the pages too.
     function changed(name, asked) {
-        if (['yaml_save', 'files_rename', 'files_delete'].includes(name) && AppState.aceEditor) void refreshConfigs(asked);
+        if (name === 'files_rename') void followRenames(asked).catch(console.error);
+        if (['yaml_save', 'files_delete'].includes(name) && AppState.aceEditor) void refreshConfigList();
         if (/^analysis_(start|cancel|resume)$/.test(name)) void JobsPanel.refresh();
     }
     // text: what the user wrote, asked: the requests that were answered; both come back when the server could not begin.
