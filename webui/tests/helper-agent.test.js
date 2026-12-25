@@ -479,10 +479,30 @@ test('a number as a key of a mapping is found', () => {
     assert.equal(applyEdits("m:\n  '1': 2\n  b: 3\n", { drop: ['m.1'] }), 'm:\n  b: 3\n');
     assert.equal(applyEdits('materials:\n  1: {mu_r: 2}\n', { edits: [{ path: 'materials.1.mu_r', value: 3 }] }), 'materials:\n  1: {mu_r: 3}\n');
 });
+test('a configuration that is too large to be read whole is not changed', async () => {
+    const draft = TOOLS.find(({ name }) => name === 'yaml_draft'), conversation = { user: 'user_a' }, content = 'mesh: {dx: 1}\n';
+    const run = nextOffset => draft.run({ start: 'file', file: 'configs/a.yaml', edits: [{ path: 'mesh.dx', value: 2 }] }, { call: async () => ({ content, nextOffset }), conversation, turn: {} });
+    await assert.rejects(run(102400), { code: 'LIMIT_EXCEEDED' });
+    assert.equal(conversation.draft, undefined);
+    await run(null);
+    assert.equal(conversation.draft, 'mesh: {dx: 2}\n');
+});
+test('requests that nobody answers do not stay for ever', () => {
+    let now = 0;
+    const approvals = new Approvals({ now: () => now, lifetime: 1000 }), ask = conversation => approvals.request({ conversation, user: 'u', call: 'c', operation: {} });
+    const { id } = ask('first');
+    now = 2000;
+    ask('second');
+    assert.throws(() => approvals.decide(id, { conversation: 'first', user: 'u', approved: true }), { code: 'HELPER_APPROVAL_EXPIRED' });
+    now += 3 * 3600 * 1000;
+    ask('third');
+    assert.deepEqual([...approvals.entries.values()].map(({ conversation }) => conversation), ['third']);
+});
 test('a renamed file keeps its extension, and an analysis may take a material library', async () => {
     const tool = name => TOOLS.find(entry => entry.name === name), call = async (_, { id }) => ({ id, revision: REVISION }), context = { call, conversation: {}, turn: {} };
     await assert.rejects(tool('files_rename').prepare({ id: 'configs/a.yaml', targetId: 'configs/b' }, { call }), { code: 'INVALID_INPUT' });
     assert.equal((await tool('files_rename').prepare({ id: 'results/run_1.5', targetId: 'results/b' }, { call })).targetId, 'results/b');
+    await assert.rejects(tool('files_rename').prepare({ id: 'results/run/Az/step_0.csv', targetId: 'results/run/Az/step_0.txt' }, { call }), { code: 'INVALID_INPUT' });
     for (const name of ['analysis_start', 'analysis_check']) assert.deepEqual((await tool(name).prepare({ config: 'configs/a.yaml', library: 'libraries/l.yaml' }, context)).library, { id: 'libraries/l.yaml', revision: REVISION });
 });
 test('the tools of the helper', () => {

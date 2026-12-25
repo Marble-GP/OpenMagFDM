@@ -186,6 +186,21 @@ test('a renamed result keeps its job', async t => {
     assert.equal((await w.service.operate('files_rename', { id: 'results/run_1', targetId: 'results/run_2', revision }, 'edit', 'user_a')).error, undefined);
     await fs.access(folder('run_2'));
     assert.ok(w.audit.some(entry => entry.join() === 'user_a,results/run_1,results/run_2'));
+    // Inside another result neither the lists nor its job would find it.
+    await fs.mkdir(folder('others'));
+    const { data } = await w.service.operate('files_stat', { id: 'results/run_2' }, 'read', 'user_a');
+    assert.equal((await w.service.operate('files_rename', { id: 'results/run_2', targetId: 'results/others/run_2', revision: data.revision }, 'edit', 'user_a')).error.code, 'INVALID_PATH');
+    await fs.access(folder('run_2'));
+});
+test('a request that waits ends with its conversation', async t => {
+    const w = await world(t, { task: 'operation', script: [{ calls: [['files_rename', { id: 'configs/motor.yaml', targetId: 'configs/new.yaml' }]] }] });
+    const begin = async () => { const events = await w.ask('chat', 'POST', { text: 'Rename motor.yaml' }); assert.equal(events.at(-1).type, 'waiting'); return events[0].id; }, waiting = id => w.service.approvals.waiting(id).length;
+    const first = await begin(), second = await begin();
+    assert.deepEqual([waiting(first), waiting(second)], [1, 1]);
+    await w.ask(`conversations/${first}`, 'DELETE', {});
+    assert.deepEqual([waiting(first), waiting(second)], [0, 1]);
+    await w.ask('settings', 'PUT', { enabled: false });
+    assert.equal(w.service.approvals.entries.size, 0);
 });
 test('a workspace keeps its last conversations for some time', async t => {
     let now = 0;

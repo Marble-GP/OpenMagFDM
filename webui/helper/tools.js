@@ -82,8 +82,15 @@ function sameAsSeen({ conversation: { editor, draft, origin } }, id) {
 // Without its image a 2D analysis would fail only after the approval.
 async function imageNeeded(call, id) {
     let document;
-    try { document = jsYaml.load((await call('files_read', { id, offset: 0, length: 100 * 1024, text: true })).content); } catch { return; }
+    // The greatest size that an analysis takes; what is larger, or no YAML, it refuses by itself.
+    try { document = jsYaml.load((await call('files_read', { id, offset: 0, length: 512 * 1024, text: true })).content); } catch { return; }
     if (isMap(document) && document.dimension !== 3) throw error('INVALID_INPUT', `${id} is a 2D configuration and needs image. files_list with the category images shows what there is; when there are several, ask the user which one`);
+}
+// The whole text: a part of it may be a configuration too, without what comes behind.
+async function wholeText(call, id) {
+    const { content, nextOffset } = await call('files_read', { id, offset: 0, length: 100 * 1024, text: true });
+    if (nextOffset) throw error('LIMIT_EXCEEDED', `${id} is larger than 100 KiB, the most that can be changed here`);
+    return content;
 }
 const versioned = async (call, id) => { const file = await current(call, id); if (!file) throw error('NOT_FOUND', `There is no ${id}; files_list shows what there is`); return { id, revision: file.revision }; };
 
@@ -119,7 +126,7 @@ const TOOLS = [
             // What was begun in this turn goes on, whatever start says.
             const from = turn.given || turn.drafted ? 'draft' : start;
             if (from === 'file' && !CONFIG.safeParse(file).success) throw error('INVALID_INPUT', 'file names the configuration to start from, configs/NAME.yaml');
-            const before = from === 'draft' ? conversation.draft : from === 'empty' ? '' : STARTERS.includes(from) ? starter(from) : (await call('files_read', { id: file, offset: 0, length: 100 * 1024, text: true })).content;
+            const before = from === 'draft' ? conversation.draft : from === 'empty' ? '' : STARTERS.includes(from) ? starter(from) : await wholeText(call, file);
             const values = edits.map(({ path, value }) => ({ path, value: unquoted(value) }));
             const content = applyEdits(before, { edits: values.filter(({ value }) => value !== null), drop: values.filter(({ value }) => value === null).map(({ path }) => path) });
             const { three, part3d, problems } = problemsOf(content);
@@ -171,8 +178,8 @@ const TOOLS = [
     plain('analysis_list'), plain('analysis_get'), plain('analysis_cancel'), plain('analysis_resume'),
     plain('result_summary'), plain('results_table'), plain('result_field3d_slice'), plain('result_field3d_sample'),
     { name: 'files_rename', as: 'files_rename', permission: 'edit', description: 'Rename a file or a result within its folder. The user is asked first.', shape: { id: z.string().min(1).max(1024), targetId: z.string().min(1).max(1024) }, prepare: async ({ id, targetId }, { call }) => {
-        // Without its extension a file is in no list any more.
-        if (!id.startsWith('results/') && path.posix.extname(id).toLowerCase() !== path.posix.extname(targetId).toLowerCase()) throw error('INVALID_INPUT', `Keep the extension ${path.posix.extname(id)} in targetId`);
+        // Without its extension a file is in no list any more; a result is a folder and has none.
+        if (!/^results\/[^/]+$/.test(id) && path.posix.extname(id).toLowerCase() !== path.posix.extname(targetId).toLowerCase()) throw error('INVALID_INPUT', `Keep the extension ${path.posix.extname(id)} in targetId`);
         return { ...await versioned(call, id), targetId };
     } },
     { name: 'files_delete', as: 'files_delete', permission: 'delete', description: 'Delete one file or result for ever. The user is asked first. Give the exact name; never guess it.', shape: { id: z.string().min(1).max(1024) }, prepare: ({ id }, { call }) => versioned(call, id) }

@@ -15,9 +15,28 @@ export function formulaValue(value, variables = {}, depth = 0) {
         if (inner === null) known = false;
         return `(${inner})`;
     }).replace(/\bpi\b/gi, `(${Math.PI})`);
-    if (!known || !/\d/.test(numbers) || !/^(?:[\d.\s+\-*/^()]|(?<=[\d.])[eE](?=[+\-\d]))+$/.test(numbers)) return null;
+    if (!known) return null;
     try {
-        const result = Function(`"use strict"; return (${numbers.replace(/\^/g, '**')});`)();
-        return typeof result === 'number' && Number.isFinite(result) ? result : null;
-    } catch { return null; }
+        const result = calculated(numbers);
+        return Number.isFinite(result) ? result : null;
+    } catch { return null; } // brackets without end
+}
+
+// In the order of the solver (tinyexpr): powers from left to right and after the sign, so 2^3^2 is 64 and -2^2 is 4.
+// NaN: something else than numbers, + - * / ^ (or **) and brackets.
+function calculated(text) {
+    const parts = text.match(/(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?|\*\*|\S/g) ?? [];
+    let at = 0;
+    const next = signs => signs.includes(parts[at]) ? parts[at++] : null;
+    const value = () => {
+        if (!next('(')) return Number(parts[at++]);
+        const inner = sum();
+        return next(')') ? inner : NaN;
+    };
+    const signed = () => { let sign = 1; for (let found; (found = next('+-'));) if (found === '-') sign = -sign; return sign * value(); };
+    const power = () => { let left = signed(); while (next(['^', '**'])) left **= signed(); return left; };
+    const product = () => { let left = power(); for (let found; (found = next('*/'));) left = found === '*' ? left * power() : left / power(); return left; };
+    const sum = () => { let left = product(); for (let found; (found = next('+-'));) left = found === '+' ? left + product() : left - product(); return left; };
+    const result = sum();
+    return at === parts.length ? result : NaN;
 }

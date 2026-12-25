@@ -124,6 +124,12 @@ test('tokens are counted by day, also where the service does not tell them or th
     delete reply.usage;
     const guessed = await used(stream);
     assert.ok(guessed > 100 && guessed < 400, String(guessed));
+    // Many tokens in one piece, and numbers that are none.
+    for (const wrong of [undefined, { prompt_tokens: 100, completion_tokens: -5000 }, { prompt_tokens: 100, completion_tokens: 'many' }]) {
+        reply = { parts: ['word '.repeat(4000)], usage: wrong };
+        const large = await used(stream);
+        assert.ok(large > 5000 && large < 8000, String(large));
+    }
     // Stopped by the user: what was sent has been paid for.
     reply = { parts: ['In '], hang: true };
     const before = (await usage.read()).total, stop = new AbortController(), reader = (await asked(connection, stream, stop.signal)).body.getReader();
@@ -135,7 +141,7 @@ test('tokens are counted by day, also where the service does not tell them or th
     const { total, requests } = await usage.read(), again = new external.Usage(path.dirname(path.dirname(usage.file)), { now: () => time });
     again.file = usage.file;
     assert.deepEqual((({ total, requests }) => ({ total, requests }))(await again.read()), { total, requests });
-    assert.equal(requests, 4);
+    assert.equal(requests, 7);
     reply = null;
     limit = total;
     const count = service.requests.length;
@@ -278,6 +284,21 @@ test('the other users of a server see the model and the place, not the account',
         assert.equal((await w.ask(place, method, body)).status, 403, place);
 });
 
+test('a search model that comes during an answer is used from the next question on', async t => {
+    const service = await serviceServer(t, { answer: () => ({ parts: ['In '], hang: true }) }), w = await world(t), stop = new AbortController();
+    await w.service.useService({ url: service.url, model: 'small-1', key: KEY });
+    const answer = w.ask('chat', 'POST', { text: 'Which unit has dr?' }, stop.signal).catch(() => {});
+    for (let k = 0; k < 200 && !service.chats().length; k++) await new Promise(resolve => setTimeout(resolve, 10));
+    const { current } = w.service;
+    assert.ok(current && w.service.turning);
+    w.service.install({ only: 'search' });
+    await w.service.task.work;
+    assert.equal(w.service.current, current, 'the answer goes on');
+    stop.abort();
+    await answer;
+    for (let k = 0; k < 200 && w.service.current; k++) await new Promise(resolve => setTimeout(resolve, 10));
+    assert.deepEqual([w.service.current, w.service.renew], [null, false], 'the next question begins with the search model');
+});
 test('the console sets a service; the key is asked for and never shown', async t => {
     const base = await folder(t), printed = t.mock.method(console, 'log', () => {}), { run } = require('../automation/admin-cli');
     const cli = (args, answer) => run(base, ['helper', ...args], { password: async () => answer ?? assert.fail('no question is expected') });

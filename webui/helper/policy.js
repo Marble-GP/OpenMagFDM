@@ -4,7 +4,7 @@
 // the user's decision for exactly this operation, and then once.
 const crypto = require('node:crypto');
 const error = (code, message) => Object.assign(Error(message), { code });
-const LIFETIME = 10 * 60 * 1000;
+const LIFETIME = 10 * 60 * 1000, KEPT = 2 * 60 * 60 * 1000; // one that has expired is kept for some time, to say so
 // Permissions as in the MCP tools. off: not even offered to the model.
 const DEFAULTS = Object.freeze({ read: 'auto', check: 'auto', run: 'ask', edit: 'ask', images: 'ask', cancel: 'ask', replace: 'off', delete: 'off' });
 
@@ -23,6 +23,7 @@ class Approvals {
     constructor({ now = Date.now, lifetime = LIFETIME } = {}) { this.now = now; this.lifetime = lifetime; this.entries = new Map(); }
     // operation: what will run, fixed from here on. The caller shows it to the user.
     request({ conversation, user, call, operation }) {
+        for (const [id, { expires }] of this.entries) if (this.now() > expires + KEPT) this.entries.delete(id);
         if ([...this.entries.values()].some(entry => entry.conversation === conversation && entry.call === call)) throw error('HELPER_APPROVAL', 'This call was already presented');
         const entry = { id: crypto.randomUUID(), conversation, user, call, operation: JSON.stringify(operation), expires: this.now() + this.lifetime, state: 'waiting' };
         this.entries.set(entry.id, entry);

@@ -42,7 +42,9 @@ export async function init() {
     followLastRun();
     Workbench.onChange(() => {
         drawReview();
-        if (AppState.currentTab === 'run') void refreshModel3d();
+        if (AppState.currentTab !== 'run') return;
+        void refreshModel3d();
+        void showLoadedResult(); // a 3D configuration may have given way to a 2D one
     });
     await refreshImageList();
     openLastImage();

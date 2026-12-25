@@ -168,11 +168,11 @@ async function finalizeCommittedResult(loadContext) {
     if (AppState.currentTab === 'run') await showResultPreview(loadContext);
 }
 
-// The run page shows the first step of the loaded result; drawn when that page is on the screen.
+// The run page of a 2D configuration shows the first step of the loaded result; drawn when that page is on the screen.
 let previewed = null;
 export async function showResultPreview(loadContext = null) {
     const result = AppState.resultsData.currentResult;
-    if (!result || (!loadContext && (previewed === result || AppState.resultLoadController))) return;
+    if (!result || document.body.dataset.dimension === '3' || (!loadContext && (previewed === result || AppState.resultLoadController))) return;
     previewed = result;
     document.getElementById('previewTitle').textContent = `Result: ${resultLabel(result)}`;
     document.getElementById('resultPreview').hidden = false;

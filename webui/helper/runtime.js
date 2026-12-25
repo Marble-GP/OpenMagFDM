@@ -22,7 +22,8 @@ function argumentsOf({ model, port, context = 16384, gpuLayers = 'auto', threads
         ...(adapter ? ['--lora', adapter] : []), // An embedding needs its whole text in one physical batch (512 tokens unless set).
         ...(embedding ? ['--embeddings', '--batch-size', String(context), '--ubatch-size', String(context)] : ['--jinja'])];
 }
-async function start({ executable, startTimeoutMs = 180000, signal, onSpawn, spawn: run = spawn, ...options }) {
+// graceMs: how long it may take to leave before it is ended by force.
+async function start({ executable, startTimeoutMs = 180000, graceMs = 5000, signal, onSpawn, spawn: run = spawn, ...options }) {
     const port = options.port ?? await freePort(), apiKey = crypto.randomBytes(24).toString('base64url');
     // The key goes through the environment: a command line can be read by other programs.
     const child = run(executable, argumentsOf({ ...options, port }), { env: { ...process.env, LLAMA_API_KEY: apiKey }, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
@@ -33,7 +34,10 @@ async function start({ executable, startTimeoutMs = 180000, signal, onSpawn, spa
     const ended = new Promise(resolve => { child.once('exit', resolve); child.once('error', resolve); });
     const stop = async () => {
         if (child.exitCode === null && child.signalCode === null && !failure) child.kill();
-        await ended;
+        let timer;
+        const forced = new Promise(resolve => { timer = setTimeout(() => { child.kill('SIGKILL'); timer = setTimeout(resolve, graceMs); }, graceMs); });
+        await Promise.race([ended, forced]);
+        clearTimeout(timer);
     };
     const origin = `http://127.0.0.1:${port}`, deadline = Date.now() + startTimeoutMs;
     try {

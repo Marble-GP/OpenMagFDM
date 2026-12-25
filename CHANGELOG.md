@@ -55,7 +55,7 @@ investigations remain under `docs/archive/research/`.
   inside `{ }` and `[ ]`.
 - `GET /api/results` and `GET /api/user-files` tell the configuration and the time of
   a result, and `GET /api/manuals` gives the manuals. Renaming a result keeps its
-  job record, also through MCP.
+  job record, also through MCP, and a result cannot be moved into another one.
 - The number of parallel solver processes, the limit per workspace and the
   threads of each solver are settings: Jobs page or console `solver ...`
   (`docs/OPERATIONS.md`). The environment variables still take precedence.

@@ -167,6 +167,16 @@ test('every tool becomes a function definition', () => {
     // What has a default need not be written by the model.
     assert.ok(!functions.find(tool => tool.function.name === 'files_list').function.parameters.required?.includes('limit'));
 });
+test('a model server that does not end when it is told to is ended by force', async () => {
+    for (const listens of [true, false]) {
+        const signals = [], child = Object.assign(new EventEmitter(), { stdout: new PassThrough(), stderr: new PassThrough(), exitCode: null, signalCode: null, kill(signal = 'SIGTERM') { signals.push(signal); if (signal === 'SIGKILL' && listens) { this.signalCode = signal; this.emit('exit', null, signal); } } });
+        const cancel = new AbortController(), began = Date.now();
+        setTimeout(() => cancel.abort(new Error('enough')), 30);
+        await assert.rejects(start({ executable: 'llama-server', model: 'm.gguf', port: 9, graceMs: 50, signal: cancel.signal, spawn: () => child }), /enough/);
+        assert.deepEqual(signals, ['SIGTERM', 'SIGKILL']);
+        assert.ok(Date.now() - began < 10000, 'even one that cannot be ended does not hold up the server');
+    }
+});
 test('the model server listens on this computer only and its key is not on the command line', async () => {
     const args = argumentsOf({ model: 'm.gguf', port: 5, idleSeconds: 60 });
     assert.equal(args[args.indexOf('--host') + 1], '127.0.0.1');

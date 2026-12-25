@@ -66,6 +66,16 @@ test('renaming an active library persists its selection and preserves the editor
     assert.equal(f.elements.libEditFilename.textContent,'new.yaml');assert.equal(f.state.detectLibraryName,'new.yaml');
     assert.equal(f.state.libraryRevision,'existing-revision');assert.equal(f.state.libraryAceEditor.getValue(),'unsaved draft');
 });
+test('a file beside the results belongs to none of them in the choice for a backup',async()=>{
+    const elements={backupModal:{style:{}},backupModalList:{}},state={userId:'alice',userFiles:[]};
+    const context=vm.createContext({AppState:state,console,resultName:result=>result.name,escapeHtml:String,fileManagerStatus(){},document:{getElementById:id=>elements[id]??{},querySelectorAll:()=>[],createDocumentFragment:()=>({appendChild(){}})},
+        fetch:async()=>response({success:true,categories:{results:['a/x.csv','a/y.csv','note.txt','z/x.csv'].map(path=>({path,size:1}))}})});
+    vm.runInContext(moduleScript('files/backup.js'),context);
+    vm.runInContext('backupRenderMore=backupUpdateSummary=()=>{}',context);
+    await context.openBackupModal();
+    assert.deepEqual(JSON.parse(JSON.stringify(state.backup.folderItems)),{a:['results/a/x.csv','results/a/y.csv'],z:['results/z/x.csv']});
+    assert.equal(state.backup.totalCount,4);
+});
 test('successful ZIP import discovers results immediately and restores operation controls',async()=>{
     let refreshes=0;
     const state={userId:'alice'};

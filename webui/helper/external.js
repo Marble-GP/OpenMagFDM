@@ -5,6 +5,9 @@ const fs = require('node:fs/promises');
 const path = require('node:path');
 const { fail, locked } = require('../automation/workspace');
 const { privateDirectory, atomicJSON, ensurePrivateDirectory } = require('../automation/access');
+// About how many tokens a text has, rather too many: every digit and sign is one, so a table of numbers has three times as
+// many as a text of the same length.
+const tokensOf = text => { const signs = text.match(/[^A-Za-z\s]/g)?.length ?? 0; return Math.ceil(signs + (text.length - signs) / 4); };
 // Loaded when it is needed: model.js brings the AI SDK along.
 const streamed = (...given) => require('./model').streamed(...given);
 const error = (code, message, more) => Object.assign(Error(message), { code, ...more });
@@ -68,11 +71,18 @@ class Usage {
             await atomicJSON(this.file, { days: this.days });
         }).catch(e => console.error('The use of the assistant\'s service could not be noted:', e.message));
     }
-    // The same answer, counted when it ends, however it ends.
+    // The same answer, counted when it ends, however it ends. What the service does not tell is guessed: a piece of a stream is
+    // one token or more, as some services send many at once.
     watch(reply, sent, signal) {
         const lines = /event-stream/.test(reply.headers.get('content-type') ?? ''), decoder = new TextDecoder(), reader = reply.body.getReader(), usage = this;
-        let rest = '', told = null, parts = 0, length = 0, ended = false;
-        const take = text => { try { told = JSON.parse(text).usage ?? told; } catch { /* not complete, or no JSON */ } };
+        let rest = '', told = null, parts = 0, said = '', length = 0, ended = false;
+        const take = text => {
+            try {
+                const { usage: used, choices } = JSON.parse(text);
+                told = used ?? told;
+                for (const { delta } of choices ?? []) said += [delta?.content, delta?.reasoning_content, delta?.reasoning, ...(delta?.tool_calls ?? []).map(call => call.function?.arguments)].filter(piece => typeof piece === 'string').join('');
+            } catch { /* not complete, or no JSON */ }
+        };
         const seen = chunk => {
             const text = decoder.decode(chunk, { stream: true });
             length += text.length;
@@ -80,13 +90,14 @@ class Usage {
             if (!lines) return;
             const whole = rest.split('\n');
             rest = whole.pop();
-            for (const line of whole) if (line.startsWith('data:')) { ++parts; if (line.includes('"usage"')) take(line.slice(5)); }
+            for (const line of whole) if (line.startsWith('data:')) { ++parts; take(line.slice(5)); }
         };
         const end = () => {
             if (ended) return;
             ended = true;
             if (!lines) take(rest);
-            const input = Number(told?.prompt_tokens) || Math.ceil(sent.length / 3), output = Number(told?.completion_tokens) || (told ? 0 : lines ? parts : Math.ceil(length / 4));
+            const count = value => Number.isFinite(value) && value >= 0 ? value : null;
+            const input = count(told?.prompt_tokens) || Math.ceil(sent.length / 3), output = count(told?.completion_tokens) ?? (lines ? Math.max(parts, tokensOf(said)) : Math.ceil(length / 4));
             void usage.add({ input, output });
         };
         signal?.addEventListener('abort', end, { once: true });
@@ -192,4 +203,4 @@ class Connection {
         return { tools: Boolean(message.tool_calls?.some(call => call.function?.name === 'ready')) };
     }
 }
-module.exports = { addressOf, modelOf, isService, keyFor, saveKey, checkedKey, hostOf, Usage, Connection };
+module.exports = { tokensOf, addressOf, modelOf, isService, keyFor, saveKey, checkedKey, hostOf, Usage, Connection };

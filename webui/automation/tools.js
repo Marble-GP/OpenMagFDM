@@ -157,9 +157,11 @@ async function execute(name,input,actor,services) {
             return {id:input.id,...model};
         }
         case 'files_rename': {
+            const result=/^results\/[^/]+$/;
+            if(result.test(input.id)&&!result.test(input.targetId))fail('INVALID_PATH','A result stays directly in results: inside another one no list and no job would find it');
             const renamed=await ws.rename(input.id,input.targetId,input.revision);
             // As on the Files page: the job of a result keeps leading to it.
-            if(/^results\/[^/]+$/.test(input.id))try {await services.jobs.renameResult?.(actor.user,input.id,input.targetId);}
+            if(result.test(input.id))try {await services.jobs.renameResult?.(actor.user,input.id,input.targetId);}
             catch {return {...renamed,warning:'The folder was renamed, but job history could not be updated.'};}
             return renamed;
         }

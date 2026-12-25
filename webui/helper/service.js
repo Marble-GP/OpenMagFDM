@@ -40,7 +40,7 @@ class HelperService {
         this.known = undefined; // where the conversations have gone so far
         this.conversations = new Map();
         this.children = new Set();
-        this.current = null; this.opening = null; this.leaving = null; this.turning = null; this.task = null; this.timer = null; this.closed = false;
+        this.current = null; this.opening = null; this.leaving = null; this.turning = null; this.task = null; this.timer = null; this.closed = false; this.renew = false;
         this.found = null; this.looking = null;
         // The server may end without close(): the models must not stay behind in memory.
         this.lastResort = () => { for (const child of this.children) try { child.kill(); } catch {} };
@@ -112,7 +112,7 @@ class HelperService {
                 else told.error = /^(MODEL|HELPER)_/.test(e.code) ? e.message : `The download failed (${e.cause?.code || e.code || 'network'}); start it again to continue`;
             } finally { told.active = false; }
             // A service works meanwhile, but without the search model; the next question loads it.
-            if (this.current && !this.turning && this.destination() !== 'local') await this.release();
+            if (this.destination() !== 'local') { if (this.turning) this.renew = true; else if (this.current) await this.release(); }
         })();
         this.task = { told, cancel, work };
     }
@@ -230,6 +230,7 @@ class HelperService {
         clearTimeout(this.timer);
         const { opening, current, leaving } = this;
         this.current = null;
+        this.renew = false; // true: to be done after the answer
         opening?.cancel.abort();
         const left = (async () => { await leaving; await opening?.work.catch(() => {}); await Promise.allSettled((current?.servers ?? []).map(server => server.stop())); })();
         this.leaving = left;
@@ -246,13 +247,13 @@ class HelperService {
         this.turning?.abort();
         this.redirected();
         this.found = this.looking = null; // another llama-server may see other devices
-        if (!enabled) { await this.cancelInstall(); this.conversations.clear(); }
+        if (!enabled) { await this.cancelInstall(); this.drop(...this.conversations.keys()); }
         await this.release();
     }
     // What was said to one place is not told to another one: there the conversations begin anew.
     redirected() {
         const now = this.destination();
-        if (this.known !== undefined && this.known !== now) this.conversations.clear();
+        if (this.known !== undefined && this.known !== now) this.drop(...this.conversations.keys());
         this.known = now;
         return now;
     }
@@ -284,9 +285,11 @@ class HelperService {
         }
     }
     // ---- conversations ----
+    // Ends conversations, with the requests that nobody has answered.
+    drop(...ids) { for (const id of ids) { this.conversations.delete(id); this.approvals?.forget(id); } }
     conversation(user, id) {
         const time = this.now();
-        for (const [key, entry] of this.conversations) if (time - entry.used > FORGET_MS && !entry.conversation.busy) this.conversations.delete(key);
+        for (const [key, entry] of this.conversations) if (time - entry.used > FORGET_MS && !entry.conversation.busy) this.drop(key);
         if (id !== undefined) {
             const entry = this.conversations.get(id);
             if (entry?.conversation.user !== user) fail('HELPER_CONVERSATION', 'This conversation has ended; begin a new one', 404);
@@ -294,12 +297,12 @@ class HelperService {
             return entry.conversation;
         }
         const own = [...this.conversations.values()].filter(entry => entry.conversation.user === user).sort((a, b) => a.used - b.used);
-        for (const { conversation } of own.slice(0, Math.max(0, own.length - PER_WORKSPACE + 1))) this.conversations.delete(conversation.id);
+        for (const { conversation } of own.slice(0, Math.max(0, own.length - PER_WORKSPACE + 1))) this.drop(conversation.id);
         const conversation = new (require('./agent').Conversation)(user);
         this.conversations.set(conversation.id, { conversation, used: time });
         return conversation;
     }
-    forget(user, id) { if (this.conversations.get(id)?.conversation.user === user) this.conversations.delete(id); }
+    forget(user, id) { if (this.conversations.get(id)?.conversation.user === user) this.drop(id); }
     // One turn: a message (text) or the answers to its requests (decisions). Gives {events}, the events of agent.js and
     // before them conversation {id} and starting; throws at once when the turn cannot begin.
     // destination: where the page tells its user that the message goes. When that is out of date, nothing is sent.
@@ -320,7 +323,10 @@ class HelperService {
                 try { current = await service.open(either); }
                 catch (e) { if (!either.aborted) throw e; yield { type: 'stopped', reason: 'user' }; return; }
                 yield* decisions === undefined ? current.helper.send(conversation, text, { signal: either, editor, refused }) : current.helper.decide(conversation, decisions, { signal: either });
-            } finally { if (service.turning === stop) service.turning = null; service.rest(); }
+            } finally {
+                if (service.turning === stop) service.turning = null;
+                if (service.renew && !service.turning) void service.release(); else service.rest();
+            }
         })() };
     }
     // A section of the manuals that an answer names.

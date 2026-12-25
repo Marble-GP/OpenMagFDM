@@ -48,12 +48,11 @@ export async function openBackupModal() {
         catItems[cat] = [];
         if (!files.length) continue;
         rows.push({ type: 'header', cat });
-        let folder = null;
         for (const f of files) {
             const entry = `${cat}/${f.path}`;
-            // the files of a result, under its name
-            if (cat === 'results' && f.path.includes('/') && folder !== f.path.split('/')[0]) {
-                folder = f.path.split('/')[0];
+            // the files of a result, under its name; one beside the results is of none of them
+            const folder = cat === 'results' && f.path.includes('/') ? f.path.split('/')[0] : null;
+            if (folder && !Object.hasOwn(folderItems, folder)) {
                 const result = (AppState.userFiles || []).find(file => file.category === 'results' && file.name === folder);
                 folderItems[folder] = [];
                 rows.push({ type: 'folder', folder, title: result ? resultName(result) : folder });

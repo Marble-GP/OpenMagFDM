@@ -8,6 +8,7 @@ const jsYaml = require('js-yaml');
 const { ToolLoopAgent, ToolChoiceViolationError, generateText, isStepCount, tool: toolOf } = require('ai');
 const { languageModel } = require('./model');
 const { contextOf } = require('./retrieval');
+const { tokensOf } = require('./external');
 const { Policy, Approvals } = require('./policy');
 const { TASKS, offered, problemsOf, proposal, yamlIn } = require('./tools');
 const error = (code, message) => Object.assign(Error(message), { code });
@@ -119,9 +120,6 @@ const shorten = (value, limit) => {
     const text = typeof value === 'string' ? value : JSON.stringify(value);
     return text.length <= limit ? text : `${text.slice(0, limit)}\n[cut after ${limit} of ${text.length} characters: ask for a smaller part]`;
 };
-// About how many tokens a text has, rather too many: every digit and sign is one, so a table of numbers has three times as
-// many as a text of the same length.
-const tokensOf = text => { const signs = text.match(/[^A-Za-z\s]/g)?.length ?? 0; return Math.ceil(signs + (text.length - signs) / 4); };
 // A long message, such as one with a file pasted into it: the request may stand before it or after it.
 const outlined = (text, limit) => {
     const brief = text.replace(/```[\s\S]*?(```|$)/g, block => block.length <= 300 ? block : `${block.slice(0, 200)}\n[...]\n\`\`\``);

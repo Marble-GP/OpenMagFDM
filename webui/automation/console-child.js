@@ -61,7 +61,8 @@ async function start(base) {
                     if(!['users','workspaces','limits','solver','view3d','helper','storage','network'].includes(args[0]))throw Error('Unknown command. Type help.');
                     await require('./admin-cli').run(base,args,{live:true,password:readPassword});
                     if(args[0]==='solver')void server.automation.jobs.pump().catch(()=>{});
-                    if(args[0]==='helper'&&(args[1]||'show')!=='show')await server.helper.changed();
+                    // The limit is read with every request: no answer has to end for it.
+                    if(args[0]==='helper'&&!['show','set-daily-tokens'].includes(args[1]||'show'))await server.helper.changed();
                 }
                 send({type:'reply',id:message.id,value:true});
             }catch(error){send({type:'reply',id:message.id,error:error.message});}
