@@ -699,8 +699,8 @@
   lang: en
   question: 'With mesh_3d, do I get the force on each magnet from calc_force?'
   source: {doc: CONFIGURATION_3D.md, section: 'Whole 3D models (mesh_3d)'}
-  expect: {all: [['\bno\b', 'not ']], none: ['^yes']}
-  reference: 'No, calc_force is not evaluated there yet; the torque is the rotor''s.'
+  expect: {all: [['\byes\b', 'forces\.csv', 'per material']], none: ['^no\b', 'not evaluated']}
+  reference: 'Yes, in Forces/forces.csv, one row per material: make each magnet a part and material of its own.'
 - id: conductor-kinds
   split: test
   lang: en

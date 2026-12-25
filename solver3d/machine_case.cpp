@@ -1046,8 +1046,6 @@ MachineCase readMachineCase(const fs::path& yamlPath) {
             for (const auto& r : c.tet.rotor)
                 require(std::any_of(parts.begin(), parts.end(), [&](const GmshPart& p) { return p.name == r; }), "mesh_3d.rotor: " + r + " is not in mesh_3d.parts");
         }
-        for (const auto& m : c.materials)
-            if (m.calcForce) w.push_back("materials." + m.name + ".calc_force: mesh_3d reports the rotor's torque only (forces on bodies come later)");
         if (c.virtualWork) w.push_back("torque.partition_virtual_work: mesh_3d's torque is always by virtual work");
         if (c.stepSplits != 3) w.push_back("solver_3d.newton.step_splits is not used with mesh_3d");
         // measured on the test machine split from prisms (gap tetrahedra 0.125 x 0.18 x 5 mm): CG's true residual stops
@@ -1297,6 +1295,43 @@ std::ofstream openCsv(const fs::path& path) {
     return f;
 }
 } // namespace
+
+void ForceTable::open(const fs::path& output) {
+    fs::create_directories(output / "Forces");
+    csv_ = openCsv(output / "Forces" / "forces.csv");
+    csv_ << "step,rotor_angle_deg,body,force_x_N,force_y_N,force_z_N,torque_x_Nm,torque_y_Nm,torque_z_Nm\n";
+}
+void ForceTable::write(int step, double angle, const std::vector<BodyForce>& rows) {
+    auto row = [&](const std::string& name, const Vec& f, const Vec& t) {
+        csv_ << step << ',' << angle * 180 / kPi << ',' << name;
+        for (double x : f) csv_ << ',' << x;
+        for (double x : t) csv_ << ',' << x;
+        csv_ << '\n';
+    };
+    Vec otherForce{0, 0, 0}, otherTorque{0, 0, 0};
+    for (size_t k = 0; k < rows.size(); ++k) {
+        const BodyForce& b = rows[k];
+        if (k < names.size() && reported[k]) {
+            row(names[k], b.force, b.torque);
+            continue;
+        }
+        for (size_t i = 0; i < 3; ++i) {
+            otherForce[i] += b.force[i];
+            otherTorque[i] += b.torque[i];
+        }
+    }
+    row("_other", otherForce, otherTorque);
+    csv_ << std::flush;
+}
+Json ForceTable::report() const {
+    Json own = Json::array(), other = Json::array();
+    for (size_t k = 0; k < names.size(); ++k) (reported[k] ? own : other).push_back(names[k]);
+    return {{"bodies", own},
+            {"other_bodies", other},
+            {"method", "virtual work (partition of unity; contacts as a vanishing air gap, moved with the lower-permeability part; "
+                       "coils take their Lorentz force; the boundary under a body moves with it)"},
+            {"details", "Forces/forces.csv"}};
+}
 
 void checkMemory(const MachineCase& c, Json size, double high, double low, const std::string& coarsen, bool meshOnly, Json& report, std::ostream& log) {
     // a limit given: the estimate's high end must stay below it; by default the run stops only when even its low end is
@@ -1838,8 +1873,9 @@ int runMachineCase(const fs::path& yaml, const fs::path& output, const CaseHooks
         if (meshOnly) return finish("mesh_only", 0, "");
         // forces: a body per solid material and side of the band, every solid in one (so a material's row does not
         // depend on which other materials report theirs); the calc_force ones are written, the rest summed in _other
-        std::vector<std::string> bodyName;
-        std::vector<uint8_t> bodyReported;
+        ForceTable table;
+        std::vector<std::string>& bodyName = table.names;
+        std::vector<uint8_t>& bodyReported = table.reported;
         bool forces = std::any_of(c.materials.begin(), c.materials.end(), [](const CaseMaterial& m) { return m.calcForce && !m.air(); });
         if (forces) {
             std::vector<int> faceSide(arr.faces.size(), -1); // 1 rotor side, 0 stator side
@@ -1862,11 +1898,7 @@ int runMachineCase(const fs::path& yaml, const fs::path& output, const CaseHooks
                     log << "warning: " << text << '\n';
                 }
                 for (int side : {1, 0})
-                    if (has[m][size_t(side)]) {
-                        bodyOf[m][size_t(side)] = int(bodyName.size());
-                        bodyName.push_back(cm.name + (has[m][0] && has[m][1] ? (side ? "@rotor" : "@stator") : ""));
-                        bodyReported.push_back(cm.calcForce);
-                    }
+                    if (has[m][size_t(side)]) bodyOf[m][size_t(side)] = table.add(cm, side == 1, has[m][0] && has[m][1]);
             }
             // a sector's body is the material with its copies in every sector, named by all their materials. Bodies whose
             // copies hold each other's materials (a coil side A+ whose copy is A-, and A-'s A+) are one body of the whole
@@ -1936,7 +1968,7 @@ int runMachineCase(const fs::path& yaml, const fs::path& output, const CaseHooks
                 }
             }
             // no calc_force material has a face (warned above): no bodies, no Forces output
-            forces = std::any_of(bodyReported.begin(), bodyReported.end(), [](uint8_t r) { return r != 0; });
+            forces = table.any();
             if (forces) {
                 model.faceBody.assign(arr.faces.size(), -1);
                 for (size_t f = 0; f < arr.faces.size(); ++f)
@@ -1953,12 +1985,7 @@ int runMachineCase(const fs::path& yaml, const fs::path& output, const CaseHooks
         std::ofstream torque = openCsv(output / "Torque" / "torque.csv");
         torque << "step,rotor_angle_deg,torque_Nm,torque_Nm_per_m,band_layer_min_Nm,band_layer_max_Nm" << (c.virtualWork ? ",puvw_torque_Nm" : "")
                << ",coenergy_J,energy_J,gap_rms_Br_T,converged,newton_iterations,cg_iterations,residual,seconds,step_splits\n";
-        std::ofstream forcesCsv;
-        if (forces) {
-            fs::create_directories(output / "Forces");
-            forcesCsv = openCsv(output / "Forces" / "forces.csv");
-            forcesCsv << "step,rotor_angle_deg,body,force_x_N,force_y_N,force_z_N,torque_x_Nm,torque_y_Nm,torque_z_Nm\n";
-        }
+        if (forces) table.open(output);
         std::ofstream flux, windings;
         if (!c.flux.empty() || !groups.empty()) {
             fs::create_directories(output / "FluxLinkage");
@@ -2030,28 +2057,7 @@ int runMachineCase(const fs::path& yaml, const fs::path& output, const CaseHooks
             torque << ',' << r.coenergy << ',' << r.energy << ',' << std::sqrt(br2 / hz) << ',' << (r.converged ? 1 : 0) << ',' << r.newtonIterations << ','
                    << r.iterations << ',' << r.relativeResidual << ',' << r.seconds << ',' << r.splits << '\n'
                    << std::flush;
-            if (forcesCsv.is_open()) {
-                auto row = [&](const std::string& name, const Vec& f, const Vec& t) {
-                    forcesCsv << step << ',' << r.angle * 180 / kPi << ',' << name;
-                    for (double x : f) forcesCsv << ',' << x;
-                    for (double x : t) forcesCsv << ',' << x;
-                    forcesCsv << '\n';
-                };
-                Vec otherForce{0, 0, 0}, otherTorque{0, 0, 0};
-                for (size_t k = 0; k < r.bodyForces.size(); ++k) {
-                    const BodyForce& b = r.bodyForces[k];
-                    if (k < bodyName.size() && bodyReported[k]) {
-                        row(bodyName[k], b.force, b.torque);
-                        continue;
-                    }
-                    for (size_t i = 0; i < 3; ++i) {
-                        otherForce[i] += b.force[i];
-                        otherTorque[i] += b.torque[i];
-                    }
-                }
-                row("_other", otherForce, otherTorque);
-                forcesCsv << std::flush;
-            }
+            if (forces) table.write(step, r.angle, r.bodyForces);
             if (flux.is_open() || windings.is_open()) {
                 std::vector<double> psiSum(c.materials.size(), 0), areaSum(c.materials.size(), 0), groupPsi(groups.size(), 0);
                 // every coil side and (a sector) its copies: A_z there is the side's times the sign of their sector
@@ -2125,15 +2131,7 @@ int runMachineCase(const fs::path& yaml, const fs::path& output, const CaseHooks
         report["mesh"]["edges"] = machine.mesh().edges();
         report["solver"] = {{"nonlinear", nonlinear},      {"converged", allConverged}, {"max_newton_iterations", maxNewton},
                             {"max_cg_iterations", maxCg}, {"max_residual", maxResidual}};
-        if (forces) {
-            Json reported = Json::array(), other = Json::array();
-            for (size_t k = 0; k < bodyName.size(); ++k) (bodyReported[k] ? reported : other).push_back(bodyName[k]);
-            report["forces"] = {{"bodies", reported},
-                                {"other_bodies", other},
-                                {"method", "virtual work (partition of unity; contacts as a vanishing air gap, moved with the lower-permeability part; "
-                                           "coils take their Lorentz force; the boundary under a body moves with it)"},
-                                {"details", "Forces/forces.csv"}};
-        }
+        if (forces) report["forces"] = table.report();
         report["steps"] = {{"total", c.totalSteps},
                            {"solved", solved},
                            {"converged", convergedSteps},

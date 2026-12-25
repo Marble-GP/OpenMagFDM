@@ -1,4 +1,6 @@
 #pragma once
+#include <algorithm>
+#include <fstream>
 #include <iosfwd>
 #include <set>
 #include "gmsh_machine.h"
@@ -53,6 +55,28 @@ struct PartRule {
     std::vector<std::pair<std::string, std::string>> match; // part key and value (all must agree)
     std::string material;
 };
+// The forces on bodies of a run (calc_force): every solid is in one body, so a material's row does not depend on which
+// others report theirs. Forces/forces.csv holds the reported ones, and the rest with the boundary summed in _other.
+class ForceTable {
+public:
+    std::vector<std::string> names; // per body
+    std::vector<uint8_t> reported;  // per body: its own row
+    bool any() const { return std::any_of(reported.begin(), reported.end(), [](uint8_t r) { return r != 0; }); }
+    // a material's body on one side of the sliding surface; its index
+    int add(const CaseMaterial& material, bool rotorSide, bool bothSides) {
+        names.push_back(material.name + (bothSides ? (rotorSide ? "@rotor" : "@stator") : ""));
+        reported.push_back(material.calcForce);
+        return int(names.size()) - 1;
+    }
+    void open(const fs::path& output);
+    // one step's rows: the bodies, then what else balances them (other solids, the boundary)
+    void write(int step, double angle, const std::vector<BodyForce>& rows);
+    Json report() const; // fem_report.json's forces
+
+private:
+    std::ofstream csv_;
+};
+
 struct FluxEntry {
     std::string name, a, b; // flux linkage: mean over material a minus mean over material b (either may be empty)
 };

@@ -893,8 +893,10 @@ double tetWindingLinkage(const TetMesh& m, const std::vector<double>& a, const T
     return sum;
 }
 
-Vec tetH(const TetModel& model, size_t t, const Vec& B) {
-    Vec H = law(model, t, B).H;
+Vec tetH(const TetModel& model, size_t t, const Vec& B, Vec* nu) {
+    const Law at = law(model, t, B, nu != nullptr);
+    if (nu) *nu = {at.D[0], at.D[4], at.D[8]};
+    Vec H = at.H;
     if (!model.magnetization.empty())
         for (size_t i = 0; i < 3; ++i) H[i] -= model.magnetization[t][i];
     return H;

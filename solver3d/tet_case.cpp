@@ -1,5 +1,6 @@
 #include "tet_case.h"
 #include "sysinfo.h"
+#include "tet_force.h"
 #include "tet_machine.h"
 #include <algorithm>
 #include <chrono>
@@ -402,7 +403,39 @@ int runTetCase(const MachineCase& c, const fs::path& output, bool meshOnly, Json
                         {"outer_rotor", outerRotor},
                         {"details", "Torque/torque.csv"}};
 
+    // forces: a body per solid material and side of the sliding surface, as in the prism route
+    ForceTable forces;
+    std::vector<int> tetBody;
+    std::vector<uint8_t> tetKind;
+    if (std::any_of(c.materials.begin(), c.materials.end(), [](const CaseMaterial& cm) { return cm.calcForce && !cm.air(); })) {
+        std::vector<std::array<uint8_t, 2>> has(c.materials.size(), {0, 0});
+        std::vector<std::array<int, 2>> bodyOf(c.materials.size(), {-1, -1});
+        for (size_t t = 0; t < T; ++t)
+            if (tetMaterial[t] >= 0) has[size_t(tetMaterial[t])][machine.rotorTet[t]] = 1;
+        for (size_t mi = 0; mi < c.materials.size(); ++mi) {
+            const CaseMaterial& cm = c.materials[mi];
+            if (cm.air()) continue;
+            if (cm.calcForce && !has[mi][0] && !has[mi][1])
+                warn("materials." + cm.name + ".calc_force: the material has no volume in the mesh (no force reported)");
+            for (int side : {1, 0})
+                if (has[mi][size_t(side)]) bodyOf[mi][size_t(side)] = forces.add(cm, side == 1, has[mi][0] && has[mi][1]);
+        }
+        if (forces.any()) {
+            tetBody.assign(T, -1);
+            tetKind.assign(T, kNonMagnetic);
+            for (size_t t = 0; t < T; ++t) {
+                if (tetMaterial[t] < 0) continue;
+                const CaseMaterial& cm = c.materials[size_t(tetMaterial[t])];
+                tetBody[t] = bodyOf[size_t(tetMaterial[t])][machine.rotorTet[t]];
+                // a conductor's own weak susceptibility (copper: mu_r 0.999991) makes no iron of a coil
+                const bool conductor = cm.winding && !cm.bh && !cm.magnetization && std::abs(cm.mur - 1) <= 1e-3;
+                tetKind[t] = cm.magnetization ? kMagnet : conductor || cm.air() ? kNonMagnetic : kSoft;
+            }
+        }
+    }
+
     // results
+    if (forces.any()) forces.open(output);
     fs::create_directories(output / "Torque");
     std::ofstream torque = csvFile(output / "Torque" / "torque.csv");
     torque << "step,rotor_angle_deg,torque_Nm,coenergy_J,energy_J,converged,newton_iterations,cg_iterations,residual,preconditioner_builds,seconds,"
@@ -527,6 +560,7 @@ int runTetCase(const MachineCase& c, const fs::path& output, bool meshOnly, Json
         torque << step << ',' << angle * 180 / kPi << ',' << tq << ',' << r.coenergy << ',' << r.energy << ',' << (r.converged ? 1 : 0) << ','
                << r.newtonIterations << ',' << r.iterations << ',' << residual << ',' << r.preconditionerBuilds << ',' << stepSeconds << ',' << inside << ',' << outside << '\n'
                << std::flush;
+        if (!tetBody.empty()) forces.write(step, angle, tetBodyForces(mk, r.B, tetBody, tetKind, int(forces.names.size())));
         if (flux.is_open() || windings.is_open()) {
             std::vector<double> psiSum(c.materials.size(), 0.0);
             for (size_t k = 0; k < groups.size(); ++k) psiSum[size_t(groups[k])] = r.linkage[k];
@@ -615,6 +649,7 @@ int runTetCase(const MachineCase& c, const fs::path& output, bool meshOnly, Json
     if (maxSpread > kGapSpread * scale)
         warn("the torques from the gap inside and outside the sliding surface differ by " + percent(maxSpread / scale) +
              " of the largest torque (Torque/torque.csv, gap_inside_Nm and gap_outside_Nm): the mesh is too coarse there for the torque");
+    if (!tetBody.empty()) report["forces"] = forces.report();
     report["solver"] = {{"nonlinear", nonlinear},      {"converged", allConverged}, {"max_newton_iterations", maxNewton},
                         {"max_cg_iterations", maxCg}, {"max_residual", maxResidual}};
     report["steps"] = {{"total", c.totalSteps},

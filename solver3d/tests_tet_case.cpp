@@ -109,9 +109,9 @@ std::string caseYaml(const std::string& model, int steps, const std::string& sli
       << "variables: {Je: 5.0e6, te0: 0.4, A_slot: \"10*pi/180*(0.014^2 - 0.0105^2)\"}\n"
       << model << "materials:\n"
       << "  air: {mu_r: 1}\n"
-      << (stator ? "  iron: {mu_r: 1000}\n" : "") << "  rotor_iron: {mu_r: 1000}\n"
-      << "  magnet: {mu_r: 1.05, magnetization: {Br: 1.0, pattern: parallel, angle: 0}}\n"
-      << "  coil_A_pos: {jz: \"$Je*cos(" << te << ")\"}\n"
+      << (stator ? "  iron: {mu_r: 1000, calc_force: true}\n" : "") << "  rotor_iron: {mu_r: 1000}\n"
+      << "  magnet: {mu_r: 1.05, magnetization: {Br: 1.0, pattern: parallel, angle: 0}, calc_force: true}\n"
+      << "  coil_A_pos: {jz: \"$Je*cos(" << te << ")\", calc_force: true}\n"
       << "  coil_A_neg: {jz: \"-$Je*cos(" << te << ")\"}\n"
       << "  coil_B_pos: {jz: \"$Je*cos(" << te << " - 2*pi/3)\"}\n"
       << "  coil_B_neg: {jz: \"-$Je*cos(" << te << " - 2*pi/3)\"}\n"
@@ -274,6 +274,41 @@ int main(int argc, char** argv) {
             std::cout << "    step 1 by hand: " << tq << " N*m, co-energy " << r.coenergy << " J (YAML " << rows[1][2] << ", " << rows[1][3] << ")\n";
             check(std::abs(tq - rows[1][2]) < 1e-5 * scaleT, "torque as the tetrahedral model built by hand (/ largest)", std::abs(tq - rows[1][2]) / scaleT, 1e-5);
             check(std::abs(r.coenergy / rows[1][3] - 1) < 1e-6, "co-energy as the model built by hand", r.coenergy / rows[1][3] - 1, 1e-6);
+        }
+        { // the calc_force materials' rows: magnet, iron and one coil side; the rest and the boundary in _other
+            const Json& forces = report["forces"];
+            check(forces["bodies"] == Json({"iron", "magnet", "coil_A_pos"}) && forces["other_bodies"].size() == 6 &&
+                      report["warnings"].dump().find("calc_force") == std::string::npos,
+                  "fem_report: the calc_force materials are the bodies, without a warning about them");
+            check(header(dir / "out" / "Forces" / "forces.csv") ==
+                      "step,rotor_angle_deg,body,force_x_N,force_y_N,force_z_N,torque_x_Nm,torque_y_Nm,torque_z_Nm",
+                  "forces.csv columns");
+            std::ifstream f(dir / "out" / "Forces" / "forces.csv");
+            std::string line;
+            std::getline(f, line);
+            std::vector<std::string> order;
+            std::vector<double> magnet, sum(3, 0.0);
+            while (std::getline(f, line)) {
+                std::vector<std::string> cell;
+                std::stringstream s(line);
+                for (std::string v; std::getline(s, v, ',');) cell.push_back(v);
+                order.push_back(cell.at(0) + cell.at(2));
+                const double tz = std::stod(cell.at(8));
+                if (cell[2] == "magnet") magnet.push_back(tz);
+                sum.at(size_t(std::stoi(cell[0]))) += tz;
+            }
+            check(order == std::vector<std::string>{"0iron", "0magnet", "0coil_A_pos", "0_other", "1iron", "1magnet", "1coil_A_pos", "1_other", "2iron", "2magnet",
+                                                    "2coil_A_pos", "2_other"},
+                  "forces.csv: a row per body and step", double(order.size()));
+            double worst = 0, balance = 0, scale = 0;
+            for (size_t i = 0; i < std::min(rows.size(), magnet.size()); ++i) {
+                worst = std::max(worst, std::abs(magnet[i] - rows[i][2]));
+                balance = std::max(balance, std::abs(sum[i]));
+                scale = std::max(scale, std::abs(rows[i][2]));
+            }
+            // (a smooth core under the magnets takes almost no torque: the magnets' is the rotor's)
+            check(magnet.size() == 3 && worst < 3e-2 * scale, "the magnets' torque is the rotor's (/ largest)", worst / scale, 3e-2);
+            check(balance < 1e-9 * scale, "every step's torques add up to zero (/ largest)", balance / scale, 1e-9);
         }
         {
             check(report["status"] == "ok" && report["exit_code"] == 0 && report["dimension"] == 3, "fem_report: ok, dimension 3");

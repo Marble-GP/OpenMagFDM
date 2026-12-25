@@ -416,8 +416,8 @@ Names and materials:
   Tetrahedra in no named physical volume are vacuum, with a warning.
 - The materials are those of the section models: `mu_r`, `bh`,
   `magnetization` (evaluated at each tetrahedron's centroid, x and y),
-  `lamination` (laminated along z), `jz`. The run warns that `calc_force`
-  is not evaluated yet: the torque is the rotor's.
+  `lamination` (laminated along z), `jz`. `calc_force` reports the force on
+  the part, as for the section models (see [Forces](#forces)).
 - The exterior surface is flux-parallel (tangential A = 0), apart from
   `natural` surfaces.
 
@@ -707,9 +707,9 @@ materials:
 The force is the virtual work of moving the material's parts rigidly
 (partition of unity): the weight of a body is 1 on its parts and 0 on the
 other parts, and varies in between. All solids (iron, magnets, coils) are
-bodies, one per material and side of the air-gap band; a material on both
+bodies, one per material and side of the air gap; a material on both
 sides gets two rows, `name@rotor` and `name@stator`. Rows are the whole
-stack [N, N m], torques about the origin (the rotation axis is z).
+model's [N, N m], torques about the origin (the rotation axis is z).
 
 - A body surrounded by air gets the force of the field around it.
 - Where parts touch, each gets the force across a vanishing air gap between
@@ -727,9 +727,13 @@ stack [N, N m], torques about the origin (the rotation axis is z).
   the iron it lies on gets the rest of their joint force.
 - `_other` is the sum of the materials without `calc_force`, the end rings
   and the boundary: all rows of a step add up to zero.
+- In half a machine, cut by a symmetry plane across the axis (`mesh_3d`), the
+  rows are the forces on the half. Twice `force_x_N`, `force_y_N` and
+  `torque_z_Nm` is the whole part's; the other three hold the pull across the
+  cut, and by symmetry the whole part has none of them.
 
 The sum of the rows of an assembly (for example the rotor core and its
-magnets) is the assembly's force; the rotor's torque agrees with the Arkkio
+magnets) is the assembly's force; the rotor's torque agrees with the
 torque of `Torque/torque.csv` to the mesh error. A single part's row converges
 more slowly: the force across a contact is evaluated on the contact faces
 (the attraction of a magnet on iron is about 1.5 % low with 50 elements

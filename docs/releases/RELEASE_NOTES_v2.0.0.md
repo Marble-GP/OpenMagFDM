@@ -65,8 +65,6 @@ result files need no conversion, but note these changes:
 
 - 3D is for rotating machines with a radial air gap about the z axis. It has no
   eddy currents.
-- Whole models in tetrahedra give the rotor's torque, not yet the forces of single
-  parts (`calc_force`). Extruded sections give both.
 - The macOS solvers use one processor thread.
 - The macOS WebUI package targets Intel x64 and requires Rosetta 2 on Apple
   Silicon.
