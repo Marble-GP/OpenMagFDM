@@ -1,6 +1,6 @@
 # MCP integration
 
-This manual covers the local integration shipped with v1.8.0. Agents access a
+This manual covers the local integration shipped with v2.0.0. Agents access a
 fixed workspace and perform explicitly permitted operations. See [REST API](REST_API.md)
 for ordinary HTTP clients.
 
@@ -57,7 +57,7 @@ or start analyses yet.
 
 ## 3D analyses
 
-With the experimental 3D solver next to the server (`MagFEM3D`, see the
+With the 3D solver of the solver package next to the server (`MagFEM3D`, see the
 [3D configuration](CONFIGURATION_3D.md)), agents can run rotating machines in 3D.
 The server finds it next to `MagFDMsolver`, in the repository's `build` or
 `build_3d` folder, or at `SOLVER3D_PATH`. `workspace_status` tells whether it is

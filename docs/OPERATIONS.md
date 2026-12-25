@@ -1,6 +1,6 @@
 # Server operations
 
-The release baseline is v1.8.0.
+The release baseline is v2.0.0.
 See [CLI](CLI.md), [REST API](REST_API.md) and [MCP](MCP_INTEGRATION.md).
 
 ## Installation and startup
@@ -322,7 +322,7 @@ Set environment variables before startup; the console passes them to its server.
 |---|---|
 | `PORT` | 3000; WebUI/REST port |
 | `SOLVER_PATH` | Absolute solver override |
-| `SOLVER3D_PATH` | Absolute path of the experimental 3D solver `MagFEM3D` (else next to the solver, or in `build` / `build_3d`) |
+| `SOLVER3D_PATH` | Absolute path of the 3D solver `MagFEM3D` (else next to the solver, or in `build` / `build_3d`) |
 | `MAX_SOLVER_PROCESSES` | Solver process cap; overrides `maxProcesses` |
 | `MAX_CONCURRENT_JOBS` | Job concurrency cap; overrides `maxProcesses` for queued jobs |
 | `MAX_CONCURRENT_JOBS_PER_USER` | Per-workspace cap; overrides `maxPerWorkspace` |

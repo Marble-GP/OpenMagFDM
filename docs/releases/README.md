@@ -1,5 +1,6 @@
 # Release history
 
+- [v2.0.0 (English)](RELEASE_NOTES_v2.0.0.md)
 - [v1.8.0 (English)](RELEASE_NOTES_v1.8.0.md)
 - [v1.7.5 (English)](RELEASE_NOTES_v1.7.5.md)
 - [v1.7.4 (English)](RELEASE_NOTES_v1.7.4.md)

@@ -9,8 +9,9 @@ magnets and current-driven windings; the torque comes from the Arkkio method
 in the band. A whole 3D model (a CAD model meshed by Gmsh with tetrahedra, or
 a Gmsh mesh) takes the place of the section with `mesh_3d`.
 
-The 3D solver is experimental. It is built only
-with `-DOMFDM_BUILD_3D=ON` and is not part of the 2D release packages.
+MagFEM3D is a part of the solver packages for Windows, Linux and macOS. From the
+source it is built with `-DOMFDM_BUILD_3D=ON`. Whole CAD models also need
+[Gmsh](#gmsh), a separate program.
 
 ## Running
 
@@ -66,7 +67,7 @@ MagFEM3D --capabilities
   surfaces of the solids as triangles, a `.msh` as its tetrahedra. The cell array
   `part` numbers the `parts` of the answer.
 - `--capabilities` gives the version, whether image and CAD sections can be read
-  and where Gmsh is.
+  and where Gmsh is. `--version` prints the version alone, as text.
 
 The WebUI server runs 3D analyses for MCP clients in this way; see
 [MCP integration](MCP_INTEGRATION.md). It gives MagFEM3D a folder it has prepared:
@@ -103,6 +104,30 @@ Exit codes: `0` done, `2` a step did not converge (the results are written),
 
    It needs WebGL 2 and shows up to 8 million elements; larger files open in
    ParaView. CAD files need Gmsh.
+
+### Gmsh
+
+[Gmsh](https://gmsh.info) meshes whole CAD models (`mesh_3d` with `cad`) and draws CAD
+files in the 3D View. It is a program of its own under the GNU GPL and is not in the
+packages of OpenMagFDM. Everything else in 3D works without it.
+
+| System | Installation |
+|---|---|
+| Windows | Download the Windows archive from gmsh.info, unpack it, and set the environment variable `OMFDM_GMSH` to the full path of `gmsh.exe` before you start the server. |
+| Linux | The package `gmsh` of the distribution, for example `sudo apt install gmsh`, or the archive from gmsh.info. |
+| macOS | `brew install gmsh` |
+
+MagFEM3D takes the `gmsh` of the configuration, else `OMFDM_GMSH`, else the one on the
+`PATH`, else that of a FreeCAD installation. `MagFEM3D --capabilities` tells which one it
+found, and the page Model & Run of the WebUI says when there is none. The programs from
+gmsh.info have the Netgen optimiser (`netgen`), which the packages of Debian and Ubuntu lack.
+
+### Size and time
+
+Guide values for the IEEJ-D benchmark motor as a whole CAD model, nonlinear, on a desktop
+computer with 24 processor threads: about 4 minutes for a mesh of 2 million tetrahedra,
+6 minutes for the first rotor step, and 2 to 2.5 minutes for each further step, which
+starts from the one before.
 
 ## Compatibility with the 2D YAML
 
@@ -272,9 +297,8 @@ exactly; an STL slice is fitted with lines and arcs). Parts carry `solid_id`,
 `part_data` entry, for the rules. The section is written to
 `Mesh/section_polygons.json`.
 
-The CAD route needs MagFEM3D built together with MagVoxelizer (the root
-CMake with `OMFDM_BUILD_3D=ON` and Open CASCADE). Elsewhere, write the section
-with `MagVoxelizer model.step --section-z Z --part-data part_data.json` and
+The CAD route is in the release packages, and in a build of the root CMake with
+`OMFDM_BUILD_3D=ON` and Open CASCADE. Elsewhere, write the section with `MagVoxelizer model.step --section-z Z --part-data part_data.json` and
 give the result as `section.polygons`.
 
 ### Sector models

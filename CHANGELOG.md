@@ -3,8 +3,22 @@
 All notable user-facing changes are summarized here. Detailed technical
 investigations remain under `docs/archive/research/`.
 
-## Unreleased
+## 2.0.0 — unreleased
 
+- 3D: the solver `MagFEM3D` for rotating machines is a part of the solver packages
+  for Windows, Linux and macOS: machine sections (polygons, label images, STEP or STL
+  sections; full turn or sector) and whole CAD models or Gmsh meshes, nonlinear iron,
+  permanent magnets, laminated cores, windings, rotor steps, torque, flux linkage and
+  forces (`docs/CONFIGURATION_3D.md`), also through MCP. Whole CAD models need Gmsh, a
+  separate program. From the source: `-DOMFDM_BUILD_3D=ON`.
+- Packages: the Linux and macOS solver packages contain their libraries. Before, the
+  Linux package needed the OpenCV of the system it was built on, and could end with an
+  illegal instruction on a processor older than that of the build machine. It now
+  needs AVX2, as on Windows, and glibc 2.35 (Ubuntu 22.04, Debian 12). The macOS
+  package runs from macOS 13.5. The Windows package contains the Visual C++ runtime.
+  All solver packages contain the licences of their libraries.
+- Building from source: `OMFDM_ARCH_FLAGS` names the processor for GCC and Clang
+  (default `-march=native`, as before).
 - Forces on every `calc_force` material, in the FDM and the FEM: the virtual
   work of a rigid motion of it, whether it touches other bodies, a side of the
   domain or a periodic seam or not. v1.8.0 skipped such bodies, among them
@@ -66,9 +80,6 @@ investigations remain under `docs/archive/research/`.
   memory is limited on Windows and Linux.
 - Closing the terminal or SSH session of the server on Linux and macOS also ends
   its running analyses.
-- Experimental: a 3D magnetostatic solver `MagFEM3D` (rotating machines from
-  sections, whole 3D models; `docs/CONFIGURATION_3D.md`) and 3D analyses
-  through MCP. Not built by default (`OMFDM_BUILD_3D`).
 
 ## 1.8.0 — 2026-12-10
 

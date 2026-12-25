@@ -536,10 +536,10 @@
 - id: 3d-branch
   split: test
   lang: en
-  question: 'Is the 3D solver part of the 2D release packages?'
+  question: 'Is the 3D solver part of the release packages?'
   source: {doc: CONFIGURATION_3D.md, section: 'OpenMagFDM 3D configuration reference (MagFEM3D)'}
-  expect: {all: [['\bno\b', 'not ']], none: ['^yes']}
-  reference: 'No. It is experimental and built only with OMFDM_BUILD_3D=ON.'
+  expect: {all: [['\byes\b', 'includ', 'contain']], none: ['^no\b', '\bnot\b', 'experimental']}
+  reference: 'Yes. MagFEM3D is a part of the solver packages for Windows, Linux and macOS.'
 - id: view-elements
   split: test
   lang: ja
