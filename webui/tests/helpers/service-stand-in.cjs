@@ -37,7 +37,7 @@ async function standIn({ refuses = [], answer = () => ({ parts: ['In metres.'] }
         response.writeHead(200, { 'content-type': 'text/event-stream' });
         const send = (delta, finish = null, more) => response.write(`data: ${JSON.stringify({ id: 'x', object: 'chat.completion.chunk', created: 1, model: body.model, choices: [{ index: 0, delta, finish_reason: finish }], ...more })}\n\n`);
         for (const part of parts) send({ content: part });
-        calls?.forEach(({ name, input }, index) => send({ tool_calls: [{ index, id: `call_${requests.length}_${index}`, type: 'function', function: { name, arguments: JSON.stringify(input) } }] }));
+        calls?.forEach(({ name, input, id }, index) => send({ tool_calls: [{ index, id: id ?? `call_${requests.length}_${index}`, type: 'function', function: { name, arguments: JSON.stringify(input) } }] }));
         if (hang) return;
         send({}, calls ? 'tool_calls' : 'stop', usage && body.stream_options ? { usage } : {});
         response.end('data: [DONE]\n\n');

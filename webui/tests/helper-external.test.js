@@ -241,6 +241,21 @@ test('nothing goes where the user does not expect it', async t => {
     assert.equal((await w.ask('chat', 'POST', { text: 'Hello', destination: 7 })).status, 400);
 });
 
+test('a service that numbers the calls of every answer anew gets each of them carried out', async t => {
+    const script = [['files_list', {}], ['files_read', { id: 'configs/motor.yaml' }], ['files_rename', { id: 'configs/motor.yaml', targetId: 'configs/pump.yaml' }]];
+    const service = await serviceServer(t, { sort: () => 'operation', answer: () => { const next = script.shift(); return next ? { calls: [{ id: 'call_0', name: next[0], input: next[1] }] } : { parts: ['Renamed.'] }; } }), w = await world(t);
+    await w.ask('service', 'PUT', { url: service.url, model: 'small-1', key: KEY });
+    const events = await w.ask('chat', 'POST', { text: 'Rename motor.yaml to pump.yaml' });
+    assert.deepEqual(types(events).slice(-2), ['approval', 'waiting']);
+    const { messages } = service.chats().at(-1).body, ids = messages.flatMap(({ tool_calls: calls }) => calls ?? []).map(({ id }) => id);
+    assert.equal(new Set(ids).size, 2);
+    assert.deepEqual(messages.filter(({ role }) => role === 'tool').map(({ tool_call_id: id }) => id), ids);
+    assert.match(messages.at(-1).content, /coordinate_system: cartesian/, 'the file, not the list again');
+    const request = events.find(({ type }) => type === 'approval');
+    await w.ask('decisions', 'POST', { conversation: events[0].id, decisions: { [request.id]: true } });
+    assert.deepEqual(await w.files(), ['pump.yaml']);
+});
+
 test('a service is tried before it is saved', async t => {
     const call = { role: 'assistant', content: null, tool_calls: [{ id: 'c', type: 'function', function: { name: 'ready', arguments: '{"number":7}' } }] };
     const service = await serviceServer(t, { answer: ({ model }, message) => ({ json: model === 'large-1' ? { ...message(''), choices: [{ index: 0, message: call, finish_reason: 'tool_calls' }] } : message('ready(7)') }) }), w = await world(t, { present: false });
