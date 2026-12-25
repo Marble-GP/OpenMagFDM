@@ -338,4 +338,4 @@ Set environment variables before startup; the console passes them to its server.
 The durable ledger and temporary backend history are different stores.
 `JOB_TTL_MS` does not expire durable jobs. Inputs/configurations are not deleted
 solely by age. Quotas use `configure`/`limits`. Measure peak memory before
-increasing concurrency. Historical investigations are in [Archive](archive/README.md).
+increasing concurrency.

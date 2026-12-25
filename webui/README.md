@@ -27,7 +27,6 @@ WebUI-only archive.
 - [MCP HTTP/stdio setup](../docs/MCP_INTEGRATION.md)
 - [YAML configuration](../docs/CONFIGURATION.md)
 - [Documentation index](../docs/README.md)
-- [Historical investigations and acceptance records](../docs/archive/README.md)
 
 Account, owner, file-limit and parallel-analysis changes entered in the resident
 console apply while the server runs. Storage and network changes use `stop`, settings, `start`.

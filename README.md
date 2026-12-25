@@ -172,7 +172,6 @@ See [Operations](docs/OPERATIONS.md#assistant).
 | HTTP authentication, files, jobs, fields, images and backups | [REST API](docs/REST_API.md) |
 | HTTPS sharing, storage, ownership, the assistant, upgrades and backups | [Operations](docs/OPERATIONS.md) |
 | Local agent integration over HTTP or stdio | [MCP](docs/MCP_INTEGRATION.md) |
-| Historical investigations, measurements and plans | [Archive](docs/archive/README.md) |
 
 ## Features
 

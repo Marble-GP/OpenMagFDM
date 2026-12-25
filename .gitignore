@@ -120,5 +120,9 @@ poc_active_contour.html
 benchmarks/fem_vs_fdm/results/*
 !benchmarks/fem_vs_fdm/results/.gitkeep
 
+# Development records and evaluation material stay local
+docs/development/
+docs/archive/
+
 # prbot review work files
 .prbot/work/

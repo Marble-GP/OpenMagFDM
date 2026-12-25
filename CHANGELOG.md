@@ -1,7 +1,6 @@
 # Changelog
 
-All notable user-facing changes are summarized here. Detailed technical
-investigations remain under `docs/archive/research/`.
+All notable user-facing changes are summarized here.
 
 ## 2.0.0 — 2026-12-25
 
@@ -178,8 +177,7 @@ investigations remain under `docs/archive/research/`.
 - Add source/packaged PTY acceptance tests alongside HTTP, lifecycle and MCP checks.
 - Refresh the README and add CLI, REST API and operations manuals. Archive
   historical plans, implementation records, numerical investigations and measurements.
-- See `docs/CLI.md` and `docs/REST_API.md` for current usage;
-  UI selection and earlier validation records are under `docs/archive/`.
+- See `docs/CLI.md` and `docs/REST_API.md` for current usage.
 
 ## 1.7.1 — 2026-10-23
 
@@ -288,4 +286,4 @@ See `docs/releases/RELEASE_NOTES_v1.6.1.md` for the full release candidate notes
 
 - Added OpenMP, permanent-magnet models, material libraries, force methods,
   nonlinear solvers, polar coordinates and the original WebUI/API foundation.
-- Historical notes are retained in `docs/archive/`, `docs/releases/`, and GitHub Releases.
+- Historical notes are retained in `docs/releases/` and GitHub Releases.

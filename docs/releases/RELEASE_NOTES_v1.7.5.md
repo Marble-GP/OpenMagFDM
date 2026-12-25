@@ -12,8 +12,7 @@ across server restarts without re-issuing tokens.
   differentiation so overlapping material masks cannot double-count, induced
   face currents stay consistent with the magnetic-field operator, and polar
   signs, nodal coordinates, storage orientation and the force-vector basis
-  are corrected. See the
-  [Amperian force verification](https://github.com/Marble-GP/OpenMagFDM/blob/v1.7.5/docs/development/AMPERIAN_FORCE_VERIFICATION.md).
+  are corrected.
 - **Flux/EMF display estimates:** Flux-linkage and back-EMF plots can reduce
   residual-induced differentiation noise with a robust local polynomial fit or
   a repeating-state blend over explicitly declared full-state periods

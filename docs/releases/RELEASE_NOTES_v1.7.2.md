@@ -16,8 +16,7 @@ continues running, and stop or restart the server from the same terminal.
 - **Clean shutdown:** stdin EOF and supervisor loss trigger child-server cleanup.
   Headless startup, `--no-console`, existing one-shot commands and MCP stdio remain supported.
 - **Current documentation:** refreshed README, complete CLI and REST API manuals,
-  server operations and MCP setup. Historical plans, investigations, measurements
-  and earlier implementation records are indexed under `docs/archive/`.
+  server operations and MCP setup.
 
 ## Start using the console
 

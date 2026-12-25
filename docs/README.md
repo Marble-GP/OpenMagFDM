@@ -16,20 +16,10 @@ Latest release: **v2.0.0**. See the [Changelog](../CHANGELOG.md).
 | Rotating machines in 3D (MagFEM3D) | [3D configuration](CONFIGURATION_3D.md) |
 
 Public interfaces and current manuals use English. User-authored filenames,
-descriptions and configurations may use other languages. Historical records
+descriptions and configurations may use other languages. Older release notes
 retain their original language.
 
-## Current evaluation
-
-- [Amperian force correction and verification](development/AMPERIAN_FORCE_VERIFICATION.md):
-  implemented changes, measured comparisons, regression tests and limitations.
-- [Single-step force and torque correction plan](development/FORCE_EVALUATION_PLAN.md):
-  issue history, original implementation audit and broader method-selection gates.
-
-- [v1.7.2 MCP practical trial — 2026-10-24](development/V1_7_2_MCP_TRIAL_20261024.md):
-  connected baseline, release/source distinction and pending practical checks.
-
-## Release and development history
+## Release history
 
 - [v2.0.0 release notes](releases/RELEASE_NOTES_v2.0.0.md)
 - [v1.8.0 release notes](releases/RELEASE_NOTES_v1.8.0.md)
@@ -38,9 +28,6 @@ retain their original language.
 - [v1.7.3 release notes](releases/RELEASE_NOTES_v1.7.3.md)
 - [Release history](releases/README.md)
 - [Changelog](../CHANGELOG.md)
-- [Historical plans, investigations, measurements and old instructions](archive/README.md)
 
-Use the manuals above for current procedures. Historical research, version-specific
-operations, introduction contracts/acceptance records and the old README are
-under `archive/`. Dependency documentation stays with `amgcl/`, `tinyexpr/` and
+Use the manuals above for current procedures. Dependency documentation stays with `amgcl/`, `tinyexpr/` and
 `webui/public/vendor/`.

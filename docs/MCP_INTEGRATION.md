@@ -124,5 +124,4 @@ and MCP management pairing/CSRF are separate mechanisms.
 
 Release CI tests packaged HTTP/stdio on three OSes. Long-duration memory,
 all manual browser interactions and first-time agent usability require separate
-acceptance. Historical records: [integration archive](archive/integrations/MCP_INTEGRATION_BEFORE_v1.7.2.md)
-and [external-client acceptance guide](archive/acceptance/MCP_ACCEPTANCE_TEST.md).
+acceptance.
