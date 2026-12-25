@@ -60,7 +60,8 @@ async function main() {
     };
     const save = async (id, content, tool = id.startsWith('models/') ? 'model_write' : 'yaml_write', expectedRevision = null) => { const { revision } = await call(tool, { id, content, expectedRevision }); return { id, revision }; };
     try {
-        const deadline = Date.now() + 30000;
+        // long: Rosetta 2 translates an x64 package at its first launch
+        const deadline = Date.now() + 180000;
         let code;
         while (!(code = /MCP management pairing code: ([A-Za-z0-9_-]+)/.exec(output)?.[1])) { if (server.exitCode !== null || Date.now() > deadline) throw Error(`The server did not start: ${output.slice(-2000)}`); await delay(100); }
         csrf = (await admin('/api/mcp/pair', 'POST', { code })).csrf;

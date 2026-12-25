@@ -322,7 +322,7 @@ jobs:
       run: |
         mkdir app unpacked
         for archive in artifacts/OpenMagFDM-${{ matrix.name }}-* artifacts/OpenMagFDM-WebUI-${{ matrix.name }}.*; do
-          case $archive in *.zip) unzip -q "$archive" -d unpacked ;; *) tar -xzf "$archive" -C unpacked ;; esac
+          case $archive in *.zip) 7z x -y -bso0 -bsp0 -ounpacked "$archive" ;; *) tar -xzf "$archive" -C unpacked ;; esac
         done
         for folder in unpacked/*; do cp -R "$folder"/. app/; done
         ls -l app
@@ -345,7 +345,7 @@ jobs:
           Windows)
             curl -fsSL --retry 5 -o gmsh.zip https://gmsh.info/bin/Windows/gmsh-4.15.2-Windows64.zip
             echo "a8208b56aedee3434907a893e303422acacd9003140766e09f2abbc664ba7157  gmsh.zip" | sha256sum -c
-            unzip -q gmsh.zip -d gmsh
+            7z x -y -bso0 -bsp0 -ogmsh gmsh.zip
             echo "OMFDM_GMSH=$(cygpath -w "$(ls "$PWD"/gmsh/*/gmsh.exe)")" >> "$GITHUB_ENV" ;;
         esac
 

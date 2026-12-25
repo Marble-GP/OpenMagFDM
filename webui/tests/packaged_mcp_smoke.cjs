@@ -14,11 +14,16 @@ const {StdioClientTransport}=require('@modelcontextprotocol/client/stdio');
 const {noLinks}=require('../automation/workspace');
 const argument=name=>{const i=process.argv.indexOf(name);return i<0?null:process.argv[i+1];};
 const delay=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+// The macOS package is x64: on Apple silicon Rosetta 2 translates it at its
+// first launch, and each copy of the file is translated again.
+const LAUNCH_MS=180000,COMMAND_MS=60000;
 async function freePort(){const server=net.createServer();server.listen(0,'127.0.0.1');await once(server,'listening');const port=server.address().port;await new Promise(resolve=>server.close(resolve));return port;}
 async function main(){
     const original=argument('--exe');if(!original)throw Error('--exe is required');
     const expectedNode=(await fs.readFile(path.join(__dirname,'../../.node-version'),'utf8')).trim();
-    const runtime=JSON.parse(execFileSync(path.resolve(original),['--runtime-info'],{encoding:'utf8',windowsHide:true,timeout:15000}));
+    const launched=Date.now();
+    const runtime=JSON.parse(execFileSync(path.resolve(original),['--runtime-info'],{encoding:'utf8',windowsHide:true,timeout:LAUNCH_MS}));
+    console.log(`First launch of the package: ${((Date.now()-launched)/1000).toFixed(1)} s.`);
     assert.equal(runtime.node,expectedNode,'Packaged Node must match the reviewed security release');
     assert.equal(runtime.packaged,true);
     const solver=argument('--solver');
@@ -39,9 +44,9 @@ async function main(){
         PATH:(process.env.PATH||'').split(path.delimiter).filter(p=>path.resolve(p)!==path.dirname(process.execPath)).join(path.delimiter),
         };
     delete env.SOLVER_PATH; // Exercise the actual distribution layout, not a development override.
-    assert.match(execFileSync(exe,['help'],{env,encoding:'utf8',timeout:5000,windowsHide:true}),/limits set-default/);
-    execFileSync(exe,['limits','set','smoke_user','configs','10'],{env,encoding:'utf8',timeout:10000,windowsHide:true});
-    assert.equal(JSON.parse(execFileSync(exe,['limits','show','smoke_user'],{env,encoding:'utf8',timeout:5000,windowsHide:true})).limits.configs,10);
+    assert.match(execFileSync(exe,['help'],{env,encoding:'utf8',timeout:LAUNCH_MS,windowsHide:true}),/limits set-default/);
+    execFileSync(exe,['limits','set','smoke_user','configs','10'],{env,encoding:'utf8',timeout:COMMAND_MS,windowsHide:true});
+    assert.equal(JSON.parse(execFileSync(exe,['limits','show','smoke_user'],{env,encoding:'utf8',timeout:COMMAND_MS,windowsHide:true})).limits.configs,10);
     let output='';const child=spawn(exe,[],{cwd:base,env,windowsHide:true,stdio:['ignore','pipe','pipe']});
     let stderr='';
     child.stdout.on('data',b=>{output=(output+b).slice(-65536);});child.stderr.on('data',b=>{stderr=(stderr+b).slice(-65536);});
@@ -52,7 +57,7 @@ async function main(){
         assert.equal(response.ok,true,`Management ${endpoint}: ${response.status}`);return response.json();
     };
     try {
-        let code;const deadline=Date.now()+30000;
+        let code;const deadline=Date.now()+LAUNCH_MS;
         while(!(code=/MCP management pairing code: ([A-Za-z0-9_-]+)/.exec(output)?.[1])){
             // Report only the sanitized initialization code, never raw output:
             // stdout may contain the private pairing code.
