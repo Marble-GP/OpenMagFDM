@@ -1,11 +1,28 @@
 cmake_minimum_required(VERSION 3.5)
 
-project(MagFDMsolver VERSION 1.8.0 LANGUAGES CXX)
+# MagFEM3D and its tests live in solver3d/. Its CAD models (STEP, STL) go through
+# tools/voxelizer, which needs Open CASCADE. With vcpkg, the manifest feature
+# must be chosen before project().
+option(OMFDM_BUILD_3D "Build the 3D solver MagFEM3D (solver3d/)" OFF)
+option(OMFDM_BUILD_VOXELIZER "With OMFDM_BUILD_3D: read CAD models (needs Open CASCADE 7.6+)" ON)
+if(OMFDM_BUILD_3D AND OMFDM_BUILD_VOXELIZER)
+    list(APPEND VCPKG_MANIFEST_FEATURES "3d")
+endif()
+
+project(MagFDMsolver VERSION 2.0.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 include(CTest)
+
+# An installed program finds shared libraries in lib/ beside it (the release
+# packages) or in the lib/ next to its bin/.
+if(APPLE)
+    set(CMAKE_INSTALL_RPATH "@loader_path/lib;@loader_path/../lib")
+elseif(UNIX)
+    set(CMAKE_INSTALL_RPATH "$ORIGIN/lib;$ORIGIN/../lib")
+endif()
 
 add_executable(MagFDMsolver MagFDMsolver.cpp)
 add_library(omfdm_core STATIC
@@ -41,8 +58,16 @@ if(NOT CMAKE_BUILD_TYPE)
     set(CMAKE_BUILD_TYPE Release)
 endif()
 
-set(CMAKE_CXX_FLAGS_DEBUG "-g -O0 -Wall -Wextra")
-set(CMAKE_CXX_FLAGS_RELEASE "-O3 -march=native -DNDEBUG")
+# GCC and Clang. Visual C++ keeps CMake's flags: without their /MD a program gets a
+# C++ runtime of its own beside that of its libraries.
+# "native" is for a program that runs where it was built. The release packages
+# name a processor instead, or the program would end with an illegal instruction
+# on a computer with an older one.
+set(OMFDM_ARCH_FLAGS "-march=native" CACHE STRING "Processor options for GCC and Clang")
+if(NOT MSVC)
+    set(CMAKE_CXX_FLAGS_DEBUG "-g -O0 -Wall -Wextra")
+    set(CMAKE_CXX_FLAGS_RELEASE "-O3 ${OMFDM_ARCH_FLAGS} -DNDEBUG")
+endif()
 
 # MSVC-specific optimization flags
 # Background: MSVC Release defaults do NOT enable AVX2, while GCC -march=native does.
@@ -61,7 +86,7 @@ endif()
 
 # ライブラリを探す
 find_package(Eigen3 REQUIRED NO_MODULE)
-find_package(OpenCV REQUIRED)
+find_package(OpenCV REQUIRED COMPONENTS core imgproc imgcodecs)
 find_package(yaml-cpp REQUIRED)
 
 # libtiff is needed by the TIFF result writer.
@@ -217,13 +242,10 @@ if(BUILD_TESTING)
     add_test(NAME fem_model COMMAND fem_model_test)
 endif()
 
-# --- v2 3D (experimental) -------------------------------------------------
-# Off by default: the 2D solver and its release packages are unaffected.
-# MagFEM3D and its tests live in solver3d/; the STEP voxelizer needs Open CASCADE.
-option(OMFDM_BUILD_3D "Build the experimental 3D solver (solver3d/)" OFF)
+# --- 3D -------------------------------------------------------------------
+# Off by default, as it needs Open CASCADE; the release packages have it.
 if(OMFDM_BUILD_3D)
     add_subdirectory(solver3d)
-    option(OMFDM_BUILD_VOXELIZER "Build MagVoxelizer (needs Open CASCADE 7.6+)" ON)
     if(OMFDM_BUILD_VOXELIZER)
         add_subdirectory(tools/voxelizer)
     endif()

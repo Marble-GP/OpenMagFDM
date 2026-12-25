@@ -1,9 +1,9 @@
 # MagVoxelizer — STEPから3Dボクセルへ
 
-v2.0.0に向けた独立C++17ツール（ツール版0.1.0）。
+独立したC++17ツール。3Dソルバーとともに配布物に入る。
 Open CASCADE Technology（OCCT）でSTEPのBRepソリッドを読み、
 セル中心の内外判定から材料ID付き直交格子を生成する。
-2Dソルバーと独立してビルド・実行する。現在のMagFDMsolver/WebUIへ3D求解や3D表示を追加するものではない。
+ソルバーと独立してビルド・実行できる。3Dソルバー`MagFEM3D`は、このツールのCAD断面の計算を使う。
 
 ブラウザーでSTEP/ボクセルを回転・拡大し、粒度を変えて生成/描画負荷を比較するには
 [Voxel Lab（HTML/JS）](browserlab/README.md)を使用する。`lab.ps1`でローカル起動できる。

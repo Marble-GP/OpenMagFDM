@@ -32,7 +32,8 @@ const char* kUsage =
     "  MagFEM3D --preview MODEL --output FILE.vtu\n"
     "                                    the same files as triangles or tetrahedra by part, for a picture\n"
     "  MagFEM3D --capabilities           the version and what this build reads\n"
-    "  these print JSON with \"ok\"; exit code 0 when it is true, else 1\n";
+    "  MagFEM3D --version\n"
+    "  all but --version print JSON with \"ok\"; exit code 0 when it is true, else 1\n";
 
 // Prints a query's JSON; an error is {"ok": false, "error"}.
 int printQuery(const std::function<Json()>& query) {
@@ -109,6 +110,10 @@ int run(const std::vector<std::string>& args) {
     std::cout << std::unitbuf; // the steps' lines reach a program that reads them through a pipe as they come
     endChildrenWithProcess();
     try {
+        if (args.size() == 1 && args[0] == "--version") {
+            std::cout << "MagFEM3D " OMFDM3D_VERSION "\n";
+            return 0;
+        }
         if (args.size() == 1 && args[0] == "--capabilities") return printQuery([] { return capabilities(hooks()); });
         if (args.size() == 2 && args[0] == "--check") return printQuery([&] { return checkMachineCase(fs::u8path(args[1]), hooks()); });
         if (args.size() == 2 && args[0] == "--inspect") return printQuery([&] { return inspectModel(fs::u8path(args[1])); });

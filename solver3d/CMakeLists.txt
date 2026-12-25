@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(OpenMagFDM3D VERSION 0.1.0 LANGUAGES CXX)
+project(OpenMagFDM3D VERSION 2.0.0 LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 include(CTest)
@@ -15,9 +15,8 @@ if(OpenMP_CXX_FOUND)
   target_link_libraries(omfdm3d PUBLIC OpenMP::OpenMP_CXX)
 endif()
 if(MSVC)
-  # The top-level CMakeLists overrides CMAKE_CXX_FLAGS_RELEASE with GCC flags,
-  # so MSVC needs its optimisation switches here. /fp:precise keeps results
-  # reproducible against the reference solutions.
+  # AVX2 as in the 2D solver; /fp:precise keeps results reproducible against
+  # the reference solutions.
   target_compile_options(omfdm3d PUBLIC /utf-8 /fp:precise
     $<$<CONFIG:Release>:/O2;/arch:AVX2> $<$<CONFIG:RelWithDebInfo>:/O2;/arch:AVX2>)
 else()
@@ -40,6 +39,7 @@ target_link_libraries(tet_machine_mesh PRIVATE omfdm3d)
 add_executable(MagFEM3D fem3d_main.cpp)
 target_link_libraries(MagFEM3D PRIVATE omfdm3d)
 target_compile_definitions(MagFEM3D PRIVATE OMFDM3D_VERSION="${PROJECT_VERSION}")
+install(TARGETS MagFEM3D RUNTIME DESTINATION bin)
 if(OpenCV_FOUND)
   # image sections (section_image.h) read their PNG through OpenCV
   foreach(target prism_motor_bench MagFEM3D)
@@ -116,6 +116,8 @@ if(BUILD_TESTING)
   set_tests_properties(solver3d_fem3d_cli PROPERTIES FIXTURES_REQUIRED omfdm3d_case)
   add_test(NAME solver3d_fem3d_cli_rejects COMMAND MagFEM3D ${OMFDM3D_CASE_DIR}/bad.yaml --output ${OMFDM3D_CASE_DIR}/bad-out)
   set_tests_properties(solver3d_fem3d_cli_rejects PROPERTIES FIXTURES_REQUIRED omfdm3d_case PASS_REGULAR_EXPRESSION "Unknown key unknown_key")
+  add_test(NAME solver3d_fem3d_cli_version COMMAND MagFEM3D --version)
+  set_tests_properties(solver3d_fem3d_cli_version PROPERTIES PASS_REGULAR_EXPRESSION "^MagFEM3D ${PROJECT_VERSION}")
   add_test(NAME solver3d_fem3d_cli_check COMMAND MagFEM3D --check ${OMFDM3D_CASE_DIR}/cli.yaml)
   set_tests_properties(solver3d_fem3d_cli_check PROPERTIES FIXTURES_REQUIRED omfdm3d_case PASS_REGULAR_EXPRESSION "\"ok\": true")
 endif()
