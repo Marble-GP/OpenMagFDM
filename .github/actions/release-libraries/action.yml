@@ -1,0 +1,54 @@
+name: Libraries of the solver packages
+description: >
+  Builds the libraries of vcpkg.json (with the 3D feature) for one of the
+  triplets in tools/release/triplets, or takes them from the cache, into
+  vcpkg_installed. vcpkg itself is taken at the baseline of vcpkg.json, so a
+  release does not depend on the day it is built.
+
+inputs:
+  triplet:
+    description: Name of a triplet in tools/release/triplets
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - id: facts
+      shell: bash
+      run: |
+        echo "baseline=$(sed -n 's/.*"builtin-baseline": *"\([0-9a-f]\{40\}\)".*/\1/p' vcpkg.json)" >> "$GITHUB_OUTPUT"
+        # a new compiler makes the finished libraries useless
+        echo "image=${ImageOS:-none}-${ImageVersion:-none}" >> "$GITHUB_OUTPUT"
+
+    - id: cache
+      uses: actions/cache/restore@v6
+      with:
+        path: vcpkg-archives
+        key: release-libraries-${{ inputs.triplet }}-${{ hashFiles('vcpkg.json', 'tools/release/triplets/*.cmake') }}-${{ steps.facts.outputs.image }}
+        restore-keys: |
+          release-libraries-${{ inputs.triplet }}-
+
+    - name: Get vcpkg
+      shell: bash
+      run: |
+        git init -q vcpkg
+        git -C vcpkg fetch -q --depth 1 https://github.com/microsoft/vcpkg ${{ steps.facts.outputs.baseline }}
+        git -C vcpkg checkout -q FETCH_HEAD
+        if [ "$RUNNER_OS" = Windows ]; then ./vcpkg/bootstrap-vcpkg.bat -disableMetrics; else ./vcpkg/bootstrap-vcpkg.sh -disableMetrics; fi
+
+    - name: Build the libraries, or take them from the cache
+      shell: bash
+      run: |
+        mkdir -p vcpkg-archives
+        root=$(cygpath -m "$PWD" 2>/dev/null || pwd)
+        export VCPKG_ROOT="$root/vcpkg" VCPKG_DEFAULT_BINARY_CACHE="$root/vcpkg-archives"
+        ./vcpkg/vcpkg install --x-install-root=vcpkg_installed --x-feature=3d \
+          --triplet=${{ inputs.triplet }} --host-triplet=${{ inputs.triplet }} \
+          --overlay-triplets=tools/release/triplets --clean-buildtrees-after-build
+
+    # at once, not at the end of the job: a failed test must not cost this build
+    - if: steps.cache.outputs.cache-hit != 'true'
+      uses: actions/cache/save@v6
+      with:
+        path: vcpkg-archives
+        key: ${{ steps.cache.outputs.cache-primary-key }}

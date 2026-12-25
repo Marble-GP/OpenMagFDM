@@ -1,6 +1,6 @@
 # OpenMagFDM documentation
 
-Latest release: **v1.8.0**. See the [Changelog](../CHANGELOG.md).
+Latest release: **v2.0.0**. See the [Changelog](../CHANGELOG.md).
 
 ## User and administrator manuals
 
@@ -13,7 +13,7 @@ Latest release: **v1.8.0**. See the [Changelog](../CHANGELOG.md).
 | Shared HTTPS, ownership, storage, metadata, the assistant and upgrades | [Operations](OPERATIONS.md) |
 | Local agent connections over HTTP/stdio | [MCP](MCP_INTEGRATION.md) |
 | Experimental flux/EMF display estimates and repeat-state assumptions | [Flux and EMF filtering](EMF_FILTER.md) |
-| Experimental 3D rotating-machine solver (MagFEM3D) | [3D configuration](CONFIGURATION_3D.md) |
+| Rotating machines in 3D (MagFEM3D) | [3D configuration](CONFIGURATION_3D.md) |
 
 Public interfaces and current manuals use English. User-authored filenames,
 descriptions and configurations may use other languages. Historical records
@@ -31,6 +31,7 @@ retain their original language.
 
 ## Release and development history
 
+- [v2.0.0 release notes](releases/RELEASE_NOTES_v2.0.0.md)
 - [v1.8.0 release notes](releases/RELEASE_NOTES_v1.8.0.md)
 - [v1.7.5 release notes](releases/RELEASE_NOTES_v1.7.5.md)
 - [v1.7.4 release notes](releases/RELEASE_NOTES_v1.7.4.md)

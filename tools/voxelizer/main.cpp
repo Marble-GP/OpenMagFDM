@@ -18,7 +18,7 @@ namespace fs = std::filesystem;
 namespace {
 void help() {
     std::cout <<
-R"(MagVoxelizer 0.1.0 - STEP solid to Cartesian voxel grid
+"MagVoxelizer " OMFDM_VOXELIZER_VERSION R"( - STEP solid to Cartesian voxel grid
 
   MagVoxelizer --input model.step --output NEW_DIRECTORY --pitch-mm 0.5
   MagVoxelizer --input model.stp --output NEW_DIRECTORY --spacing-mm 0.5 0.5 1
@@ -102,7 +102,7 @@ int run(const std::vector<std::string>& args) {
             return args[i];
         };
         if (key == "--help") { help(); return 0; }
-        if (key == "--version") { std::cout << "MagVoxelizer 0.1.0\n"; return 0; }
+        if (key == "--version") { std::cout << "MagVoxelizer " OMFDM_VOXELIZER_VERSION "\n"; return 0; }
         if (key == "--input") input = fs::u8path(next());
         else if (key == "--output") output = fs::u8path(next());
         else if (key == "--material-map") map = fs::u8path(next());

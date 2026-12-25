@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(OpenMagVoxelizer VERSION 0.1.0 LANGUAGES CXX)
+project(OpenMagVoxelizer VERSION 2.0.0 LANGUAGES CXX)
 
 include(CTest)
 # Standalone build: no dependency on the 2D solver, OpenCV, or VTK.
@@ -18,6 +18,7 @@ endif()
 
 add_library(omfdm_voxel_core STATIC voxelizer.cpp section.cpp stl.cpp stl_section.cpp vtk_writer.cpp)
 target_compile_features(omfdm_voxel_core PUBLIC cxx_std_17)
+target_compile_definitions(omfdm_voxel_core PUBLIC OMFDM_VOXELIZER_VERSION="${PROJECT_VERSION}")
 target_include_directories(omfdm_voxel_core SYSTEM PUBLIC ${OpenCASCADE_INCLUDE_DIR})
 target_include_directories(omfdm_voxel_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}
     ${CMAKE_CURRENT_SOURCE_DIR}/../..)

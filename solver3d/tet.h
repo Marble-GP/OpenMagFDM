@@ -81,8 +81,9 @@ struct TetResult {
 TetResult solveTet(const TetModel& model, const MagnetoOptions& options = {}, const NewtonOptions& newton = {});
 
 // The field strength H = dw/dB - M0 of tetrahedron t at flux density B (its law, lamination and magnetisation) [A/m],
-// and the energy density w(B) of its law (without the magnetisation) [J/m^3].
-Vec tetH(const TetModel& model, size_t t, const Vec& B);
+// and the energy density w(B) of its law (without the magnetisation) [J/m^3]. nu: the secant reluctivity along x, y, z
+// (the tensor's diagonal when laminated).
+Vec tetH(const TetModel& model, size_t t, const Vec& B, Vec* nu = nullptr);
 double tetEnergyDensity(const TetModel& model, size_t t, const Vec& B);
 
 // int A . J dV of a winding for the edge values a (all edges): f_w . a with the winding's source vector f_w (exact: A is

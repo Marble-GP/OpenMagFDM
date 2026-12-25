@@ -55,7 +55,7 @@ export async function refreshModel3d(force = false) {
     if (!solver) try { solver = await request(url('/api/fem3d')); } catch { return; }
     const missing = [!solver.gmsh && 'Gmsh (for CAD models and mesh_3d.cad)', !solver.imageSections && 'image sections', !solver.cadSections && 'CAD sections'].filter(Boolean);
     el('model3dSolver').textContent = !solver.available ? `This server has no 3D solver${solver.error ? `: ${solver.error}` : ' (MagFEM3D): put it next to MagFDMsolver or set SOLVER3D_PATH.'}`
-        : `3D solver ${solver.version}${missing.length ? `; not available: ${missing.join(', ')}` : ''}.`;
+        : `3D solver ${solver.version}${missing.length ? `; not available: ${missing.join(', ')}` : ''}.${solver.gmsh ? '' : ' Gmsh is a separate program to install: see the 3D manual under Help & Integrations.'}`;
     if (!solver.available) solver = null;
 }
 

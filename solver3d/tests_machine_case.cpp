@@ -657,7 +657,7 @@ int main(int argc, char** argv) {
             for (double b : {.1, .8, 1.5, 1.9, 2.4}) worst = std::max(worst, std::abs(bh->h(b) / ref.h(b) - 1));
             check(bh && worst < 1e-12, "B-H formula ($H) through a preset is the pure-iron curve", worst, 1e-12);
             check(c.materials[size_t(c.material("coil_A_pos"))].winding && !c.materials[size_t(c.material("air"))].winding, "jz expressions make windings, jz: 0 does not");
-            const auto m0 = c.materials[size_t(c.material("magnet"))].magnetization({.009, 0});
+            const auto m0 = c.materials[size_t(c.material("magnet"))].magnetization({.009, 0, 0});
             check(std::abs(m0[0] - 1 / (4e-7 * kPi * 1.05)) < 1e-6 && m0[1] == 0, "magnetisation M0 = Br / (mu0 mu_r), parallel by default");
             auto with = [&](const std::string& name, const std::string& from, const std::string& to) {
                 std::string t = machineYaml(kPolygons, 1);
@@ -682,9 +682,9 @@ int main(int argc, char** argv) {
                 // the magnet is the linear one with that Br and mu_r (here Br 1, mu_r 1.05)
                 const std::string given = "  magnet: {rgb: [200, 0, 200], mu_r: 1.05, magnetization: {Br: 1.0, pattern: parallel, angle: 0}}";
                 const double mu = 4e-7 * kPi * 1.05, hcb = 1 / mu;
-                const auto ref = c.materials[size_t(c.material("magnet"))].magnetization({.009, .002});
+                const auto ref = c.materials[size_t(c.material("magnet"))].magnetization({.009, .002, 0});
                 const auto same = [&](const CaseMaterial& m) {
-                    const auto v = m.magnetization ? m.magnetization({.009, .002}) : std::array<double, 2>{0, 0};
+                    const auto v = m.magnetization ? m.magnetization({.009, .002, 0}) : Vec{0, 0, 0};
                     return std::abs(m.mur / 1.05 - 1) < 1e-9 && std::abs(m.curveBr - 1) < 1e-12 && std::abs(m.curveHcb / hcb - 1) < 1e-9 &&
                            std::abs(v[0] / ref[0] - 1) < 1e-9 && std::abs(v[1]) < 1e-9 * ref[0] && m.demagnetisation && !m.bh;
                 };

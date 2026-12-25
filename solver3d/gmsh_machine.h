@@ -3,14 +3,16 @@
 #include <string>
 #include <vector>
 #include "core.h"
+#include "profile.h"
 
 // Meshing a whole 3D rotating machine with Gmsh for the tetrahedral path (tet_machine.h). Gmsh is never linked: this
 // writes a .geo script (OpenCASCADE kernel) and runs the user's gmsh executable on it as a separate program, then the
 // .msh file is read (tet_mesh.h).
 //
 // The script imports the solids (a STEP file, or .geo commands that make them), puts them in an air cylinder about the
-// z axis, and adds the sliding surface: a cylinder r = radius in the air gap from the bottom to the top of the air,
-// made of quarter faces per axial segment whose meshes are structured (transfinite): `sectors` equally spaced nodes on
+// z axis, and adds the sliding surface: a surface of revolution through the air gap that divides the air in two, a
+// cylinder for a radial gap, a plane for an axial one, or any line in the (r, z) half plane turned about z. It is made of
+// quarter faces per segment of that line whose meshes are structured (transfinite): `sectors` equally spaced nodes on
 // every ring, rings at the segment ends and evenly between them. All of it is fragmented into one conforming geometry;
 // each part becomes a physical volume, the rest of the air one more, the sliding surface a physical surface.
 namespace omfdm::d3 {
@@ -39,16 +41,19 @@ struct GmshPart {
 struct GmshMachineSpec {
     GmshGeometry geometry;
     std::vector<GmshPart> parts; // every solid in exactly one part
-    // the sliding surface: a cylinder of this radius in the air gap (it must cut no solid)
+    // the sliding surface in the air gap (it must cut no solid), one of: a cylinder of this radius, the plane at this z, or
+    // a line in the (r, z) half plane [m]. The line's ends run on in their direction to the axis or the air's boundary.
     double slidingRadius = 0;
+    double slidingZ = NAN;
+    std::vector<ProfilePoint> slidingProfile;
     int sectors = 360;
-    double axialSize = 0;        // ring spacing target [m]; 0: twice the gap size
+    double ringSize = 0;         // ring spacing target along the line [m]; 0: twice the gap size
     // the air: a cylinder about z; 0 / NaN: the solids' extent plus `padding`
     double airRadius = 0;
     double airZ0 = NAN, airZ1 = NAN;
     double padding = 0;          // [m]; 0: half the solids' largest radius
     // element sizes: gapSize at the sliding surface, growing by (growth - 1) per unit distance from it up to maxSize
-    double gapSize = 0;          // 0: the sliding surface's angular step
+    double gapSize = 0;          // 0: the sliding surface's angular step (at its largest radius within the solids' extent)
     double maxSize = 0;          // 0: 16 gapSize
     double growth = 1.25;
     int curvaturePoints = 12;    // elements per 2 pi on curved faces (Mesh.MeshSizeFromCurvature); 0: off
@@ -58,10 +63,12 @@ struct GmshMachineSpec {
     std::string airName = "air", slidingName = "sliding";
 };
 
-// The sliding surface's ring levels: the air's ends and every solid's axial ends between them (breaks less than a
-// quarter of the ring spacing apart merged into their middle, or into the air's end), each segment split evenly at
-// about axialSize.
-std::vector<double> slidingRings(const GmshMachineSpec& spec, const std::vector<GmshSolid>& solids);
+// The sliding surface's line from boundary to boundary of the air (the axis counts as one).
+std::vector<ProfilePoint> slidingLine(const GmshMachineSpec& spec, const std::vector<GmshSolid>& solids);
+// Its rings (r, z) along that line: the line's points and, between them, the solids' axial ends (where the line runs along
+// z) and the radii of their vertices (where it runs along r; probeGmsh's `details`), those less than a quarter of the ring
+// spacing apart merged; each piece split evenly at about ringSize.
+std::vector<ProfilePoint> slidingRings(const GmshMachineSpec& spec, const std::vector<GmshSolid>& solids);
 
 // About how many tetrahedra the element sizes ask for: the volume over that of a regular tetrahedron of the local size,
 // for the sizes of the gap's field or of the parts (solids with their volumes: probeGmsh's `details`), or the tetrahedra at
@@ -69,7 +76,7 @@ std::vector<double> slidingRings(const GmshMachineSpec& spec, const std::vector<
 // Gmsh's meshes had 0.4 to 1.3 times as many.
 double expectedTetrahedra(const GmshMachineSpec& spec, const std::vector<GmshSolid>& solids);
 
-// The .geo script for the spec (solids from probeGmsh). Checks the parts against the solids and the sliding radius
+// The .geo script for the spec (solids from probeGmsh). Checks the parts against the solids and the sliding surface
 // against the air; the script itself stops Gmsh with an error when a solid is cut (by the sliding surface or another
 // solid) or lies outside the air, or the sliding surface is not found after the fragmentation.
 std::string machineGeo(const GmshMachineSpec& spec, const std::vector<GmshSolid>& solids);

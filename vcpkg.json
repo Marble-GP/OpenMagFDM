@@ -1,11 +1,33 @@
 {
   "name": "openmagfdm",
-  "version": "1.7.2",
+  "version": "2.0.0",
   "dependencies": [
     "eigen3",
-    "opencv4",
-    "yaml-cpp",
-    "tiff"
+    {
+      "name": "opencv4",
+      "default-features": false,
+      "features": [
+        "intrinsics",
+        "jpeg",
+        "png",
+        "thread",
+        "tiff",
+        "webp"
+      ]
+    },
+    "tiff",
+    "yaml-cpp"
   ],
+  "features": {
+    "3d": {
+      "description": "Open CASCADE for the CAD models of the 3D solver (OMFDM_BUILD_3D)",
+      "dependencies": [
+        {
+          "name": "opencascade",
+          "default-features": false
+        }
+      ]
+    }
+  },
   "builtin-baseline": "5d57f5a0a5469a23e005fc79a7c1814ab4fc967e"
 }

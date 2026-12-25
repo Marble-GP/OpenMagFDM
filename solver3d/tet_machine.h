@@ -1,26 +1,31 @@
 #pragma once
 #include <vector>
 #include "prism.h"
+#include "profile.h"
 #include "tet.h"
 
 // Rotating machines meshed in 3D as a whole (tet_mesh.h, tet.h): the rotor turns about the z axis by whole steps of a
 // structured sliding surface in the air gap, as the band of the prism path does in 2D sections.
 namespace omfdm::d3 {
 // The sliding surface: a surface of revolution about the z axis (a cylinder for a radial gap, a plane annulus for an
-// axial gap, a cone, ...) whose triangulation is a structured grid: every ring (circle about z) carries `sectors`
-// equally spaced nodes and the triangulation repeats with every angular step. The rotor side's tetrahedra take the
-// surface's nodes `steps` sectors ahead after a turn by `steps` steps; nothing else of the mesh changes.
+// axial gap, a cone, or several of them joined) whose triangulation is a structured grid: every ring (circle about z)
+// carries `sectors` equally spaced nodes and the triangulation repeats with every angular step. Where the surface meets
+// the axis its ring is the one node there. The rotor side's tetrahedra take the surface's nodes `steps` sectors ahead
+// after a turn by `steps` steps; nothing else of the mesh changes.
 struct SlidingSurface {
     int sectors = 0, rings = 0;
-    std::vector<int> node;  // ring * sectors + sector -> mesh node (sector index counter-clockwise)
+    std::vector<int> node;  // ring * sectors + sector -> mesh node (sector index counter-clockwise; a ring on the axis repeats its node)
     std::vector<int> faces; // its triangles, indices into TetMesh::faces
+    std::vector<ProfileSegment> profile; // its section: the lines between neighbouring rings
+    // The radius of a cylinder about the axis; 0 when the surface is none.
+    double cylinderRadius() const;
     double step() const { return 2 * 3.14159265358979323846 / sectors; }
 };
 
 struct MachineMesh {
     TetMesh mesh;                   // rotor at its initial position
     SlidingSurface sliding;
-    std::vector<int> slidingIndex;  // per node: ring * sectors + sector on the sliding surface, or -1
+    std::vector<int> slidingIndex;  // per node: ring * sectors + sector on the sliding surface (axis: sector 0), or -1
     std::vector<uint8_t> rotorTet;  // per tetrahedron: on the rotor side
     std::vector<uint8_t> rotorNode; // per node: turns with the rotor (the sliding surface's nodes do not)
     std::vector<uint8_t> rotorFace; // per file face: a face of rotor tetrahedra off the sliding surface
@@ -49,6 +54,12 @@ void tetStress(const TetModel& model, size_t t, const Vec& B, double T[3][3]);
 double virtualWorkTorque(const TetModel& model, const std::vector<Vec>& B, const std::vector<double>& psi);
 // psi per node: 1 for r <= r1, 0 for r >= r2, linear in r between (r = distance from the z axis).
 std::vector<double> radialWeight(const TetMesh& mesh, double r1, double r2);
+// The nodes' distances from the sliding surface [m], negative on the stator side (a turn does not change them), and
+// where asked the radius of the surface's nearest point.
+std::vector<double> slidingDistance(const MachineMesh& machine, std::vector<double>* footRadius = nullptr);
+// psi per node from those distances: 0 up to `from`, 1 from `to` on, linear between. For a gap of any shape, from the
+// stator's distance (negative) to the rotor's.
+std::vector<double> gapWeight(const std::vector<double>& distance, double from, double to);
 
 // The prisms of a prism mesh split into three tetrahedra each, conforming. With slideAngle (per section node its angular
 // index on a sliding circle of `sectors` steps, -1 elsewhere) the split repeats with every step round that circle, so

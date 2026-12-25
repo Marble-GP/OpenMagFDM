@@ -1,7 +1,7 @@
-# OpenMagFDM WebUI v1.7.3
+# OpenMagFDM WebUI v2.0.0
 
 The browser editor, image preprocessor, analysis manager and result viewer for
-the OpenMagFDM 2D solver. The packaged executable embeds Node.js 24.22.1.
+the OpenMagFDM 2D and 3D solvers. The packaged executable embeds Node.js 24.22.1.
 For a source checkout, use the version in [`.node-version`](../.node-version).
 
 ## Start

@@ -109,9 +109,9 @@ std::string caseYaml(const std::string& model, int steps, const std::string& sli
       << "variables: {Je: 5.0e6, te0: 0.4, A_slot: \"10*pi/180*(0.014^2 - 0.0105^2)\"}\n"
       << model << "materials:\n"
       << "  air: {mu_r: 1}\n"
-      << (stator ? "  iron: {mu_r: 1000}\n" : "") << "  rotor_iron: {mu_r: 1000}\n"
-      << "  magnet: {mu_r: 1.05, magnetization: {Br: 1.0, pattern: parallel, angle: 0}}\n"
-      << "  coil_A_pos: {jz: \"$Je*cos(" << te << ")\"}\n"
+      << (stator ? "  iron: {mu_r: 1000, calc_force: true}\n" : "") << "  rotor_iron: {mu_r: 1000}\n"
+      << "  magnet: {mu_r: 1.05, magnetization: {Br: 1.0, pattern: parallel, angle: 0}, calc_force: true}\n"
+      << "  coil_A_pos: {jz: \"$Je*cos(" << te << ")\", calc_force: true}\n"
       << "  coil_A_neg: {jz: \"-$Je*cos(" << te << ")\"}\n"
       << "  coil_B_pos: {jz: \"$Je*cos(" << te << " - 2*pi/3)\"}\n"
       << "  coil_B_neg: {jz: \"-$Je*cos(" << te << " - 2*pi/3)\"}\n"
@@ -211,10 +211,18 @@ int main(int argc, char** argv) {
             write(dir / "outer.yaml", y);
             check(run(dir / "outer.yaml", dir / "out-outer") == 0 && readJson(dir / "out-outer" / "fem_report.json")["torque"]["outer_rotor"] == true, "an outer rotor runs");
             const auto outer = csv(dir / "out-outer" / "Torque" / "torque.csv");
-            const size_t last = outer.at(0).size() - 1; // gap_inside_Nm, gap_outside_Nm
-            double d = 0;
-            for (size_t k : {size_t(2), last - 1, last}) d = std::max(d, std::abs(outer[0][k] + rows.at(0)[k]) / std::abs(rows[0][k]));
-            check(d < 1e-6, "outer rotor: the inner rotor's torque with the other sign, also inside and outside the sliding surface", d, 1e-6);
+            const size_t last = outer.at(0).size() - 1; // gap_rotor_side_Nm, gap_stator_side_Nm
+            double d = 0; // the sides of the sliding surface change places
+            for (const auto& [a, b] : {std::pair{size_t(2), size_t(2)}, std::pair{last - 1, last}, std::pair{last, last - 1}})
+                d = std::max(d, std::abs(outer[0][a] + rows.at(0)[b]) / std::abs(rows[0][b]));
+            check(d < 1e-6, "outer rotor: the inner rotor's torque with the other sign, also on either side of the sliding surface", d, 1e-6);
+        }
+        {
+            // torque_radii at the very radii of the parts: the default ramp, whatever the rounding of the nodes' radii
+            write(dir / "radii.yaml", caseYaml("mesh_3d: {msh: machine.msh, rotor: [rotor_iron, magnet], torque_radii: [0.01, 0.0105]}\n", 1));
+            check(run(dir / "radii.yaml", dir / "out-radii") == 0, "torque_radii at the parts' radii runs");
+            const double same = csv(dir / "out-radii" / "Torque" / "torque.csv").at(0)[2] / rows.at(0)[2] - 1;
+            check(std::abs(same) < 1e-9, "torque_radii at the parts' radii: the default's torque", same, 1e-9);
         }
         if (rows.size() == 3 && flux.size() == 3) {
             MagnetoOptions opt;
@@ -275,6 +283,41 @@ int main(int argc, char** argv) {
             check(std::abs(tq - rows[1][2]) < 1e-5 * scaleT, "torque as the tetrahedral model built by hand (/ largest)", std::abs(tq - rows[1][2]) / scaleT, 1e-5);
             check(std::abs(r.coenergy / rows[1][3] - 1) < 1e-6, "co-energy as the model built by hand", r.coenergy / rows[1][3] - 1, 1e-6);
         }
+        { // the calc_force materials' rows: magnet, iron and one coil side; the rest and the boundary in _other
+            const Json& forces = report["forces"];
+            check(forces["bodies"] == Json({"iron", "magnet", "coil_A_pos"}) && forces["other_bodies"].size() == 6 &&
+                      report["warnings"].dump().find("calc_force") == std::string::npos,
+                  "fem_report: the calc_force materials are the bodies, without a warning about them");
+            check(header(dir / "out" / "Forces" / "forces.csv") ==
+                      "step,rotor_angle_deg,body,force_x_N,force_y_N,force_z_N,torque_x_Nm,torque_y_Nm,torque_z_Nm",
+                  "forces.csv columns");
+            std::ifstream f(dir / "out" / "Forces" / "forces.csv");
+            std::string line;
+            std::getline(f, line);
+            std::vector<std::string> order;
+            std::vector<double> magnet, sum(3, 0.0);
+            while (std::getline(f, line)) {
+                std::vector<std::string> cell;
+                std::stringstream s(line);
+                for (std::string v; std::getline(s, v, ',');) cell.push_back(v);
+                order.push_back(cell.at(0) + cell.at(2));
+                const double tz = std::stod(cell.at(8));
+                if (cell[2] == "magnet") magnet.push_back(tz);
+                sum.at(size_t(std::stoi(cell[0]))) += tz;
+            }
+            check(order == std::vector<std::string>{"0iron", "0magnet", "0coil_A_pos", "0_other", "1iron", "1magnet", "1coil_A_pos", "1_other", "2iron", "2magnet",
+                                                    "2coil_A_pos", "2_other"},
+                  "forces.csv: a row per body and step", double(order.size()));
+            double worst = 0, balance = 0, scale = 0;
+            for (size_t i = 0; i < std::min(rows.size(), magnet.size()); ++i) {
+                worst = std::max(worst, std::abs(magnet[i] - rows[i][2]));
+                balance = std::max(balance, std::abs(sum[i]));
+                scale = std::max(scale, std::abs(rows[i][2]));
+            }
+            // (a smooth core under the magnets takes almost no torque: the magnets' is the rotor's)
+            check(magnet.size() == 3 && worst < 3e-2 * scale, "the magnets' torque is the rotor's (/ largest)", worst / scale, 3e-2);
+            check(balance < 1e-9 * scale, "every step's torques add up to zero (/ largest)", balance / scale, 1e-9);
+        }
         {
             check(report["status"] == "ok" && report["exit_code"] == 0 && report["dimension"] == 3, "fem_report: ok, dimension 3");
             check(report["steps"]["sliding_steps_per_step"] == 7 && report["steps"]["solved"] == 3, "fem_report: steps");
@@ -295,11 +338,11 @@ int main(int argc, char** argv) {
             check(header(dir / "out" / "FluxLinkage" / "flux_linkage.csv") == "step,Phi_A,Phi_B,Phi_C", "flux_linkage.csv columns");
             check(header(dir / "out" / "Torque" / "torque.csv") ==
                       "step,rotor_angle_deg,torque_Nm,coenergy_J,energy_J,converged,newton_iterations,cg_iterations,residual,preconditioner_builds,seconds,"
-                      "gap_inside_Nm,gap_outside_Nm",
+                      "gap_rotor_side_Nm,gap_stator_side_Nm",
                   "torque.csv columns");
             // the ramp's two halves average to the whole ramp's torque (the sliding surface lies in the gap's middle)
             const auto t0 = csv(dir / "out" / "Torque" / "torque.csv")[0];
-            check(std::abs(.5 * (t0[11] + t0[12]) / t0[2] - 1) < 1e-9, "the torques inside and outside the sliding surface average to the torque",
+            check(std::abs(.5 * (t0[11] + t0[12]) / t0[2] - 1) < 1e-9, "the torques on the sliding surface's two sides average to the torque",
                   .5 * (t0[11] + t0[12]) / t0[2] - 1, 1e-9);
             const std::string vtu = read(dir / "out" / "Fields" / "step_0001.vtu");
             bool all = true;
@@ -437,7 +480,7 @@ int main(int argc, char** argv) {
             std::string coarse = y.str(), flat = y.str();
             coarse.replace(coarse.find("sectors: 180"), 12, "sectors: 72");
             coarse.replace(coarse.find("angle_deg: 2,"), 13, "angle_deg: 5,");
-            flat.replace(flat.find("sectors: 180"), 12, "sectors: 180, axial_size: 0.005");
+            flat.replace(flat.find("sectors: 180"), 12, "sectors: 180, ring_size: 0.005");
             write(dir / "coarse.yaml", coarse);
             write(dir / "flat.yaml", flat);
             check(run(dir / "coarse.yaml", dir / "out-coarse", true) == 0 && hasWarning(readJson(dir / "out-coarse" / "fem_report.json"), "times the air gap"),
@@ -449,7 +492,7 @@ int main(int argc, char** argv) {
             // the spread depends on the gmsh's mesh (37 % with gmsh 4.15 and Netgen's optimiser, 4.7 % with Ubuntu's 4.14, which
             // has none): its warning comes above 5 %, and only then
             check(hasWarning(flatReport, "badly shaped"), "rings far apart: warns of the shapes");
-            check(hasWarning(flatReport, "inside and outside the sliding surface") == (flatReport["torque"]["relative_gap_spread"].get<double>() > .05),
+            check(hasWarning(flatReport, "side of the sliding surface differ by") == (flatReport["torque"]["relative_gap_spread"].get<double>() > .05),
                   "the torque's spread is told above 5 %, and only then");
             if (!ec && !gmshRelative.empty()) {
                 std::ifstream f(dir / "out-cad" / ".inputs" / "config.yaml");

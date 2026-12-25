@@ -1,4 +1,6 @@
 #pragma once
+#include <algorithm>
+#include <fstream>
 #include <iosfwd>
 #include <set>
 #include "gmsh_machine.h"
@@ -39,12 +41,15 @@ struct CaseMaterial {
     // least 1) and the coercivity curveHcb [A/m] where B = 0 (0 when the curve does not reach it). The magnet is linear.
     bool demagnetisation = false;
     double curveBr = 0, curveHcb = 0;
-    // M0 [A/m] at a point of the section with the rotor at angle 0 (null: no magnet)
-    std::function<std::array<double, 2>(const std::array<double, 2>&)> magnetization;
+    // M0 [A/m] at a point with the rotor at angle 0 (null: no magnet); without a part along z but in a whole 3D model
+    std::function<Vec(const Vec&)> magnetization;
     std::string jz;       // current density along +z [A/m^2]: an expression of $step and $A (the material's section area)
     bool winding = false; // a group of coil sides with its current (jz) and flux linkage
     double stackingFactor = 1;   // laminated iron (MachineMaterial::stackingFactor)
     bool laminateInPlane = true;
+    // the sheets' normal: one direction (z but in a whole 3D model), or the radius (a wound core)
+    enum class Sheets { Flat, Radial } sheets = Sheets::Flat;
+    Vec sheetNormal{0, 0, 1};
     bool calcForce = false;      // report the force on this material (Forces/forces.csv)
     bool air() const { return mur == 1 && !bh && !magnetization && !winding; }
 };
@@ -53,6 +58,28 @@ struct PartRule {
     std::vector<std::pair<std::string, std::string>> match; // part key and value (all must agree)
     std::string material;
 };
+// The forces on bodies of a run (calc_force): every solid is in one body, so a material's row does not depend on which
+// others report theirs. Forces/forces.csv holds the reported ones, and the rest with the boundary summed in _other.
+class ForceTable {
+public:
+    std::vector<std::string> names; // per body
+    std::vector<uint8_t> reported;  // per body: its own row
+    bool any() const { return std::any_of(reported.begin(), reported.end(), [](uint8_t r) { return r != 0; }); }
+    // a material's body on one side of the sliding surface; its index
+    int add(const CaseMaterial& material, bool rotorSide, bool bothSides) {
+        names.push_back(material.name + (bothSides ? (rotorSide ? "@rotor" : "@stator") : ""));
+        reported.push_back(material.calcForce);
+        return int(names.size()) - 1;
+    }
+    void open(const fs::path& output);
+    // one step's rows: the bodies, then what else balances them (other solids, the boundary)
+    void write(int step, double angle, const std::vector<BodyForce>& rows);
+    Json report() const; // fem_report.json's forces
+
+private:
+    std::ofstream csv_;
+};
+
 struct FluxEntry {
     std::string name, a, b; // flux linkage: mean over material a minus mean over material b (either may be empty)
 };
@@ -67,7 +94,7 @@ struct TetCaseSpec {
     std::string sliding = "sliding";  // the sliding surface's physical surface
     std::vector<std::string> natural; // natural (flux-normal) exterior surfaces of a mesh
     CoilOptions coils;
-    double torqueR1 = 0, torqueR2 = 0; // the torque weight falls from 1 to 0 between these radii; 0: the air gap's
+    double torqueR1 = 0, torqueR2 = 0; // cylinders: the torque weight falls from 1 to 0 between these radii; 0: the air gap's
 };
 
 struct MachineCase {

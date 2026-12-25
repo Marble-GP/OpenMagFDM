@@ -3,6 +3,7 @@
 // MagFEM3D. Not part of npm test. Runs the whole-model (CAD) part when Gmsh is found, or fails without it when
 // OMFDM_REQUIRE_GMSH is set.
 // node tests/mcp_3d_smoke.cjs --solver3d ABS_PATH [--solver ABS_PATH]
+// node tests/mcp_3d_smoke.cjs --package DIRECTORY   the unpacked solver and WebUI packages, as a user starts them
 const assert = require('node:assert/strict');
 const fs = require('node:fs/promises');
 const net = require('node:net');
@@ -18,19 +19,24 @@ const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
 async function freePort() { const server = net.createServer(); server.listen(0, '127.0.0.1'); await once(server, 'listening'); const { port } = server.address(); await new Promise(resolve => server.close(resolve)); return port; }
 
 async function main() {
-    const solver3d = argument('--solver3d');
-    if (!solver3d) throw Error('--solver3d is required');
+    const packed = argument('--package'), suffix = process.platform === 'win32' ? '.exe' : '';
+    if (!packed && !argument('--solver3d')) throw Error('--solver3d or --package is required');
     const repo = path.join(__dirname, '..', '..'), temp = await fs.mkdtemp(path.join(await fs.realpath(os.tmpdir()), 'omfdm-mcp3d-')), base = path.join(temp, 'app');
-    await fs.mkdir(path.join(base, 'webui'), { recursive: true });
-    for (const name of ['server.js', 'launcher.js', 'package.json']) await fs.copyFile(path.join(repo, 'webui', name), path.join(base, 'webui', name));
-    for (const name of ['automation', 'helper', 'public']) await fs.cp(path.join(repo, 'webui', name), path.join(base, 'webui', name), { recursive: true });
-    await fs.cp(path.join(repo, 'docs'), path.join(base, 'docs'), { recursive: true, filter: source => !/[\\/]docs[\\/](development|archive)/.test(source) });
-    for (const name of ['sample_config.yaml', 'general_materials.yaml']) await fs.copyFile(path.join(repo, name), path.join(base, name));
+    const solver3d = path.resolve(packed ? path.join(base, `MagFEM3D${suffix}`) : argument('--solver3d'));
+    if (packed) await fs.cp(path.resolve(packed), base, { recursive: true });
+    else {
+        await fs.mkdir(path.join(base, 'webui'), { recursive: true });
+        for (const name of ['server.js', 'launcher.js', 'package.json']) await fs.copyFile(path.join(repo, 'webui', name), path.join(base, 'webui', name));
+        for (const name of ['automation', 'helper', 'public']) await fs.cp(path.join(repo, 'webui', name), path.join(base, 'webui', name), { recursive: true });
+        await fs.cp(path.join(repo, 'docs'), path.join(base, 'docs'), { recursive: true, filter: source => !/[\\/]docs[\\/](development|archive)/.test(source) });
+        for (const name of ['sample_config.yaml', 'general_materials.yaml']) await fs.copyFile(path.join(repo, name), path.join(base, name));
+    }
     const port = await freePort(), mcpPort = await freePort(), home = path.join(temp, 'home');
-    const env = { ...process.env, PORT: String(port), HOME: home, LOCALAPPDATA: home, NODE_PATH: path.join(repo, 'webui', 'node_modules'), OPENMAGFDM_NO_LISTEN: '0', OPENMAGFDM_SKIP_INIT: '0',
-        OMP_NUM_THREADS: '4', SOLVER3D_PATH: path.resolve(solver3d), SOLVER_PATH: path.resolve(argument('--solver') || solver3d) };
+    const env = { ...process.env, PORT: String(port), HOME: home, LOCALAPPDATA: home, OPENMAGFDM_NO_LISTEN: '0', OPENMAGFDM_SKIP_INIT: '0', OMP_NUM_THREADS: '4' };
+    if (packed) for (const name of ['SOLVER_PATH', 'SOLVER3D_PATH', 'NODE_PATH', 'LD_LIBRARY_PATH', 'DYLD_LIBRARY_PATH']) delete env[name];
+    else Object.assign(env, { NODE_PATH: path.join(repo, 'webui', 'node_modules'), SOLVER3D_PATH: solver3d, SOLVER_PATH: path.resolve(argument('--solver') || solver3d) });
     let output = '';
-    const server = spawn(process.execPath, [path.join(base, 'webui', 'launcher.js'), '--no-console'], { cwd: base, env, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    const server = spawn(packed ? path.join(base, `webui-server${suffix}`) : process.execPath, [...(packed ? [] : [path.join(base, 'webui', 'launcher.js')]), '--no-console'], { cwd: base, env, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
     for (const stream of [server.stdout, server.stderr]) stream.on('data', data => { output = (output + data).slice(-65536); });
     const url = `http://127.0.0.1:${port}`;
     let cookie = '', csrf = '', client;
@@ -54,7 +60,8 @@ async function main() {
     };
     const save = async (id, content, tool = id.startsWith('models/') ? 'model_write' : 'yaml_write', expectedRevision = null) => { const { revision } = await call(tool, { id, content, expectedRevision }); return { id, revision }; };
     try {
-        const deadline = Date.now() + 30000;
+        // long: Rosetta 2 translates an x64 package at its first launch
+        const deadline = Date.now() + 180000;
         let code;
         while (!(code = /MCP management pairing code: ([A-Za-z0-9_-]+)/.exec(output)?.[1])) { if (server.exitCode !== null || Date.now() > deadline) throw Error(`The server did not start: ${output.slice(-2000)}`); await delay(100); }
         csrf = (await admin('/api/mcp/pair', 'POST', { code })).csrf;
@@ -129,7 +136,7 @@ async function main() {
         assert.equal((await finished(jobId)).status, 'cancelled');
 
         // ---- a whole 3D model from a CAD file
-        const { gmsh } = JSON.parse(execFileSync(path.resolve(solver3d), ['--capabilities'], { encoding: 'utf8', windowsHide: true }));
+        const { gmsh } = JSON.parse(execFileSync(solver3d, ['--capabilities'], { encoding: 'utf8', windowsHide: true }));
         assert.equal(status.solver3d.gmsh, Boolean(gmsh));
         if (process.env.OMFDM_REQUIRE_GMSH) assert.ok(gmsh, 'Gmsh was not found');
         if (gmsh) {

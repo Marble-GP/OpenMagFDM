@@ -363,7 +363,7 @@ nlohmann::json describeModel(const Model& model) {
 nlohmann::json describeGrid(const Model& model, const Grid& g, const Options& o) {
     auto j = describeModel(model);
     j["schema"] = "openmagfdm.voxel-grid/1";
-    j["tool_version"] = "0.1.0";
+    j["tool_version"] = OMFDM_VOXELIZER_VERSION;
     j["sampling"] = "cell-center";
     j["index_order"] = "x + nx * (y + ny * z)";
     j["origin_m"] = meters(g.originMm);

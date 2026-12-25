@@ -1,14 +1,29 @@
 # OpenMagFDM
 
-OpenMagFDM is a 2D magnetic field analysis tool. RGB images define material
-regions, a C++17 finite difference solver (or, on request, an image-based finite
-element solver) performs the calculation, and a WebUI
+OpenMagFDM is a magnetic field analysis tool for 2D models and for rotating
+machines in 3D. In 2D, RGB images define material regions, and a C++17 finite
+difference solver (or, on request, an image-based finite element solver) performs
+the calculation. In 3D, a finite element solver works on an extruded machine section
+or on a whole CAD model. A WebUI
 provides configuration editing, image preprocessing and result visualization.
-It supports Cartesian and polar coordinates, nonlinear B-H materials,
-permanent magnets, and transient analyses with prescribed motion.
+It supports nonlinear B-H materials, permanent magnets, and transient analyses with
+prescribed motion.
 
-**Latest release: v1.8.0** · [Release notes](docs/releases/RELEASE_NOTES_v1.8.0.md) ·
+**Latest release: v2.0.0** · [Release notes](docs/releases/RELEASE_NOTES_v2.0.0.md) ·
 [Changelog](CHANGELOG.md) · [Documentation](docs/README.md)
+
+## v2.0.0
+
+The solver packages contain a 3D solver, `MagFEM3D`, for rotating machines: torque
+over the rotor's turn, forces, flux linkage and field output, with nonlinear iron,
+permanent magnets and windings. The WebUI writes, checks and runs 3D analyses and
+draws models, meshes and fields in the page 3D View. Every material with
+`calc_force` now gets a force in 2D, also where it touches other bodies or the
+boundary. Each page of the WebUI has its own address and one look, the Jobs page
+shows progress and remaining time, and an optional assistant answers questions
+and works with configurations and results. The Linux and macOS packages no longer
+need OpenCV or other libraries to be installed.
+See the [v2.0.0 release notes](docs/releases/RELEASE_NOTES_v2.0.0.md).
 
 ## v1.8.0
 
@@ -68,8 +83,8 @@ password prompts, job administration and stop/restart commands are included.
 See the [CLI manual](docs/CLI.md) for all arguments.
 
 Existing 2D YAML files and results remain compatible. Packaged WebUI binaries
-embed **Node.js 24.22.1**. Experimental GPU rendering and the separate 3D solver
-are excluded from the stable release packages.
+embed **Node.js 24.22.1**. Experimental GPU rendering is excluded from the release
+packages.
 
 ## Download and start
 
@@ -82,8 +97,15 @@ Download packages from [GitHub Releases](https://github.com/Marble-GP/OpenMagFDM
 | macOS | Install the arm64 solver and WebUI together. The current WebUI archive is Intel x64 and requires Rosetta 2 on Apple Silicon. |
 
 The packaged WebUI does not require a separate Node.js installation. WebUI-only
-archives do not include the C++ solver. Retain the solver's runtime libraries;
-the Windows solver also requires an AVX2-capable CPU.
+archives do not include the C++ solvers. Keep the files of the solver package
+together: on Linux and macOS the folder `lib` belongs to the programs, on Windows the
+DLLs beside them. The solvers for Windows and Linux require an AVX2-capable CPU; the
+Linux package runs on Ubuntu 22.04, Debian 12 and newer systems (glibc 2.35), the macOS
+package on macOS 13.5 and later.
+
+Whole CAD models in 3D also need [Gmsh](docs/CONFIGURATION_3D.md#gmsh), a separate
+program that you install yourself. 2D analyses and 3D analyses of a machine section
+work without it.
 
 Open `http://localhost:3000`. Local mode requires no WebUI login.
 The server terminal accepts commands after startup:
@@ -122,8 +144,7 @@ its absolute path in **Help & Integrations**, section **This server**, and resta
 
 ## Assistant
 
-The WebUI of the current source (newer than v1.8.0) has an assistant at the right
-edge of every page. Ask it about OpenMagFDM, let it write or change a YAML configuration,
+The WebUI has an assistant at the right edge of every page. Ask it about OpenMagFDM, let it write or change a YAML configuration,
 or have it run an analysis and read the results. Questions can be in English or
 Japanese.
 
@@ -146,6 +167,7 @@ See [Operations](docs/OPERATIONS.md#assistant).
 | Topic | Manual |
 |---|---|
 | YAML, materials, formulas, boundaries and output | [Configuration](docs/CONFIGURATION.md) |
+| Rotating machines in 3D | [3D configuration](docs/CONFIGURATION_3D.md) |
 | Resident console, administration, startup flags and standalone solver | [CLI](docs/CLI.md) |
 | HTTP authentication, files, jobs, fields, images and backups | [REST API](docs/REST_API.md) |
 | HTTPS sharing, storage, ownership, the assistant, upgrades and backups | [Operations](docs/OPERATIONS.md) |
@@ -158,6 +180,9 @@ See [Operations](docs/OPERATIONS.md#assistant).
 - Cartesian/polar domains, periodic/anti-periodic boundaries and prescribed magnetization.
 - Nonlinear B-H materials, Newton-Krylov, AMGCL, OpenMP and optional domain decomposition.
 - Transient prescribed rotation/motion, flux linkage, force and torque evaluation.
+- Rotating machines in 3D from polygon sections, label images, CAD sections or whole CAD
+  models, with radial, axial or conical air gaps, sector models, skew, end windings and
+  laminated cores.
 - TIFF/CSV field output, distribution/time-series plots and Az field lines without input images.
 - Shared WebUI/REST/MCP job management, frozen inputs and revision-checked mutations.
 - Per-workspace file limits, account ownership and explicit HTTPS sharing.
@@ -189,18 +214,25 @@ npm ci
 npm start
 ```
 
-The C++ solver depends on Eigen3, OpenCV, yaml-cpp and libtiff. Use Visual Studio
+The C++ solvers depend on Eigen3, OpenCV, yaml-cpp and libtiff. Use Visual Studio
 and vcpkg on Windows, or native development packages on Linux/macOS.
-AMGCL and tinyexpr are included in the source tree.
+AMGCL and tinyexpr are included in the source tree. `-DOMFDM_BUILD_3D=ON` adds the 3D
+solver, which reads CAD models with Open CASCADE 7.6 or newer
+(`-DOMFDM_BUILD_VOXELIZER=OFF` builds it without them).
 
 ```text
-cmake -B build -DCMAKE_BUILD_TYPE=Release
+cmake -B build -DCMAKE_BUILD_TYPE=Release -DOMFDM_BUILD_3D=ON
 cmake --build build --config Release
 ctest --test-dir build -C Release --output-on-failure
 ```
 
-Standalone usage is `MagFDMsolver <config.yaml> <image.png> [output_folder]`.
-See [CLI](docs/CLI.md#10-standalone-2d-solver) and [Configuration](docs/CONFIGURATION.md).
+The programs are built for the processor of the computer. For other computers, name a
+processor that they have, for example `-DOMFDM_ARCH_FLAGS=-march=x86-64-v3`.
+
+Standalone usage is `MagFDMsolver <config.yaml> <image.png> [output_folder]` in 2D and
+`MagFEM3D <config.yaml> --output <folder>` in 3D.
+See [CLI](docs/CLI.md#10-standalone-2d-solver), [Configuration](docs/CONFIGURATION.md)
+and [3D configuration](docs/CONFIGURATION_3D.md).
 Output defaults to double-precision TIFF with asynchronous writing; CSV remains available.
 
 ## Development and support
@@ -212,4 +244,6 @@ archived historical records retain their original language.
 
 Report problems through [GitHub Issues](https://github.com/Marble-GP/OpenMagFDM/issues)
 with version, OS and reproduction steps. Remove credentials from shared logs/configurations.
-Dependency licenses are included with their source and vendor files.
+Dependency licenses are included with their source and vendor files, and in the folder
+`licences` of the solver packages. The packages contain Open CASCADE Technology (LGPL 2.1)
+as separate shared libraries; its source is offered beside them on the release page.

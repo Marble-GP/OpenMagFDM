@@ -100,11 +100,12 @@ int main(int argc, char** argv) {
         spec.parts = {{"rotor", {1}, 0}, {"magnet", {2}, 0}, {"stator", {3}, .002}};
         spec.slidingRadius = .01025;
         spec.sectors = 360;
-        spec.axialSize = .002;
+        spec.ringSize = .002;
         {
             // air: padding half the radius (10 mm) round the solids; the stator's ends lie within a quarter ring step of
             // the rotor's and merge into their middle
-            const std::vector<double> z = slidingRings(spec, solids);
+            std::vector<double> z;
+            for (const ProfilePoint& p : slidingRings(spec, solids)) z.push_back(p[1]);
             bool has0 = false, has1 = false, hasStator = false;
             double hmin = 1, hmax = 0;
             for (size_t i = 0; i < z.size(); ++i) {
@@ -118,15 +119,15 @@ int main(int argc, char** argv) {
             }
             check(z.front() == -.01 && std::abs(z.back() - .02) < 1e-15, "rings from the air's bottom to its top", z.front() * 1e3);
             check(has0 && has1 && !hasStator, "rings at the solids' ends, close ones merged");
-            check(hmin > 1.4e-3 && hmax < 2.6e-3, "ring spacing near axialSize", hmax / hmin);
+            check(hmin > 1.4e-3 && hmax < 2.6e-3, "ring spacing near ringSize", hmax / hmin);
             spec.airZ0 = .00005; // within a quarter step of the rotor's bottom: the air's end stays
-            check(slidingRings(spec, solids).front() == .00005 && slidingRings(spec, solids)[1] > .001, "the air's end kept in its cluster");
+            check(slidingRings(spec, solids).front()[1] == .00005 && slidingRings(spec, solids)[1][1] > .001, "the air's end kept in its cluster");
             spec.airZ0 = NAN;
             const std::string geo = machineGeo(spec, solids);
             check(contains(geo, "Physical Volume(\"rotor\") = {1};") && contains(geo, "Physical Volume(\"stator\") = {3};") &&
                       contains(geo, "Physical Volume(\"air\") = air();") && contains(geo, "Physical Surface(\"sliding\") = sf();"),
                   "physical groups per part, the air and the sliding surface");
-            check(contains(geo, "S = 360;") && contains(geo, "Transfinite Surface{sf(i)};") && contains(geo, "Field[2] = Constant;"),
+            check(contains(geo, "S = 360;") && contains(geo, "Transfinite Surface{ss(i)} = {ends(n), other(m), other(1-m), ends(1-n)};") && contains(geo, "Field[2] = Constant;"),
                   "structured sliding faces and the part's size rule");
         }
         {
@@ -142,14 +143,56 @@ int main(int argc, char** argv) {
             s.gapSize = s.maxSize = .0005;
             check(std::abs(expectedTetrahedra(s, solids) / count - 8) < 1e-8, "expected tetrahedra: half the size", expectedTetrahedra(s, solids) / count);
             s.gapSize = s.maxSize = .001;
-            s.axialSize = 1e-7;
+            s.ringSize = 1e-7;
             check(std::abs(expectedTetrahedra(s, solids) / (4. * s.sectors * .03 / 1e-7) - 1) < 1e-9, "expected tetrahedra: a fine sliding surface", expectedTetrahedra(s, solids));
-            s.axialSize = 0;
+            s.ringSize = 0;
             s.parts[1].size = .00001;
             std::vector<GmshSolid> sized = solids;
             sized[1].volume = 1e-6;
             const double part = 1e-6 * 6 * std::sqrt(2.) / 1e-15;
             check(std::abs(expectedTetrahedra(s, sized) / part - 1) < 1e-9, "expected tetrahedra: a part's own size", expectedTetrahedra(s, sized) / part);
+        }
+        {
+            // sliding surfaces of other shapes: the air reaches from -10 to 20 mm along z and to r = sqrt(2) 20 + 10 mm
+            const double R = std::hypot(.02, .02) + .5 * std::hypot(.02, .02);
+            const auto line = [&](const std::vector<ProfilePoint>& profile, double z = NAN) {
+                GmshMachineSpec s = spec;
+                s.slidingRadius = 0;
+                s.slidingZ = z;
+                s.slidingProfile = profile;
+                s.airRadius = R;
+                s.airZ0 = -.01;
+                s.airZ1 = .02;
+                return slidingLine(s, solids);
+            };
+            const auto same = [](const std::vector<ProfilePoint>& a, const std::vector<ProfilePoint>& b) {
+                bool ok = a.size() == b.size();
+                for (size_t i = 0; ok && i < a.size(); ++i) ok = std::hypot(a[i][0] - b[i][0], a[i][1] - b[i][1]) < 1e-12;
+                return ok;
+            };
+            check(same(line({}, .012), {{0, .012}, {R, .012}}), "a plane from the axis to the air's side");
+            check(same(line({{.01, 0}, {.011, .001}}), {{0, -.01}, {.03, .02}}), "a cone's line runs on to the air's bottom and top");
+            check(same(line({{.004, .015}, {.004, .012}, {.012, .012}, {.012, -.002}, {.003, -.002}}), {{.004, .02}, {.004, .012}, {.012, .012}, {.012, -.002}, {0, -.002}}),
+                  "a line round a rotor: its corners stay, its ends run on");
+            refuses("a line that crosses itself", "crosses or touches itself", [&] { line({{.01, .015}, {.01, 0}, {.02, 0}, {.02, .01}, {.005, .01}}); });
+            refuses("a line folded back", "crosses or touches itself", [&] { line({{.01, .012}, {.02, .012}, {.015, .012}}); });
+            refuses("a line with a corner on the axis", "only its ends may meet", [&] { line({{.01, .012}, {0, .012}, {.01, 0}}); });
+            refuses("a plane beyond the air", "inside the air", [&] { line({}, .03); });
+            refuses("a plane and a radius", "one of them", [&] {
+                GmshMachineSpec s = spec;
+                s.slidingZ = .012;
+                slidingLine(s, solids);
+            });
+            // rings along r: at the solids' vertex radii, the size a step of the largest solid's rim
+            GmshMachineSpec s = spec;
+            s.slidingRadius = 0;
+            s.slidingZ = .012;
+            std::vector<GmshSolid> detailed = solids;
+            detailed[0].vertexR0 = detailed[0].vertexR1 = .008;
+            const auto rings = slidingRings(s, detailed);
+            check(rings.front()[0] == 0 && std::any_of(rings.begin(), rings.end(), [](const ProfilePoint& p) { return std::abs(p[0] - .008) < 1e-12; }) &&
+                      std::all_of(rings.begin(), rings.end(), [](const ProfilePoint& p) { return p[1] == .012; }),
+                  "a plane's rings: from the axis, one at the rotor's edge", double(rings.size()));
         }
         check(runCommand("exit 3", 0) == 3 && runCommand("exit 3", 1) == 3 && runCommand("exit 0", 1) == 0, "a command's exit code, with and without a memory limit");
         refuses("a solid in no part", "is in no part", [&] {
@@ -206,6 +249,24 @@ int main(int argc, char** argv) {
             const ScopedEnvironment limit("OMFDM_MAX_MEMORY_GB", "0.5");
             refuses("a Gmsh that just ends under a memory limit: the limit and the last lines", "if it needs more\n  reading\n  OpenBLAS threads: 1", run);
         }
+#ifdef _WIN32
+        {
+            // a program that writes only into the log file it is given, as gmsh.info's Gmsh 4.15.2 does: any.geo -log NAME
+            const fs::path quiet = fs::absolute(work / "quiet.cmd");
+            std::ofstream(quiet) << "@echo off\necho OMFDM solid 1 0 0 0 1 2 3 > %3\necho Error   : said in the log only>> %3\nexit /b %QUIET_EXIT%\n";
+            const auto run = [&] { runGmsh(quiet, work, {"any.geo"}, "quiet.log"); };
+            {
+                const ScopedEnvironment fails("QUIET_EXIT", "1");
+                refuses("a Gmsh with nothing in its output: the error of its log file", "said in the log only", run);
+            }
+            const ScopedEnvironment ends("QUIET_EXIT", "0");
+            run();
+            std::ifstream in(work / "quiet.log");
+            std::string first;
+            std::getline(in, first);
+            check(first.rfind("OMFDM solid 1 0 0 0 1 2 3", 0) == 0 && !fs::exists(work / "quiet.log.own"), "a Gmsh with nothing in its output: one log, with its lines");
+        }
+#endif
 
         // with gmsh: the test machine
         const fs::path gmsh = testGmsh();

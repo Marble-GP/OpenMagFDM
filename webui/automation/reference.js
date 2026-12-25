@@ -104,7 +104,8 @@ function cadTemplate() {
     return {
         content: `# Starter for a whole 3D model (tetrahedra by Gmsh): skewed rotors, end windings, shapes that change along z.
 # 1. Upload the STEP file (transfer_begin kind model, transfer_append, model_import). 2. model_inspect lists its solids by
-# number with their extents: fill in parts, rotor and the sliding surface's radius (inside the air gap, through no solid).
+# number with their extents: fill in parts, rotor and the sliding surface (inside the air gap, through no solid): radius for a
+# radial gap, z for an axial gap, profile: [[r, z], ...] for any other. Magnets of an axial gap: pattern axial_array.
 # 3. analysis_check, then analysis_start with meshOnly true. A finished Gmsh mesh takes msh: models/NAME.msh instead of cad and
 # parts (see config_reference, document 3d, section Whole 3D models).
 dimension: 3
