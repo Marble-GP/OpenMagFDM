@@ -188,13 +188,31 @@ int main(int argc, char** argv) {
             machineGeo(s, solids);
         });
 
+        const fs::path work = fs::path(argc > 1 ? argv[1] : "test-artifacts") / "gmsh_machine";
+        fs::create_directories(work);
+        {
+            // a program that ends without an error line, as Gmsh does when one of its libraries gives up
+#ifdef _WIN32
+            const fs::path ends = fs::absolute(work / "ends.cmd");
+            std::ofstream(ends) << "@echo off\necho reading\necho OpenBLAS threads: %OPENBLAS_NUM_THREADS%\nexit /b 3\n";
+#else
+            const fs::path ends = fs::absolute(work / "ends.sh");
+            std::ofstream(ends) << "#!/bin/sh\necho reading\necho \"OpenBLAS threads: $OPENBLAS_NUM_THREADS\"\nexit 3\n";
+            fs::permissions(ends, fs::perms::owner_all);
+#endif
+            const auto run = [&] { runGmsh(ends, work, {"any.geo"}, "ends.log"); };
+            refuses("a Gmsh that just ends: the exit code", "gmsh failed (exit 3", run);
+            refuses("a Gmsh that just ends: the log's last lines, OpenBLAS with one thread", "\n  reading\n  OpenBLAS threads: 1", run);
+            const ScopedEnvironment limit("OMFDM_MAX_MEMORY_GB", "0.5");
+            refuses("a Gmsh that just ends under a memory limit: the limit and the last lines", "if it needs more\n  reading\n  OpenBLAS threads: 1", run);
+        }
+
         // with gmsh: the test machine
         const fs::path gmsh = testGmsh();
         if (gmsh.empty()) {
             std::cout << "  gmsh not found (OMFDM_GMSH, PATH, FreeCAD): meshing skipped\n";
         } else {
             std::cout << "gmsh: " << gmsh.u8string() << '\n';
-            const fs::path work = fs::path(argc > 1 ? argv[1] : "test-artifacts") / "gmsh_machine";
             GmshMachineSpec m;
             m.geometry.script = kTestMachine;
             m.parts = {{"rotor", {1}, 0}, {"magnet0", {2}, 0}, {"magnet1", {3}, 0}, {"stator", {4}, 0}};
