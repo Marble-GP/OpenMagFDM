@@ -3,7 +3,7 @@
 All notable user-facing changes are summarized here. Detailed technical
 investigations remain under `docs/archive/research/`.
 
-## 2.0.0 — unreleased
+## 2.0.0 — 2026-12-25
 
 - 3D: the solver `MagFEM3D` for rotating machines is a part of the solver packages
   for Windows, Linux and macOS: machine sections (polygons, label images, STEP or STL
