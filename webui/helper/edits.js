@@ -8,10 +8,13 @@ const MAX_EDITS = 100, MAX_LENGTH = 100 * 1024;
 // A number that is not changed stays as it is written: 0.1e-3, not 1e-4.
 const asWritten = tags => tags.map(tag => ['tag:yaml.org,2002:int', 'tag:yaml.org,2002:float'].includes(tag.tag) ? { ...tag, stringify: (node, ...rest) => node.source ?? tag.stringify(node, ...rest) } : tag);
 
-// 'transient.slides.0.angle_deg' or 'transient.slides[0].angle_deg'
+// 'transient.slides.0.angle_deg' or 'transient.slides[0].angle_deg'; a key in quotation marks may have dots:
+// 'materials."steel_1.5".mu_r' or 'materials["steel_1.5"].mu_r'
+const QUOTED = /\[\s*(["'])(.*?)\1\s*\]|(?<=^|\.)\s*(["'])(.*?)\3\s*(?=[.[]|$)/g;
 function keysOf(path) {
     if (typeof path !== 'string' || !path.trim() || path.length > 500) throw error('A path names a value, such as mesh.dx');
-    const keys = path.trim().replace(/^\$?\.|\.$/g, '').replace(/\[(\d+)\]/g, '.$1').split('.').map(key => key.trim().replace(/^(["'])(.*)\1$/, '$2'));
+    const quoted = [], marked = path.trim().replace(QUOTED, (_, bracket, inside, mark, plain) => `${bracket ? '.' : ''}\0${quoted.push(inside ?? plain) - 1}\0`);
+    const keys = marked.replace(/^\$?\.|\.$/g, '').replace(/\[(\d+)\]/g, '.$1').split('.').map(key => { const [, at] = /^\0(\d+)\0$/.exec(key.trim()) ?? []; return at === undefined ? key.trim() : quoted[at]; });
     if (keys.some(key => !key) || keys.length > 12) throw error(`${path} is no path; write it as materials.iron.mu_r`);
     return keys;
 }
@@ -117,9 +120,9 @@ function changes(before, after, around = 2) {
     if (shown.at(-1)?.sign === '…') shown.pop();
     return shown;
 }
-// edits: [{path, value}]; remove: [path], which must be there; drop: [path], which need not. Numbers in
-// all paths count the entries of a list as it was before. Returns the new text.
-function applyEdits(given, { edits = [], remove = [], drop = [] } = {}) {
+// edits: [{path, value}]; remove: [path], which must be there; drop: [path], which need not: absent gets those that are
+// not. Numbers in all paths count the entries of a list as it was before. Returns the new text.
+function applyEdits(given, { edits = [], remove = [], drop = [], absent = [] } = {}) {
     // The line ends of the file stay as they are; the library would leave some of them inside its comments.
     const windows = /\r\n/.test(given), text = given.replace(/\r\n/g, '\n');
     if (edits.length + remove.length + drop.length > MAX_EDITS) throw error(`At most ${MAX_EDITS} changes at once`);
@@ -128,7 +131,7 @@ function applyEdits(given, { edits = [], remove = [], drop = [] } = {}) {
     const targets = edits.map(({ path }) => keysOf(path)), entries = new Map();
     for (const path of [...remove, ...drop]) {
         const names = keysOf(path), keys = present(document, names);
-        if (!document.hasIn(keys)) { if (remove.includes(path)) throw error(`${path} is not there and cannot be removed`); continue; }
+        if (!document.hasIn(keys)) { if (remove.includes(path)) throw error(`${path} is not there and cannot be removed`); absent.push(path); continue; }
         const list = document.getIn(keys.slice(0, -1), true), at = keys.at(-1);
         if (!YAML.isSeq(list)) document.deleteIn(keys);
         // An entry that is written anew keeps its place; the others go last, as those behind them move up.

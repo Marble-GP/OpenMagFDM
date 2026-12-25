@@ -105,9 +105,14 @@ function outlineOf(yaml) {
     const names = value => Object.keys(isMap(value) ? value : {}).slice(0, 20).join(', ');
     return `The open file is a ${document.dimension === 3 ? '3D' : '2D'} model. Its parts: ${names(document)}.${isMap(document.materials) ? ` Its materials: ${names(document.materials)}.` : ''}`.slice(0, 600);
 }
-// The end of the text repeats itself ten times over: the model is caught in a loop.
+// The end of the text repeats itself ten times over: the model is caught in a loop. A line of one sign, such as the rule
+// above a part of a file or a table, is longer than that only in a loop.
+const RULE = 400;
 function stuck(text) {
-    const tail = text.slice(-3000);
+    const tail = text.slice(-3000), sign = tail.at(-1);
+    let run = 0;
+    while (run < tail.length && tail[tail.length - 1 - run] === sign) run++;
+    if (run >= 80 && run < RULE) return false;
     for (let period = 8; period * 10 <= tail.length; period++) {
         let k = tail.length - 1;
         const end = tail.length - period * 9;

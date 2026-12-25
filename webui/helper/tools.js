@@ -127,8 +127,8 @@ const TOOLS = [
             const from = turn.given || turn.drafted ? 'draft' : start;
             if (from === 'file' && !CONFIG.safeParse(file).success) throw error('INVALID_INPUT', 'file names the configuration to start from, configs/NAME.yaml');
             const before = from === 'draft' ? conversation.draft : from === 'empty' ? '' : STARTERS.includes(from) ? starter(from) : await wholeText(call, file);
-            const values = edits.map(({ path, value }) => ({ path, value: unquoted(value) }));
-            const content = applyEdits(before, { edits: values.filter(({ value }) => value !== null), drop: values.filter(({ value }) => value === null).map(({ path }) => path) });
+            const values = edits.map(({ path, value }) => ({ path, value: unquoted(value) })), absent = [];
+            const content = applyEdits(before, { edits: values.filter(({ value }) => value !== null), drop: values.filter(({ value }) => value === null).map(({ path }) => path), absent });
             const { three, part3d, problems } = problemsOf(content);
             conversation.draft = content;
             conversation.saved = false;
@@ -139,7 +139,7 @@ const TOOLS = [
             const missing3d = [];
             for (const { id } of three ? core.inspect(content, schema, jsYaml).summary.modelFiles : []) if (!await current(call, id).catch(() => true)) missing3d.push(`${id} is not in the workspace${id === EXAMPLE.id ? '; example_section_save stores it' : ': the user has to add it'}`);
             // The model knows what it wrote; it gets the text only when it has not seen the rest.
-            return { problems: [...problems, ...solver, ...doubtsOf(values)], ...(part3d ? { note: `${ONLY_3D.filter(key => new RegExp(`^${key}:`, 'm').test(content)).join(', ')}: only for 3D models. For a 2D model remove them and set coordinate_system, mesh and materials` } : {}), ...(missing3d.length ? { files: missing3d } : {}), ...(from === 'draft' || from === 'empty' ? {} : { yaml: content }), shown: conversation.origin ? 'The user sees the change and decides about it. Do not write it again.' : 'The user sees the whole draft, with a button that saves it. Do not write it again.' };
+            return { problems: [...problems, ...solver, ...doubtsOf(values)], ...(absent.length ? { notThere: `Nothing was removed at ${absent.join(', ')}: there is no such key` } : {}), ...(part3d ? { note: `${ONLY_3D.filter(key => new RegExp(`^${key}:`, 'm').test(content)).join(', ')}: only for 3D models. For a 2D model remove them and set coordinate_system, mesh and materials` } : {}), ...(missing3d.length ? { files: missing3d } : {}), ...(from === 'draft' || from === 'empty' ? {} : { yaml: content }), shown: conversation.origin ? 'The user sees the change and decides about it. Do not write it again.' : 'The user sees the whole draft, with a button that saves it. Do not write it again.' };
         }
     },
     {

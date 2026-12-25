@@ -453,7 +453,14 @@ test('edits change values and keep the rest', () => {
     assert.equal(applyEdits('a: 1\nb: 2\n', { remove: ['a'] }), 'b: 2\n');
     assert.equal(applyEdits('left: 3\n', { edits: [{ path: 'left.type', value: 'neumann' }] }), 'left:\n  type: neumann\n');
     for (const edits of [[{ path: 'x.3', value: 1 }], [{ path: 'x.y', value: 1 }], [{ path: ' ', value: 1 }], [{ path: 'a..b', value: 1 }]]) assert.throws(() => applyEdits('x: [1]\n', { edits }), { code: 'INVALID_INPUT' });
-    assert.equal(applyEdits('a: 1\nb: 2\n', { drop: ['a', 'x.y'] }), 'b: 2\n');
+    const absent = [];
+    assert.equal(applyEdits('a: 1\nb: 2\n', { drop: ['a', 'x.y'], absent }), 'b: 2\n');
+    assert.deepEqual(absent, ['x.y']);
+    // keys in quotation marks, also with a dot in them
+    const named = 'materials:\n  iron: {mu_r: 1}\n  steel_1.5: {mu_r: 1}\n';
+    for (const path of ['materials.iron["mu_r"]', "materials['iron'].mu_r", '["materials"]["iron"]["mu_r"]', 'materials."iron".mu_r', '$.materials.iron.mu_r']) assert.equal(applyEdits(named, { edits: [{ path, value: 5 }] }), named.replace('iron: {mu_r: 1}', 'iron: {mu_r: 5}'), path);
+    for (const path of ['materials."steel_1.5".mu_r', 'materials["steel_1.5"].mu_r']) assert.equal(applyEdits(named, { edits: [{ path, value: 5 }] }), named.replace('1.5: {mu_r: 1}', '1.5: {mu_r: 5}'), path);
+    assert.equal(applyEdits(named, { drop: ["materials['iron']"] }), 'materials:\n  steel_1.5: {mu_r: 1}\n');
     assert.throws(() => applyEdits('a: 1\n', { remove: ['b'] }), { code: 'INVALID_INPUT' });
     assert.throws(() => applyEdits('a: [1\n', {}), { code: 'INVALID_INPUT' });
     assert.throws(() => applyEdits('', { edits: [{ path: 'a', value: 'x'.repeat(110000) }] }), { code: 'INVALID_INPUT' });
@@ -526,5 +533,7 @@ test('the tools of the helper', () => {
     for (const block of ['Error: cannot open file', 'Error: a\n  at main (x.js:1)', 'node run.cjs', 'a: [1']) assert.equal(yamlIn(`It fails:\n\`\`\`\n${block}\n\`\`\``), undefined, block);
     assert.deepEqual(['Set dx\n```yaml\nx: 1\n```', '```\nx: 1\n```', '`dx`?'].map(queryOf), ['Set dx', '```\nx: 1\n```', '`dx`?']);
     assert.ok(stuck('ab cd ef gh '.repeat(20)) && !stuck('0123456789'.repeat(5)) && !stuck(machineTemplate().content));
+    // a rule of one sign is no loop, unless it goes on and on
+    assert.ok(!stuck('# ' + '='.repeat(90)) && stuck('# ' + '='.repeat(400)));
     assert.throws(() => languageModel({}), { code: 'HELPER_MODEL' });
 });
