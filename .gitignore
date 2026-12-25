@@ -41,6 +41,8 @@ Thumbs.db
 .bak
 .doc
 *.cmake
+# written by hand: the libraries of the release packages
+!/tools/release/triplets/*.cmake
 
 # qtcreator generated files
 *.pro.user*
