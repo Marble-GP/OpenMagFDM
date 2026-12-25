@@ -52,7 +52,7 @@ export async function openImagePropertiesModal() {
         });
     } catch (err) {
         document.getElementById('imagePropsDims').innerHTML =
-            `<span style="color:#c00;">Failed to load image: ${imagePropsEscape(err.message)}</span>`;
+            `The image could not be read: ${imagePropsEscape(err.message)}`;
         return;
     }
     const W = img.naturalWidth, H = img.naturalHeight;
@@ -66,7 +66,7 @@ export async function openImagePropertiesModal() {
     // ---- Dimensions & representative physical sizes ----
     const isPolar = (doc.coordinate_system === 'polar');
     const lines = [];
-    lines.push(`<b>${imagePropsEscape(AppState.uploadedImageFilename)}</b> — ${W} × ${H} px`);
+    lines.push(`<b>${imagePropsEscape(AppState.uploadedImageFilename)}</b>, ${W} × ${H} px`);
     const pd = doc.polar_domain || {};
     const rOrient = (pd.r_orientation === 'vertical') ? 'vertical' : 'horizontal';
     const rs = evalYamlNumber(pd.r_start, 0);
@@ -78,7 +78,7 @@ export async function openImagePropertiesModal() {
         const dr = (re_ - rs) / Math.max(1, nR - 1);
         const dth = thr / Math.max(1, nTh);
         const defaulted = (pd.r_start == null || pd.r_end == null)
-            ? ' <span style="color:#b58900;">(polar_domain incomplete — defaults substituted)</span>' : '';
+            ? ' (polar_domain is not complete: the defaults are used)' : '';
         lines.push(`coordinate_system: <b>polar</b>, r_orientation: ${rOrient}${defaulted}`);
         lines.push(`annulus: r = ${imagePropsFmtM(rs)} … ${imagePropsFmtM(re_)}` +
                    ` (radial depth ${imagePropsFmtM(re_ - rs)}), θ range = ${(thr * 180 / Math.PI).toFixed(1)}°`);
@@ -89,10 +89,10 @@ export async function openImagePropertiesModal() {
         const dx = evalYamlNumber(mesh.dx, 1e-3);
         const dy = evalYamlNumber(mesh.dy, dx);
         const defaulted = (mesh.dx == null)
-            ? ' <span style="color:#b58900;">(mesh missing — default dx = dy = 1 mm)</span>' : '';
+            ? ' (no mesh: dx = dy = 1 mm is used)' : '';
         lines.push(`coordinate_system: <b>cartesian</b>${defaulted}`);
         lines.push(`mesh: dx = ${imagePropsFmtM(dx)}, dy = ${imagePropsFmtM(dy)}` +
-                   ` → physical ${imagePropsFmtM(W * dx)} × ${imagePropsFmtM(H * dy)}`);
+                   `, in all ${imagePropsFmtM(W * dx)} × ${imagePropsFmtM(H * dy)}`);
     }
     document.getElementById('imagePropsDims').innerHTML = lines.join('<br>');
 
@@ -120,36 +120,25 @@ export async function openImagePropertiesModal() {
         const sorted = [...counts.entries()].sort((a, b) => b[1] - a[1]);
         const TOP = 30;
         const rows = [];
-        rows.push('<table style="width:100%; border-collapse:collapse; font-size:0.82rem;">' +
-            '<tr style="background:#f1f3f5;"><th style="padding:4px 8px; text-align:left;">Colour</th>' +
-            '<th style="padding:4px 8px; text-align:left;">RGB</th>' +
-            '<th style="padding:4px 8px; text-align:right;">Pixels</th>' +
-            '<th style="padding:4px 8px; text-align:right;">Share</th>' +
-            '<th style="padding:4px 8px; text-align:left;">Material in YAML</th></tr>');
+        rows.push('<table><tr><th>Colour</th><th>RGB</th><th class="number">Pixels</th><th class="number">Share</th>' +
+            '<th>Material in the configuration</th></tr>');
         for (const [key, n] of sorted.slice(0, TOP)) {
             const r = (key >> 16) & 255, g = (key >> 8) & 255, b = key & 255;
             const hex = '#' + [r, g, b].map(v => v.toString(16).padStart(2, '0')).join('');
             const share = (100 * n / sampled).toFixed(2);
             const mat = matByKey.get(key);
-            rows.push(`<tr style="border-top:1px solid #eee;">` +
-                `<td style="padding:3px 8px;"><span style="display:inline-block; width:14px; height:14px;` +
-                ` background:${hex}; border:1px solid #aaa; vertical-align:middle;"></span>` +
-                ` <span style="font-family:monospace;">${hex}</span></td>` +
-                `<td style="padding:3px 8px; font-family:monospace;">${r}, ${g}, ${b}</td>` +
-                `<td style="padding:3px 8px; text-align:right;">${(n * stride * stride).toLocaleString()}</td>` +
-                `<td style="padding:3px 8px; text-align:right;">${share}%</td>` +
-                `<td style="padding:3px 8px;">${mat ? `<span style="background:#e3f2fd; border-radius:8px;` +
-                ` padding:1px 8px;">${imagePropsEscape(mat)}</span>` : '<span style="color:#adb5bd;">—</span>'}</td></tr>`);
+            rows.push(`<tr><td><span class="swatch" style="background:${hex}; vertical-align:-3px;"></span> <code>${hex}</code></td>` +
+                `<td><code>${r}, ${g}, ${b}</code></td><td class="number">${(n * stride * stride).toLocaleString()}</td>` +
+                `<td class="number">${share} %</td><td>${mat ? imagePropsEscape(mat) : '<span class="quiet">none</span>'}</td></tr>`);
         }
         rows.push('</table>');
         document.getElementById('imagePropsColorTable').innerHTML = rows.join('');
         document.getElementById('imagePropsColorSummary').textContent =
-            ` — ${counts.size.toLocaleString()} unique colour(s)` +
-            (counts.size > TOP ? `, showing top ${TOP}` : '') +
-            (stride > 1 ? ` (sampled every ${stride}px)` : '');
+            `${counts.size.toLocaleString()} in all` + (counts.size > TOP ? `, the ${TOP} largest are shown` : '') +
+            (stride > 1 ? `, counted at every ${stride}nd pixel` : '');
     } else {
         document.getElementById('imagePropsColorTable').innerHTML =
-            '<div style="padding:10px; color:#888;">Pixel data unavailable (canvas access blocked).</div>';
+            '<p class="page-intro">This browser does not let the page read the pixels.</p>';
     }
 
     // ---- Coordinate-transform preview ----
@@ -178,7 +167,7 @@ function renderImagePropsTransform(pix, geo) {
 
     if (geo.isPolar) {
         // Wrap the (r, θ) strip back into an annulus.
-        label.textContent = 'Wrapped to cartesian (annulus)';
+        label.textContent = 'As the machine looks';
         const S = 560;
         dst.width = S; dst.height = S;
         const out = dctx.createImageData(S, S);
@@ -206,12 +195,12 @@ function renderImagePropsTransform(pix, geo) {
             }
         }
         dctx.putImageData(out, 0, 0);
-        caption.textContent = ` — annulus reconstructed from polar_domain (r ${imagePropsFmtM(geo.rs)} … ${imagePropsFmtM(geo.re_)})`;
+        caption.textContent = `with polar_domain of the configuration, r from ${imagePropsFmtM(geo.rs)} to ${imagePropsFmtM(geo.re_)}`;
     } else {
         // Unwrap the section into a (r, θ) strip. Geometry defaults: centre =
         // image centre, r_out = min(W, H)/2 (no YAML fields describe this for
         // a cartesian run, so this is a visual aid, not a measurement).
-        label.textContent = 'Unwrapped to polar (r × θ strip)';
+        label.textContent = 'Unrolled to r and θ';
         const cx = W / 2, cy = H / 2;
         const rOutPx = Math.min(W, H) / 2;
         const rInPx = 0;
@@ -232,6 +221,6 @@ function renderImagePropsTransform(pix, geo) {
             }
         }
         dctx.putImageData(out, 0, 0);
-        caption.textContent = ' — defaults: centre = image centre, r_out = min(W,H)/2 (visual aid; run Polarize for calibrated geometry)';
+        caption.textContent = 'about the middle of the image; Unroll to polar takes the true centre';
     }
 }

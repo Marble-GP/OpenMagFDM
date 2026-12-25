@@ -56,9 +56,12 @@ jobs:
           libyaml-cpp-dev libtiff-dev \
           libocct-foundation-dev libocct-modeling-data-dev \
           libocct-modeling-algorithms-dev libocct-visualization-dev \
-          libocct-ocaf-dev libocct-data-exchange-dev gmsh
+          libocct-ocaf-dev libocct-data-exchange-dev gmsh libopenblas0-pthread
         dpkg -l | grep -i 'libocct-foundation' || true
         gmsh --version
+        # Gmsh with OpenBLAS, which takes much memory when it starts: the tests
+        # with a memory limit need it, and not every runner image brings it.
+        readlink -f /usr/lib/x86_64-linux-gnu/libblas.so.3 | grep openblas
 
     - name: Configure
       run: cmake -B build -DCMAKE_BUILD_TYPE=${{env.BUILD_TYPE}} -DOMFDM_BUILD_3D=ON

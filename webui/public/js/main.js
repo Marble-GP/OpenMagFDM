@@ -4,9 +4,12 @@ import { ApiSession } from './core/api-session.js';
 import { initializeUserId } from './core/session.js';
 import { AppState } from './core/state.js';
 import { ensurePage, startRouter, switchTab } from './router.js';
+import { HelperButton } from './shell/helper-button.js';
 import { JobsPanel } from './shell/jobs-panel.js';
 import { MCPPanel } from './shell/mcp-panel.js';
-import { refreshResultsList } from './shell/result-list.js';
+import { mountMenus } from './core/menu.js';
+import { watchRoom } from './shell/room.js';
+import { refreshResultsList, resultsListed } from './shell/result-list.js';
 import { ResultsWorkspace } from './shell/results-workspace.js';
 
 // Called by inline event handlers on more than one page.
@@ -23,7 +26,10 @@ async function start() {
     Object.assign(window, handlers);
     JobsPanel.mount();
     MCPPanel.mount();
-    void refreshResultsList();
+    void HelperButton.mount();
+    mountMenus();
+    watchRoom();
+    void resultsListed();
     await startRouter();
     // The header shows the state of the configuration on every page.
     await ensurePage('config');

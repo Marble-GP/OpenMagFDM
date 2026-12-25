@@ -49,6 +49,7 @@ step:
 | `pages/` | one entry per page: `handlers`, `init()` (first visit), `enter()` (every visit) |
 | `fem3d/` | what the 3D parts of several pages share |
 | `config/`, `run/`, `jobs/`, `results/`, `plots/`, `files/` | the features of the pages |
+| `helper/` | the panel of the assistant, loaded when it is first shown |
 | `view3d/` | the page 3D View: `page.js` (controls), `loading.js` (the notice while it reads), `viewer.js`, `renderer.js` (WebGL 2), `camera.js`; `worker.js` with `mesh.js` and `stl.js` does the geometry in a module worker |
 
 - A page is imported on its first visit. Code of another page is reached with
@@ -63,6 +64,19 @@ step:
 stubs through `tests/helpers/ui-source.cjs`. With Chrome and Edge installed,
 `tests/browser_release_smoke.cjs` drives the real pages and
 `tests/browser_3d_smoke.cjs` 3D analyses and their view with the real `MagFEM3D`.
+`tests/browser_helper_smoke.cjs` talks to the assistant with a stand-in for the
+language model service.
+
+The colours and sizes of all pages are variables in `public/theme.css`, those of the
+YAML editors in `public/editor.css`.
+
+## Assistant
+
+The server's part is in `helper/`: `service.js` (starts and stops the models),
+`agent.js` with `tools.js` (the conversation), `policy.js` (approvals),
+`retrieval.js` with `faq.yaml` (search in the manuals), `external.js` (a service) and
+`catalog.json` (models, pinned by revision and SHA-256). `../tools/helper/README.md`
+tells how to measure a language model with it.
 
 ## Development checks
 

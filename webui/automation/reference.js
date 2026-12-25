@@ -5,14 +5,17 @@ const path = require('node:path');
 const { fail } = require('./workspace');
 const DOCUMENTS = { '2d': 'CONFIGURATION.md', '3d': 'CONFIGURATION_3D.md' };
 const CHUNK = 24000;
+// What users read: the Help page of the WebUI lists these, and the assistant answers from them.
+const MANUALS = ['CONFIGURATION.md', 'CONFIGURATION_3D.md', 'OPERATIONS.md', 'CLI.md', 'MCP_INTEGRATION.md', 'EMF_FILTER.md', 'REST_API.md'];
 
 // Releases and the repository have docs/ next to the WebUI's folder or executable.
-async function manual(base, name) {
+async function manualFolder(base, name = DOCUMENTS['2d']) {
     for (const folder of [path.join(base, 'docs'), path.join(__dirname, '..', '..', 'docs')])
-        try { return (await fs.readFile(path.join(folder, name), 'utf8')).replace(/\r\n/g, '\n'); }
+        try { await fs.access(path.join(folder, name)); return folder; }
         catch (e) { if (!['ENOENT', 'ENOTDIR'].includes(e.code)) throw e; }
     return fail('NOT_FOUND', 'The manuals (docs/) are not installed next to this server', 404);
 }
+const manual = async (base, name) => (await fs.readFile(path.join(await manualFolder(base, name), name), 'utf8')).replace(/\r\n/g, '\n');
 // [{section, level, start, end}] of the headings; a section ends at the next heading of its level or above.
 function headings(text) {
     const found = [];
@@ -34,6 +37,19 @@ async function configReference(base, { document, section, offset }) {
     if (!found) fail('NOT_FOUND', `No such section; there are: ${all.map(heading => heading.section).join(' | ')}`, 404);
     const content = text.slice(found.start + offset, Math.min(found.end, found.start + offset + CHUNK)), next = offset + content.length;
     return { document, section: found.section, content, nextOffset: content && found.start + next < found.end ? next : null };
+}
+
+async function readManual(base, name) {
+    if (!MANUALS.includes(name)) fail('NOT_FOUND', 'There is no such manual', 404);
+    return manual(base, name);
+}
+// [{document, title}]; one that a release does not have is left out.
+async function listManuals(base) {
+    const all = await Promise.all(MANUALS.map(async document => {
+        try { return { document, title: headings(await manual(base, document))[0]?.section ?? document }; }
+        catch (e) { if (e.code !== 'NOT_FOUND') throw e; return null; }
+    }));
+    return all.filter(Boolean);
 }
 
 // ---- starter files ----
@@ -110,4 +126,14 @@ export: {fields: [B], field_every: 1}
 `
     };
 }
-module.exports = { configReference, headings, machineTemplate, cadTemplate };
+// The manuals for the Help page: the list, and one as Markdown.
+function installManualRoutes(app, base) {
+    const refused = (res, e) => res.status(e.statusCode || 500).json({ success: false, code: e.code || 'OPERATION_FAILED', error: e.statusCode ? e.message : 'The manuals could not be read' });
+    app.get('/api/manuals', async (req, res) => {
+        try { res.json({ success: true, manuals: await listManuals(base) }); } catch (e) { refused(res, e); }
+    });
+    app.get('/api/manuals/:document', async (req, res) => {
+        try { res.type('text/markdown').send(await readManual(base, req.params.document)); } catch (e) { refused(res, e); }
+    });
+}
+module.exports = { MANUALS, manualFolder, configReference, headings, readManual, installManualRoutes, machineTemplate, cadTemplate };

@@ -85,7 +85,7 @@ export async function switchTab(name, { url = 'push', query = '' } = {}) {
         if (token !== navigation) return false;
     }
     notice('');
-    if (url === 'replace') history.replaceState(null, '', page.path + (pageFromPath(location.pathname) === name && location.search || ''));
+    if (url === 'replace') history.replaceState(null, '', page.path + (pageFromPath(location.pathname) === name && `${location.search || ''}${location.hash || ''}` || ''));
     else if (url === 'push' && (location.pathname !== page.path || (query && location.search !== query))) history.pushState(null, '', page.path + query);
     show(name);
     page.module.enter?.();

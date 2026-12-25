@@ -1,0 +1,47 @@
+{
+  "comment": "The files the helper uses, pinned by revision and SHA-256. Models with a tier are offered to the user; the others are only for tools/helper.",
+  "runtime": {
+    "name": "llama.cpp", "version": "b13675", "license": "MIT",
+    "assets": {
+      "win32-x64": { "file": "llama-b13675-bin-win-vulkan-x64.zip", "size": 31161710, "sha256": "186b8a0a65a08124b02684471fea44e32bea5bcb84fb84bc98cf6c925bec256a" }
+    }
+  },
+  "models": {
+    "gemma-4-e2b": {
+      "name": "Gemma 4 E2B", "tier": "small", "license": "Apache-2.0", "role": "chat",
+      "repo": "google/gemma-4-E2B-it-qat-q4_0-gguf", "revision": "675cff42a74c774d6cb76f76d8eacb49b48c9b93",
+      "file": "gemma-4-E2B_q4_0-it.gguf", "size": 3349516256, "sha256": "fa401b55b07ee70a54c6dae3903c783a6e65064312529ea57175cb5f8dec6634"
+    },
+    "gemma-4-e4b": {
+      "name": "Gemma 4 E4B", "tier": "medium", "license": "Apache-2.0", "role": "chat",
+      "tested": { "questions": 88, "configurations": 83, "operations": 85 },
+      "repo": "google/gemma-4-E4B-it-qat-q4_0-gguf", "revision": "4b4a2c1d584be7264f87aac328a1bc739ce81b6c",
+      "file": "gemma-4-E4B_q4_0-it.gguf", "size": 5154941280, "sha256": "676c35070db6dbe52f93e9c864ee0fba4eddea94b9c875d9cb10daff453fbaee"
+    },
+    "gemma-4-12b": {
+      "name": "Gemma 4 12B", "tier": "large", "license": "Apache-2.0", "role": "chat",
+      "repo": "google/gemma-4-12B-it-qat-q4_0-gguf", "revision": "29d097773436b69ff9feafd636ab4cf873786537",
+      "file": "gemma-4-12b-it-qat-q4_0.gguf", "size": 6975879296, "sha256": "93567e57a8fe10b23569b9d9ec38cd005deedf71e29477c421a4b83f418a538b"
+    },
+    "gemma-4-26b-a4b": {
+      "name": "Gemma 4 26B A4B", "tier": "large", "license": "Apache-2.0", "role": "chat",
+      "repo": "google/gemma-4-26B-A4B-it-qat-q4_0-gguf", "revision": "d1c082be9cf3c8a514acf63b8761f4b41935842e",
+      "file": "gemma-4-26B_q4_0-it.gguf", "size": 14439363584, "sha256": "3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d"
+    },
+    "gemma-4-31b": {
+      "name": "Gemma 4 31B", "tier": "large", "license": "Apache-2.0", "role": "chat",
+      "repo": "google/gemma-4-31B-it-qat-q4_0-gguf", "revision": "59dde24573e7e61570dba08b18a2e1fe246955ed",
+      "file": "gemma-4-31B_q4_0-it.gguf", "size": 17651001568, "sha256": "179cfb99212709597eae5929112cfca677e1bbf566178b479ae1da0c4772874b"
+    },
+    "qwen3.5-4b": {
+      "license": "Apache-2.0", "role": "chat",
+      "repo": "ggml-org/Qwen3.5-4B-GGUF", "revision": "8d43d974efc48399cb58957ad49c8b26bf5a109c",
+      "file": "Qwen3.5-4B-Q4_K_M.gguf", "size": 3032091584, "sha256": "217002fa8008ef4fc6d548353a3aebef055a96e6ff8e0e2c0953ef8254a89c14"
+    },
+    "embeddinggemma-2": {
+      "name": "EmbeddingGemma 2", "license": "Apache-2.0", "role": "embedding",
+      "repo": "ggml-org/embeddinggemma-2-GGUF", "revision": "6ea3e3a309d12a4779cfda98b8c19800d2d5da71",
+      "file": "embeddinggemma-2-Q8_0.gguf", "size": 309855456, "sha256": "2188ac1deca4b77dffefd603c2776a9d76d9d74ec01841392982ebb840b09135"
+    }
+  }
+}

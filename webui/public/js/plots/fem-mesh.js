@@ -61,7 +61,7 @@ export async function renderFemMesh(containerId, step, renderContext = null) {
             width: size.width,
             height: size.height,
             margin: { l: 45, r: 10, t: issueText ? 60 : 40, b: 35 },
-            title: { text: `FEM Mesh — ${summary.text.replace(/[<>&]/g, '')}`, font: { size: 11, color: summary.passed ? '#333' : '#b00' } },
+            title: { text: `FEM Mesh — ${summary.text.replace(/[<>&]/g, '')}`, font: { size: 12, color: summary.passed ? '#333' : '#b00' } },
             xaxis: { title: 'X [mm]', range: [mm(e.xmin), mm(e.xmax)], showgrid: false, zeroline: false },
             yaxis: { title: 'Y [mm]', range: [mm(e.ymin), mm(e.ymax)], showgrid: false, zeroline: false, scaleanchor: 'x' },
             images: imageUrl ? [{
@@ -69,7 +69,7 @@ export async function renderFemMesh(containerId, step, renderContext = null) {
                 sizex: mm(e.xmax - e.xmin), sizey: mm(e.ymax - e.ymin), sizing: 'stretch', layer: 'below'
             }] : [],
             annotations: issueText ? [{ text: issueText, xref: 'paper', yref: 'paper', x: 0, y: 1, yanchor: 'bottom',
-                xanchor: 'left', showarrow: false, align: 'left', font: { size: 10, color: '#b00' } }] : [],
+                xanchor: 'left', showarrow: false, align: 'left', font: { size: 12, color: '#b00' } }] : [],
         };
         if (!imageUrl) layout.annotations.push({ text: 'No mesh image (mesh generation produced no triangles)',
             xref: 'paper', yref: 'paper', x: 0.5, y: 0.5, showarrow: false });
@@ -81,6 +81,6 @@ export async function renderFemMesh(containerId, step, renderContext = null) {
             discardStaleRender(container, renderContext);
             return;
         }
-        showPlotMessage(container, '<div style="padding: 20px; text-align: center; color: #666;">FEM mesh not available<br><small>(only results of solver.engine: fem have Mesh/mesh.json)</small></div>', renderContext);
+        showPlotMessage(container, '<p class="plot-message">FEM mesh not available<br><small>(only results of solver.engine: fem have Mesh/mesh.json)</small></p>', renderContext);
     }
 }

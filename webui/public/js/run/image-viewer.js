@@ -17,7 +17,9 @@ export function attachZoomPan(containerEl, stageEl, opts = {}) {
     // consumers (e.g. the Polar Preprocess overlay) can re-render their
     // SVG content at sizes inversely proportional to the zoom level.
     const onScaleChange = typeof opts.onScaleChange === 'function' ? opts.onScaleChange : null;
-    const state = { scale: 1, tx: 0, ty: 0, panning: false, panStart: null };
+    // The image to show as large as it fits, small ones up to eight times their size; without it 100 %.
+    const fitEl = opts.fitEl || null;
+    const state = { scale: 1, tx: 0, ty: 0, panning: false, panStart: null, fitted: true };
     let indicatorTimer = null;
     // Full-transform listeners (scale AND pan) — used by the pixel rulers.
     // Registered via api.addTransformListener so late consumers can hook a
@@ -38,7 +40,12 @@ export function attachZoomPan(containerEl, stageEl, opts = {}) {
         for (const fn of transformListeners) { try { fn(state); } catch (_) {} }
     }
     function reset() {
-        state.scale = 1; state.tx = 0; state.ty = 0;
+        state.scale = 1; state.fitted = true;
+        const { clientWidth: width, clientHeight: height } = containerEl;
+        if (fitEl?.offsetWidth && fitEl.offsetHeight && width && height)
+            state.scale = Math.max(minScale, Math.min(8, maxScale, 0.96 * width / fitEl.offsetWidth, 0.96 * height / fitEl.offsetHeight));
+        // about the middle, where the stage has the image
+        state.tx = width / 2 * (1 - state.scale); state.ty = height / 2 * (1 - state.scale);
         apply();
     }
     function onWheel(e) {
@@ -52,7 +59,7 @@ export function attachZoomPan(containerEl, stageEl, opts = {}) {
         const f = e.deltaY < 0 ? zoomFactor : 1 / zoomFactor;
         const next = Math.max(minScale, Math.min(maxScale, state.scale * f));
         if (next === state.scale) return;
-        state.scale = next;
+        state.scale = next; state.fitted = false;
         // Keep the cursor over the same stage point.
         state.tx = dx - wx * state.scale;
         state.ty = dy - wy * state.scale;
@@ -61,7 +68,7 @@ export function attachZoomPan(containerEl, stageEl, opts = {}) {
     function onMouseDown(e) {
         if (e.button !== 1) return;  // middle button only
         e.preventDefault();
-        state.panning = true;
+        state.panning = true; state.fitted = false;
         state.panStart = { x: e.clientX, y: e.clientY, tx: state.tx, ty: state.ty };
         containerEl.classList.add('panning');
     }
@@ -93,6 +100,11 @@ export function attachZoomPan(containerEl, stageEl, opts = {}) {
     window.addEventListener('mouseup', onMouseUp);
     containerEl.addEventListener('auxclick', onAuxClick);
     containerEl.addEventListener('dblclick', onDblClick);
+    if (fitEl) {
+        const refit = () => { if (state.fitted) reset(); };
+        new ResizeObserver(refit).observe(containerEl);
+        fitEl.addEventListener('load', refit);
+    }
     apply();
     const api = {
         reset,
@@ -150,7 +162,7 @@ export function attachPixelRulers({ topCanvas, leftCanvas, containerEl, stageEl,
         const pEnd = Math.min(naturalLen, fromScreen(axisLen));
         ctx.strokeStyle = '#adb5bd';
         ctx.fillStyle = '#495057';
-        ctx.font = '9px monospace';
+        ctx.font = '11px monospace';
         ctx.lineWidth = 1;
         ctx.beginPath();
         for (let p = pStart; p <= pEnd + 1e-9; p += minor) {

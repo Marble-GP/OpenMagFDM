@@ -1,4 +1,5 @@
-// Results navigation and provenance only. Never owns field arrays or Plotly traces.
+// What the results page says about its state. Never owns field arrays or Plotly traces.
+import { resultLabel } from '../core/names.js';
 import { AppState } from '../core/state.js';
 import { switchTab } from '../router.js';
 import { Workbench } from './workbench.js';
@@ -17,30 +18,16 @@ export const ResultsWorkspace = (() => {
 
     function refresh() {
         const loaded = AppState.resultsData.currentResult || '';
-        const selected = byId('resultSelect')?.value || '';
         const busy = !!pending;
-        text('loadedResultName', loaded ? leaf(loaded) : 'None — load a result first');
-        if (byId('loadedResultName')) byId('loadedResultName').title = loaded;
-        text('loadedResultCoordinates', loaded ? (AppState.analysisConditions?.coordinate_system || 'unknown') : '—');
-        text('loadedResultStep', loaded ? `${AppState.currentStep} / ${AppState.totalSteps}` : '—');
-        hidden('resultDisplayOptions', !loaded);
-        text('resultSelectionHint', selected && selected !== loaded
-            ? `Selected, not loaded: ${leaf(selected)}. Click Load selected to change the plots.`
-            : 'Selecting a result does not change the plots until you load it.');
+        const empty = listState.count === 0 && !loaded;
 
-        let message = loaded ? 'Data loaded. Add plots below; missing outputs are reported in each plot.'
-            : 'No result loaded. Choose a result above and click Load selected.';
-        if (listState.count === 0 && !loaded) message = 'No saved results found. Run an analysis or import a backup in File Manager, then refresh the list.';
-        if (listState.loading) message = 'Refreshing the result list…';
-        if (listState.error) message = `Could not refresh the list: ${listState.error}. Try Refresh list again.`;
-        if (loadError) message = `${loadError}${loaded ? ` Loaded result: ${leaf(loaded)}.` : ''} Select a result and try loading again.`;
-        if (pending) message = `Loading ${leaf(pending.resultPath)}… Waiting for previews and plots to finish.`;
+        let message = '';
+        if (listState.error) message = `The list of results could not be read: ${listState.error}.`;
+        if (loadError) message = loadError;
+        if (pending) message = `Loading ${resultLabel(pending.resultPath)}…`;
         text('resultLoadStatus', message);
         if (byId('resultLoadStatus')) byId('resultLoadStatus').dataset.state = busy ? 'loading' : (loadError || listState.error ? 'error' : 'ready');
-        if (byId('loadResultBtn')) {
-            byId('loadResultBtn').disabled = !selected || busy;
-            byId('loadResultBtn').textContent = busy ? 'Loading…' : 'Load selected';
-        }
+        hidden('resultListRetry', busy || !listState.error);
         if (byId('reloadResultBtn')) byId('reloadResultBtn').disabled = !loaded || busy;
         if (byId('refreshResultListBtn')) byId('refreshResultListBtn').disabled = listState.loading;
 
@@ -49,15 +36,17 @@ export const ResultsWorkspace = (() => {
             controls.inert = !loaded || busy;
             controls.setAttribute('aria-disabled', String(!loaded || busy));
         }
+        hidden('stepControls', AppState.totalSteps <= 1);
         document.querySelectorAll('.palette-item').forEach(item => item.setAttribute('aria-disabled', String(!loaded || busy)));
         const hasPlots = !!document.querySelector('#dashboard-grid .grid-stack-item');
         hidden('emptyCanvas', hasPlots);
-        text('resultsEmptyTitle', busy ? 'Loading result…' : loaded ? 'Choose what you want to see' : 'Load a result to start exploring');
-        text('resultsEmptyHint', loaded
-            ? 'Add a |B| distribution below, or click any plot in the palette. You can add several plots side by side.'
-            : 'Choose a saved result above. No results yet? Run an analysis or import a backup.');
-        hidden('resultsEmptyLoad', !!loaded || busy);
+        text('resultsEmptyTitle', busy || (listState.loading && !loaded) ? 'Loading…' : loaded ? 'No plots' : empty ? 'No results yet' : 'No result chosen');
+        text('resultsEmptyHint', busy || listState.loading ? '' : loaded ? 'Add plots from the list, or show the standard ones.'
+            : empty ? 'Run an analysis, or import a backup under Files.' : 'Choose one of the saved results above.');
+        hidden('resultsEmptyLoad', !!loaded || busy || empty || listState.loading);
         hidden('resultsEmptyAdd', !loaded || busy);
+        hidden('resultsEmptyRun', !empty || listState.loading);
+        hidden('resultsEmptyImport', !empty || listState.loading);
         Workbench.schedule();
     }
 
@@ -66,6 +55,12 @@ export const ResultsWorkspace = (() => {
         const trigger = byId('resultSelectTrigger');
         trigger?.scrollIntoView({ block: 'center', behavior: 'auto' });
         trigger?.focus();
+    }
+
+    // The address names the shown result, so that it can be opened again.
+    function address() {
+        const loaded = AppState.resultsData.currentResult;
+        if (loaded && AppState.currentTab === 'dashboard') history.replaceState(null, '', `/results?result=${encodeURIComponent(leaf(loaded))}`);
     }
 
     function canAddPlot() {
@@ -86,46 +81,52 @@ export const ResultsWorkspace = (() => {
             }
             count = Math.max(count, n);
         }
-        return count ? `Timeline · up to ${count} points/series · steps ${min}–${max}` : 'Timeline · available series';
+        if (!count) return 'All steps';
+        const range = min === max ? `Step ${min}` : `Steps ${min}–${max}`;
+        return count === max - min + 1 ? range : `${range}, ${count} with values`;
     }
 
+    // The step and the view a plot shows; its tooltip also names the result.
     function plotStatus(context, status, traces = null) {
         if (context?.scope !== 'dashboard') return;
         const container = context.container;
         // Also guard here: stale completions must not relabel a newer graph.
         if (!container || container._activeRenderToken !== context.token) return;
-        const content = container.closest('.grid-stack-item-content');
+        const content = container.closest('.plot-tile');
         const label = content?.querySelector('.plot-source');
         if (!label) return;
-        const scope = timelineTypes.has(content.dataset.plotType)
-            ? seriesSummary(status === 'ready' ? traces : null) : `Step ${context.step}`;
-        const coordinates = context.analysisConditions?.coordinate_system || 'unknown coordinates';
-        const view = context.polarView?.isPolar
-            ? (context.polarView.cartesianTransform ? ' · arc view' : ' · polar grid') + (context.polarView.fullModel ? ' · full model' : '') : '';
-        const prefix = status === 'ready' ? '' : status === 'loading' ? 'Loading: ' : 'Unavailable / error: ';
-        label.textContent = `${prefix}${leaf(context.resultPath)} · ${scope} · ${coordinates}${view}`;
-        label.title = context.resultPath;
+        const timeline = timelineTypes.has(content.dataset.plotType), view = !timeline && context.polarView?.isPolar ? context.polarView : {};
+        const parts = [timeline ? seriesSummary(status === 'ready' ? traces : null) : `Step ${context.step}`];
+        if (view.cartesianTransform) parts.push('arc view');
+        if (view.fullModel) parts.push('full machine');
+        label.textContent = status === 'ready' ? parts.join(', ') : status === 'loading' ? 'Loading…' : 'Not available';
+        label.title = `${parts.join(', ')} of ${resultLabel(context.resultPath)}\n${leaf(context.resultPath)}, ${context.analysisConditions?.coordinate_system || 'unknown'} coordinates`;
         label.dataset.state = status;
         container.setAttribute('aria-busy', String(status === 'loading'));
     }
 
     function invalidatePlots() {
         document.querySelectorAll('#dashboard-grid .plot-source').forEach(label => {
-            label.textContent = 'Updating data…';
+            label.textContent = 'Loading…';
             label.dataset.state = 'loading';
         });
     }
 
     return {
-        refresh, chooseResult, canAddPlot, plotStatus, invalidatePlots, seriesSummary,
+        refresh, address, chooseResult, canAddPlot, plotStatus, invalidatePlots, seriesSummary,
         listLoading() { listState.loading = true; listState.error = ''; refresh(); },
         listReady(count) { listState = { loading: false, count, error: '' }; refresh(); },
         listFailed(error) { listState.loading = false; listState.error = error.message; refresh(); },
         isLoading: () => !!pending,
         beginLoad(context) { pending = context; loadError = ''; refresh(); },
         loadFailed(context, error) {
-            if (pending === context) loadError = `Could not load ${leaf(context.resultPath)}: ${error.message}.`;
+            if (pending === context) loadError = `${resultLabel(context.resultPath)} could not be loaded: ${error.message}.`;
         },
-        finishLoad(context) { if (pending === context) { pending = null; refresh(); } },
+        missing(folder) {
+            if (listState.error) return; // the list could not be read: nobody knows whether the result is there
+            loadError = `There is no result ${folder} in this workspace.${AppState.results.length ? ' Choose another one.' : ''}`;
+            refresh();
+        },
+        finishLoad(context) { if (pending === context) { pending = null; refresh(); address(); } },
     };
 })();

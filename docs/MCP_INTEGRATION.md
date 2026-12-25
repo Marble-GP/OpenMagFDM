@@ -1,15 +1,15 @@
 # MCP integration
 
-This manual covers the local integration shipped with v1.7.2. Agents access a
+This manual covers the local integration shipped with v1.8.0. Agents access a
 fixed workspace and perform explicitly permitted operations. See [REST API](REST_API.md)
 for ordinary HTTP clients.
 
 ## Setup
 
 1. Start `webui-server.exe`, `./webui-server`, or the source server with `npm start`.
-2. Open **Help & Integrations** and check **Assigned workspace**.
+2. Open **Help & Integrations**.
 3. Pair using the terminal's **MCP management pairing code**. Explicitly choose **Trust this browser for 30 days** if needed.
-4. Name a connection and **Create connection**, initially with read permission only.
+4. Check **Assigned workspace**, name a connection and **Create connection**, initially with read permission only.
 5. Apply **Enable MCP**; verify the listening state and URL. MCP initially defaults to OFF.
 6. Run **Test**, then register the values under **Settings** in your MCP client.
 
@@ -92,7 +92,7 @@ section and configuration, check it, build the mesh only and show me the materia
 picture and the memory estimate. Wait for my approval before the full run.
 ```
 
-The WebUI's File Manager lists, uploads, downloads, renames and deletes the files of
+The page *Files* of the WebUI lists, uploads, downloads, renames and deletes the files of
 `models/` (**3D models**) and 3D results; "Show in 3D" draws them on the page *3D View*.
 
 Disconnecting, revoking or turning MCP OFF does not cancel running analyses.

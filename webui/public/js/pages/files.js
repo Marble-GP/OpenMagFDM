@@ -1,7 +1,7 @@
 // Page "Files".
 import { loadLibraries } from '../core/libraries.js';
 import {
-    backupSelectAll, backupSelectAllExceptResults, backupToggleCategory, backupToggleItem,
+    backupSelectAll, backupSelectAllExceptResults, backupToggleCategory, backupToggleFolder, backupToggleItem,
     closeBackupModal, downloadBackup, importUserData, openBackupModal,
 } from '../files/backup.js';
 import {
@@ -12,7 +12,7 @@ import {
 } from '../files/file-manager.js';
 
 export const handlers = {
-    backupSelectAll, backupSelectAllExceptResults, backupToggleCategory, backupToggleItem,
+    backupSelectAll, backupSelectAllExceptResults, backupToggleCategory, backupToggleFolder, backupToggleItem,
     closeBackupModal, closeFileEditor, deleteSelectedUserFiles, downloadBackup, fileEditorChanged, fileManagerDelete, fileManagerDownload, fileManagerEdit,
     fileManagerOpen, importUserData, keepFileEditorChanges, openBackupModal, refreshUserFiles,
     renderUserFiles, saveFileEditor, toggleAllUserFiles, uploadModelFile, userFileSelectionChanged,

@@ -2,6 +2,7 @@
 import { createAbortError } from '../core/abort.js';
 import { recordMetric } from '../core/metrics.js';
 import { AppState } from '../core/state.js';
+import { plotStyle } from '../plots/plot-style.js';
 import { getCurrentResultPath } from './field-data.js';
 import { calculateFullModelMultiplier } from './polar-transform.js';
 import { fluxLinkageState, lineProfileState } from './probe-state.js';
@@ -303,6 +304,7 @@ async function commitPlotForRender(graphDiv, traces, layout, config, renderConte
     if (typeof FieldGPU !== 'undefined' && FieldGPU.has(graphDiv)) {FieldGPU.remove(graphDiv);graphDiv.replaceChildren();}
     try {
         const renderStarted = Date.now();
+        layout = plotStyle(traces, layout, { tile: renderContext?.scope === 'dashboard', sameScale: AppState.polarAspectLocked !== false });
         plot = graphDiv._preservePlot && graphDiv._fullLayout && typeof Plotly.react === 'function'
             ? await Plotly.react(graphDiv, traces, layout, config)
             : await Plotly.newPlot(graphDiv, traces, layout, config);
@@ -339,7 +341,7 @@ export function discardStaleRender(container, renderContext) {
 
 export function cleanupPlotWidgetElement(widgetEl) {
     if (!widgetEl) return;
-    const content = widgetEl.querySelector('.grid-stack-item-content');
+    const content = widgetEl.querySelector('.plot-tile');
     const containerId = content?.dataset.containerId;
     const plotId = widgetEl.dataset.plotId || widgetEl.gridstackNode?.id ||
                    (containerId ? containerId.replace(/^container-/, '') : null);

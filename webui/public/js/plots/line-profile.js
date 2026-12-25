@@ -18,7 +18,7 @@ export async function renderLineProfile(containerId, step, renderContext = null)
 
     const resultPath = renderContext.resultPath;
     if (!resultPath) {
-        showPlotMessage(container, '<div style="padding: 20px; text-align: center; color: red;">No result selected</div>', renderContext);
+        showPlotMessage(container, '<p class="plot-message" data-state="error">No result selected</p>', renderContext);
         return;
     }
     const analysisConditions = AppState.analysisConditions;
@@ -46,7 +46,7 @@ export async function renderLineProfile(containerId, step, renderContext = null)
         );
 
         if (!azData || azData.length === 0) {
-            showPlotMessage(container, '<div style="padding: 20px; text-align: center; color: red;">No data available</div>', renderContext);
+            showPlotMessage(container, '<p class="plot-message" data-state="error">No data available</p>', renderContext);
             return;
         }
 
@@ -81,10 +81,9 @@ export async function renderLineProfile(containerId, step, renderContext = null)
 
         // Create compact control bar (use panel header for mode toggle)
         const controlBar = document.createElement('div');
-        controlBar.style.cssText = 'display: flex; align-items: center; gap: 8px; padding: 4px 8px; background: #f8f8f8; border-bottom: 1px solid #eee; font-size: 11px;';
+        controlBar.className = 'plot-bar';
         controlBar.innerHTML = `
-            <span style="color: #666;">Display:</span>
-            <select id="${containerId}-field-select" style="padding: 2px 4px; font-size: 11px; border: 1px solid #ccc; border-radius: 3px;" onchange="setLineProfileField('${containerId}', this.value)">
+            <select id="${containerId}-field-select" aria-label="Quantity along the line" onchange="setLineProfileField('${containerId}', this.value)">
                 <option value="az" ${state.displayField === 'az' ? 'selected' : ''}>Az [Wb/m]</option>
                 <option value="mu" ${state.displayField === 'mu' ? 'selected' : ''}>μ [H/m]</option>
                 <option value="bn" ${state.displayField === 'bn' ? 'selected' : ''}>Bn [T]</option>
@@ -97,7 +96,7 @@ export async function renderLineProfile(containerId, step, renderContext = null)
 
         // Create main content area
         const contentArea = document.createElement('div');
-        contentArea.style.cssText = 'display: flex; height: calc(100% - 28px);';
+        contentArea.style.cssText = 'display: flex; height: calc(100% - 32px);';
 
         // Create two subplots: input image (left) and profile (right)
         const imageDiv = document.createElement('div');
@@ -166,7 +165,7 @@ export async function renderLineProfile(containerId, step, renderContext = null)
             width: (size.width / 2) - 5,
             height: size.height - 30,
             margin: { l: 50, r: 10, t: 25, b: 40 },
-            title: { text: statusText, font: { size: 10, color: statusColor } },
+            title: { text: statusText, font: { size: 12, color: statusColor } },
             xaxis: { title: 'X [mm]', range: xRangeToUse },
             yaxis: { title: 'Y [mm]', range: yRangeToUse },
             images: [{
@@ -314,7 +313,7 @@ export async function renderLineProfile(containerId, step, renderContext = null)
                 width: (size.width / 2) - 5,
                 height: size.height - 40,
                 margin: { l: 60, r: 20, t: 30, b: 40 },
-                title: { text: 'Line Profile', font: { size: 11 } },
+                title: { text: 'Line Profile', font: { size: 12 } },
                 xaxis: { title: 'Distance [mm]' },
                 yaxis: { title: yLabel },
                 showlegend: false
@@ -324,13 +323,9 @@ export async function renderLineProfile(containerId, step, renderContext = null)
         } else {
             // Show instructions
             profileDiv.innerHTML = `
-                <div style="padding: 20px; text-align: center; color: #666; height: 100%; display: flex; flex-direction: column; justify-content: center;">
-                    <p><strong>Line Profile</strong></p>
-                    <p style="font-size: 0.85em; margin-top: 10px;">1. Set mode to "Select"</p>
-                    <p style="font-size: 0.85em;">2. Click on image to set START point (green)</p>
-                    <p style="font-size: 0.85em;">3. Click again to set END point (red)</p>
-                    <p style="font-size: 0.85em; margin-top: 15px;">Choose field from dropdown:</p>
-                    <p style="font-size: 0.8em; color: #888;">Az, μ, Bn/Bt (B normal/tangent), Hn/Ht (H normal/tangent)</p>
+                <div class="plot-message">
+                    <p>Switch the first button of this plot to “Select”, then click the start (green) and the end (red) of the line in the image.</p>
+                    <p>n is the part across the line, t the part along it.</p>
                 </div>
             `;
         }
@@ -340,7 +335,7 @@ export async function renderLineProfile(containerId, step, renderContext = null)
             return;
         }
         console.error('Line profile error:', error);
-        showPlotMessage(container, '<div style="padding: 20px; text-align: center; color: red;">Error loading data</div>', renderContext);
+        showPlotMessage(container, '<p class="plot-message" data-state="error">Error loading data</p>', renderContext);
     }
 }
 

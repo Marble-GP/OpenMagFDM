@@ -98,8 +98,7 @@ export async function plotHeatmap(elementOrId, data, title, usePhysicalAxes = fa
     // Get container size
     const size = getContainerSize(container);
 
-    // Colorbar width should be 10% of total width (9:1 ratio)
-    const colorbarThickness = Math.floor(size.width * 0.1);
+    const colorbarThickness = Math.min(24, Math.floor(size.width * 0.1));
 
     // Separate title into graph title and colorbar title (unit)
     // Expected format: "Physical Quantity [Unit]" or just "Title"

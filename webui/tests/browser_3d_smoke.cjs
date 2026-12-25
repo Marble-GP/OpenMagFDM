@@ -19,7 +19,7 @@ async function drive(exe, label, { url }, root) {
         await wait("typeof AppState !== 'undefined' && Boolean(AppState.loadedConfigFile) && document.getElementById('pageNotice').hidden", 'application');
 
         // a starter machine, its files, the check
-        await evaluate("window.confirm = () => true; window.prompt = () => 'machine.yaml'; (s => { s.value = 'machine'; s.dispatchEvent(new Event('change')); })(document.getElementById('template3dSelect'))");
+        await evaluate("window.confirm = () => true; window.prompt = () => 'machine.yaml'; newFrom3dTemplate('machine')");
         await wait("AppState.loadedConfigFile === 'machine.yaml' && document.body.dataset.dimension === '3'", 'the starter configuration');
         await evaluate("switchTab('run')");
         await wait("document.querySelectorAll('#model3dFiles button').length > 0 && /^3D solver /.test(document.getElementById('model3dSolver').textContent)", 'the model files');
@@ -79,7 +79,7 @@ async function viewer({ evaluate, wait, picture, click, text, cdp }, mesh, field
         })()`);
     };
 
-    await wait("/Show in 3D/.test(document.getElementById('model3dResult').textContent)", 'the link of the run page');
+    await wait("/^Last run: machine\\.yaml, .*Show in 3D$/.test(document.getElementById('lastRun').textContent)", 'the last run on the run page');
     await evaluate("switchTab('jobs')");
     await wait("document.querySelectorAll('#analysisJobs tr').length === 2", 'the finished jobs');
     await evaluate("[...document.querySelectorAll('#analysisJobs tr')].find(r => /mesh only/.test(r.textContent)).querySelector('button').click()");

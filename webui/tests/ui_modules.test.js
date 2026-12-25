@@ -100,14 +100,16 @@ test('every inline event handler is exposed by its page', () => {
 
 test('a page does not pull in the scripts of another page', () => {
     const outside = (entry, pattern) => closure(entry).filter(file => pattern.test(file));
-    assert.deepEqual(outside('main.js', /^(pages|run|results|plots|files)\/|^config\/(?!documents)/), []);
-    assert.deepEqual(outside('pages/config.js', /^(run|plots|files)\/|dashboard|load-result|playback/), []);
+    assert.deepEqual(modules.get('shell/helper-button.js').dynamic, ['helper/panel.js']);
+    assert.deepEqual(outside('helper/panel.js', /^(pages|run|results|plots|files|view3d)\/|^config\/(?!documents)/), []);
+    assert.deepEqual(outside('main.js', /^(pages|run|results|plots|files|helper)\/|^config\/(?!documents)/), []);
+    assert.deepEqual(outside('pages/config.js', /^(run|files)\/|^plots\/(?!plot-style)|dashboard|load-result|playback/), []);
     assert.deepEqual(outside('pages/run.js', /^(results|plots|files)\/|^config\/(?!documents)/), []);
     assert.deepEqual(outside('pages/results.js', /^(run|files)\/|^config\/(?!documents)/), []);
     assert.deepEqual(outside('pages/files.js', /^run\/(?!image-list)|^config\/(?!documents)|dashboard|load-result|playback/), []);
     // Everything is reachable: no module is left behind.
     const pages = files.filter(file => file.startsWith('pages/')), workers = [...modules.values()].flatMap(info => info.workers);
-    assert.deepEqual(files.filter(file => !closure('main.js', ...pages, ...workers).includes(file)), []);
+    assert.deepEqual(files.filter(file => !closure('main.js', ...pages, ...workers, 'helper/panel.js').includes(file)), []);
     assert.deepEqual(outside('pages/view3d.js', /^(config\/(?!documents)|run|results|plots|files)\//), []);
 });
 

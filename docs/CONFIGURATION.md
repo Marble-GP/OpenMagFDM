@@ -1,6 +1,6 @@
 # OpenMagFDM v1.8.0 configuration reference
 
-This document is the normative reference for analysis YAML in v1.7.2. The
+This document is the normative reference for analysis YAML in v1.8.0. The
 WebUI autocomplete file `webui/public/yaml-schema.json` must describe the same
 contract. Historical research knobs may remain parseable for reproducibility,
 but only the keys documented here are supported for production use.
@@ -45,6 +45,17 @@ Cartesian analyses require `mesh.dx`, `mesh.dy`, and four boundaries. Polar
 analyses require `polar_domain` and four polar boundaries.
 
 ```yaml
+coordinate_system: cartesian
+mesh: { dx: 0.1e-3, dy: 0.1e-3 }   # pixel size [m]
+boundary_conditions:
+  left: { type: dirichlet, value: 0.0 }
+  right: { type: dirichlet, value: 0.0 }
+  bottom: { type: dirichlet, value: 0.0 }
+  top: { type: dirichlet, value: 0.0 }
+```
+
+```yaml
+coordinate_system: polar
 polar_domain:
   r_start: 0.0            # 0 <= r_start < r_end
   r_end: 0.10
@@ -92,7 +103,8 @@ defined with a B-H table/formula or the supported `mu_r` forms. The WebUI
 material-library manager merges the selected library before launching the
 solver. Magnetisation patterns include `parallel`, `parallel_array`,
 `halbach_continuous`, `polar_anisotropy`, and `custom`; consult autocomplete
-for the pattern-specific parameters.
+for the pattern-specific parameters. `magnetization.angle` is in degrees, unlike
+`theta_range`, which is in radians.
 
 A magnet follows `B = mu0 * mu_r * (H + M0)` with its linear (recoil) `mu_r`.
 `Br` is the remanence (`B = Br` at `H = 0`), so `M0 = Br / (mu0 * mu_r)`; `Hc`
@@ -197,17 +209,6 @@ transient:
 - `parallel_chunks: 2..4` improves long-sweep throughput but creates one cold
   first step per chunk and multiplies memory use by the chunk count.
 
-## Windows CPU use
-
-The packaged Windows solver uses the current MSVC OpenMP runtime. Sparse AMG
-matrix-vector products are usually limited by memory bandwidth, so all logical
-processors need not remain at 100%. In automatic mode OpenMagFDM uses physical
-cores on Windows; `omp.threads` or `OMP_NUM_THREADS` can override this. On the
-12-core/24-thread Ryzen reference machine, 12 threads completed the 1.34M-DOF
-nonlinear step about 5% faster than 24 threads. For long independent sweeps,
-`parallel_chunks: 2..4` is normally a larger throughput improvement than forcing
-SMT, at the cost of multiplying solver memory use.
-
 Rectangle motion is Cartesian-only:
 
 ```yaml
@@ -219,6 +220,17 @@ slides:
     dy: "$speed*sin(2*pi*$step/$N_step)"
     vacuum_rgb: [255, 255, 255]
 ```
+
+## Windows CPU use
+
+The packaged Windows solver uses the current MSVC OpenMP runtime. Sparse AMG
+matrix-vector products are usually limited by memory bandwidth, so all logical
+processors need not remain at 100%. In automatic mode OpenMagFDM uses physical
+cores on Windows; `omp.threads` or `OMP_NUM_THREADS` can override this. On the
+12-core/24-thread Ryzen reference machine, 12 threads completed the 1.34M-DOF
+nonlinear step about 5% faster than 24 threads. For long independent sweeps,
+`parallel_chunks: 2..4` is normally a larger throughput improvement than forcing
+SMT, at the cost of multiplying solver memory use.
 
 ## Domain decomposition
 

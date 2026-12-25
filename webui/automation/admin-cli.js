@@ -35,14 +35,25 @@ const HELP = `OpenMagFDM server CLI
   view3d set-max-elements <1000-67108864|default>
   view3d set-cache-mib <0-1048576|default>     Room for the surfaces of CAD models; 0: none
   view3d clear-cache
+  helper show                        Show the settings of the assistant and which models are there
+  helper enable|disable              The assistant is off until it is enabled
+  helper set-model <id|default>
+  helper set-folder <absolute-directory|default>   Where its models are kept
+  helper set-runtime <path|default>  A llama-server of your own instead of the downloaded one
+  helper set-idle-minutes <1-1440|default>     Unused, its model leaves the memory
+  helper set-service <url> <model>   Use a model of another service, by its OpenAI-compatible API
+  helper set-service-key             Its API key, through hidden interactive input; empty: forget it
+  helper set-place local|service     Go back to the model on this computer, or to the service
+  helper set-daily-tokens <10000-1000000000|0|default>   The most a day at the service; 0: no limit
+  helper remove-service              Forget the service and its key
 
 With a terminal attached, starting the server opens an interactive console.
 Type help at OpenMagFDM> for commands, or use --no-console for service mode.
 For source installs, one-shot commands remain available with:
   node webui/launcher.js <command>
 For packaged installs, use: webui-server[.exe] <command>
-One-shot storage/network/limit/solver/view3d changes require the server to be stopped.
-In the interactive console, account/owner/limit/solver/view3d changes apply while running;
+One-shot storage/network/limit/solver/view3d/helper changes require the server to be stopped.
+In the interactive console, account/owner/limit/solver/view3d/helper changes apply while running;
 storage/network changes use stop, change settings, then start in that console.
 Workspace-root settings cover configs/uploads/models/user-libs/outputs; a separate
 results-root override takes precedence. migrate-workspaces consolidates all
@@ -136,7 +147,7 @@ async function command(base,args,{password:askPassword=password,live=false}={}) 
         await atomicJSON(filename,data);console.log('Saved. No workspace files were deleted.');
     });
     const settings=readSettings(base);
-    if(!['limits','solver','view3d'].includes(group))configure(base,settings);
+    if(!['limits','solver','view3d','helper'].includes(group))configure(base,settings);
     // The WebUI writes the same file while the server runs: read and write under one lock.
     if(group==='limits') return locked(settingsFile,async()=>{
         const limits=require('./limits'),settings=readSettings(base);
@@ -180,6 +191,32 @@ async function command(base,args,{password:askPassword=password,live=false}={}) 
         if(Object.hasOwn(keys,command))console.log(live?'Saved and applied.':'Saved. Restart the server.');
         return;
     }
+    if(group==='helper') {
+        const helper=require('../helper/settings'),{installed}=require('../helper/models'),external=require('../helper/external');
+        const keys={'set-model':'model','set-folder':'folder','set-runtime':'runtime','set-idle-minutes':'idleMinutes','set-place':'place','set-daily-tokens':'tokensPerDay'},numbers=['set-idle-minutes','set-daily-tokens'],act=(command||'show')!=='show';
+        if(command==='enable'||command==='disable')await helper.save(base,{enabled:command==='enable'});
+        else if(command==='set-service') {
+            if(value===undefined||rest.length!==1)throw Error('Use helper set-service <url> <model>; the key follows with helper set-service-key');
+            await helper.save(base,{service:{url:external.addressOf(value),model:external.modelOf(rest[0])},place:'service'});
+        }
+        else if(command==='set-service-key') {
+            const {service}=helper.of(base);
+            if(!service)throw Error('First name the service: helper set-service <url> <model>');
+            if(value!==undefined)throw Error('The key is asked for, so that it does not stay in the history: helper set-service-key');
+            await external.saveKey(base,service.url,(await askPassword(`API key for ${external.hostOf(service.url)}, empty to forget it: `)).trim()||null);
+        }
+        else if(command==='remove-service'){await external.saveKey(base,null,null);await helper.save(base,{service:null,place:null});}
+        else if(act) {
+            if(!Object.hasOwn(keys,command)||value===undefined)throw Error('Use helper show, enable, disable, set-model, set-folder, set-runtime, set-idle-minutes, set-place or set-daily-tokens <value|default>, set-service <url> <model>, set-service-key or remove-service');
+            await helper.save(base,{[keys[command]]:value==='default'?null:numbers.includes(command)?Number(value):value});
+        }
+        const values=helper.of(base),models=[];
+        for(const [id,entry] of Object.entries(helper.choices(values)))models.push(`${id} (${(entry.size/1e9).toFixed(1)} GB, ${await installed(path.join(values.folder,'gguf'),entry)?'downloaded':'not downloaded'})`);
+        const service=values.service&&{...values.service,key:await external.keyFor(base,values.service.url)===null?'none':'saved'};
+        console.log(JSON.stringify({...values,service,models},null,2));
+        if(act)console.log(live?'Saved and applied. The WebUI downloads a missing model when asked to.':'Saved. Restart the server.');
+        return;
+    }
     if(group==='storage') {
         const workspaceRoot=settings.workspaceRoot?path.resolve(settings.workspaceRoot):path.resolve(base);
         if(command==='show'){console.log(JSON.stringify({workspaceRoot,configsRoot:root(base,'configs'),imagesRoot:root(base,'uploads'),modelsRoot:root(base,'models'),librariesRoot:root(base,'user-libs'),resultsRoot:root(base,'outputs'),resultsRootOverride:settings.resultsRoot||null},null,2));return;}
@@ -220,16 +257,16 @@ async function command(base,args,{password:askPassword=password,live=false}={}) 
         }else throw Error('Use network local or network shared');
         await atomicJSON(settingsFile,settings);console.log('Saved. Restart the server.');return;
     }
-    throw Error('Commands: users, workspaces, limits, solver, view3d, storage, network');
+    throw Error('Commands: users, workspaces, limits, solver, view3d, helper, storage, network');
 }
 async function run(base,args,options={}) {
     if(args.some(a=>['help','--help','-h'].includes(a))) {console.log(HELP);return;}
     const directory=privateDirectory(base);await ensurePrivateDirectory(directory);
-    const maintenance=args[0]==='network'||(['storage','limits','solver','view3d'].includes(args[0])&&args[1]!=='show');
+    const maintenance=args[0]==='network'||(['storage','limits','solver','view3d','helper'].includes(args[0])&&args[1]!=='show');
     if(options.live) {
         const lock=JSON.parse(await fs.readFile(path.join(directory,'server-lock.json'),'utf8'));
         if(lock.pid!==process.pid)throw Error('Live commands must run inside the owning server');
-        if(maintenance && !['limits','solver','view3d'].includes(args[0]))throw Error('Use stop, change settings here, then start. Running analyses must finish first.');
+        if(maintenance && !['limits','solver','view3d','helper'].includes(args[0]))throw Error('Use stop, change settings here, then start. Running analyses must finish first.');
         return command(base,args,options);
     }
     if(!maintenance)return command(base,args,options);

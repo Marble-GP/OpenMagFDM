@@ -45,11 +45,6 @@
     "sha256": "d23ba434c505648724922c660856944a7bc807619bb2c5ce7a69975f092f90b9"
   },
   {
-    "file": "ace/theme-monokai.js",
-    "url": "https://cdnjs.cloudflare.com/ajax/libs/ace/1.32.2/theme-monokai.js",
-    "sha256": "d8a164b9d4eb6af1bd915bc733658b26f5b3afdd135fe0c673a4f6431a06d64f"
-  },
-  {
     "file": "ace/ext-searchbox.js",
     "url": "https://cdnjs.cloudflare.com/ajax/libs/ace/1.32.2/ext-searchbox.js",
     "sha256": "426a5545d13b834f47c46df457be92b3b8b8a1d848e6fd9fea4183bc0a61ddff"

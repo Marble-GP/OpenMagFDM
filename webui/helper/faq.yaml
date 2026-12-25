@@ -1,0 +1,140 @@
+# Frequent questions with short answers, taken from the manuals in docs/. The search of the helper finds them beside the
+# manuals' passages; section names the place to read on ("DOCUMENT / Section"). When a manual changes, change its entries.
+- section: CONFIGURATION / Compatibility and units
+  ja: [座標や寸法はどの単位で書きますか?, 長さはメートルです(mesh.dx/dy、polar_domain の半径、点の座標)。画素で指定する範囲は 0 から数えます。]
+  en: [Which unit do coordinates and sizes have?, 'Metres (mesh.dx/dy, the radii of polar_domain, point coordinates). Pixel ranges count from 0.']
+- section: CONFIGURATION / Coordinates and boundaries
+  ja: [直交座標の解析に最低限必要な設定は?, 'mesh.dx と mesh.dy(画素の大きさ [m])と、boundary_conditions の left、right、bottom、top の四辺です。']
+  en: [What does a Cartesian analysis need at least?, 'mesh.dx and mesh.dy (pixel size [m]) and the four sides left, right, bottom and top of boundary_conditions.']
+- section: CONFIGURATION / Coordinates and boundaries
+  ja: [境界条件の種類には何がありますか?, 'dirichlet、neumann、robin、periodic の 4 種類です。periodic は向かい合う両方の辺に設定します。半径方向の inner と outer は periodic にできません。']
+  en: [Which types of boundary conditions are there?, 'dirichlet, neumann, robin and periodic. periodic must be set on both opposite sides; inner and outer cannot be periodic.']
+- section: CONFIGURATION / Coordinates and boundaries
+  ja: [境界に決まった磁束の勾配を与えるには?, 'type: robin に alpha: 0、beta: 1、gamma: 勾配 dAz/dn の値 を指定します。neumann は value を無視し、常に 0 です。']
+  en: [How do I prescribe a given flux on a side?, 'Use type: robin with alpha: 0, beta: 1 and gamma set to dAz/dn. neumann ignores value and is always the zero-flux side.']
+- section: CONFIGURATION / Materials, presets and magnetisation
+  ja: [画像の色と材料はどう対応しますか?, materials の各材料の rgb が画像の色に対応します。モデルで使う色ごとに材料を 1 つ書きます。]
+  en: [How are image colours matched to materials?, The rgb of each entry in materials is its colour in the image; every colour the model uses needs one entry.]
+- section: CONFIGURATION / Materials, presets and magnetisation
+  ja: [磁石の着磁パターンには何がありますか?, 'parallel、parallel_array、halbach_continuous、polar_anisotropy、custom などです。magnetization の pattern に書きます。']
+  en: [Which magnetisation patterns are there?, 'parallel, parallel_array, halbach_continuous, polar_anisotropy, custom and others, given as pattern in magnetization.']
+- section: CONFIGURATION / Materials, presets and magnetisation
+  ja: [飽和する鉄心(B-H カーブ)はどう定義しますか?, 材料かプリセットに B-H の表または式を書くか、H に依存する mu_r を書き、nonlinear_solver を有効にします。]
+  en: [How do I define saturating iron with a B-H curve?, 'Give the material or its preset a B-H table or formula, or an H-dependent mu_r, and enable nonlinear_solver.']
+- section: CONFIGURATION / Materials, presets and magnetisation
+  ja: [v1.8.0 で磁石の強さの計算が変わったのはなぜですか?, '以前は比透磁率が 1 より大きい磁石が、約 mu_r 倍だけ強く計算されていました。1.8.0 で直っています。']
+  en: [Why did magnets become weaker in 1.8.0?, 'Before 1.8.0 a magnet with mu_r > 1 was about mu_r times too strong; that was corrected.']
+- section: CONFIGURATION / Nonlinear solver
+  ja: [収束しなかった解析の結果は使えますか?, 場は診断用に書き出されますが、結果としては使えません。両方の計算が収束を報告したときだけ比較してください。]
+  en: [Can I use the fields of a run that did not converge?, 'They are kept for diagnosis only. Compare runs only when both report convergence.']
+- section: CONFIGURATION / Nonlinear solver
+  ja: [接線ヤコビアン(tangent)のメモリ使用量は?, 割線(secant)の約 1.6 倍です。その代わり少ない反復で収束します。]
+  en: [How much memory does the tangent Jacobian need?, 'About 1.6 times that of the secant, and it converges in fewer iterations.']
+- section: CONFIGURATION / Transient motion
+  ja: [回転子を回す過渡解析はどう設定しますか?, 'transient の enabled と enable_sliding を true、total_steps にステップ数を書き、slides に kind: band の帯と 1 ステップの移動量(極座標では angle_deg)を書きます。']
+  en: [How do I set up a transient run with a turning rotor?, 'Set enabled and enable_sliding of transient to true, give total_steps, and describe a slide of kind band with its movement per step (angle_deg in polar coordinates).']
+- section: CONFIGURATION / Transient motion
+  ja: [スライドした端からはみ出した部分はどうなりますか?, 'wrap_mode で決まります。auto、periodic、antiperiodic、vacuum(真空で埋める)から選びます。']
+  en: [What happens to content that slides out at the edge?, 'wrap_mode decides: auto, periodic, antiperiodic or vacuum.']
+- section: CONFIGURATION / Windows CPU use
+  ja: [2D の計算を速くするには何をすればよいですか?, '長い掃引には parallel_chunks: 2~4 が有効です。スレッド数を物理コア数より増やしても、メモリ帯域で頭打ちになり、ほとんど速くなりません。']
+  en: [How can I make 2D runs faster?, 'For long sweeps use parallel_chunks 2 to 4. More threads than physical cores hardly help, because memory bandwidth is the limit.']
+- section: CONFIGURATION / Solver engine (FDM or FEM)
+  ja: [FDM と FEM の結果が少し違うのはなぜですか?, 主に場のメッシュによる離散化誤差の違いです。比べるときは両方を細かくしてください。]
+  en: [Why do FDM and FEM results differ a little?, 'By their discretisation error, mostly of the field mesh. Refine both for a comparison.']
+- section: CONFIGURATION / Solver engine (FDM or FEM)
+  ja: [FEM のメッシュを自動で細かくする機能はありますか?, 'solver.fem.refinement の enabled を true にします。max_rounds で回数、force_tolerance で力の変化による停止を決めます。']
+  en: [Can the FEM refine its mesh by itself?, 'Yes: set enabled in solver.fem.refinement; max_rounds limits the rounds and force_tolerance stops when the forces settle.']
+- section: CONFIGURATION / Force, flux and output
+  ja: [物体にかかる電磁力やトルクを出力するには?, '力を求めたい材料に calc_force: true を書きます。静解析でも過渡解析でも使えます。']
+  en: [How do I get the force or torque on a body?, 'Set calc_force: true on its material, in static and transient analyses.']
+- section: CONFIGURATION / Force, flux and output
+  ja: [コイルの鎖交磁束を出力するには?, 'flux_linkage に name と、往きの材料 material_a、帰りの材料 material_b を書きます。点や経路で指定する形もあります。']
+  en: [How do I output the flux linkage of a coil?, 'Add an entry to flux_linkage with name, material_a (go side) and material_b (return side). There is also a point/path form.']
+- section: CONFIGURATION_3D / Running
+  ja: [3D 解析に必要なメモリはどう見積もられますか?, '解く前に fem_report.json の estimate に出ます。memory_gb は上側の見積もりで、実際の最大値はその 1~1.6 分の 1 でした。']
+  en: [How is the memory of a 3D run estimated?, 'Before the solve, in estimate of fem_report.json. memory_gb is an upper estimate; measured peaks were 1 to 1.6 times below it.']
+- section: CONFIGURATION_3D / Running
+  ja: [3D の設定ファイルに間違いがないか、計算せずに調べるには?, 'MagFEM3D --check CONFIG.yaml を使います。WebUI では Model & Run の「Check」です。未知のキー、足りないファイル、材料のない部品を報告します。']
+  en: [How do I check a 3D configuration without running it?, 'MagFEM3D --check CONFIG.yaml, or "Check" under Model & Run in the WebUI. It reports unknown keys, missing files and parts without a material.']
+- section: CONFIGURATION_3D / In the WebUI
+  ja: [WebUI で 3D 解析を始めるには?, 'Configuration のメニュー「New」にある 3D のひな形から設定を作り、Model & Run でモデルを確かめて「Run」を押します。']
+  en: [How do I start a 3D analysis in the WebUI?, 'Create a configuration from a 3D starter in the menu "New" under Configuration, look at the model under Model & Run, then press Run.']
+- section: CONFIGURATION_3D / Top-level structure
+  ja: [3D モデルの外側の境界条件は何ですか?, '外周と上下の端面は接線方向の A = 0(磁束が面に平行)です。回転軸は z 軸です。']
+  en: [Which boundary condition has the outside of a 3D model?, 'Tangential A = 0 (flux parallel to it) on the outer boundary, bottom and top. The z axis is the rotation axis.']
+- section: CONFIGURATION_3D / Section
+  ja: [3D の断面はどの形式で与えられますか?, '多角形の JSON(polygons)、ラベル画像(image)、STEP か STL(cad)のうち 1 つです。']
+  en: [In which forms can a 3D section be given?, 'One of polygons (JSON), image (a label image) and cad (STEP or STL).']
+- section: CONFIGURATION_3D / Polar label image
+  ja: [2D で使っていた極座標の画像を 3D の断面に使えますか?, '全周の画像なら section.image の polar で使えます。扇形の画像は使えません。']
+  en: [Can I use my polar 2D image as a 3D section?, 'Yes with polar under section.image, when it covers the full turn. Images of a sector are not supported.']
+- section: CONFIGURATION_3D / Sector models
+  ja: [対称性を使って 3D モデルの一部だけを解けますか?, 'section.sector の count で 1/count だけを解けます。隣で磁界が反転するなら anti_periodic: true です。トルクなどは機械全体の値で出ます。']
+  en: [Can I solve only a part of a symmetric 3D machine?, 'Yes: section.sector with count solves 1/count of it; anti_periodic: true when the field reverses. Torque and flux linkage are those of the whole machine.']
+- section: CONFIGURATION_3D / Whole 3D models (mesh_3d)
+  ja: [断面の押し出しではなく、CAD の立体形状をそのまま解析するには?, 'mesh_3d に cad: と部品名の対応 parts、回る部品 rotor、滑り面 sliding_surface を書きます。Gmsh が四面体に分割します。コイルエンドも描いた形のまま扱えます。']
+  en: [How do I analyse the full CAD shape instead of an extruded section?, 'Use mesh_3d with cad, the names in parts, the turning ones in rotor and a sliding_surface. Gmsh meshes it with tetrahedra; end windings are taken as drawn.']
+- section: CONFIGURATION_3D / Air-gap band and section mesh
+  ja: [gap_band とは何で、どこに置きますか?, '回転子を回すための、規則正しいメッシュの帯です。r_inner と r_outer を空隙の中に置きます。帯は空気だけを覆えます。']
+  en: [What is gap_band and where does it go?, 'A structured band of mesh in which the rotor turns. r_inner and r_outer lie inside the air gap; it may cover only air.']
+- section: CONFIGURATION_3D / Stack
+  ja: [3D モデルの軸方向の長さと層数はどこで決めますか?, 'stack の z0 と z1 [m] が両端、layers が層数です。']
+  en: [Where do I set the axial length and layers of a 3D model?, 'In stack: z0 and z1 [m] are the ends, layers the number of layers.']
+- section: CONFIGURATION_3D / Materials
+  ja: [3D で三相の電流を回転に合わせて変えるには?, 'jz に式を書きます。例(2 極対): "$Je*cos(2*$rotor_angle + $te0)"。係数は極対数、Je と te0 は variables で定義します。$rotor_angle はそのステップの回転角 [rad] です。']
+  en: [How do the phase currents follow the rotor in 3D?, 'Write jz as an expression such as "$Je*cos(2*$rotor_angle + $te0)" for 2 pole pairs, with Je and te0 defined in variables; $rotor_angle is the rotor angle of the step [rad].']
+- section: CONFIGURATION_3D / Forces
+  ja: [3D の力の結果にある _other とは何ですか?, 'calc_force のない材料、端部リング、境界にかかる力の合計です。1 ステップのすべての行を足すと 0 になります。']
+  en: [What is _other in the 3D forces?, 'The sum over the materials without calc_force, the end rings and the boundary. All rows of a step add up to zero.']
+- section: CONFIGURATION_3D / Rotor steps
+  ja: [3D で回転子を回す角度に制限はありますか?, '1 ステップの角度と初期角度は、空隙の帯の 1 目盛り(360 / sectors 度)の整数倍にします。']
+  en: [Is the rotor's step angle in 3D restricted?, 'The turn per step and the initial angle must be whole band steps (360 / sectors degrees).']
+- section: CONFIGURATION_3D / Solver
+  ja: [3D の非線形計算が収束しないときは?, 'solver_3d.newton の max_iterations を増やします。warm_start が有効なら、収束しないステップは step_splits の回数まで分割して解き直されます。']
+  en: [What helps when a nonlinear 3D step does not converge?, 'Raise max_iterations in solver_3d.newton. With warm_start such a step is solved again in substeps, up to step_splits halvings.']
+- section: CONFIGURATION_3D / Results folder
+  ja: [3D の結果フォルダーには何が入りますか?, 'fem_report.json(要約と警告)、Torque/、Forces/、FluxLinkage/ の CSV、Fields/ の .vtu(磁界)、Mesh/ です。.vtu は ParaView でも開けます。']
+  en: [What is in the folder of a 3D result?, 'fem_report.json (summary and warnings), CSV files in Torque/, Forces/ and FluxLinkage/, the fields as .vtu in Fields/, and Mesh/. ParaView opens .vtu files.']
+- section: OPERATIONS / Installation and startup
+  ja: [インストールに必要な環境は?, 'Windows 版ソルバーは AVX2 対応の CPU、Linux 版は x86_64 が必要です。配布版の WebUI は Node を内蔵しています。ソースから動かす場合は Node.js 24.22.1 を使います。']
+  en: [What are the system requirements?, 'AVX2 for the Windows solver, x86_64 on Linux. The packaged WebUI embeds Node; from source use Node.js 24.22.1.']
+- section: OPERATIONS / Local mode and shared HTTPS
+  ja: [ログインはどのくらいで切れますか?, '操作がないと 8 時間、長くても 24 時間です。「Remember this device」を選ぶと最長 30 日です。']
+  en: [How long does a login last?, 'Eight idle hours or 24 hours in total; up to 30 days with "Remember this device".']
+- section: OPERATIONS / Data and metadata
+  ja: [設定ファイルや結果はどのフォルダーに保存されますか?, 'ワークスペースのルートの下の configs、uploads(画像)、models、user-libs、outputs(結果)です。storage show で実際の場所が分かります。']
+  en: [In which folders are configurations and results stored?, 'Below the workspace root: configs, uploads (images), models, user-libs and outputs (results). storage show prints the paths.']
+- section: OPERATIONS / Jobs and shutdown
+  ja: [サーバーを止めると実行中の解析はどうなりますか?, '通常の stop や exit は、解析の実行中には拒否されます。--force を付けると解析も終了します。中断した計算は続きから再開できません。']
+  en: [What happens to running analyses when the server stops?, 'A normal stop or exit is refused while analyses run; --force ends them. An interrupted calculation is not continued.']
+- section: OPERATIONS / Size of 3D analyses and the 3D View
+  ja: [サーバー側で 3D 解析の大きさを制限できますか?, 'コンソールで solver set-max-memory-gb と solver set-max-elements を使います。YAML の値にかかわらず効きます。']
+  en: [Can the server limit the size of 3D analyses?, 'Yes: solver set-max-memory-gb and solver set-max-elements in the console. They hold whatever the YAML says.']
+- section: CLI / 2. Server control
+  ja: [サーバーの状態を見る、起動・停止・再起動するコマンドは?, 'コンソールで status、start、stop、restart、終了は exit です。']
+  en: ['Which commands show, start, stop and restart the server?', 'status, start, stop and restart in the console; exit closes it.']
+- section: CLI / 3. Jobs (running server)
+  ja: [コンソールから解析を取り消すには?, 'jobs cancel <workspace> <jobId> です。番号は jobs list で分かります。']
+  en: [How do I cancel an analysis from the console?, 'jobs cancel <workspace> <jobId>; jobs list shows the ids.']
+- section: CLI / 4. Accounts (live changes)
+  ja: [新しい利用者を追加するには?, 'コンソールで users create <name> を使います。管理者にするには --admin を付けます。']
+  en: [How do I add a user?, 'users create <name> in the console, with --admin for an administrator.']
+- section: CLI / 6. File limits (live changes)
+  ja: [ファイル数の上限を超えて保存できないときは?, '既定では設定、画像、3D モデルがワークスペースごとに 20 個までです。limits show で確かめ、limits set か limits set-default で変えます。']
+  en: [What can I do when the file limit stops me from saving?, 'By default a workspace holds 20 configurations, 20 images and 20 3D models. See limits show; change it with limits set or limits set-default.']
+- section: CLI / 7. Storage (stop before changes)
+  ja: [データを別の場所へ移すと、元のファイルは消えますか?, 'いいえ。storage migrate-workspaces と migrate-results は複製して照合してから切り替え、元のデータを残します。']
+  en: [Does moving the storage delete the old files?, 'No. storage migrate-workspaces and migrate-results copy, verify and then switch; the originals stay.']
+- section: MCP_INTEGRATION / Setup
+  ja: [MCP は最初から有効ですか?, 'いいえ、既定では無効です。Help & Integrations でペアリングし、接続を作って Enable MCP を適用します。']
+  en: [Is MCP enabled from the start?, 'No. Pair under Help & Integrations, create a connection and apply Enable MCP.']
+- section: MCP_INTEGRATION / 3D analyses
+  ja: [AI エージェントに 3D 解析をさせる手順は?, 'config_reference と yaml_template で設定を作り、model_write か model_import でモデルを置き、analysis_check で検査し、meshOnly でメッシュを確かめてから analysis_start で解きます。']
+  en: [How does an agent run a 3D analysis?, 'Write the configuration from config_reference and yaml_template, store the model with model_write or model_import, check with analysis_check, look at the mesh with meshOnly, then analysis_start.']
+- section: EMF_FILTER / Use
+  ja: [誘起電圧のグラフの処理は、保存された結果を変えますか?, 'いいえ、表示だけの処理です。Off に戻すと元のデータが表示されます。']
+  en: [Does the back-EMF processing change stored results?, 'No, it works on the display only; Off shows the raw data again.']
+- section: REST_API / 11. Errors and retries
+  ja: [REST API のエラー時に再試行してもよいですか?, '同じ idempotency key を使えば、解析の投入を再試行しても二重に起動しません。409 のときは最新のリビジョンを取り直します。']
+  en: [Is it safe to retry a REST call after an error?, 'Submissions with the same idempotency key do not start twice. After a 409 fetch the current revision first.']

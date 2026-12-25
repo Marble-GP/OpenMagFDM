@@ -1,21 +1,25 @@
 'use strict';
 const test=require('node:test'),assert=require('node:assert/strict'),vm=require('node:vm');
-const {declarations,moduleScript}=require('./helpers/ui-source.cjs');
+const {declarations,evaluate,moduleScript}=require('./helpers/ui-source.cjs');
 function fixture() {
-    const elements={};for(const id of ['resultMemoEditor','resultMemoTitle','resultOriginalInput','resultMemoText','resultMemoSave','resultMemoReload','resultMemoStatus','resultMemoBadge','resultMemoDiscard'])elements[id]={value:'',dataset:{},removeAttribute(k){delete this[k];},hasAttribute(k){return k in this;},focus(){}};
-    const state={userId:'alice'},writes=[];
+    const elements={};for(const id of ['resultNotes','resultMemoEditor','resultMemoTitle','resultOriginalInput','resultMemoText','resultMemoSave','resultMemoReload','resultMemoStatus','resultMemoBadge','resultMemoDiscard'])elements[id]={value:'',dataset:{},removeAttribute(k){delete this[k];},hasAttribute(k){return k in this;},setAttribute(k,v){this[k]=v;},focus(){}};
+    elements.resultMemoEditor.hidden=true;
+    const state={userId:'alice',results:[]},writes=[];
     const context=vm.createContext({AppState:state,document:{getElementById:id=>elements[id],addEventListener(){}},refreshResultsList:async()=>{}});
     context.fetch=async(url,options)=>{
         if(options?.method==='HEAD')return {ok:true};
         if(options?.method==='PUT'){writes.push(JSON.parse(options.body));return {ok:true,json:async()=>({success:true,revision:'r2'})};}
         return {ok:true,json:async()=>({success:true,description:'saved notes',revision:'r1'})};
     };
+    evaluate(context,'core/names.js');
     vm.runInContext(moduleScript('results/result-notes.js')+'\nthis.api=ResultImprovements;',context);
     return {context,elements,state,writes,api:context.api};
 }
 test('result notes track unsaved changes and save with the loaded revision',async()=>{
     const f=fixture();await f.api.description('run');assert.equal(f.elements.resultMemoSave.disabled,true);
-    f.elements.resultMemoText.value='new notes';f.api.changed();assert.equal(f.elements.resultMemoBadge.textContent,'Unsaved changes');
+    assert.equal(f.elements.resultNotes.dataset.state,'written');assert.equal(f.elements.resultNotes.title,'saved notes');
+    assert.equal(f.elements.resultMemoEditor.hidden,true);f.api.toggle();assert.equal(f.elements.resultMemoEditor.hidden,false);assert.equal(f.elements.resultNotes['aria-expanded'],'true');
+    f.elements.resultMemoText.value='new notes';f.api.changed();assert.equal(f.elements.resultMemoBadge.textContent,'Unsaved changes');assert.equal(f.elements.resultNotes.dataset.state,'dirty');
     await f.api.save();assert.deepEqual(f.writes,[{userId:'alice',description:'new notes',expectedRevision:'r1'}]);
     assert.equal(f.elements.resultMemoBadge.textContent,'Saved');assert.equal(f.elements.resultMemoSave.disabled,true);
 });
@@ -43,7 +47,7 @@ test('the actual result-finalization path preserves an unsaved description',asyn
     const f=fixture();await f.api.description('run');
     f.elements.resultMemoText.value='keep this draft';f.api.changed();
     f.state.resultsData={currentResult:'outputs/alice/run'};
-    Object.assign(f.context,{assertResultLoadCurrent(){},loadQuickPreviewFromResult:async()=>{},loadResultLog:async()=>{},updateAllPlots:async()=>{}});
+    Object.assign(f.context,{assertResultLoadCurrent(){},openPlots:async()=>{},showResultPreview:async()=>{},loadResultLog:async()=>{},updateAllPlots:async()=>{}});
     vm.runInContext(declarations('finalizeCommittedResult'),f.context);
     await f.context.finalizeCommittedResult({resultPath:'outputs/alice/run'});
     assert.equal(f.elements.resultMemoText.value,'keep this draft');assert.equal(f.elements.resultMemoBadge.textContent,'Unsaved changes');
@@ -71,7 +75,7 @@ test('saving while switching results settles the correct draft and editor',async
 test('the actual Files preview leaves the loaded result description and draft untouched',async()=>{
     const f=fixture();await f.api.description('loaded');
     f.elements.resultMemoText.value='loaded result draft';f.api.changed();
-    f.elements.filePreviewPanel={};f.elements.previewDescription={};f.state.filePreviewGeneration=0;
+    f.elements.filePreviewPanel={};f.elements.previewDescription={};f.elements.filePreviewTitle={};f.state.filePreviewGeneration=0;
     let previewed;
     Object.assign(f.context,{AbortController,loadLibraries:async()=>{},console:{log(){},warn(){},error(){}},clearFilePreview(){},
         renderFileManagerPreview:async result=>{previewed=result;}});

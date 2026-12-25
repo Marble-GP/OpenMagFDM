@@ -1,4 +1,5 @@
 // The Jobs page: running jobs, the queue in its order, finished jobs, and the log of one of them.
+import { when } from '../core/names.js';
 import { AppState } from '../core/state.js';
 import { actionButton, badge, jobCards } from '../shell/job-cards.js';
 import { duration, isActive, isRunning, isWaiting, jobActivity, jobName, jobState } from '../shell/job-format.js';
@@ -13,10 +14,6 @@ const node = (tag, text, className) => {
     if (text !== undefined) element.textContent = text;
     if (className) element.className = className;
     return element;
-};
-const clockTime = value => {
-    const date = new Date(value), today = new Date().toDateString() === date.toDateString();
-    return today ? date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : date.toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
 };
 const report = message => setText('jobsMessage', message);
 
@@ -49,8 +46,8 @@ function drawWaiting({ jobs, slots }) {
         const item = node('li', undefined, 'job-row'), body = node('div', undefined, 'job-row-body');
         const name = node('strong', jobName(job));
         name.title = job.jobId;
-        const details = [job.dimension === 3 ? '3D' : '2D', job.meshOnly ? 'mesh only' : '', job.imageName || job.modelName, `submitted ${clockTime(job.created)}${job.source && job.source !== 'WebUI' ? ` by ${job.source}` : ''}`];
-        body.append(name, node('small', details.filter(Boolean).join(' · ')));
+        const details = [job.dimension === 3 ? '3D' : '2D', job.meshOnly ? 'mesh only' : '', job.imageName || job.modelName, `submitted ${when(job.created)}${job.source && job.source !== 'WebUI' ? ` by ${job.source}` : ''}`];
+        body.append(name, node('small', details.filter(Boolean).join(', ')));
         if (reason) body.append(node('small', reason, 'job-row-reason'));
         const actions = node('div', undefined, 'job-row-actions');
         const move = (label, title, direction, disabled) => {
@@ -96,10 +93,10 @@ function drawHistory(page) {
         const row = node('tr'), title = node('td'), outcome = node('td'), actions = node('td');
         const name = node('strong', jobName(job));
         name.title = job.jobId;
-        title.append(name, node('small', [job.dimension === 3 ? '3D' : '2D', job.meshOnly ? 'mesh only' : '', job.imageName || job.modelName, job.source && job.source !== 'WebUI' ? `by ${job.source}` : ''].filter(Boolean).join(' · ')));
+        title.append(name, node('small', [job.dimension === 3 ? '3D' : '2D', job.meshOnly ? 'mesh only' : '', job.imageName || job.modelName, job.source && job.source !== 'WebUI' ? `by ${job.source}` : ''].filter(Boolean).join(', ')));
         outcome.append(badge(job));
         if (job.message && jobState(job).tone !== 'ok') outcome.append(node('small', job.message));
-        const times = node('td', clockTime(job.finished || job.created));
+        const times = node('td', when(job.finished || job.created));
         if (job.started && job.finished) times.append(node('small', `took ${duration(Date.parse(job.finished) - Date.parse(job.started))}`));
         if (job.dimension === 3 && job.completed) actions.append(actionButton('Show in 3D', () => openView3d(job.resultId), report));
         else if (job.completed) actions.append(actionButton('Open results', () => JobsPanel.openResult(job), report));
@@ -142,7 +139,7 @@ async function loadLog() {
         if (id !== log.id) return;
         const lines = (job.logTail || []).join('\n'), key = `${job.status}\n${job.progress}\n${lines}`;
         setText('jobLogTitle', `Log of ${jobName(job)}`);
-        setText('jobDetails', [jobState(job).text, isRunning(job) ? jobActivity(job) : '', job.message].filter(Boolean).join(' · '));
+        setText('jobDetails', [jobState(job).text, isRunning(job) ? jobActivity(job) : '', job.message].filter(Boolean).join(', '));
         if (key === log.shown) return;
         const output = el('solverOutput'), atEnd = !log.shown || output.scrollHeight - output.scrollTop - output.clientHeight < 40;
         log.shown = key;
@@ -196,7 +193,6 @@ function update(next) {
     }
     state = next;
     const { jobs, slots, counts } = next, now = Date.now() + next.clock, running = jobs.filter(isRunning);
-    setText('jobsWorkspace', next.workspace);
     const others = slots ? slots.busy - running.length : 0;
     setText('jobsSlots', slots ? `(${running.length} of ${slots.total}${others > 0 ? `, ${others} in other workspaces` : ''})` : running.length ? `(${running.length})` : '');
     el('jobsRunningEmpty').hidden = running.length > 0;

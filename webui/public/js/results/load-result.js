@@ -1,9 +1,11 @@
 // Load the selected result: metadata, quick preview, log and plots.
+import { resultLabel } from '../core/names.js';
+import { remember } from '../core/remember.js';
 import { AppState } from '../core/state.js';
 import { showStatus } from '../core/ui.js';
 import { clearCoarseningMaskCache, getCoarseningMaskArray } from '../plots/coarsening-mask.js';
 import { plotHeatmap } from '../plots/plotly-base.js';
-import { updateAllPlots } from './dashboard.js';
+import { openPlots, updateAllPlots } from './dashboard.js';
 import { clearFieldDataCache, invalidateFieldLoads } from './field-cache.js';
 import { loadFieldData, updateExportFormatBadge } from './field-data.js';
 import { calculateMagneticField, flipVertical } from './field-math.js';
@@ -22,7 +24,6 @@ export async function loadSelectedResult({ refreshData = false, preserveStep = f
     const resultPath = select.value;
 
     if (!resultPath) {
-        showStatus('solverStatus', 'Please select a result to load', 'error');
         ResultsWorkspace.chooseResult();
         return;
     }
@@ -85,6 +86,7 @@ export async function loadSelectedResult({ refreshData = false, preserveStep = f
         AppState.currentStep = preserveStep && previousResult === resultPath
             ? Math.max(1, Math.min(previousStep, AppState.totalSteps)) : 1;
         AppState.resultsData.currentResult = resultPath;
+        remember('result', resultPath.split(/[\\/]/).pop());
         AppState.analysisConditions = analysisConditions;
         loadContext.analysisConditions = analysisConditions;
         ResultsWorkspace.refresh();
@@ -111,8 +113,6 @@ export async function loadSelectedResult({ refreshData = false, preserveStep = f
             currentStepDisplay.textContent = AppState.currentStep;
         }
 
-        showStatus('solverStatus', `Loaded result: ${resultPath} (${AppState.totalSteps} steps)`, 'success');
-
         await finalizeCommittedResult(loadContext);
     } catch (error) {
         if (error && error.name === 'AbortError') return;
@@ -126,8 +126,6 @@ export async function loadSelectedResult({ refreshData = false, preserveStep = f
                     committedResult,
                     error
                 );
-            } else {
-                showStatus('solverStatus', `Error loading result: ${error.message}`, 'error');
             }
         }
     } finally {
@@ -148,7 +146,7 @@ export async function reloadLoadedResult() {
     if (!Array.from(select.options).some(option => option.value === loaded)) {
         const option = document.createElement('option');
         option.value = loaded;
-        option.textContent = loaded.split(/[\\/]/).pop();
+        option.textContent = resultLabel(loaded);
         select.appendChild(option);
     }
     select.value = loaded;
@@ -157,18 +155,28 @@ export async function reloadLoadedResult() {
 }
 
 async function finalizeCommittedResult(loadContext) {
+    previewed = null; // read again, the same result may have other data
     if (AppState.resultsData.currentResult) void ResultImprovements.description(AppState.resultsData.currentResult.split(/[\\/]/).pop());
     assertResultLoadCurrent(loadContext);
-    await Promise.all([
-        loadQuickPreviewFromResult(loadContext.resultPath, loadContext),
-        loadResultLog(loadContext.resultPath, loadContext),
-    ]);
+    // The plots are what the user waits for.
+    await openPlots();
     assertResultLoadCurrent(loadContext);
-
-    // Auto-reload dashboard plots only after preview and log finalization for
-    // this committed result have survived all generation checks.
     await updateAllPlots();
     assertResultLoadCurrent(loadContext);
+    await loadResultLog(loadContext.resultPath, loadContext);
+    assertResultLoadCurrent(loadContext);
+    if (AppState.currentTab === 'run') await showResultPreview(loadContext);
+}
+
+// The run page of a 2D configuration shows the first step of the loaded result; drawn when that page is on the screen.
+let previewed = null;
+export async function showResultPreview(loadContext = null) {
+    const result = AppState.resultsData.currentResult;
+    if (!result || document.body.dataset.dimension === '3' || (!loadContext && (previewed === result || AppState.resultLoadController))) return;
+    previewed = result;
+    document.getElementById('previewTitle').textContent = `Result: ${resultLabel(result)}`;
+    document.getElementById('resultPreview').hidden = false;
+    await loadQuickPreviewFromResult(result, loadContext);
 }
 
 async function restoreCommittedResultAfterValidationFailure(failedContext, committedResult, validationError) {
@@ -186,24 +194,19 @@ async function restoreCommittedResultAfterValidationFailure(failedContext, commi
     AppState.resultLoadController = controller;
     invalidateDashboardRenders(`restoring committed result: ${committedResult}`);
 
-    const failureMessage = `Error loading result ${failedContext.resultPath}: ${validationError.message}`;
+    const failureMessage = `${resultLabel(failedContext.resultPath)} could not be loaded: ${validationError.message}`;
     try {
-        // A failed superseding validation may have interrupted preview, log,
-        // or dashboard finalization for the last committed result. Re-run all
-        // three under a fresh result generation instead of leaving a partial UI.
+        // A failed superseding validation may have interrupted the plots or the
+        // log of the last committed result. Do them again under a fresh result
+        // generation instead of leaving a partial UI.
         await finalizeCommittedResult(recoveryContext);
-        showStatus(
-            'solverStatus',
-            `${failureMessage}. Restored current result: ${committedResult}`,
-            'error'
-        );
     } catch (error) {
         if (!error || error.name !== 'AbortError') {
             console.error('Failed to restore committed result UI:', error);
             if (isResultLoadCurrent(recoveryContext)) {
                 showStatus(
                     'solverStatus',
-                    `${failureMessage}. Failed to restore ${committedResult}: ${error.message}`,
+                    `${failureMessage}. Showing ${resultLabel(committedResult)} again failed too: ${error.message}`,
                     'error'
                 );
             }
@@ -229,19 +232,19 @@ async function loadResultLog(resultPath, loadContext = null) {
             const logPanel = document.getElementById('logPanel');
 
             if (logOutput) logOutput.textContent = logContent;
-            if (logPanel) logPanel.style.display = 'block';
+            if (logPanel) logPanel.hidden = false;
         } else {
             // Log file not found, hide panel
             if (loadContext) assertResultLoadCurrent(loadContext);
             const logPanel = document.getElementById('logPanel');
-            if (logPanel) logPanel.style.display = 'none';
+            if (logPanel) logPanel.hidden = true;
         }
     } catch (error) {
         if ((error && error.name === 'AbortError') ||
             (loadContext && !isResultLoadCurrent(loadContext))) return;
         console.error('Error loading log:', error);
         const logPanel = document.getElementById('logPanel');
-        if (logPanel) logPanel.style.display = 'none';
+        if (logPanel) logPanel.hidden = true;
     }
 }
 
@@ -261,10 +264,9 @@ async function loadQuickPreviewFromResult(resultPath, loadContext = null) {
         // Load Input Image (step_0001.png from InputImg folder)
         const inputImgContainer = document.getElementById('previewPlot1');
         inputImgContainer.innerHTML = `
-            <h4 style="text-align: center; margin-bottom: 10px;">Input Image (Step 1)</h4>
-            <img src="/api/get-step-input-image?result=${encodeURIComponent(resultPath)}&step=1"
-                 style="max-width: 100%; max-height: calc(100% - 50px); object-fit: contain; display: block; margin: 0 auto;"
-                 onerror="this.parentElement.innerHTML='<p style=\\'text-align:center; padding:20px;\\'>Input image not available</p>'">
+            <h4>Input image (step 1)</h4>
+            <img src="/api/get-step-input-image?result=${encodeURIComponent(resultPath)}&step=1" alt="Input image of step 1"
+                 onerror="this.parentElement.innerHTML='<p>Input image not available</p>'">
         `;
 
         // Use grid spacing from analysis conditions
@@ -331,12 +333,12 @@ async function loadQuickPreviewFromResult(resultPath, loadContext = null) {
             if (loadContext) assertResultLoadCurrent(loadContext);
             showPlotMessage(
                 previewB,
-                '<p style="text-align:center; padding:20px;">Az/Mu data not available</p>',
+                '<p class="plot-message">Az/Mu data not available</p>',
                 bContext
             );
             showPlotMessage(
                 previewH,
-                '<p style="text-align:center; padding:20px;">Az/Mu data not available</p>',
+                '<p class="plot-message">Az/Mu data not available</p>',
                 hContext
             );
         }
@@ -346,12 +348,12 @@ async function loadQuickPreviewFromResult(resultPath, loadContext = null) {
         console.error('Preview error:', error);
         showPlotMessage(
             previewB,
-            '<p style="text-align:center; padding:20px;">Error loading preview</p>',
+            '<p class="plot-message">Error loading preview</p>',
             bContext
         );
         showPlotMessage(
             previewH,
-            '<p style="text-align:center; padding:20px;">Error loading preview</p>',
+            '<p class="plot-message">Error loading preview</p>',
             hContext
         );
     }

@@ -92,7 +92,7 @@ function resetInteractionMode(containerId) {
     if (!container) return;
 
     // Find the interaction mode button
-    const contentElement = container.closest('.grid-stack-item-content');
+    const contentElement = container.closest('.plot-tile');
     if (!contentElement) return;
 
     const button = contentElement.querySelector('.interaction-mode-btn');
@@ -133,7 +133,7 @@ export function resetPlotZoom(containerId) {
     resetInteractionMode(containerId);
 
     // Find plot type from parent element and re-render to reset
-    const contentElement = container.closest('.grid-stack-item-content');
+    const contentElement = container.closest('.plot-tile');
     if (contentElement) {
         const plotType = contentElement.dataset.plotType;
         const plotDef = plotDefinitions[plotType];
@@ -185,7 +185,7 @@ export function resetAllPlots() {
         resetInteractionMode(container.id);
 
         // Find plot type from parent element and re-render to reset
-        const contentElement = container.closest('.grid-stack-item-content');
+        const contentElement = container.closest('.plot-tile');
         if (contentElement) {
             const plotType = contentElement.dataset.plotType;
             const plotDef = plotDefinitions[plotType];

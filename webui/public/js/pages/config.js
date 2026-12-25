@@ -11,15 +11,17 @@ import {
     uploadLibrary,
 } from '../config/material-library.js';
 import { newFrom3dTemplate } from '../config/template3d.js';
+import { setEditorColours } from '../config/yaml-editor.js';
 import { initCustomSelect } from '../core/custom-select.js';
 import { loadLibraries } from '../core/libraries.js';
+import { recall } from '../core/remember.js';
 import { AppState } from '../core/state.js';
 import { Workbench } from '../shell/workbench.js';
 
 export const handlers = {
     clearActiveLibrary, closeLibraryManager, deleteConfig, deleteLibrary, handleLibraryUpload,
     loadSelectedConfig, newFrom3dTemplate, newLibrary, onLibBHAxisChange, openLibraryManager, saveConfig, saveConfigAs,
-    saveLibrary, setActiveLibrary, switchLibTab, uploadLibrary,
+    saveLibrary, setActiveLibrary, setEditorColours, switchLibTab, uploadLibrary,
 };
 
 export async function init() {
@@ -29,6 +31,8 @@ export async function init() {
         { sync: () => syncConfigPicker(), choose: loadSelectedConfig });
     syncConfigPicker(true);
     await refreshConfigList();
+    const select = document.getElementById('configFileSelect'), last = recall('config');
+    if ([...select.options].some(option => option.value === last)) select.value = last;
     await loadConfig();
     Workbench.mount();
     await restoreActiveLibrary();

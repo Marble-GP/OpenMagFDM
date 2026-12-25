@@ -17,7 +17,7 @@ async function main(){
     await fs.mkdir(base,{recursive:true});
     await fs.mkdir(path.join(base,'webui'));
     for(const filename of ['server.js','launcher.js'])await fs.copyFile(path.join(repo,'webui',filename),path.join(base,'webui',filename));
-    for(const directory of ['automation','public'])await fs.cp(path.join(repo,'webui',directory),path.join(base,'webui',directory),{recursive:true});
+    for(const directory of ['automation','helper','public'])await fs.cp(path.join(repo,'webui',directory),path.join(base,'webui',directory),{recursive:true});
     for(const filename of ['sample_config.yaml','general_materials.yaml'])await fs.copyFile(path.join(repo,filename),path.join(base,filename));
     const privateDir=path.join(local,'OpenMagFDM','automation',crypto.createHash('sha256').update(base).digest('hex').slice(0,20));
     await fs.mkdir(privateDir,{recursive:true});
@@ -51,6 +51,17 @@ async function main(){
         const login=await request('/api/auth/login','POST',{name:'alice',password:'test-only-password-1234'},false);assert.equal(login.status,200);
         cookie=login.headers['set-cookie'][0].split(';')[0];const me=await request('/api/auth/me');csrf=me.data.csrf;assert.deepEqual(me.data.workspaces,['wa']);
         for(const endpoint of ['/api/results?userId=wb','/api/jobs?userId=wb','/api/backup-manifest?userId=wb','/api/export?userId=wb&include=results','/uploads/wb/secret.png','/api/load-csv-raw?result=outputs/wb/run&file=Az/step_0000.csv'])assert.equal((await request(endpoint)).status,403,endpoint);
+        // The assistant: every user sees whether it is on, only an administrator changes it, and nobody asks in another's workspace.
+        const helper=await request('/api/helper/status');assert.equal(helper.status,200);assert.equal(helper.data.enabled,false);assert.equal(helper.data.editable,false);
+        assert.equal((await request('/api/helper/settings','PUT',{enabled:true})).status,403);assert.equal((await request('/api/helper/install','POST')).status,403);
+        assert.equal((await request('/api/helper/chat','POST',{userId:'wa',text:'hello'})).data.code,'HELPER_DISABLED');
+        const alice=[cookie,csrf],administrator=await request('/api/auth/login','POST',{name:'admin',password:'test-only-password-1234'},false);
+        cookie=administrator.headers['set-cookie'][0].split(';')[0];csrf=(await request('/api/auth/me')).data.csrf;
+        const enabled=await request('/api/helper/settings','PUT',{enabled:true});assert.equal(enabled.status,200);assert.equal(enabled.data.enabled,true);
+        [cookie,csrf]=alice;
+        assert.equal((await request('/api/helper/chat','POST',{userId:'wb',text:'hello'})).status,403);
+        const unanswered=await request('/api/helper/chat','POST',{userId:'wa',text:'hello'});assert.equal(unanswered.status,200);assert.match(unanswered.bytes.toString(),/HELPER_NOT_INSTALLED/);
+        const session=csrf;csrf='';assert.equal((await request('/api/helper/chat','POST',{userId:'wa',text:'hello'})).status,403);csrf=session;
         assert.equal((await request('/data/sample_config.yaml')).status,410);
         assert.equal((await request('/api/solve','POST',{userId:'wa'})).status,410);
         let ready;
@@ -79,7 +90,7 @@ async function main(){
         assert.deepEqual(await fs.readFile(path.join(migrated,'wa',path.basename(job.resultId),'.inputs','model.png')),fixture.png);
         assert.deepEqual(await fs.readFile(path.join(out,'.inputs','model.png')),fixture.png,'Migration retains its source');
         await fs.writeFile(path.join(root,'verification.json'),JSON.stringify({passed:true,https:true,nativeCompleted:job.completed,resultPath:job.resultPath,backupBytes:backup.bytes.length,cliMigration:true},null,2));
-        console.log(`PASS: HTTPS sessions, ownership, retired APIs, idempotent jobs, real solver, frozen inputs, external results, ZIP and CLI migration. Artifacts: ${root}`);
+        console.log(`PASS: HTTPS sessions, ownership, assistant permissions, retired APIs, idempotent jobs, real solver, frozen inputs, external results, ZIP and CLI migration. Artifacts: ${root}`);
     } finally {
         // Only the child started by this fixture is stopped. Keep artifacts for inspection.
         if(child.exitCode===null&&child.signalCode===null){const closed=once(child,'close');child.kill();await closed;}

@@ -1,4 +1,5 @@
 // Dashboard grid, plot palette and the render queue.
+import { recall, remember } from '../core/remember.js';
 import { AppState } from '../core/state.js';
 import { renderCoarseningMask } from '../plots/coarsening-mask.js';
 import { renderEnergyTime, renderVirtualWork } from '../plots/energy.js';
@@ -10,7 +11,7 @@ import {
 } from '../plots/field-maps.js';
 import { renderBackEMFTime, renderFluxLinkageTime } from '../plots/flux-linkage.js';
 import { renderFluxLinkageInteractive } from '../plots/flux-probe.js';
-import { renderForceXTime, renderForceYTime, renderTorqueTime } from '../plots/forces.js';
+import { loadForceData, renderForceXTime, renderForceYTime, renderTorqueTime } from '../plots/forces.js';
 import { renderStepInputImage } from '../plots/images.js';
 import { renderLineProfile } from '../plots/line-profile.js';
 import { getContainerSize } from '../plots/plotly-base.js';
@@ -24,29 +25,30 @@ import { ResultsWorkspace } from '../shell/results-workspace.js';
 
 // Plot definitions
 export const plotDefinitions = {
-    az_heatmap: { name: 'Az Heatmap', render: renderAzHeatmap },
-    jz_distribution: { name: 'Jz Distribution', render: renderJzDistribution },
-    b_magnitude: { name: '|B| Distribution', render: renderBMagnitude },
-    h_magnitude: { name: '|H| Distribution', render: renderHMagnitude },
+    az_heatmap: { name: 'Vector potential Az', render: renderAzHeatmap },
+    jz_distribution: { name: 'Current density Jz', render: renderJzDistribution },
+    b_magnitude: { name: 'Flux density |B|', render: renderBMagnitude },
+    h_magnitude: { name: 'Field strength |H|', render: renderHMagnitude },
     mu_distribution: { name: 'Permeability', render: renderMuDistribution },
-    energy_density: { name: 'Energy Density', render: renderEnergyDensity },
-    az_boundary: { name: 'Field Lines (on Material)', render: renderAzBoundary },
-    az_edge: { name: 'Field Lines (on Edge)', render: renderAzEdge },
-    step_input_image: { name: 'Step Input Image', render: renderStepInputImage },
-    coarsening_mask: { name: 'Coarsening Mask', render: renderCoarseningMask },
-    fem_mesh: { name: 'FEM Mesh', render: renderFemMesh },
-    line_profile: { name: 'Line Profile', render: renderLineProfile },
-    flux_linkage_interactive: { name: 'Flux Linkage', render: renderFluxLinkageInteractive },
-    force_x_time: { name: 'Force X-axis', render: renderForceXTime },
-    force_y_time: { name: 'Force Y-axis', render: renderForceYTime },
+    energy_density: { name: 'Energy density', render: renderEnergyDensity },
+    az_boundary: { name: 'Field lines on the materials', render: renderAzBoundary },
+    az_edge: { name: 'Field lines on the edges', render: renderAzEdge },
+    step_input_image: { name: 'Input image', render: renderStepInputImage },
+    coarsening_mask: { name: 'Coarsening mask', render: renderCoarseningMask },
+    fem_mesh: { name: 'FEM mesh', render: renderFemMesh },
+    line_profile: { name: 'Line profile', render: renderLineProfile },
+    flux_linkage_interactive: { name: 'Flux between two points', render: renderFluxLinkageInteractive },
+    force_x_time: { name: 'Force X', render: renderForceXTime },
+    force_y_time: { name: 'Force Y', render: renderForceYTime },
     torque_time: { name: 'Torque', render: renderTorqueTime },
-    energy_time: { name: 'Magnetic Energy', render: renderEnergyTime },
-    virtual_work: { name: 'Virtual Work (dW/dx)', render: renderVirtualWork },
-    flux_linkage_time: { name: 'Flux Linkage Timeline', render: renderFluxLinkageTime },
-    back_emf_time: { name: 'Back-EMF Timeline', render: renderBackEMFTime }
+    energy_time: { name: 'Magnetic energy', render: renderEnergyTime },
+    virtual_work: { name: 'Virtual work (dW/dx)', render: renderVirtualWork },
+    flux_linkage_time: { name: 'Flux linkage', render: renderFluxLinkageTime },
+    back_emf_time: { name: 'Back-EMF', render: renderBackEMFTime }
 };
 
 let plotIdCounter = 0;
+const COLUMNS = 12;
 
 export function initializeDashboard() {
     if (AppState.gridStack) return; // Already initialized
@@ -54,7 +56,8 @@ export function initializeDashboard() {
     const grid = GridStack.init({
         cellHeight: 150,
         minRow: 2,
-        column: 12,
+        column: COLUMNS,
+        oneColumnSize: 560,  // beside the open assistant two plots still fit
         acceptWidgets: true,
         removable: false,
         float: true,
@@ -62,30 +65,111 @@ export function initializeDashboard() {
     }, '#dashboard-grid');
 
     AppState.gridStack = grid;
-
-    // Setup resize event handler for Plotly plots
-    grid.on('resizestop', (_event, element) => {
-        // Find the plot container inside the resized widget
-        const plotContainer = element.querySelector('.plot-container');
-        if (plotContainer && plotContainer._fullLayout) {
-            // Get new container size
-            const newSize = getContainerSize(plotContainer);
-
-            // Update Plotly layout with new dimensions
-            try {
-                Plotly.relayout(plotContainer, {
-                    width: newSize.width,
-                    height: newSize.height
-                });
-                console.log(`Resized plot ${plotContainer.id} to ${newSize.width}x${newSize.height}`);
-            } catch (error) {
-                console.error('Error resizing plot:', error);
-            }
-        }
-    });
+    grid.on('change', keepLayout);
 
     // Setup palette drag and drop
     setupPaletteDragDrop();
+}
+
+// A plot follows the size of its tile: after a resize, with the window and with the assistant panel.
+const resized = new Set();
+let resizeTimer;
+const sizeWatch = new ResizeObserver(entries => {
+    for (const entry of entries) resized.add(entry.target);
+    clearTimeout(resizeTimer);
+    resizeTimer = setTimeout(() => {
+        for (const container of resized) {
+            resized.delete(container);
+            const { width, height } = container.getBoundingClientRect();
+            if (!container.isConnected) { sizeWatch.unobserve(container); continue; }
+            if (width < 50 || height < 50 || !container._fullLayout) continue; // hidden page, or not drawn yet
+            const size = getContainerSize(container), { width: drawn, height: drawnHeight } = container._fullLayout;
+            if (Math.abs(size.width - drawn) < 2 && Math.abs(size.height - drawnHeight) < 2) continue;
+            Plotly.relayout(container, size).catch(error => console.error('Error resizing plot:', error));
+        }
+    }, 120);
+});
+
+// The plots and their places are kept for the next visit, as they are in the full width of the grid. The
+// standard plots are not: until someone changes them, they follow the result.
+let arranging = false, standard = null;     // standard: the layout of the standard plots nobody has changed
+const layout = () => AppState.gridStack.engine.nodes.filter(node => node.el?.dataset.plotType)
+    .map(({ el, x, y, w, h }) => ({ type: el.dataset.plotType, x, y, w, h })).sort((a, b) => a.y - b.y || a.x - b.x);
+function keepLayout() {
+    const grid = AppState.gridStack;
+    if (arranging || !grid || grid.getColumn() !== COLUMNS) return;
+    const plots = layout();
+    if (JSON.stringify(plots) === standard) return;
+    standard = null;
+    remember('plots', plots);
+}
+// A plot came or went.
+function plotsChanged() {
+    standard = null;
+    const grid = AppState.gridStack, columns = grid?.getColumn();
+    if (!grid || arranging || columns === COLUMNS) keepLayout();
+    else {
+        // In one column the choice of the plots counts too, with their places in the full width.
+        arranging = true;
+        try {
+            grid.column(COLUMNS);
+            remember('plots', layout());
+            grid.column(columns);
+        } finally { arranging = false; }
+    }
+    ResultsWorkspace.refresh();
+}
+
+// Flux density, field lines and, over several steps, what the machine does: its torque or its force.
+async function standardPlots() {
+    const result = getCurrentResultPath();
+    if (AppState.results.find(entry => entry.path === result)?.steps === 0) return [{ type: 'fem_mesh', x: 0, y: 0, w: 12, h: 4 }];
+    const plots = [{ type: 'b_magnitude', x: 0, y: 0, w: 6, h: 3 }, { type: 'az_boundary', x: 6, y: 0, w: 6, h: 3 }];
+    if (AppState.totalSteps <= 1) return plots;
+    const rows = (await Promise.all([1, AppState.totalSteps].map(step => loadForceData(step, result)))).flatMap(data => data?.materials || []);
+    if (!rows.length) return plots;
+    const largest = key => Math.max(...rows.map(row => Math.abs(row[key])));
+    const type = AppState.isPolarCoordinates ? 'torque_time' : largest('force_x') > largest('force_y') ? 'force_x_time' : 'force_y_time';
+    return [...plots, { type, x: 0, y: 3, w: 12, h: 2 }];
+}
+
+// Brings the dashboard to these plots; one that is there already stays, with its settings.
+function arrange(plots, own) {
+    // placed in the full width: a grid of one column then stacks them in the order of reading
+    const grid = AppState.gridStack, columns = grid.getColumn();
+    const there = grid.engine.nodes.filter(node => node.el?.dataset.plotType), wanted = new Set(plots.map(plot => plot.type));
+    arranging = true;
+    try {
+        if (columns !== COLUMNS) grid.column(COLUMNS);
+        for (const { el } of there) if (!wanted.has(el.dataset.plotType)) removeTile(el);
+        const present = new Set(there.map(node => node.el.dataset.plotType));
+        for (const { type, x, y, w, h } of plots) if (plotDefinitions[type] && !present.has(type)) insertPlot(type, x, y, w, h);
+        standard = own ? null : JSON.stringify(layout());
+        if (columns !== COLUMNS) grid.column(columns);
+    } finally { arranging = false; }
+    ResultsWorkspace.refresh();
+}
+
+let opened = false;
+// The first result of a visit brings the plots of the last one, else the standard ones, which then follow the
+// result until someone changes them. The caller draws them.
+export async function openPlots() {
+    if (!AppState.gridStack || opened && !standard) return;
+    const result = getCurrentResultPath(), kept = opened ? null : recall('plots'), own = Array.isArray(kept) && kept.length > 0;
+    const plots = own ? kept : await standardPlots();
+    if (result !== getCurrentResultPath() || opened && !standard) return;
+    if (opened || !AppState.gridStack.engine.nodes.length) arrange(plots, own);
+    opened = true;
+}
+
+export async function showStandardPlots() {
+    if (!ResultsWorkspace.canAddPlot()) return;
+    const result = getCurrentResultPath(), plots = await standardPlots();
+    if (result !== getCurrentResultPath()) return;
+    clearDashboard();
+    remember('plots', null);
+    arrange(plots, false);
+    await updateAllPlots();
 }
 
 // Setup drag and drop for palette items
@@ -136,51 +220,42 @@ function setupPaletteDragDrop() {
             const x = Math.floor((e.clientX - rect.left) / (rect.width / 12));
             const y = Math.floor((e.clientY - rect.top) / 150);
 
-            addPlotWidget(plotType, x, y, 4, 3);
+            addPlotWidget(plotType, x, y);
         }
     });
 }
 
-// Add plot widget to dashboard
-export async function addPlotWidget(plotType, x = 0, y = 0, w = 4, h = 3) {
-    if (!ResultsWorkspace.canAddPlot()) return;
+// A tile for a plot, still empty; without a place it takes the first free one.
+function insertPlot(plotType, x, y, w, h) {
     const plotDef = plotDefinitions[plotType];
-    if (!plotDef) {
-        console.error(`Unknown plot type: ${plotType}`);
-        return;
-    }
-
     const plotId = `plot-${plotIdCounter++}`;
     const containerId = `container-${plotId}`;
 
     // Create widget content with control buttons and SVG icons
     const content = `
-        <div class="grid-stack-item-content" data-plot-type="${plotType}" data-container-id="${containerId}">
+        <div class="plot-tile" data-plot-type="${plotType}" data-container-id="${containerId}">
             <div class="plot-header">
-                <span>${plotDef.name}</span>
+                <strong>${plotDef.name}</strong>
+                <span class="plot-source" data-state="loading">Loading…</span>
                 <div class="plot-controls">
                     <button class="interaction-mode-btn" data-plot-id="${plotId}" data-container-id="${containerId}" data-mode="disabled" title="Mode: Move" onclick="toggleInteractionMode('${plotId}', '${containerId}', this)">
-                        <img src="/icon/window.svg" alt="Move" style="width: 14px; height: 14px; vertical-align: middle; filter: brightness(0) invert(1);">
+                        <img src="/icon/window.svg" alt="Move">
                     </button>
-                    <button class="reset-zoom-btn" title="Reset Zoom" onclick="resetPlotZoom('${containerId}')">
-                        <img src="/icon/reset.svg" alt="Reset" style="width: 14px; height: 14px; vertical-align: middle; filter: brightness(0) invert(1);">
+                    <button class="reset-zoom-btn" title="Reset zoom" onclick="resetPlotZoom('${containerId}')">
+                        <img src="/icon/reset.svg" alt="Reset">
                     </button>
                     <button class="remove-plot-btn" title="Remove" onclick="removePlot('${plotId}')">
-                        <img src="/icon/remove.svg" alt="Remove" style="width: 14px; height: 14px; vertical-align: middle; filter: brightness(0) invert(1);">
+                        <img src="/icon/remove.svg" alt="Remove">
                     </button>
                 </div>
             </div>
-            <div class="plot-source" data-state="loading">Waiting for data…</div>
-            <div class="plot-container" id="${containerId}">
-                <div style="text-align: center; padding: 20px; color: #999;">Loading...</div>
-            </div>
+            <div class="plot-container" id="${containerId}"></div>
         </div>
     `;
 
     // Add to GridStack
     const widget = AppState.gridStack.addWidget({
-        x: x,
-        y: y,
+        ...(x === undefined ? { autoPosition: true } : { x, y }),
         w: w,
         h: h,
         content: content,
@@ -191,24 +266,25 @@ export async function addPlotWidget(plotType, x = 0, y = 0, w = 4, h = 3) {
     if (widget) {
         widget.setAttribute('data-plot-id', plotId);
         widget.setAttribute('data-plot-type', plotType);
-    }
-    ResultsWorkspace.refresh();
-
-    // Set initial tile movability (default is move mode, so movable is true)
-    if (widget && AppState.gridStack) {
+        // Set initial tile movability (default is move mode, so movable is true)
         AppState.gridStack.movable(widget, true);
-        console.log(`Widget ${plotId} added with tile movable: true`);
     }
+    const container = document.getElementById(containerId);
+    if (container) sizeWatch.observe(container);
+    return containerId;
+}
 
-    // Check if result is selected
-    if (!AppState.resultsData.currentResult) {
-        console.error('addPlotWidget: No result selected');
-        const container = document.getElementById(containerId);
-        if (container) {
-            showPlotMessage(container, '<p style="color:red; padding:20px;">Please select a result first</p>');
-        }
+// Add plot widget to dashboard
+export async function addPlotWidget(plotType, x, y, w = 6, h = 3) {
+    if (!ResultsWorkspace.canAddPlot()) return;
+    const plotDef = plotDefinitions[plotType];
+    if (!plotDef) {
+        console.error(`Unknown plot type: ${plotType}`);
         return;
     }
+    const containerId = insertPlot(plotType, x, y, w, h);
+    plotsChanged();
+    document.getElementById(containerId)?.closest('.grid-stack-item').scrollIntoView({ block: 'nearest' });
 
     // Render plot after GridStack layout is complete
     setTimeout(async () => {
@@ -240,7 +316,7 @@ export async function addPlotWidget(plotType, x = 0, y = 0, w = 4, h = 3) {
                     }
                     console.error(`Error rendering ${plotType}:`, error);
                     console.error('Error stack:', error.stack);
-                    showPlotMessage(retryContainer, `<p style="color:red; padding:20px;">Error: ${error.message}</p>`, renderContext);
+                    showPlotMessage(retryContainer, `<p class="plot-message" data-state="error">Error: ${error.message}</p>`, renderContext);
                 }
             }, 200);
             return;
@@ -260,19 +336,19 @@ export async function addPlotWidget(plotType, x = 0, y = 0, w = 4, h = 3) {
             }
             console.error(`Error rendering ${plotType}:`, error);
             console.error('Error stack:', error.stack);
-            showPlotMessage(container, `<p style="color:red; padding:20px;">Error: ${error.message}</p>`, renderContext);
+            showPlotMessage(container, `<p class="plot-message" data-state="error">Error: ${error.message}</p>`, renderContext);
         }
     }, 100);
 }
 
+function removeTile(element) {
+    cleanupPlotWidgetElement(element);
+    AppState.gridStack.removeWidget(element);
+}
 export function removePlot(plotId) {
-    const items = AppState.gridStack.engine.nodes;
-    const item = items.find(n => n.id === plotId);
-    if (item && item.el) {
-        cleanupPlotWidgetElement(item.el);
-        AppState.gridStack.removeWidget(item.el);
-    }
-    ResultsWorkspace.refresh();
+    const item = AppState.gridStack.engine.nodes.find(node => node.id === plotId);
+    if (item?.el) removeTile(item.el);
+    plotsChanged();
 }
 
 async function runDashboardRenderRequest(request) {
@@ -284,7 +360,7 @@ async function runDashboardRenderRequest(request) {
     }
 
     const contentElements = Array.from(
-        document.querySelectorAll('.grid-stack-item-content[data-plot-type]')
+        document.querySelectorAll('.plot-tile[data-plot-type]')
     );
     console.log(`updateAllPlots: Found ${contentElements.length} plots, currentStep=${request.step}`);
 
@@ -344,7 +420,7 @@ async function runDashboardRenderRequest(request) {
             console.error('Error stack:', error.stack);
             showPlotMessage(
                 container,
-                `<p style="color:red; padding:20px;">Error: ${error.message}</p>`,
+                `<p class="plot-message" data-state="error">Error: ${error.message}</p>`,
                 renderContext
             );
         }
@@ -398,5 +474,5 @@ export function clearDashboard() {
         AppState.containerRenderTokens.clear();
         AppState.gridStack.removeAll();
     }
-    ResultsWorkspace.refresh();
+    plotsChanged();
 }

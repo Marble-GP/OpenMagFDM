@@ -170,7 +170,7 @@ test('FEM gap layers and force tolerance are checked in the editor and shown in 
 });
 
 test('FEM Mesh plot is registered and its artifacts are served from the result folder', () => {
-    assert.match(app, /fem_mesh: \{ name: 'FEM Mesh', render: renderFemMesh \}/);
+    assert.match(app, /fem_mesh: \{ name: 'FEM mesh', render: renderFemMesh \}/);
     assert.match(html, /data-plot-type="fem_mesh"/);
     assert.match(server, /app\.get\('\/api\/fem-mesh'/);
     assert.match(server, /image: \['Mesh', 'mesh\.png'\], json: \['Mesh', 'mesh\.json'\], report: \['fem_report\.json'\]/);

@@ -888,9 +888,10 @@ const upload = multer({ storage, limits: {fileSize: MAX_IMAGE_SIZE, files: 1, fi
 // MAX_FILE_SIZE (100KB) を別途強制するので、この上限緩和による回帰はない。
 app.use(express.json({ limit: '25mb' }));
 accounts.install(app);
+const pages = require('./automation/pages');
 app.use(async(req,res,next)=>{
     try {
-        if(req.query.result) {
+        if(req.query.result && !pages.includes(req.path.replace(/\/$/,''))) { // a page's own query (/view3d?result=NAME) is for its script
             const result = resolveResultDirectory(req.query.result);
             const file = req.query.file;
             if(file) require('./automation/workspace').segments(file);
@@ -1167,8 +1168,11 @@ require('./automation/gui-backup').installBackupRoutes(app, BASE_DIR, () => auto
 
 require('./automation/gui-models').installModelRoutes(app, BASE_DIR, (user, id) => automation.jobs.busy(user, id),
     multer({storage, limits:{fileSize:require('./automation/models').MAX_MODEL_BYTES, files:1, fields:16}}));
+require('./automation/reference').installManualRoutes(app, BASE_DIR);
 require('./automation/gui-fem3d').installFem3dRoutes(app, BASE_DIR, async () => { await browserJobsReady(); return automation; });
 require('./automation/gui-view3d').installView3dRoutes(app, BASE_DIR, async () => { await browserJobsReady(); return automation; });
+const helper = new (require('./helper/service').HelperService)(BASE_DIR, { automation: async () => { await browserJobsReady(); return automation; } });
+require('./helper/routes').installHelperRoutes(app, BASE_DIR, helper);
 
 // Validate YAML configuration without saving
 // Side-effect-free versioned inspection, shared with the GUI. Text only;
@@ -3326,6 +3330,7 @@ function quantizeImage(src, params = {}) {
     return { image: out, targets: targets.map(t => ({rgb:[t.r,t.g,t.b], ratio:t.ratio, count:t.count})), unique_colors_in: sorted.length, n_targets_used: K, looks_noisy: sorted.length > 1000 };
 }
 
+const QUANTIZE_PREVIEW = '.__quantize_preview__.png'; // ends the name of the live preview of a source image
 app.post('/api/preprocess-filter/quantize', async (req, res) => {
     try {
         const {
@@ -3355,7 +3360,7 @@ app.post('/api/preprocess-filter/quantize', async (req, res) => {
         let outName;
         if (preview) {
             const stem = filename.replace(/\.[^.]+$/, '');
-            outName = `${stem}.__quantize_preview__.png`;
+            outName = `${stem}${QUANTIZE_PREVIEW}`;
         } else {
             const suggested = output_filename
                 || `${filename.replace(/\.[^.]+$/, '')}_uniformN${K}.png`;
@@ -3402,8 +3407,8 @@ app.get('/api/images', async (req, res) => {
         }
 
         const files = await fs.readdir(userUploadDir);
-        // Filter only image files
-        const imageFiles = files.filter(f => /\.(png|jpg|jpeg|bmp)$/i.test(f));
+        // Filter only image files; the preview of a filter is not a model image
+        const imageFiles = files.filter(f => /\.(png|jpg|jpeg|bmp)$/i.test(f) && !f.endsWith(QUANTIZE_PREVIEW));
 
         res.json({
             success: true,
@@ -3451,6 +3456,7 @@ app.get('/api/results', async (req, res) => {
 
         // Analysis result folders (detected by Az + conditions.json)
         const resultFolders = [];
+        const { resultOrigin, jobsByResult } = require('./automation/result-origin'), jobs = jobsByResult(automation.jobs?.records);
 
         for (const file of files) {
             if (file.isDirectory()) {
@@ -3463,12 +3469,14 @@ app.get('/api/results', async (req, res) => {
                         // Count steps (CSV or TIFF; same step number written
                         // in both formats counts once)
                         const stepCount = await countResultSteps(folderPath);
+                        const resultPath = `outputs/${userIdKey}/${folderName}`;
 
                         resultFolders.push({
                             name: folderName,
-                            path: `outputs/${userIdKey}/${folderName}`,
+                            path: resultPath,
                             timestamp: folderName.replace('output_', ''), // Extract timestamp if present
-                            steps: stepCount
+                            steps: stepCount,
+                            ...await resultOrigin(folderPath, jobs.get(resultPath)),
                         });
                     } catch {
                         // Skip if cannot read Az folder
@@ -3478,8 +3486,8 @@ app.get('/api/results', async (req, res) => {
             }
         }
 
-        // タイムスタンプでソート（新しい順）
-        resultFolders.sort((a, b) => b.timestamp.localeCompare(a.timestamp));
+        // Newest first
+        resultFolders.sort((a, b) => String(b.finished).localeCompare(String(a.finished)) || b.name.localeCompare(a.name));
 
         res.json({
             success: true,
@@ -3526,6 +3534,7 @@ app.get('/api/user-files', async (req, res) => {
             name => require('./automation/models').MODEL_ID.test(`models/${name}`));
 
         const outputDir = path.join(OUTPUTS_DIR, userIdKey);
+        const { resultOrigin, jobsByResult } = require('./automation/result-origin'), jobs = jobsByResult(automation.jobs?.records);
         let outputNames = [];
         try { outputNames = await fs.readdir(outputDir, { withFileTypes: true }); }
         catch (error) { if (error.code !== 'ENOENT') throw error; }
@@ -3534,13 +3543,14 @@ app.get('/api/user-files', async (req, res) => {
             const folderPath = path.join(outputDir, entry.name);
             const flat = await isAnalysisResult(folderPath);
             if (!flat && !await is3dResult(folderPath)) continue;
-            const stat = await fs.stat(folderPath);
+            const stat = await fs.stat(folderPath), resultPath = `outputs/${userIdKey}/${entry.name}`;
+            const { config, finished } = await resultOrigin(folderPath, jobs.get(resultPath));
             files.push({
                 category: 'results', kind: flat ? 'result' : 'result3d', name: entry.name,
                 size: await getDirectorySize(folderPath),
                 modified: stat.mtime.toISOString(),
                 steps: await (flat ? countResultSteps : count3dSteps)(folderPath),
-                path: `outputs/${userIdKey}/${entry.name}`,
+                path: resultPath, config, finished,
             });
         }
 
@@ -4294,7 +4304,7 @@ app.put('/api/material-libraries/:filename', async (req, res) => {
 
 // Delete a library file
 // ルートと各ページのURLへのアクセス
-app.get(['/', ...require('./automation/pages')], (req, res) => {
+app.get(['/', ...pages], (req, res) => {
     res.sendFile(path.join(PUBLIC_DIR, 'index.html'));
 });
 
@@ -4813,7 +4823,7 @@ function startServer() {
 function shutdownServer(reason = 'shutdown') {
     if (shutdownPromise) return shutdownPromise;
     shuttingDown = true;
-    const automationClosed = automation.close();
+    const automationClosed = Promise.all([automation.close(), helper.close()]);
     if (jobCleanupTimer) {
         clearInterval(jobCleanupTimer);
         jobCleanupTimer = null;
@@ -4914,6 +4924,7 @@ module.exports = {
     startServer,
     shutdownServer,
     automation,
+    helper,
     _test: {
         activeJobs,
         appendCappedLog,

@@ -89,7 +89,7 @@ class Accounts {
         app.use(async(req,res,next)=>{
             try {
                 if(this.settings.mode!=='shared') { localRequest(req); return next(); }
-                if(['/login.html','/login.js','/favicon.ico'].includes(req.path)||req.path.startsWith('/icon/'))return next();
+                if(['/login.html','/login.js','/theme.css','/favicon.ico'].includes(req.path)||req.path.startsWith('/icon/'))return next();
                 const identity=await this.identity(req);if(!identity){if(req.path==='/'||req.path==='/index.html')return res.redirect('/login.html');const page=req.path.replace(/\/+$/,'');if(pages.includes(page))return res.redirect('/login.html?next='+encodeURIComponent(page+(/\?.*/s.exec(req.originalUrl)?.[0]||'')));fail('LOGIN_REQUIRED','Login required',401);}
                 if(!['GET','HEAD','OPTIONS'].includes(req.method)) {sameOrigin(req);if(req.headers['x-csrf-token']!==identity.csrf)fail('CSRF','Session token required',403);}
                 // Every legacy file parameter is a logical relative ID, never an OS path.

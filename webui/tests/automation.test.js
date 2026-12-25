@@ -36,6 +36,7 @@ test('Windows security utilities always use System32, never Git Bash PATH',()=>{
     const {windowsSystemCommand}=require('../automation/access');
     assert.equal(windowsSystemCommand('whoami.exe','C:\\Windows'),'C:\\Windows\\System32\\whoami.exe');
     assert.equal(windowsSystemCommand('icacls.exe','D:/Windows'),'D:\\Windows\\System32\\icacls.exe');
+    assert.equal(windowsSystemCommand('WindowsPowerShell\\v1.0\\powershell.exe','C:\\Windows'),'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe');
     for(const root of ['', 'relative', '\\\\server\\Windows'])assert.throws(()=>windowsSystemCommand('whoami.exe',root),{code:'PRIVATE_STORAGE'});
     assert.throws(()=>windowsSystemCommand('../whoami.exe','C:\\Windows'),{code:'PRIVATE_STORAGE'});
 });

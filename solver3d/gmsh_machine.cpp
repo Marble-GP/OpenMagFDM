@@ -2,6 +2,7 @@
 #include "sysinfo.h"
 #include <algorithm>
 #include <cstdlib>
+#include <deque>
 #include <fstream>
 #include <iomanip>
 #include <map>
@@ -391,10 +392,12 @@ void runGmsh(const fs::path& gmsh, const fs::path& dir, const std::vector<std::s
     // gmsh reads its own command line in the ANSI code page on Windows: it runs inside `dir`, on plain names
     for (const auto& a : args)
         require(std::all_of(a.begin(), a.end(), [](char c) { return c > 0 && c < 127; }), "gmsh argument not ASCII: " + a);
+    // One thread for OpenBLAS, which Gmsh may be linked to: it takes about 140 MB for every further thread when it starts, so
+    // a memory limit would end Gmsh before it reads anything
 #ifdef _WIN32
-    std::string cmd = "cd /d " + shellQuote(fs::absolute(dir).u8string()) + " && " + shellQuote(gmsh.u8string());
+    std::string cmd = "cd /d " + shellQuote(fs::absolute(dir).u8string()) + " && set \"OPENBLAS_NUM_THREADS=1\" && " + shellQuote(gmsh.u8string());
 #else
-    std::string cmd = "cd " + shellQuote(fs::absolute(dir).u8string()) + " && " + shellQuote(gmsh.u8string());
+    std::string cmd = "cd " + shellQuote(fs::absolute(dir).u8string()) + " && OPENBLAS_NUM_THREADS=1 " + shellQuote(gmsh.u8string());
 #endif
     for (const auto& a : args) cmd += " " + shellQuote(a);
     cmd += " > " + shellQuote(logName) + " 2>&1";
@@ -403,17 +406,24 @@ void runGmsh(const fs::path& gmsh, const fs::path& dir, const std::vector<std::s
     const int status = runCommand(cmd, memoryGB);
     if (status == 0) return;
     std::ifstream in(log);
-    std::string line, errors;
+    std::string line, errors, ending;
+    std::deque<std::string> last;
     int n = 0;
-    while (std::getline(in, line))
+    while (std::getline(in, line)) {
         if (line.find("Error") != std::string::npos && n++ < 8) errors += "\n  " + line;
+        if (line.find_first_not_of(" \t\r") == std::string::npos) continue;
+        last.push_back(line);
+        if (last.size() > 3) last.pop_front();
+    }
+    if (errors.empty()) // the log's last lines tell how far it came, or what a library of Gmsh said
+        for (const auto& l : last) ending += "\n  " + l;
     // out of memory, Gmsh says so or just ends
     if (memoryGB > 0 && (errors.empty() || errors.find("memory") != std::string::npos || errors.find("alloc") != std::string::npos)) {
         std::ostringstream limit;
         limit << "; this server allows it " << memoryGB << " GB of memory: coarsen the mesh if it needs more";
         errors = limit.str() + errors;
     }
-    throw std::runtime_error("gmsh failed (exit " + std::to_string(status) + ", log " + log.u8string() + ")" + errors);
+    throw std::runtime_error("gmsh failed (exit " + std::to_string(status) + ", log " + log.u8string() + ")" + errors + ending);
 }
 
 std::vector<GmshSolid> probeGmsh(const fs::path& gmsh, const GmshGeometry& geometry, const fs::path& workDir, bool details) {

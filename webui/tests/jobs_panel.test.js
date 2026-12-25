@@ -32,7 +32,7 @@ const ACTIVE = ['running', 'queued', 'held', 'preparing', 'cancelling'];
 function fixture() {
     const ids = {}, el = id => ids[id] ||= new Element();
     const f = { ids, jobs: [], requests: [], calls: [], confirmed: [], resultLists: 0, offline: false, answers: {}, slots: { total: 2, perWorkspace: 2, busy: 1 } };
-    const state = f.state = { userId: 'wa', currentTab: 'jobs' };
+    const state = f.state = { userId: 'wa', currentTab: 'jobs', results: [] };
     const context = f.context = vm.createContext({
         AppState: state, AbortSignal, URL, console, Date: class extends Date { static now() { return NOW; } constructor(...a) { super(...(a.length ? a : [NOW])); } },
         localStorage: { getItem() {}, setItem() {}, removeItem() {} }, crypto: { randomUUID: () => 'retry-key' }, confirm: text => { f.confirmed.push(text); return true; },
@@ -54,7 +54,7 @@ function fixture() {
         showStatus: (id, message, type) => f.calls.push(['status', message, type]), switchTab: async tab => { f.calls.push(['tab', tab]); return true; },
         updateCustomSelectDisplay: value => f.calls.push(['select', value]), importModule: async () => ({ loadSelectedResult: async () => f.calls.push(['loaded']) })
     });
-    evaluate(context, 'shell/job-format.js', 'shell/job-cards.js', 'shell/jobs-panel.js', 'jobs/queue-view.js');
+    evaluate(context, 'core/names.js', 'shell/job-format.js', 'shell/job-cards.js', 'shell/jobs-panel.js', 'jobs/queue-view.js');
     f.panel = vm.runInContext('JobsPanel', context); f.enter = vm.runInContext('enter', context);
     vm.runInContext('mount()', context);
     f.panel.mount();
@@ -81,7 +81,7 @@ test('a solve without steps shows its iterations, not an invented percentage', a
     const f = fixture(); f.jobs = [job('motor', 'running', { progress: 0, activity: { ...solving, step: null, steps: null, stepsDone: 0, notConverged: 0, remainingSeconds: null } })];
     await f.poll();
     const text = f.ids.jobsRunning.textContent;
-    assert.match(text, /Solving · iteration 3/); assert.doesNotMatch(text, /%|left|did not/);
+    assert.match(text, /Solving, iteration 3/); assert.doesNotMatch(text, /%|left|did not/);
     assert.equal(f.ids.jobsRunning.all().find(e => e.tag === 'progress').value, null);
 });
 test('waiting jobs are listed in their order with the reason, and can be moved, held and cancelled', async () => {
@@ -110,7 +110,7 @@ test('finished jobs show their outcome and refresh the results list once', async
     const rows = f.ids.analysisJobs.children.map(row => row.textContent);
     assert.match(rows[0], /a\.yaml.*Completed.*took 2 min 0 s.*Open results/); assert.match(rows[1], /Not converged.*Did not converge/);
     assert.match(rows[2], /Failed.*Unknown key/); assert.doesNotMatch(rows[2], /Open results/);
-    assert.equal(f.ids.jobsRunning.children.length, 0); assert.equal(f.ids.workspaceRun.textContent, 'No analysis running');
+    assert.equal(f.ids.jobsRunning.children.length, 0); assert.equal(f.ids.workspaceRun.textContent, '', 'nothing is said where nothing runs');
     assert.equal(f.resultLists, 1); await f.poll(); assert.equal(f.resultLists, 1, 'an unchanged history does not fetch the results again');
 });
 test('a failed refresh of the results list is retried', async () => {

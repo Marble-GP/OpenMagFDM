@@ -35,6 +35,27 @@ investigations remain under `docs/archive/research/`.
   element quality, find the worst elements, step through a run. While a model is
   read, the page shows the stage, the progress and the time, and can cancel it.
   The surfaces of CAD models are kept, so that a model opens without Gmsh the next time.
+- WebUI: an assistant at the right edge of every page answers questions from the
+  manuals, writes and changes YAML configurations, and works with the files,
+  analyses and results of the workspace. It is off until an administrator turns it
+  on. It shows every change first and waits for approval, and it cannot delete or
+  replace files. Its language model (Gemma 4) runs on the computer of the server, or
+  at a service with the OpenAI-compatible chat API. See
+  [Operations](docs/OPERATIONS.md#assistant); console `helper ...`.
+- WebUI: Results opens with the plots: the last result or the newest, with the
+  plots of the last visit or else the usual ones. Results are named by
+  configuration, time and steps instead of their folder. Files shows the same names.
+- WebUI: Model & Run says before a run what will be calculated, whether every
+  colour of the image has a material, and how the last run ended.
+- WebUI: all pages have one look and larger small text, and nothing is cut in a
+  window 390 px wide. The last configuration and image are opened again, and the
+  manuals can be read under Help & Integrations.
+- WebUI: the YAML editors use the colours of Visual Studio Code, dark or light
+  (Configuration, More, Colours of the editor), and also colour numbers and text
+  inside `{ }` and `[ ]`.
+- `GET /api/results` and `GET /api/user-files` tell the configuration and the time of
+  a result, and `GET /api/manuals` gives the manuals. Renaming a result keeps its
+  job record, also through MCP, and a result cannot be moved into another one.
 - The number of parallel solver processes, the limit per workspace and the
   threads of each solver are settings: Jobs page or console `solver ...`
   (`docs/OPERATIONS.md`). The environment variables still take precedence.

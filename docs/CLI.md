@@ -159,6 +159,33 @@ These set how many solver processes run at the same time, in all and in one
 workspace, and the OpenMP threads of each. In the resident console they apply at
 once. See [Operations](OPERATIONS.md#parallel-analyses).
 
+### Assistant
+
+```text
+helper show
+helper enable
+helper disable
+helper set-model <id|default>
+helper set-folder <absolute-directory|default>
+helper set-runtime <absolute-path-of-llama-server|default>
+helper set-idle-minutes <1-1440|default>
+helper set-service <url> <model>
+helper set-service-key
+helper set-place local|service
+helper set-daily-tokens <10000-1000000000|0|default>
+helper remove-service
+```
+
+The assistant of the WebUI is off until it is enabled. In the resident console
+these apply at once and end an answer that is being written. `helper show` lists
+the ids of the models. They are downloaded in the WebUI.
+
+`set-service` uses a model of another service instead, for example
+`helper set-service https://api.example.com/v1 model-name`. `set-service-key` then
+asks for its API key without showing it; an empty one is forgotten. `helper show`
+tells only whether a key is saved. `set-place` changes between the two, and
+`set-daily-tokens` limits what is used at the service in a day. See [Operations](OPERATIONS.md#assistant).
+
 ## 7. Storage (stop before changes)
 
 ```text

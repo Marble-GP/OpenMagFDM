@@ -7,8 +7,8 @@ electromagnetic force evaluator.
 
 ## Use
 
-1. Load a result and add **Flux Linkage Timeline** or **Back-EMF Timeline**.
-2. Open **Plot Configure** and find **Flux / EMF estimate** for that plot.
+1. On **Results**, choose a result and add the plot **Flux linkage** or **Back-EMF**.
+2. Open **Plot settings…** and find **Flux / EMF estimate** for that plot.
 3. Choose a processing mode, set the fit window and select **Apply**.
 
 | Mode | Behavior |

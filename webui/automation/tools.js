@@ -130,7 +130,7 @@ async function execute(name,input,actor,services) {
     if(!(await services.backend.workspaceEnabled?.(actor.user) ?? true)) fail('FORBIDDEN','Workspace is unassigned or disabled',403);
     const ws=new Workspace(services.base,actor.user,{guard:actor.guard,busy:id=>services.jobs.busy(actor.user,id)});
     switch(name) {
-        case 'workspace_status': return {workspace:actor.user,permissions:services.access.state.connections.find(c=>c.id===actor.id).permissions,jobs:services.jobs.list(actor.user),
+        case 'workspace_status': return {workspace:actor.user,permissions:actor.permissions??services.access.state.connections.find(c=>c.id===actor.id).permissions,jobs:services.jobs.list(actor.user),
             solver2d:{available:!!services.backend.solverStatus?.().available},solver3d:await services.solver3d.capabilities()};
         case 'files_list': return ws.list(input);
         case 'files_stat': return ws.describe(input.id);
@@ -156,7 +156,15 @@ async function execute(name,input,actor,services) {
             if(!ok)fail('INVALID_MODEL',error||'The model could not be read');
             return {id:input.id,...model};
         }
-        case 'files_rename': return ws.rename(input.id,input.targetId,input.revision);
+        case 'files_rename': {
+            const result=/^results\/[^/]+$/;
+            if(result.test(input.id)&&!result.test(input.targetId))fail('INVALID_PATH','A result stays directly in results: inside another one no list and no job would find it');
+            const renamed=await ws.rename(input.id,input.targetId,input.revision);
+            // As on the Files page: the job of a result keeps leading to it.
+            if(result.test(input.id))try {await services.jobs.renameResult?.(actor.user,input.id,input.targetId);}
+            catch {return {...renamed,warning:'The folder was renamed, but job history could not be updated.'};}
+            return renamed;
+        }
         case 'files_delete': return ws.remove(input.id,input.revision);
         case 'image_info': return services.images.info(ws,input.id);
         case 'image_process': return services.images.process(ws,input);
@@ -260,20 +268,25 @@ function createToolServer(invoke) {
     },input=>invoke(name,input,permission));
     return server;
 }
+// One operation with its permission and its audit record: {data, picture}, or {error} that may be shown to a client.
+async function operate(name,input,permission,actor,services) {
+    try {
+        actor.guard(permission);
+        const {picture,...data}=await execute(name,input,actor,services);
+        services.access.audit(actor,name,input.id||input.jobId||null);
+        return {data,picture};
+    } catch(e) {
+        const code=e instanceof WorkspaceError?e.code:(e.code==='ENOENT'?'NOT_FOUND':'OPERATION_FAILED');
+        services.access.audit(actor,name,input.id||input.jobId||null,code);
+        return {error:{code,message:e instanceof WorkspaceError?e.message:'Operation failed; check the input and local server diagnostics',...(e.applied?{applied:e.applied}:{})}};
+    }
+}
 function serverFor(actor,services) {
     return createToolServer(async(name,input,permission)=>{
-        try {
-            actor.guard(permission);
-            // a picture (PNG) goes into the answer as an image, not into its data
-            const {picture,...data}=await execute(name,input,actor,services);
-            services.access.audit(actor,name,input.id||input.jobId||null);
-            return {content:[{type:'text',text:JSON.stringify(data)},...(picture?[{type:'image',data:picture.toString('base64'),mimeType:'image/png'}]:[])],structuredContent:data};
-        } catch(e) {
-            const code=e instanceof WorkspaceError?e.code:(e.code==='ENOENT'?'NOT_FOUND':'OPERATION_FAILED');
-            const data={error:{code,message:e instanceof WorkspaceError?e.message:'Operation failed; check the input and local server diagnostics',...(e.applied?{applied:e.applied}:{})}};
-            services.access.audit(actor,name,input.id||input.jobId||null,code);
-            return {isError:true,content:[{type:'text',text:JSON.stringify(data)}],structuredContent:data};
-        }
+        const {data,picture,error}=await operate(name,input,permission,actor,services);
+        if(error)return {isError:true,content:[{type:'text',text:JSON.stringify({error})}],structuredContent:{error}};
+        // a picture (PNG) goes into the answer as an image, not into its data
+        return {content:[{type:'text',text:JSON.stringify(data)},...(picture?[{type:'image',data:picture.toString('base64'),mimeType:'image/png'}]:[])],structuredContent:data};
     });
 }
-module.exports={definitions,outputs,execute,createToolServer,serverFor,template,femSummary};
+module.exports={definitions,outputs,execute,operate,createToolServer,serverFor,template,femSummary};

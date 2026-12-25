@@ -1,9 +1,11 @@
 // Material library manager.
 import { loadBHMaterialList } from './bh-curves.js';
 import { createLibraryCompleter } from './completers.js';
+import { createYamlEditor } from './yaml-editor.js';
+import { when } from '../core/names.js';
 import { getCookie, setCookie } from '../core/session.js';
 import { AppState } from '../core/state.js';
-import { showStatus } from '../core/ui.js';
+import { fmtBytes, showStatus } from '../core/ui.js';
 import { workspaceFileMeta } from '../core/workspace-files.js';
 
 // Material Library Manager
@@ -123,18 +125,7 @@ export async function restoreActiveLibrary() {
 
 export async function openLibraryManager() {
     if (!AppState.libraryAceEditor) {
-        const editor = ace.edit('libraryAceEditor');
-        editor.setTheme('ace/theme/monokai');
-        editor.session.setMode('ace/mode/yaml');
-        editor.setOptions({
-            enableBasicAutocompletion: true,
-            enableLiveAutocompletion: true,
-            enableSnippets: false,
-            fontSize: '13px',
-            showPrintMargin: false,
-            tabSize: 2,
-            useSoftTabs: true
-        });
+        const editor = createYamlEditor('libraryAceEditor');
         ace.require('ace/ext/language_tools');
         editor.completers = [createLibraryCompleter()];
         AppState.libraryAceEditor = editor;
@@ -164,7 +155,7 @@ async function refreshLibraryList() {
 
         statusEl.textContent = '';
         if (result.libraries.length === 0) {
-            listEl.innerHTML = '<div style="color:#aaa; font-size:0.8rem; padding:5px;">No files yet</div>';
+            listEl.innerHTML = '<p class="page-intro">No library yet</p>';
             return;
         }
 
@@ -172,7 +163,7 @@ async function refreshLibraryList() {
             const item = document.createElement('div');
             item.className = 'lib-file-item' + (AppState.currentLibraryFile === lib.filename ? ' active' : '');
             item.textContent = lib.filename;
-            item.title = `${(lib.size / 1024).toFixed(1)} KB  ${new Date(lib.modified).toLocaleString()}`;
+            item.title = `${fmtBytes(lib.size)}, ${when(lib.modified)}`;
             item.onclick = () => selectLibraryFile(lib.filename);
             listEl.appendChild(item);
         });

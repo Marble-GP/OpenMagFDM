@@ -1,6 +1,7 @@
 // Input image: upload, selection and display.
+import { recall, remember } from '../core/remember.js';
 import { AppState } from '../core/state.js';
-import { showStatus } from '../core/ui.js';
+import { clearProblem, showStatus } from '../core/ui.js';
 import { workspaceFileMeta } from '../core/workspace-files.js';
 import { refreshImageList } from './image-list.js';
 import { attachPixelRulers, attachZoomPan } from './image-viewer.js';
@@ -12,11 +13,13 @@ export async function handleImageUpload(event) {
 
     // Show preview
     const reader = new FileReader();
+    let failed = false;
     reader.onload = (e) => {
+        if (failed) return;
         const img = document.getElementById('uploadedImage');
         img.src = e.target.result;
-        img.classList.remove('hidden');
         AppState.uploadedImage = file;
+        showImage(true);
     };
     reader.readAsDataURL(file);
 
@@ -38,20 +41,26 @@ export async function handleImageUpload(event) {
 
         const result = await response.json();
         AppState.uploadedImageFilename = result.filename;
+        remember('image', result.filename);
         showStatus('solverStatus', `Image uploaded: ${result.filename}`, 'success');
-        document.getElementById('detectColorsBtn').style.display = 'block';
-        document.getElementById('polarizeBtn').style.display = 'block';
-        document.getElementById('magPreviewBtn').style.display = 'block';
-        document.getElementById('cartesianTemplateBtn').style.display = 'block';
-        document.getElementById('imagePropsBtn').style.display = 'block';
 
         // Refresh image list
         await refreshImageList();
+        document.getElementById('imageSelect').value = result.filename;
+        document.getElementById('uploadedImage').dispatchEvent(new Event('load')); // its name is known now
         // Probe for AA-noise so the warning banner + filter button can
         // surface in the Input Image panel without the user having to
         // open Detect Colors or Polar Preprocess first.
         checkInputImageNoise(result.filename);
     } catch (error) {
+        failed = true;
+        // Not on the server: show the image that a run would take, if there is one.
+        if (AppState.uploadedImageFilename) {
+            document.getElementById('uploadedImage').src = `/uploads/${AppState.userId}/${AppState.uploadedImageFilename}?reload=${Date.now()}`;
+        } else {
+            document.getElementById('uploadedImage').removeAttribute('src');
+            showImage(false);
+        }
         showStatus('solverStatus', `Upload error: ${error.message}`, 'error');
     }
 }
@@ -59,23 +68,33 @@ export async function handleImageUpload(event) {
 export function loadSelectedImage() {
     const select = document.getElementById('imageSelect');
     const filename = select.value;
-    if (!filename) {
-        showStatus('solverStatus', 'Please select an image', 'error');
-        return;
-    }
+    if (!filename) return;
 
     AppState.uploadedImageFilename = filename;
+    remember('image', filename);
     const img = document.getElementById('uploadedImage');
     img.src = `/uploads/${AppState.userId}/${filename}?reload=${Date.now()}`;
     AppState.imageSelectedAt = Date.now();
-    img.classList.remove('hidden');
-    document.getElementById('detectColorsBtn').style.display = 'block';
-    document.getElementById('polarizeBtn').style.display = 'block';
-    document.getElementById('cartesianTemplateBtn').style.display = 'block';
-    const _mpb = document.getElementById('magPreviewBtn'); if (_mpb) _mpb.style.display = 'block';
-    const _ipb = document.getElementById('imagePropsBtn'); if (_ipb) _ipb.style.display = 'block';
-    showStatus('solverStatus', `Image loaded: ${filename}`, 'success');
+    showImage(true);
+    clearProblem('solverStatus');
     checkInputImageNoise(filename);
+}
+
+// The image of the last visit, or the only one there is, while no other one was chosen.
+export function openLastImage() {
+    const select = document.getElementById('imageSelect'), last = recall('image');
+    const images = [...select.options].map(option => option.value).filter(Boolean);
+    const image = images.includes(last) ? last : images.length === 1 ? images[0] : null;
+    if (AppState.uploadedImageFilename || !image) return;
+    select.value = image;
+    loadSelectedImage();
+}
+
+function showImage(shown) {
+    document.getElementById('uploadedImage').classList.toggle('hidden', !shown);
+    for (const id of ['imageTools', 'imageMore']) document.getElementById(id).hidden = !shown;
+    document.getElementById('imageDrop').hidden = shown;
+    if (!shown) document.getElementById('inputImageNoiseBanner').hidden = true;
 }
 
 export async function deleteSelectedImage() {
@@ -101,21 +120,17 @@ export async function deleteSelectedImage() {
         // Clear if this was the selected image
         if (AppState.uploadedImageFilename === filename) {
             AppState.uploadedImageFilename = null;
-            document.getElementById('uploadedImage').classList.add('hidden');
-            document.getElementById('detectColorsBtn').style.display = 'none';
-            document.getElementById('polarizeBtn').style.display = 'none';
-            document.getElementById('magPreviewBtn').style.display = 'none';
-            document.getElementById('cartesianTemplateBtn').style.display = 'none';
-            document.getElementById('imagePropsBtn').style.display = 'none';
-            document.getElementById('quantizeFilterBtn').style.display = 'none';
-            document.getElementById('inputImageNoiseBanner').style.display = 'none';
+            remember('image', null);
+            showImage(false);
+            document.getElementById('imageFacts').textContent = '';
+            document.getElementById('uploadedImage').dispatchEvent(new Event('load')); // the review forgets its size and colours
         }
     } catch (error) {
         showStatus('solverStatus', `Delete error: ${error.message}`, 'error');
     }
 }
 
-// Wire the Run & Preview tab's Input Image into the zoom-pan viewer with
+// Wire the input image of the run page into the zoom-pan viewer with
 // pixel rulers. The wrapper's visibility mirrors the img's 'hidden' class
 // (kept in sync via MutationObserver so the existing show/hide sites work).
 export function initInputImageViewer() {
@@ -125,7 +140,7 @@ export function initInputImageViewer() {
     const img = document.getElementById('uploadedImage');
     if (!wrap || !container || !stage || !img) return;
     attachZoomPan(container, stage, {
-        indicatorEl: document.getElementById('inputImageZoomIndicator'),
+        indicatorEl: document.getElementById('inputImageZoomIndicator'), fitEl: img,
     });
     const rulers = attachPixelRulers({
         topCanvas: document.getElementById('inputImageRulerTop'),

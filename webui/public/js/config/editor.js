@@ -1,5 +1,6 @@
 // YAML editor with completion, diagnostics and material colour swatches.
 import { addContextSnippets } from './completers.js';
+import { createYamlEditor } from './yaml-editor.js';
 import { AppState } from '../core/state.js';
 
 export async function initializeConfigEditor() {
@@ -12,18 +13,7 @@ export async function initializeConfigEditor() {
     }
 
     // Initialize Ace Editor
-    const editor = ace.edit('yamlEditor');
-    editor.setTheme('ace/theme/monokai');
-    editor.session.setMode('ace/mode/yaml');
-    editor.setOptions({
-        enableBasicAutocompletion: true,  // Enable autocompletion (we'll use only custom completer)
-        enableLiveAutocompletion: true,
-        enableSnippets: false,  // Disable snippets to avoid unwanted completions
-        showPrintMargin: false,
-        fontSize: '14px',
-        tabSize: 2,
-        useSoftTabs: true
-    });
+    const editor = createYamlEditor('yamlEditor');
 
     // Shared, path-aware analysis config assistance (also tested outside Ace).
     const yamlCompleter = {
@@ -53,6 +43,9 @@ export async function initializeConfigEditor() {
 
     // Initial validation
     validateYAML(editor);
+
+    // Ace measures its container only when it is told to: the window, the assistant and the list of problems change it.
+    new ResizeObserver(() => editor.resize()).observe(editor.container);
 
     // Phase D.5: inline colour swatches next to material-name lines.
     initMaterialSwatches(editor);

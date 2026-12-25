@@ -399,14 +399,21 @@ int main(int argc, char** argv) {
             write(dir / "cad.yaml", y.str());
             {
                 // far above a server's limits: refused before the mesh is made, also by --mesh-only
-                std::string log;
-                const auto stopped = [&](const char* name, const char* value, const char* out, bool meshOnly, const char* expect) {
+                const auto stopped = [&](const std::string& what, const char* yaml, const char* name, const char* value, const char* out, bool meshOnly, const char* expect) {
                     const ScopedEnvironment limit(name, value);
-                    return run(dir / "cad.yaml", dir / out, meshOnly, &log) == 1 && log.find("FEM3D_TOO_LARGE: the element sizes ask for") != std::string::npos &&
-                           log.find(expect) != std::string::npos && !fs::exists(dir / out / "Mesh" / "machine.msh");
+                    std::string log;
+                    const int code = run(dir / yaml, dir / out, meshOnly, &log);
+                    const bool meshed = fs::exists(dir / out / "Mesh" / "machine.msh");
+                    const bool ok = code == 1 && log.find("FEM3D_TOO_LARGE: the element sizes ask for") != std::string::npos && log.find(expect) != std::string::npos && !meshed;
+                    check(ok, what + (ok ? "" : " (exit " + std::to_string(code) + (meshed ? ", meshed: " : ": ") + log + ")"));
                 };
-                check(stopped("OMFDM_MAX_ELEMENTS", "10000", "out-cad-elements", true, "10000 elements this server allows"), "cad: far too many elements stop before meshing");
-                check(stopped("OMFDM_MAX_MEMORY_GB", "0.1", "out-cad-memory", false, "0.1 GB this server allows"), "cad: far too much memory stops before meshing");
+                stopped("cad: far too many elements stop before meshing", "cad.yaml", "OMFDM_MAX_ELEMENTS", "10000", "out-cad-elements", true, "10000 elements this server allows");
+                // the memory limit also holds for Gmsh, which reads the solids first: a finer mesh (about 1.5 GB) leaves room for
+                // a limit well above what Gmsh needs to start
+                std::string fine = y.str();
+                fine.replace(fine.find("sectors: 180"), 12, "sectors: 720");
+                write(dir / "cad-fine.yaml", fine);
+                stopped("cad: far too much memory stops before meshing", "cad-fine.yaml", "OMFDM_MAX_MEMORY_GB", "0.5", "out-cad-memory", false, "0.5 GB this server allows");
             }
             check(run(dir / "cad.yaml", dir / "out-cad") == 0, "the cad case runs");
             MagnetoOptions opt;

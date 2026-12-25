@@ -127,7 +127,7 @@ async function renderFluxTimeline(containerId, step, renderContext, derivative) 
         const data = await loadFluxLinkageData(renderContext.resultPath, renderContext.controller.signal);
         assertRenderContextCurrent(renderContext, container);
         if (!data || data.steps.length < (derivative ? 2 : 1)) {
-            showPlotMessage(container, '<div style="padding:20px">Flux linkage data is not available. Define flux_linkage in the YAML and run a transient analysis.</div>', renderContext);
+            showPlotMessage(container, '<p class="plot-message">Flux linkage data is not available. Define flux_linkage in the YAML and run a transient analysis.</p>', renderContext);
             return;
         }
         let quality = null, qualityError = '';
@@ -186,14 +186,14 @@ async function renderFluxTimeline(containerId, step, renderContext, derivative) 
             yaxis: {title: derivative ? '-dΦ/dstep [Wb/m per step]' : 'Φ [Wb/m]', zeroline: true, tickformat: '.2e'},
             legend: {orientation: 'h', x: 0, y: -.18}, showlegend: true, hovermode: 'closest',
             annotations: note ? [{xref: 'paper', yref: 'paper', x: 0, y: 1.04, xanchor: 'left', yanchor: 'bottom', showarrow: false,
-                align: 'left', font: {size: 10, color: '#526477'}, text: noteLines.map(escapeHtml).join('<br>')}] : []
+                align: 'left', font: {size: 12, color: '#526477'}, text: noteLines.map(escapeHtml).join('<br>')}] : []
         };
         if (Array.isArray(config.xRange)) layout.xaxis.range = config.xRange;
         if (Array.isArray(config.yRange)) layout.yaxis.range = config.yRange;
         await newPlotForRender(container, traces, layout, {responsive: true, displayModeBar: AppState.showPlotlyModeBar}, renderContext);
     } catch (error) {
         if (error.name === 'AbortError' || !isRenderContextCurrent(renderContext, container)) { discardStaleRender(container, renderContext); return; }
-        showPlotMessage(container, `<div style="padding:20px">${escapeHtml(error.message)}</div>`, renderContext);
+        showPlotMessage(container, `<p class="plot-message">${escapeHtml(error.message)}</p>`, renderContext);
     }
 }
 

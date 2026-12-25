@@ -11,7 +11,7 @@ const random = () => crypto.randomBytes(32).toString('base64url');
 // Never resolve security-sensitive Windows utilities through PATH: Git Bash
 // also ships whoami.exe, but it does not support the Windows /user arguments.
 function windowsSystemCommand(name, root = process.env.SystemRoot || process.env.WINDIR) {
-    if (!['whoami.exe', 'icacls.exe'].includes(name) || typeof root !== 'string' || !/^[A-Za-z]:[\\/]/.test(root))
+    if (!['whoami.exe', 'icacls.exe', 'WindowsPowerShell\\v1.0\\powershell.exe'].includes(name) || typeof root !== 'string' || !/^[A-Za-z]:[\\/]/.test(root))
         fail('PRIVATE_STORAGE', 'Cannot locate Windows system utilities');
     return path.win32.join(root, 'System32', name);
 }

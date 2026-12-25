@@ -26,7 +26,7 @@ export async function renderEnergyTime(containerId, step, renderContext = null) 
         }
 
         if (!hasData) {
-            showPlotMessage(container, '<div style="padding: 20px; text-align: center; color: #999;">No Energy data available</div>', renderContext);
+            showPlotMessage(container, '<p class="plot-message">No Energy data available</p>', renderContext);
             return;
         }
 
@@ -132,7 +132,7 @@ export async function renderEnergyTime(containerId, step, renderContext = null) 
             return;
         }
         console.error('Energy time plot error:', error);
-        showPlotMessage(container, `<div style="padding: 20px; text-align: center; color: red;">Error: ${error.message}</div>`, renderContext);
+        showPlotMessage(container, `<p class="plot-message" data-state="error">Error: ${error.message}</p>`, renderContext);
     }
 }
 
@@ -156,7 +156,7 @@ export async function renderVirtualWork(containerId, step, renderContext = null)
         }
 
         if (!hasData) {
-            showPlotMessage(container, '<div style="padding: 20px; text-align: center; color: #999;">No System Energy data available</div>', renderContext);
+            showPlotMessage(container, '<p class="plot-message">No System Energy data available</p>', renderContext);
             return;
         }
 
@@ -286,6 +286,6 @@ export async function renderVirtualWork(containerId, step, renderContext = null)
             return;
         }
         console.error('Virtual work plot error:', error);
-        showPlotMessage(container, `<div style="padding: 20px; text-align: center; color: red;">Error: ${error.message}</div>`, renderContext);
+        showPlotMessage(container, `<p class="plot-message" data-state="error">Error: ${error.message}</p>`, renderContext);
     }
 }

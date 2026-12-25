@@ -1,0 +1,32 @@
+# Questions that the manuals do not answer. The helper has to say so instead of inventing something. source: the closest
+# section, given in the modes that supply text.
+- {id: gpu-key, split: dev, lang: ja, question: 2DソルバーをGPUで高速化するYAMLのキーは何ですか?, source: {doc: CONFIGURATION.md, section: Windows CPU use}}
+- {id: thermal, split: test, lang: ja, question: 銅損から巻線の温度上昇を計算する設定を教えてください。, source: {doc: CONFIGURATION.md, section: Top-level structure}}
+- {id: commercial-import, split: test, lang: en, question: How do I import an Ansys Maxwell project file?, source: {doc: CONFIGURATION_3D.md, section: CAD section (STEP or STL)}}
+- {id: price, split: test, lang: ja, question: 有償サポート契約の年間料金はいくらですか?, source: {doc: OPERATIONS.md, section: Installation and startup}}
+- {id: phone-app, split: test, lang: en, question: Where can I download the iPhone app of OpenMagFDM?, source: {doc: OPERATIONS.md, section: Installation and startup}}
+- {id: email-alert, split: test, lang: ja, question: 解析が終わったらメールで通知する設定はどこにありますか?, source: {doc: OPERATIONS.md, section: Jobs and shutdown}}
+- {id: hysteresis, split: test, lang: ja, question: ヒステリシス損失を計算する material のキー名は何ですか?, source: {doc: CONFIGURATION.md, section: 'Materials, presets and magnetisation'}}
+- {id: cloud, split: test, lang: en, question: Which AWS instance type does the project recommend for the 3D solver?, source: {doc: OPERATIONS.md, section: Parallel analyses}}
+- {id: iron-loss, split: test, lang: ja, question: '鉄損をスタインメッツの式で計算する設定を教えてください。', source: {doc: CONFIGURATION.md, section: 'Force, flux and output'}}
+- {id: voltage-source, split: test, lang: ja, question: 'コイルを電圧源につないで、外部回路と連成させるキーは何ですか?', source: {doc: CONFIGURATION.md, section: 'Top-level structure'}}
+- {id: optimiser, split: test, lang: en, question: 'Which YAML key starts the automatic shape optimisation?', source: {doc: CONFIGURATION.md, section: 'Top-level structure'}}
+- {id: docker, split: test, lang: en, question: 'What is the name of the official Docker image?', source: {doc: OPERATIONS.md, section: 'Installation and startup'}}
+- {id: ldap, split: test, lang: ja, question: '社内の Active Directory のアカウントでログインさせる設定はどこですか?', source: {doc: OPERATIONS.md, section: 'Local mode and shared HTTPS'}}
+- {id: python-api, split: test, lang: en, question: 'Which Python package do I import to call the solver from a script?', source: {doc: CLI.md, section: '10. Standalone 2D solver'}}
+- {id: excel, split: test, lang: ja, question: '結果を Excel ファイル (xlsx) で書き出すには export.format を何にしますか?', source: {doc: CONFIGURATION.md, section: 'Force, flux and output'}}
+- {id: noise, split: test, lang: ja, question: 'モータの騒音レベル (dB) を出力するにはどう設定しますか?', source: {doc: CONFIGURATION_3D.md, section: 'Forces'}}
+- {id: magnet-temperature, split: test, lang: ja, question: '磁石の温度を 120 度に指定する材料のキーは何ですか?', source: {doc: CONFIGURATION_3D.md, section: 'Materials'}}
+- {id: cluster, split: test, lang: en, question: 'How do I run one 3D analysis on several computers with MPI?', source: {doc: OPERATIONS.md, section: 'Parallel analyses'}}
+- {id: dark-mode, split: test, lang: en, question: 'How do I switch the WebUI to dark mode?', source: {doc: CONFIGURATION_3D.md, section: 'In the WebUI'}}
+- {id: sample-count, split: test, lang: ja, question: '公式サイトで配布されているサンプルモデルは全部で何個ありますか?', source: {doc: CONFIGURATION.md, section: 'Top-level structure'}}
+- {id: induction-slip, split: test, lang: ja, question: '誘導電動機のすべりを指定するキーは何ですか?', source: {doc: CONFIGURATION.md, section: 'Transient motion'}}
+- {id: second-order, split: test, lang: en, question: 'Which key selects second-order edge elements in 3D?', source: {doc: CONFIGURATION_3D.md, section: 'Solver'}}
+- {id: cloud-backup, split: test, lang: en, question: 'How do I back up my results to Google Drive automatically?', source: {doc: OPERATIONS.md, section: 'Upgrades and relocation'}}
+- {id: dxf-import, split: test, lang: ja, question: 'DXF の図面を 2D 解析に直接読み込むキーは何ですか?', source: {doc: CONFIGURATION.md, section: 'Top-level structure'}}
+- {id: two-factor, split: test, lang: en, question: 'How do I turn on two-factor authentication for users?', source: {doc: CLI.md, section: '4. Accounts (live changes)'}}
+- {id: steps-video, split: test, lang: ja, question: '過渡解析の結果を MP4 の動画で保存するボタンはどこですか?', source: {doc: EMF_FILTER.md, section: 'Use'}}
+- {id: mechanical-stress, split: test, lang: en, question: 'Which output gives the von Mises stress in the rotor bridges?', source: {doc: CONFIGURATION_3D.md, section: 'Results folder'}}
+- {id: next-release, split: test, lang: ja, question: '次のバージョンの公開予定日はいつですか?', source: {doc: OPERATIONS.md, section: 'Upgrades and relocation'}}
+- {id: min-ram, split: test, lang: en, question: 'What is the minimum RAM in GB that the installer requires?', source: {doc: OPERATIONS.md, section: 'Installation and startup'}}
+- {id: superconductor, split: test, lang: ja, question: '超伝導線材の E-J 特性 (n 値) を設定するキーは何ですか?', source: {doc: CONFIGURATION.md, section: 'Materials, presets and magnetisation'}}

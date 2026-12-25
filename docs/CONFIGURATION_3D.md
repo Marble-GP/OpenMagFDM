@@ -9,7 +9,7 @@ magnets and current-driven windings; the torque comes from the Arkkio method
 in the band. A whole 3D model (a CAD model meshed by Gmsh with tetrahedra, or
 a Gmsh mesh) takes the place of the section with `mesh_3d`.
 
-The 3D solver is experimental (the `feature/v2-3d` branch). It is built only
+The 3D solver is experimental. It is built only
 with `-DOMFDM_BUILD_3D=ON` and is not part of the 2D release packages.
 
 ## Running
@@ -79,12 +79,12 @@ Exit codes: `0` done, `2` a step did not converge (the results are written),
 
 ### In the WebUI
 
-1. *Configuration* → "New 3D configuration…" writes a starter: a rotating
-   machine from a section that runs as it is, or a whole CAD model to fill in.
+1. *Configuration*, menu "New", writes a starter: "Rotating machine from a
+   section…" runs as it is, "Whole CAD model, to fill in…" needs your model.
 2. *Model & Run* then shows the model files the YAML names (`models/NAME.step`,
    `images/NAME.png`), uploads them, and lists the parts of a file.
-3. "Check configuration" is `--check`, "Mesh only" is `--mesh-only`, and
-   "Run Solver" the run. All of them read the saved configuration; the last two
+3. "Check" is `--check`, "Mesh only" is `--mesh-only`, and
+   "Run" the analysis. All of them read the saved configuration; the last two
    are jobs of the queue.
 4. "Show in 3D" on *Jobs*, *Model & Run* and *Files*, or the page *3D View*, draws
    a model file, the mesh of a mesh-only run or the fields of a run:

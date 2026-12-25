@@ -244,6 +244,19 @@ test('retired interactive endpoints cannot launch a parallel execution manager',
     assert.equal(jobResponse.statusCode, 409);
 });
 
+test('the address of a page may name a result by its name, a data request only by its path', async t => {
+    const httpServer = server.app.listen(0, '127.0.0.1');
+    await once(httpServer, 'listening');
+    t.after(() => new Promise(resolve => httpServer.close(resolve)));
+    const get = address => fetch(`http://127.0.0.1:${httpServer.address().port}${address}`, { headers: { Connection: 'close' } });
+    for (const address of ['/view3d?result=output_webui_1', '/view3d/?result=output_webui_1']) {
+        const page = await get(address);
+        assert.equal(page.status, 200, address);
+        assert.match(await page.text(), /<!DOCTYPE html>/i);
+    }
+    for (const address of ['/api/load-csv?result=output_webui_1&file=a.csv', '/js/main.js?result=output_webui_1']) assert.equal((await get(address)).status, 400, address);
+});
+
 test('shutdown terminates and unregisters all tracked solver children', async () => {
     lifecycle.runningProcesses.clear();
     lifecycle.trackedSolverProcesses.clear();

@@ -35,11 +35,11 @@ export async function openQuantizeFilterModal() {
     const modal = document.getElementById('quantizeFilterModal');
     modal.style.display = 'flex';
 
-    // Attach zoom/pan once and reset to 100 %.
+    // Attach zoom/pan once and show the whole image.
     const zp = attachZoomPan(
         document.getElementById('qfilterPreviewContainer'),
         document.getElementById('qfilterZoomStage'),
-        { indicatorEl: document.getElementById('qfilterZoomIndicator') }
+        { indicatorEl: document.getElementById('qfilterZoomIndicator'), fitEl: document.getElementById('qfilterPreviewImg') }
     );
     if (zp) zp.reset();
 
@@ -49,7 +49,7 @@ export async function openQuantizeFilterModal() {
         `/uploads/${AppState.userId}/${qf.sourceFilename}?t=${Date.now()}`;
     document.getElementById('qfilterStatus').textContent = '';
     document.getElementById('qfilterFooterNote').textContent =
-        `source: ${qf.sourceFilename}`;
+        `From ${qf.sourceFilename}`;
     bindQuantizeFilterControls();
 
     // Fire an initial preview render with the default slider values.
@@ -134,7 +134,7 @@ async function runQuantizePreview() {
         img.src = `${res.path}?t=${Date.now()}`;
         renderQuantizeTargetChips(res.targets || []);
         document.getElementById('qfilterTargetCount').textContent =
-            `(N=${res.n_targets_used}, source uniqueColors=${res.unique_colors_in.toLocaleString()})`;
+            `${res.n_targets_used}, from ${res.unique_colors_in.toLocaleString()} in the image`;
         status.textContent = '';
     } catch (err) {
         status.textContent = `Error: ${err.message}`;
@@ -167,7 +167,7 @@ function renderQuantizeTargetChips(targets) {
         chip.innerHTML = `
             <span class="qfilter-chip-swatch" style="background:${hex}"></span>
             <span>${hex}</span>
-            <span style="color:#6c757d;">${(t.ratio * 100).toFixed(2)}%</span>`;
+            <span class="quiet">${(t.ratio * 100).toFixed(2)} %</span>`;
         host.appendChild(chip);
     });
 }
@@ -209,7 +209,7 @@ export async function applyQuantizeFilter() {
         await loadSelectedImage();
 
         showStatus('solverStatus',
-            `Color uniformization filter applied: ${res.filename} (${res.n_targets_used} colors)`,
+            `The cleaned image ${res.filename} has ${res.n_targets_used} colours and is now the input image.`,
             'success');
         closeQuantizeFilterModal();
         // If the Detect Colors modal is still open, rerun it so the user

@@ -1,4 +1,5 @@
 // The page "3D View": what is shown (a 3D result or a model file), its parts, colours and cut, its mesh quality.
+import { when } from '../core/names.js';
 import { AppState } from '../core/state.js';
 import { digits, mm, node, request, table, url } from '../fem3d/api.js';
 import { histogram, torqueChart } from './charts.js';
@@ -52,9 +53,8 @@ async function listSources() {
     const answer = await request(url('/api/view3d')), { results, models } = answer, select = el('Source'), chosen = source ? `${source.type}:${source.name}` : '';
     const group = (label, items) => { const root = node('optgroup'); root.label = label; root.append(...items); return root; };
     const option = (value, text) => { const item = node('option', '', text); item.value = value; return item; };
-    const time = text => new Date(text).toLocaleString('en-US', { dateStyle: 'medium', timeStyle: 'short' });
     select.replaceChildren(option('', results.length + models.length ? 'Choose a 3D result or model…' : 'No 3D results or models in this workspace'));
-    if (results.length) select.append(group('3D results', results.map(r => option(`result:${r.name}`, `${r.config || r.name} · ${time(r.modified)} · ${r.status === 'mesh_only' ? 'mesh only' : `${r.steps} step${r.steps === 1 ? '' : 's'} with fields`}`))));
+    if (results.length) select.append(group('3D results', results.map(r => option(`result:${r.name}`, `${r.config || r.name}, ${when(r.modified)}, ${r.status === 'mesh_only' ? 'mesh only' : `${r.steps} step${r.steps === 1 ? '' : 's'} with fields`}`))));
     if (models.length) select.append(group('Model files', models.map(m => option(`model:${m.name}`, m.name))));
     if (chosen && ![...select.options].some(o => o.value === chosen)) select.append(option(chosen, source.name));
     select.value = chosen;

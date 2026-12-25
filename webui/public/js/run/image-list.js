@@ -10,7 +10,7 @@ export async function refreshImageList() {
         const select = document.getElementById('imageSelect');
         const currentValue = select.value;
 
-        select.innerHTML = '<option value="">Select uploaded image...</option>';
+        select.innerHTML = '<option value="">Choose an image…</option>';
         result.images.forEach(img => {
             const option = document.createElement('option');
             option.value = img;

@@ -108,6 +108,6 @@ export async function renderStepInputImage(containerId, step, renderContext = nu
             return;
         }
         console.error('Step input image load error:', error);
-        showPlotMessage(container, '<div style="padding: 20px; text-align: center; color: red;">Error loading image</div>', renderContext);
+        showPlotMessage(container, '<p class="plot-message" data-state="error">Error loading image</p>', renderContext);
     }
 }

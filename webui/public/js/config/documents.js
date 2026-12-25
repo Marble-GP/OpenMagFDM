@@ -1,6 +1,7 @@
 // Load, save and choose configuration files.
+import { remember } from '../core/remember.js';
 import { AppState } from '../core/state.js';
-import { showStatus } from '../core/ui.js';
+import { clearProblem, showStatus } from '../core/ui.js';
 import { workspaceFileMeta } from '../core/workspace-files.js';
 import { Workbench } from '../shell/workbench.js';
 
@@ -32,7 +33,7 @@ export async function refreshConfigList() {
             select.value = result.files[0];
         }
     } catch (error) {
-        showStatus('configStatus', `Error loading file list: ${error.message}`, 'error');
+        showStatus('configStatus', `The list of configurations could not be read: ${error.message}`, 'error');
     } finally {
         syncConfigPicker(true);
     }
@@ -96,12 +97,13 @@ export async function loadConfig({ discard = null } = {}) {
         AppState.configRevision = response.headers?.get('X-File-Revision') || null;
         AppState.loadedConfigFile = fileName;
         if (AppState.aceEditor) AppState.aceEditor.setValue(config, -1);
-        showStatus('configStatus', `Configuration loaded: ${fileName}`, 'success');
+        remember('config', fileName);
+        clearProblem('configStatus');
         return true;
     } catch (error) {
         if (generation === AppState.configLoadGeneration) {
             select.value = AppState.loadedConfigFile || '';
-            showStatus('configStatus', `Error loading config: ${error.message}`, 'error');
+            showStatus('configStatus', `${fileName} was not loaded: ${error.message}`, 'error');
         }
         return false;
     } finally {
@@ -126,10 +128,10 @@ export async function saveConfig() {
         if (!response.ok) throw new Error(result.error || 'Failed to save configuration');
         AppState.configRevision = result.revision || null;
         AppState.configData = yamlContent;
-        showStatus('configStatus', `Configuration saved: ${fileName}`, 'success');
+        showStatus('configStatus', `${fileName} is saved.`, 'success');
         return true;
     } catch (error) {
-        showStatus('configStatus', `Error saving config: ${error.message}`, 'error');
+        showStatus('configStatus', `${fileName} was not saved: ${error.message}`, 'error');
         return false;
     } finally {
         AppState.configSaving = false;
@@ -139,7 +141,7 @@ export async function saveConfig() {
 
 export async function saveConfigAs() {
     if (AppState.configSaving || AppState.configLoadPending) return;
-    let newFileName = prompt('Enter new config file name:', 'my_config.yaml');
+    let newFileName = prompt('Name of the copy:', `${(AppState.loadedConfigFile || 'my_config').replace(/\.ya?ml$/, '')}_copy.yaml`);
     if (!newFileName) return;
 
     // Ensure .yaml extension
@@ -148,7 +150,7 @@ export async function saveConfigAs() {
     }
 
     if (!AppState.aceEditor) {
-        showStatus('configStatus', 'Editor not initialized', 'error');
+        showStatus('configStatus', 'The editor is not ready yet.', 'error');
         return;
     }
 
@@ -177,13 +179,14 @@ export async function saveConfigAs() {
         AppState.configData = yamlContent;
         AppState.loadedConfigFile = newFileName;
         AppState.configRevision = result.revision || null;
-        showStatus('configStatus', `Configuration saved as: ${newFileName}`, 'success');
+        remember('config', newFileName);
+        showStatus('configStatus', `${newFileName} is saved.`, 'success');
 
         // Refresh file list and select the new file
         await refreshConfigList();
         document.getElementById('configFileSelect').value = newFileName;
     } catch (error) {
-        showStatus('configStatus', `Error saving config: ${error.message}`, 'error');
+        showStatus('configStatus', `${newFileName} was not saved: ${error.message}`, 'error');
     } finally {
         AppState.configSaving = false;
         syncConfigPicker();
@@ -195,23 +198,23 @@ export async function deleteConfig() {
     const select = document.getElementById('configFileSelect');
     const filename = select.value;
     if (!filename) {
-        showStatus('configStatus', 'Please select a config to delete', 'error');
+        showStatus('configStatus', 'There is no configuration to delete.', 'error');
         return;
     }
 
-    if (!confirm(`Delete ${filename}?`)) return;
+    if (!confirm(`Delete ${filename}? This cannot be undone.`)) return;
 
     try {
         const response = await fetch(`/api/config/${filename}?userId=${AppState.userId}`, {
             method: 'DELETE', headers: {'If-Match': AppState.configRevision || (await workspaceFileMeta(`configs/${filename}`)).revision}
         });
 
-        if (!response.ok) throw new Error('Failed to delete config');
+        if (!response.ok) throw new Error((await response.json().catch(() => ({}))).error || `HTTP ${response.status}`);
 
-        showStatus('configStatus', 'Config deleted successfully', 'success');
+        showStatus('configStatus', `${filename} is deleted.`, 'success');
         await refreshConfigList();
         await loadConfig();
     } catch (error) {
-        showStatus('configStatus', `Delete error: ${error.message}`, 'error');
+        showStatus('configStatus', `${filename} was not deleted: ${error.message}`, 'error');
     }
 }

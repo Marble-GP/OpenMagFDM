@@ -1,0 +1,47 @@
+/* The YAML editors. The colours are those of Visual Studio Code: "Dark+" and "Light (Visual Studio)". */
+.ace-code-dark {
+ color-scheme:dark;
+ --code-back:#1e1e1e; --code-text:#d4d4d4; --code-line:#282828; --code-cursor:#aeafad;
+ --code-number:#858585; --code-number-active:#c6c6c6; --code-guide:#404040; --code-guide-active:#707070;
+ --code-selection:#264f78; --code-same:#575757b8; --code-bracket:#888; --code-bracket-back:#0064001a;
+ --code-key:#569cd6; --code-string:#ce9178; --code-quoted:#ce9178; --code-value:#b5cea8; --code-constant:#569cd6;
+ --code-comment:#6a9955; --code-variable:#9cdcfe; --code-keyword:#c586c0;
+ --code-list:#252526; --code-list-line:#454545; --code-list-chosen:#04395e; --code-list-match:#2aaaff; --code-list-match-chosen:#2aaaff;
+}
+.ace-code-light {
+ color-scheme:light;
+ --code-back:#fff; --code-text:#000; --code-line:#eee; --code-cursor:#000;
+ --code-number:#237893; --code-number-active:#0b216f; --code-guide:#d3d3d3; --code-guide-active:#939393;
+ --code-selection:#add6ff; --code-same:#57575740; --code-bracket:#b9b9b9; --code-bracket-back:#0064001a;
+ --code-key:#800000; --code-string:#00f; --code-quoted:#a31515; --code-value:#098658; --code-constant:#00f;
+ --code-comment:#008000; --code-variable:#001080; --code-keyword:#00f;
+ --code-list:#f3f3f3; --code-list-line:#d4d4d4; --code-list-chosen:#0060c0; --code-list-match:#0066bf; --code-list-match-chosen:#bbe7ff;
+}
+.ace_editor { font-family:var(--mono)!important; font-size:14px!important; }
+.ace-code-dark, .ace-code-light { background-color:var(--code-back); color:var(--code-text); }
+:is(.ace-code-dark,.ace-code-light) .ace_gutter { background:var(--code-back); color:var(--code-number); }
+:is(.ace-code-dark,.ace-code-light) .ace_gutter-active-line { background:none; color:var(--code-number-active); }
+:is(.ace-code-dark,.ace-code-light) .ace_cursor { color:var(--code-cursor); }
+:is(.ace-code-dark,.ace-code-light) .ace_marker-layer .ace_active-line { background:none; box-shadow:inset 0 0 0 2px var(--code-line); }
+:is(.ace-code-dark,.ace-code-light) .ace_marker-layer .ace_selection { background:var(--code-selection); }
+:is(.ace-code-dark,.ace-code-light) .ace_marker-layer .ace_selected-word { border:0; border-radius:0; background:var(--code-same); }
+:is(.ace-code-dark,.ace-code-light) .ace_marker-layer .ace_bracket { margin:0; border:1px solid var(--code-bracket); border-radius:0; background:var(--code-bracket-back); }
+:is(.ace-code-dark,.ace-code-light) .ace_indent-guide { background:none; box-shadow:inset -1px 0 0 0 var(--code-guide); }
+:is(.ace-code-dark,.ace-code-light) .ace_indent-guide-active { background:none; box-shadow:inset -1px 0 0 0 var(--code-guide-active); }
+:is(.ace-code-dark,.ace-code-light) .ace_fold { background-color:var(--code-selection); border-color:var(--code-number); }
+:is(.ace-code-dark,.ace-code-light) .ace_meta.ace_tag { color:var(--code-key); }
+:is(.ace-code-dark,.ace-code-light) .ace_string { color:var(--code-string); }
+:is(.ace-code-dark,.ace-code-light) .ace_string.ace_double { color:var(--code-quoted); }
+:is(.ace-code-dark,.ace-code-light) .ace_constant.ace_numeric { color:var(--code-value); }
+:is(.ace-code-dark,.ace-code-light) :is(.ace_constant.ace_language,.ace_storage) { color:var(--code-constant); }
+:is(.ace-code-dark,.ace-code-light) .ace_comment { color:var(--code-comment); }
+:is(.ace-code-dark,.ace-code-light) .ace_variable { color:var(--code-variable); }
+:is(.ace-code-dark,.ace-code-light) .ace_keyword { color:var(--code-keyword); }
+/* the list of suggestions */
+.ace_editor.ace_autocomplete:is(.ace-code-dark,.ace-code-light) { background:var(--code-list); border:1px solid var(--code-list-line); color:var(--code-text); }
+.ace_editor.ace_autocomplete:is(.ace-code-dark,.ace-code-light) .ace_marker-layer .ace_active-line { background:var(--code-list-chosen); box-shadow:none; }
+.ace_editor.ace_autocomplete:is(.ace-code-dark,.ace-code-light) .ace_line-hover { border-color:var(--code-list-line); background:none; }
+.ace_editor.ace_autocomplete:is(.ace-code-dark,.ace-code-light) .ace_line.ace_selected { color:white; }
+.ace_editor.ace_autocomplete:is(.ace-code-dark,.ace-code-light) .ace_completion-highlight { color:var(--code-list-match); text-shadow:none; }
+.ace_editor.ace_autocomplete:is(.ace-code-dark,.ace-code-light) .ace_selected .ace_completion-highlight { color:var(--code-list-match-chosen); }
+.ace_tooltip:is(.ace-code-dark,.ace-code-light) { background:var(--code-list); border-color:var(--code-list-line); color:var(--code-text); }

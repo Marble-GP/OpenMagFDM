@@ -43,7 +43,7 @@ function findButton(node, text) {
 test('MCP activity summarizes finished jobs and routes to the dedicated manager', async () => {
     const f = fixture();
     await f.context.panel.activity();
-    const button = findButton(f.ids.mcpActivity, 'Open job manager');
+    const button = findButton(f.ids.mcpActivity, 'Go to Jobs');
     assert.ok(button);
     await button.events.click();
     assert.deepEqual(f.calls, ['jobs']);

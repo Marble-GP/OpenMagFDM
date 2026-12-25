@@ -1,5 +1,7 @@
 // Workspace files: list, open, edit, rename, delete.
 import { loadSelectedConfig, refreshConfigList, syncConfigPicker } from '../config/documents.js';
+import { resultName, when } from '../core/names.js';
+import { recall, remember } from '../core/remember.js';
 import { setCookie } from '../core/session.js';
 import { recordMetric } from '../core/metrics.js';
 import { AppState } from '../core/state.js';
@@ -17,12 +19,6 @@ import { Workbench } from '../shell/workbench.js';
  * Initialize file manager tab
  */
 export function initializeFileManager() {
-    // Update user ID display
-    const userIdDisplay = document.getElementById('fileManagerUserId');
-    if (userIdDisplay) {
-        userIdDisplay.textContent = AppState.userId;
-    }
-
     // Load every user-owned file, not only completed analysis outputs.
     refreshUserFiles();
 }
@@ -51,15 +47,11 @@ export function fileOperationProgress(label, completed, total) {
 }
 
 const USER_FILE_CATEGORY_LABEL = {
-    configs: 'YAML configs',
+    configs: 'Configurations',
     images: 'Input images',
     libraries: 'Material libraries',
     models: '3D models',
-    results: 'Analysis results',
-};
-
-const USER_FILE_CATEGORY_ICON = {
-    configs: '📝', images: '🖼️', libraries: '🧱', models: '🧊', results: '📊',
+    results: 'Results',
 };
 
 function userFileKey(file) {
@@ -87,14 +79,17 @@ export function updateUserFileSelectionControls() {
         selectAll.disabled = visible.length === 0;
     }
     const deleteButton = document.getElementById('deleteSelectedUserFilesBtn');
-    if (deleteButton) deleteButton.disabled = totalSelected === 0 || !!AppState.fileDeleteBusy || !!AppState.fileImportBusy;
-    document.querySelectorAll('.user-file-actions .btn-delete').forEach(button => { button.disabled = !!AppState.fileDeleteBusy || !!AppState.fileImportBusy; });
+    if (deleteButton) {
+        deleteButton.hidden = totalSelected === 0;
+        deleteButton.disabled = totalSelected === 0 || !!AppState.fileDeleteBusy || !!AppState.fileImportBusy;
+    }
+    document.querySelectorAll('.user-file-actions .btn-danger').forEach(button => { button.disabled = !!AppState.fileDeleteBusy || !!AppState.fileImportBusy; });
     for (const id of ['importBackupButton', 'uploadModelButton']) {
         const importButton = document.getElementById(id);
         if (importButton) importButton.disabled = !!AppState.fileDeleteBusy || !!AppState.fileImportBusy;
     }
     const count = document.getElementById('userFileSelectedCount');
-    if (count) count.textContent = `${totalSelected} selected`;
+    if (count) count.textContent = totalSelected ? `${totalSelected} selected` : '';
 }
 
 export function userFileSelectionChanged(checkbox) {
@@ -121,29 +116,29 @@ export function toggleAllUserFiles(checked) {
 function userFileHtml(file) {
     const category = escapeHtml(file.category);
     const name = escapeHtml(file.name);
-    const date = file.modified ? new Date(file.modified).toLocaleString('en-US') : '';
-    const size = fmtBytes(Number(file.size) || 0);
-    const detail = file.category === 'results'
-        ? `${file.kind === 'result3d' ? '3D, ' : ''}${file.steps || 0} step(s) · ${size} · ${date}`
-        : `${size} · ${date}`;
+    const result = file.category === 'results', size = fmtBytes(Number(file.size) || 0);
+    const title = result ? escapeHtml(resultName(file)) : name;
+    const detail = result ? [file.kind === 'result3d' ? '3D' : '', size, title === name ? '' : file.name].filter(Boolean).join(', ') : `${size}, ${when(file.modified)}`;
     const in3d = file.category === 'models' || file.kind === 'result3d';
-    const open = `<button class="btn-secondary btn-small" onclick="fileManagerOpen(this)">${in3d ? 'Show in 3D' : file.category === 'results' ? 'Preview' : 'Open'}</button>`;
-    const download = file.category === 'results' ? ''
-        : `<button class="btn-secondary btn-small" onclick="fileManagerDownload(this)">Download</button>`;
+    const open = `<button class="btn-secondary btn-small" onclick="fileManagerOpen(this)">${in3d ? 'Show in 3D' : result ? 'Preview' : 'Open'}</button>`;
+    const download = result ? '' : '<button onclick="fileManagerDownload(this)">Download</button>';
     const checked = AppState.userFileSelection.has(userFileKey(file)) ? ' checked' : '';
     return `<div class="user-file-item" data-category="${category}" data-name="${name}">
         <input type="checkbox" class="user-file-checkbox"${checked}
-               aria-label="Select ${name}" onchange="userFileSelectionChanged(this)">
-        <div class="user-file-icon" aria-hidden="true">${USER_FILE_CATEGORY_ICON[file.category] || '📄'}</div>
+               aria-label="Select ${title}" onchange="userFileSelectionChanged(this)">
         <div class="user-file-info">
-            <div class="user-file-name">${name}</div>
-            <div class="user-file-meta">${USER_FILE_CATEGORY_LABEL[file.category] || file.category} · ${detail}</div>
+            <div class="user-file-name">${title}</div>
+            <div class="user-file-meta">${escapeHtml(detail)}</div>
         </div>
         <div class="user-file-actions">
             ${open}
-            ${download}
-            <button class="btn-secondary btn-small" onclick="fileManagerEdit(this)">Edit</button>
-            <button class="btn-delete btn-small" onclick="fileManagerDelete(this)">Delete</button>
+            <details class="menu menu-right"><summary class="btn-small" aria-label="More for ${title}">More</summary>
+                <div class="menu-panel">
+                    ${download}
+                    <button onclick="fileManagerEdit(this)">${result ? 'Name and notes…' : 'Rename…'}</button>
+                    <button class="btn-danger" onclick="fileManagerDelete(this)">Delete…</button>
+                </div>
+            </details>
         </div>
     </div>`;
 }
@@ -153,7 +148,7 @@ export function renderUserFiles() {
     if (!list) return;
     const visible = visibleUserFiles();
     if (visible.length === 0) {
-        list.innerHTML = '<p style="color:#666;">No files in this category.</p>';
+        list.innerHTML = `<p class="page-intro">${(AppState.userFiles || []).length ? 'No file matches the search and the filter.' : 'No files yet. They appear here as you save configurations, upload images and run analyses.'}</p>`;
         updateUserFileSelectionControls();
         return;
     }
@@ -162,7 +157,7 @@ export function renderUserFiles() {
     for (const category of order) {
         const group = visible.filter(file => file.category === category);
         if (!group.length) continue;
-        html += `<h4 class="file-category-heading">${USER_FILE_CATEGORY_LABEL[category]} (${group.length})</h4>`;
+        html += `<h3 class="file-category-heading">${USER_FILE_CATEGORY_LABEL[category]} <span>${group.length}</span></h3>`;
         html += group.map(userFileHtml).join('');
     }
     list.innerHTML = html;
@@ -172,7 +167,8 @@ export function renderUserFiles() {
 export async function refreshUserFiles({ preserveStatus = false } = {}) {
     const list = document.getElementById('userFilesList');
     if (!list) return;
-    list.innerHTML = '<p style="color:#666;">Loading…</p>';
+    // the list stays while it is read again, so that the page does not jump
+    if (!AppState.userFiles?.length) list.innerHTML = '<p class="page-intro">Loading…</p>';
     try {
         const response = await fetch(`/api/user-files?userId=${encodeURIComponent(AppState.userId)}`);
         const result = await response.json();
@@ -183,9 +179,9 @@ export async function refreshUserFiles({ preserveStatus = false } = {}) {
             [...AppState.userFileSelection].filter(key => availableKeys.has(key))
         );
         renderUserFiles();
-        if (!preserveStatus) fileManagerStatus(`${AppState.userFiles.length} file(s) available.`, 'info');
+        if (!preserveStatus) fileManagerStatus('');
     } catch (error) {
-        list.innerHTML = `<p style="color:#dc3545;">Error: ${escapeHtml(error.message)}</p>`;
+        list.innerHTML = '<p class="page-intro">The files could not be listed.</p>';
         const previous = preserveStatus ? document.getElementById('fileManagerStatus')?.textContent : '';
         fileManagerStatus(previous ? `${previous}\nList refresh failed: ${error.message}` : error.message, 'error');
     }
@@ -344,7 +340,7 @@ export async function fileManagerEdit(button) {
             workspaceFileMeta(file.category + '/' + file.name),
             file.category === 'results' ? (async () => {
                 const response = await fetch('/api/user-outputs/' + encodeURIComponent(file.name) + '/description?userId=' + encodeURIComponent(target.workspace));
-                const data = await response.json(); if (!response.ok || !data.success) throw Error(data.error || 'Description load failed');
+                const data = await response.json(); if (!response.ok || !data.success) throw Error(data.error || 'The notes could not be read');
                 return data;
             })() : null
         ]);
@@ -391,7 +387,7 @@ export async function saveFileEditor() {
         if (target.category === 'results' && description !== target.originalDescription) {
             const response = await fetch('/api/user-outputs/' + encodeURIComponent(target.name) + '/description', {method:'PUT',headers:{'Content-Type':'application/json'},
                 body:JSON.stringify({userId:target.workspace,description,expectedRevision:target.descriptionRevision})});
-            const data = await response.json(); if (!response.ok || !data.success) throw Error(data.error || 'Description save failed');
+            const data = await response.json(); if (!response.ok || !data.success) throw Error(data.error || 'The notes were not saved');
             target.descriptionRevision = data.revision; target.originalDescription = description;
             if (target.workspace === AppState.userId) {
                 ResultImprovements.syncDescription?.(target.name,description,data.revision);
@@ -401,7 +397,7 @@ export async function saveFileEditor() {
         target.busy = false; closeFileEditor(true);
         if (target.workspace === AppState.userId) fileManagerStatus(warning || 'Changes saved for ' + target.name + '.',warning ? 'error' : 'success');
     } catch(error) {
-        fileEditorStatus((renamed ? 'Name saved. Description was not saved. ' : '') + error.message + ' Your unsaved input has been kept.',true);
+        fileEditorStatus((renamed ? 'The name is saved, the notes are not. ' : '') + error.message.replace(/[.\s]*$/, '.') + ' Your unsaved input has been kept.',true);
     } finally {
         target.busy = false;
         if (fileEditorTarget === target) {
@@ -420,10 +416,18 @@ async function renameWorkspaceFile(target, newName) {
     if (!response.ok || !data.success) throw Error(data.error || 'Rename failed');
     target.name = newName; target.originalName = newName; target.revision = data.file?.revision || target.revision;
     if (workspace !== AppState.userId) return;
+    const complete = await followRename(file, newName);
+    return data.warning || (complete ? '' : 'The file was renamed, but a list could not be refreshed.');
+}
+
+/** The pages go on with a file {category, name} under its new name. False: a list could not be refreshed. */
+export async function followRename(file, newName) {
     const configActive = file.category === 'configs' && AppState.loadedConfigFile === file.name;
     const imageActive = file.category === 'images' && AppState.uploadedImageFilename === file.name;
     const resultPath = AppState.resultsData?.currentResult;
     const resultActive = file.category === 'results' && resultPath && resultPath.split('/').pop() === file.name;
+    const kept = { configs: 'config', images: 'image', results: 'result' }[file.category]; // what the next visit opens
+    if (kept && recall(kept) === file.name) remember(kept, newName);
     if (configActive) AppState.loadedConfigFile = newName;
     if (imageActive) AppState.uploadedImageFilename = newName;
     if (file.category === 'libraries') {
@@ -450,8 +454,7 @@ async function renameWorkspaceFile(target, newName) {
     if (imageActive) { const select=document.getElementById('imageSelect'); select.value=newName; (await import('../run/images.js')).loadSelectedImage(); }
     if (resultActive) { const select=document.getElementById('resultSelect'); select.value=AppState.resultsData.currentResult; updateCustomSelectDisplay(select.value); }
     Workbench.refresh();
-    const warning = data.warning || (refreshed.some(r => r.status === 'rejected') ? 'The file was renamed, but a list could not be refreshed.' : '');
-    return warning;
+    return refreshed.every(r => r.status === 'fulfilled');
 }
 
 export async function fileManagerDelete(button) {

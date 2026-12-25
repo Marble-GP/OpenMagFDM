@@ -1,5 +1,6 @@
 // Local agent (MCP) connections and the workspace activity.
 import { loadConfig } from '../config/documents.js';
+import { when } from '../core/names.js';
 import { AppState } from '../core/state.js';
 import { switchTab } from '../router.js';
 
@@ -36,16 +37,16 @@ export const MCPPanel=(()=>{
             el('mcpPairSection').hidden=true;el('mcpManagement').hidden=false;
             el('mcpAssignedUser').textContent=AppState.userId;
             el('mcpEnabled').checked=status.enabled;el('mcpPort').value=status.port;
-            el('mcpBrowserStatus').textContent=status.browser?.remember?`Browser trusted until ${new Date(status.browser.expires).toLocaleString()}`:'Browser paired for this session.';
+            el('mcpBrowserStatus').textContent=status.browser?.remember?`Browser trusted until ${when(status.browser.expires)}`:'Browser paired for this session.';
             const solver=await api('/api/mcp/solver');
             el('mcpSolverStatus').textContent=`Solver: ${solver.available?'Found':'Not found'} (${solver.source||'unavailable'}) — ${solver.path||''}${solver.activePath&&solver.activePath!==solver.path?' — restart required':''}`;
             if(document.activeElement!==el('mcpSolverPath'))el('mcpSolverPath').value=solver.savedPath||'';
-            const retryNote=status.retrying&&status.retryAt?` · Retrying automatically (next attempt ${new Date(status.retryAt).toLocaleTimeString()})`:'';
-            el('mcpListenerStatus').textContent=status.error?status.error+retryNote:`${status.listening?'Listening':'OFF'} · ${status.url}`;
-            if(status.auditError||status.auditDropped)el('mcpListenerStatus').textContent+=` · Audit warning: ${status.auditError||''} ${status.auditDropped||0} records dropped`;
+            const retryNote=status.retrying&&status.retryAt?`. Trying again by itself at ${when(status.retryAt)}`:'';
+            el('mcpListenerStatus').textContent=status.error?status.error+retryNote:status.listening?`Listening at ${status.url}`:`Off (address when on: ${status.url})`;
+            if(status.auditError||status.auditDropped)el('mcpListenerStatus').textContent+=`. Audit warning: ${status.auditError||''} ${status.auditDropped||0} records dropped`;
             const list=el('mcpConnections');list.replaceChildren();
             for(const c of status.connections) {
-                const row=node('article');row.className='mcp-connection';row.append(node('strong',`${c.name} · ${c.user}${c.revoked?' · Revoked':''}`),node('p',`Last access: ${c.lastAccess||'not yet'}`));
+                const row=node('article');row.className='mcp-connection';row.append(node('strong',`${c.name}, workspace ${c.user}${c.revoked?', revoked':''}`),node('p',`Last access: ${when(c.lastAccess)||'not yet'}`));
                 if(!c.revoked){const p=node('fieldset');p.className='mcp-permissions';permissions(p,c.permissions);row.append(p);const actions=node('div');actions.className='mcp-actions';
                     actions.append(button('Save permissions',async()=>{await api(`/api/mcp/connections/${c.id}`,'PATCH',{permissions:selected(p)});message('Permissions saved.');await refresh();}),
                         button('Settings',()=>setup(c.id)),button('Test',async()=>{const r=await api(`/api/mcp/connections/${c.id}/test`,'POST',{});message(`Connected to ${r.workspace} through ${r.transport}.`);}),
@@ -62,10 +63,10 @@ export const MCPPanel=(()=>{
             const data=await api(`/api/automation/activity?userId=${encodeURIComponent(AppState.userId)}`);
             const container=el('mcpActivity');container.replaceChildren();
             const count=data.counts||{active:data.jobs.filter(j=>['queued','held','preparing','running','cancelling'].includes(j.status)).length,history:data.jobs.filter(j=>!['queued','held','preparing','running','cancelling'].includes(j.status)).length};
-            container.append(node('p',`${count.active} active jobs · ${count.history} finished. Manage jobs and open their results in Jobs.`),button('Open job manager',()=>switchTab('jobs')));
+            container.append(node('p',`${count.active} active and ${count.history} finished analyses.`),button('Go to Jobs',()=>switchTab('jobs')));
             // Job history has its own paged screen. Keep file audit events compact.
             const details=node('details'),summary=node('summary',`Recent file activity (${Math.min(20,data.events.length)})`),list=node('ul');list.className='activity-events';
-            for(const e of data.events.slice(-20).reverse())list.append(node('li',`${e.at} · ${e.client} · ${e.operation} · ${e.target||''} · ${e.code}`));details.append(summary,list);container.append(details);
+            for(const e of data.events.slice(-20).reverse())list.append(node('li',[when(e.at),e.client,e.operation,e.target,e.code].filter(Boolean).join(', ')));details.append(summary,list);container.append(details);
             if(!data.jobs.length&&!data.events.length)container.append(node('p','No agent activity in this workspace.'));
             await observeChanges(data.events);
         }catch(e){el('mcpActivity').textContent=e.message;}finally{activityBusy=false;}
