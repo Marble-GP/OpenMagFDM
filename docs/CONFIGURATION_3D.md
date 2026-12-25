@@ -9,7 +9,7 @@ magnets and current-driven windings; the torque comes from the Arkkio method
 in the band. A whole 3D model (a CAD model meshed by Gmsh with tetrahedra, or
 a Gmsh mesh) takes the place of the section with `mesh_3d`.
 
-The 3D solver is experimental (the `feature/v2-3d` branch). It is built only
+The 3D solver is experimental. It is built only
 with `-DOMFDM_BUILD_3D=ON` and is not part of the 2D release packages.
 
 ## Running

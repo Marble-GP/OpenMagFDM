@@ -120,6 +120,27 @@ After a server restart, queued jobs are held until `jobs resume <workspace>`.
 The solver is detected from standard installation layouts. If necessary, save
 its absolute path in **Help & Integrations**, section **This server**, and restart.
 
+## Assistant
+
+The WebUI of the current source (newer than v1.8.0) has an assistant at the right
+edge of every page. Ask it about OpenMagFDM, let it write or change a YAML configuration,
+or have it run an analysis and read the results. Questions can be in English or
+Japanese.
+
+It is off until an administrator turns it on and chooses where its language model runs:
+
+- **On the computer of the server.** Questions and files are not sent to other
+  services. The recommended model, Gemma 4 E4B, is a download of 5.2 GB and needs
+  about 7 GB of free memory. Use a graphics processor with Vulkan; without one an
+  answer takes minutes. On Linux and macOS install `llama-server` of llama.cpp first.
+- **At a service** with the OpenAI-compatible chat API, with your own key. The service
+  receives what the assistant reads for its answers.
+
+The assistant shows every change to a configuration, file or analysis first and waits
+for your approval. Its answers can be wrong: in our test Gemma 4 E4B was right in 88 %
+of the questions, 83 % of the configurations and 85 % of the operations.
+See [Operations](docs/OPERATIONS.md#assistant).
+
 ## Manuals
 
 | Topic | Manual |
@@ -127,7 +148,7 @@ its absolute path in **Help & Integrations**, section **This server**, and resta
 | YAML, materials, formulas, boundaries and output | [Configuration](docs/CONFIGURATION.md) |
 | Resident console, administration, startup flags and standalone solver | [CLI](docs/CLI.md) |
 | HTTP authentication, files, jobs, fields, images and backups | [REST API](docs/REST_API.md) |
-| HTTPS sharing, storage, ownership, upgrades and backups | [Operations](docs/OPERATIONS.md) |
+| HTTPS sharing, storage, ownership, the assistant, upgrades and backups | [Operations](docs/OPERATIONS.md) |
 | Local agent integration over HTTP or stdio | [MCP](docs/MCP_INTEGRATION.md) |
 | Historical investigations, measurements and plans | [Archive](docs/archive/README.md) |
 
@@ -140,6 +161,7 @@ its absolute path in **Help & Integrations**, section **This server**, and resta
 - TIFF/CSV field output, distribution/time-series plots and Az field lines without input images.
 - Shared WebUI/REST/MCP job management, frozen inputs and revision-checked mutations.
 - Per-workspace file limits, account ownership and explicit HTTPS sharing.
+- An optional assistant with a language model on your own computer or at a service.
 
 <a id="mcp-setup"></a>
 
