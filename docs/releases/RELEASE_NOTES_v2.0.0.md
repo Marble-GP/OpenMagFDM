@@ -13,7 +13,8 @@ analyses, 3D models and an optional assistant.
   - as a section that is extruded along the axis: polygons, a label image, or the
     section of a STEP or STL model, as a full turn or a sector; or
   - as a whole CAD model or Gmsh mesh in tetrahedra, with end windings, skewed
-    rotors and other shapes as drawn. CAD models need
+    rotors and other shapes as drawn, and with a radial, axial, conical or combined
+    air gap. CAD models need
     [Gmsh](https://github.com/Marble-GP/OpenMagFDM/blob/v2.0.0/docs/CONFIGURATION_3D.md#gmsh),
     a separate program that you install yourself.
 
@@ -63,8 +64,9 @@ result files need no conversion, but note these changes:
 
 ## Known limits
 
-- 3D is for rotating machines with a radial air gap about the z axis. It has no
-  eddy currents.
+- 3D is for machines that turn about the z axis. Air gaps of other shapes than the
+  radial one (axial, conical) need a whole 3D model (`mesh_3d`). It has no eddy
+  currents.
 - The macOS solvers use one processor thread.
 - The macOS WebUI package targets Intel x64 and requires Rosetta 2 on Apple
   Silicon.

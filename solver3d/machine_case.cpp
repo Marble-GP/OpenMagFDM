@@ -78,12 +78,13 @@ std::string str(const YAML::Node& n, const std::string& what) {
     return n.as<std::string>();
 }
 
-// The magnetisation of a magnet material in the 2D patterns (MagneticFieldAnalyzer), evaluated at a point of the
-// section with the rotor at angle 0; cx, cy are section coordinates (the rotation axis is the origin).
+// The magnetisation of a magnet material in the 2D patterns (MagneticFieldAnalyzer), evaluated at a point with the rotor
+// at angle 0; cx, cy are section coordinates (the rotation axis is the origin). A whole 3D model (`whole`) also has parts
+// along z: the patterns axial and axial_array, elevation, and Mz.
 // remanence: the magnet's demagnetisation curve's [T] (CaseMaterial::curveBr), NaN for none; used without Br and Hc
-std::function<P2(const P2&)> magnetizationPattern(const YAML::Node& n, double mur, const Expressions& ex, const std::string& where,
-                                                  std::vector<std::string>& warnings, double remanence) {
-    checkKeys(n, where, {"Br", "Hc", "pattern", "angle", "p", "cx", "cy", "direction", "orientation_offset", "R_pc", "Mx", "My"}, {}, warnings);
+std::function<Vec(const Vec&)> magnetizationPattern(const YAML::Node& n, double mur, const Expressions& ex, const std::string& where,
+                                                    std::vector<std::string>& warnings, double remanence, bool whole) {
+    checkKeys(n, where, {"Br", "Hc", "pattern", "angle", "p", "cx", "cy", "direction", "orientation_offset", "R_pc", "Mx", "My", "Mz", "elevation"}, {}, warnings);
     auto num = [&](const char* key, double fallback) { return n[key] ? ex.value(n[key], {}, where + "." + key) : fallback; };
     double m0 = 0;
     if (n["Br"]) {
@@ -96,52 +97,61 @@ std::function<P2(const P2&)> magnetizationPattern(const YAML::Node& n, double mu
     }
     const std::string pattern = n["pattern"] ? str(n["pattern"], where + ".pattern") : "parallel";
     const double cx = num("cx", 0), cy = num("cy", 0), off = num("orientation_offset", 0) * kPi / 180;
+    const bool axial = pattern == "axial" || pattern == "axial_array";
     double dir = 1;
     if (n["direction"]) {
         const std::string d = str(n["direction"], where + ".direction");
-        require(d == "outward" || d == "inward", where + ".direction: outward or inward");
-        dir = d == "inward" ? -1 : 1;
+        if (axial) require(d == "+z" || d == "-z", where + ".direction: +z or -z");
+        else require(d == "outward" || d == "inward", where + ".direction: outward or inward");
+        dir = d == "inward" || d == "-z" ? -1 : 1;
     }
-    if (pattern == "parallel") {
+    require(whole || (!axial && !n["elevation"] && !n["Mz"]), where + ": a magnetisation along z (axial, axial_array, elevation, Mz) needs a whole 3D model (mesh_3d)");
+    require(!n["Mz"] || pattern == "custom", where + ".Mz: with the custom pattern only");
+    // the patterns with a direction in the section leave it by `elevation` towards +z (a reversed pole: the opposite vector)
+    require(!n["elevation"] || pattern == "parallel" || pattern == "radial" || pattern == "radial_array" || pattern == "parallel_array",
+            where + ".elevation: with parallel, radial, radial_array or parallel_array only");
+    const double elevation = num("elevation", 0) * kPi / 180;
+    const double flat = axial ? 0 : m0 * std::cos(elevation), up = axial ? m0 : m0 * std::sin(elevation);
+    if (pattern == "parallel" || pattern == "axial") {
         const double a = num("angle", 0) * kPi / 180;
-        const P2 v{m0 * std::cos(a), m0 * std::sin(a)};
-        return [v](const P2&) { return v; };
+        const Vec v{flat * std::cos(a), flat * std::sin(a), axial ? dir * up : up};
+        return [v](const Vec&) { return v; };
     }
     if (pattern == "radial")
-        return [=](const P2& x) {
+        return [=](const Vec& x) {
             const double t = std::atan2(x[1] - cy, x[0] - cx);
-            return P2{dir * m0 * std::cos(t), dir * m0 * std::sin(t)};
+            return Vec{dir * flat * std::cos(t), dir * flat * std::sin(t), dir * up};
         };
     if (pattern == "tangential")
-        return [=](const P2& x) {
+        return [=](const Vec& x) {
             const double t = std::atan2(x[1] - cy, x[0] - cx);
-            return P2{-dir * m0 * std::sin(t), dir * m0 * std::cos(t)};
+            return Vec{-dir * m0 * std::sin(t), dir * m0 * std::cos(t), 0};
         };
     const double pv = num("p", pattern == "halbach_continuous" ? 2 : 4);
     require(pv >= 1 && pv == std::floor(pv), where + ".p: the number of poles");
     const int p = int(pv);
     if (pattern == "halbach_continuous") {
         const double pairs = p / 2.0;
-        return [=](const P2& x) {
+        return [=](const Vec& x) {
             const double t = pairs * (std::atan2(x[1] - cy, x[0] - cx) - off);
-            return P2{m0 * std::cos(t), m0 * std::sin(t)};
+            return Vec{m0 * std::cos(t), m0 * std::sin(t), 0};
         };
     }
-    if (pattern == "radial_array" || pattern == "parallel_array") {
+    if (pattern == "radial_array" || pattern == "parallel_array" || pattern == "axial_array") {
         const bool parallel = pattern == "parallel_array";
         const double extra = num("angle", 0) * kPi / 180;
-        return [=](const P2& x) {
+        return [=](const Vec& x) {
             const double t = std::atan2(x[1] - cy, x[0] - cx), span = 2 * kPi / p;
             double tp = std::fmod(t - off, 2 * kPi);
             if (tp < 0) tp += 2 * kPi;
             const int k = std::clamp(int(std::floor(tp / span)), 0, p - 1);
             const double sign = k % 2 == 0 ? dir : -dir, a = parallel ? (k + .5) * span + off + extra : t;
-            return P2{sign * m0 * std::cos(a), sign * m0 * std::sin(a)};
+            return Vec{sign * flat * std::cos(a), sign * flat * std::sin(a), sign * up};
         };
     }
     if (pattern == "polar_anisotropy") {
         const double rpc = num("R_pc", .05);
-        return [=](const P2& x) {
+        return [=](const Vec& x) {
             double bx = 0, by = 0;
             for (int k = 0; k < p; ++k) {
                 const double tk = 2 * kPi * k / p + off, sign = k % 2 == 0 ? 1 : -1;
@@ -151,15 +161,16 @@ std::function<P2(const P2&)> magnetizationPattern(const YAML::Node& n, double mu
                 by += sign * dx / r2;
             }
             const double b = std::hypot(bx, by) + 1e-20;
-            return P2{m0 * bx / b, m0 * by / b};
+            return Vec{m0 * bx / b, m0 * by / b, 0};
         };
     }
     if (pattern == "custom") {
         require(n["Mx"] && n["My"], where + ": the custom pattern needs Mx and My");
-        // As in 2D, the text Hc stands for the magnetisation magnitude; x, y, r, theta are section coordinates.
+        // As in 2D, the text Hc stands for the magnetisation magnitude; x, y, r, theta are section coordinates (z in a
+        // whole 3D model).
         struct Custom {
-            te_parser px, py;
-            double x = 0, y = 0, r = 0, theta = 0, mu0 = kMu0;
+            te_parser px, py, pz;
+            double x = 0, y = 0, z = 0, r = 0, theta = 0, mu0 = kMu0;
         };
         auto s = std::make_shared<Custom>();
         auto prepare = [&](te_parser& parser, const char* key) {
@@ -170,29 +181,36 @@ std::function<P2(const P2&)> magnetizationPattern(const YAML::Node& n, double mu
             for (size_t pos = 0; (pos = text.find("Hc", pos)) != std::string::npos; pos += hc.str().size()) text.replace(pos, 2, hc.str());
             for (auto& [name, ptr] : std::vector<std::pair<const char*, double*>>{{"x", &s->x}, {"y", &s->y}, {"r", &s->r}, {"theta", &s->theta}, {"mu0", &s->mu0}})
                 parser.add_variable_or_function({name, ptr});
+            if (whole) parser.add_variable_or_function({"z", &s->z});
             require(parser.compile(text), where + "." + key + ": invalid expression " + text);
         };
         prepare(s->px, "Mx");
         prepare(s->py, "My");
-        return [s, where](const P2& x) {
+        const bool along = bool(n["Mz"]);
+        if (along) prepare(s->pz, "Mz");
+        return [s, where, along](const Vec& x) {
             s->x = x[0];
             s->y = x[1];
+            s->z = x[2];
             s->r = std::hypot(x[0], x[1]);
             s->theta = std::atan2(x[1], x[0]);
-            const P2 M{s->px.evaluate(), s->py.evaluate()};
-            if (!std::isfinite(M[0]) || !std::isfinite(M[1])) {
-                std::ostringstream at;
-                at << where << ": " << (std::isfinite(M[0]) ? "My" : "Mx") << " is not a number at x = " << x[0] << " m, y = " << x[1] << " m";
-                throw std::runtime_error(at.str());
-            }
+            const Vec M{s->px.evaluate(), s->py.evaluate(), along ? s->pz.evaluate() : 0.0};
+            for (size_t i = 0; i < 3; ++i)
+                if (!std::isfinite(M[i])) {
+                    std::ostringstream at;
+                    at << where << ": " << (i == 0 ? "Mx" : i == 1 ? "My" : "Mz") << " is not a number at x = " << x[0] << " m, y = " << x[1] << " m";
+                    throw std::runtime_error(at.str());
+                }
             return M;
         };
     }
     throw std::runtime_error(where + ".pattern: unknown pattern " + pattern +
-                             " (parallel, radial, tangential, halbach_continuous, radial_array, parallel_array, polar_anisotropy, custom)");
+                             " (parallel, radial, tangential, halbach_continuous, radial_array, parallel_array, polar_anisotropy, custom" +
+                             (whole ? ", axial, axial_array)" : ")"));
 }
 
-CaseMaterial readMaterial(const std::string& name, const YAML::Node& n, const Expressions& ex, std::vector<std::string>& warnings) {
+// whole: for a whole 3D model (mesh_3d), where magnets and sheets may point along any direction
+CaseMaterial readMaterial(const std::string& name, const YAML::Node& n, const Expressions& ex, bool whole, std::vector<std::string>& warnings) {
     CaseMaterial m;
     m.name = name;
     const std::string where = "materials." + name;
@@ -369,7 +387,7 @@ CaseMaterial readMaterial(const std::string& name, const YAML::Node& n, const Ex
     if (n["magnetization"]) {
         require(!m.bh, where + ": a magnet needs a linear mu_r (its recoil permeability) or a demagnetisation curve, not a soft B-H curve");
         m.magnetization = magnetizationPattern(n["magnetization"], m.mur, ex, where + ".magnetization", warnings,
-                                               m.demagnetisation ? m.curveBr : std::numeric_limits<double>::quiet_NaN());
+                                               m.demagnetisation ? m.curveBr : std::numeric_limits<double>::quiet_NaN(), whole);
     } else if (m.demagnetisation) {
         // as in 2D: parallel along x
         std::ostringstream text;
@@ -377,10 +395,10 @@ CaseMaterial readMaterial(const std::string& name, const YAML::Node& n, const Ex
              << "give magnetization for the direction";
         warnings.push_back(text.str());
         const double m0 = m.curveBr / (kMu0 * m.mur);
-        m.magnetization = [m0](const P2&) { return P2{m0, 0}; };
+        m.magnetization = [m0](const Vec&) { return Vec{m0, 0, 0}; };
     }
     if (const YAML::Node lam = n["lamination"]) {
-        checkKeys(lam, where + ".lamination", {"stacking_factor", "in_plane"}, {}, warnings);
+        checkKeys(lam, where + ".lamination", {"stacking_factor", "in_plane", "normal"}, {}, warnings);
         require(bool(lam["stacking_factor"]), where + ".lamination.stacking_factor is required");
         m.stackingFactor = ex.value(lam["stacking_factor"], {}, where + ".lamination.stacking_factor");
         require(m.stackingFactor > 0 && m.stackingFactor <= 1, where + ".lamination.stacking_factor must be in (0, 1]");
@@ -388,6 +406,21 @@ CaseMaterial readMaterial(const std::string& name, const YAML::Node& n, const Ex
             bool v = true;
             require(lam["in_plane"].IsScalar() && YAML::convert<bool>::decode(lam["in_plane"], v), where + ".lamination.in_plane must be true or false");
             m.laminateInPlane = v;
+        }
+        if (const YAML::Node normal = lam["normal"]) {
+            const std::string at = where + ".lamination.normal";
+            require(whole, at + ": needs a whole 3D model (mesh_3d); an extruded machine's sheets are stacked along z");
+            if (normal.IsSequence()) {
+                require(normal.size() == 3, at + ": [nx, ny, nz]");
+                double length = 0;
+                for (size_t i = 0; i < 3; ++i) length += std::pow(m.sheetNormal[i] = ex.value(normal[i], {}, at), 2);
+                require(std::isfinite(length) && length > 0, at + " must not be zero");
+                for (double& v : m.sheetNormal) v /= std::sqrt(length);
+            } else {
+                const std::string v = str(normal, at);
+                require(v == "z" || v == "radial", at + ": z (sheets stacked along the axis), radial (a wound core) or [nx, ny, nz]");
+                if (v == "radial") m.sheets = CaseMaterial::Sheets::Radial;
+            }
         }
         // a winding (jz expression or flux_linkage) is rejected once the windings are known (readMachineCase)
         require(!m.magnetization, where + ".lamination: only iron (or a linear mu_r) can be laminated");
@@ -668,20 +701,38 @@ MachineCase readMachineCase(const fs::path& yamlPath) {
         require(t["rotor"] && t["rotor"].IsSequence() && t["rotor"].size() > 0, "mesh_3d.rotor: the list of the parts that turn");
         for (const auto& r : t["rotor"]) ts.rotor.push_back(str(r, "mesh_3d.rotor[]"));
         const YAML::Node ss = t["sliding_surface"];
-        require(!cad || (ss && ss.IsMap()), "mesh_3d.sliding_surface: {radius [m] in the air gap, sectors, axial_size} is required with cad");
+        require(!cad || (ss && ss.IsMap()), "mesh_3d.sliding_surface is required with cad: in the air gap, radius [m] (a radial gap), z [m] (an axial gap) or "
+                                            "profile [[r, z], ...] (any other), with sectors and ring_size");
         if (ss) {
             require(ss.IsMap(), "mesh_3d.sliding_surface must be a map");
-            checkKeys(ss, "mesh_3d.sliding_surface", {"radius", "sectors", "axial_size", "name"}, {}, w);
+            checkKeys(ss, "mesh_3d.sliding_surface", {"radius", "z", "profile", "sectors", "ring_size", "axial_size", "name"}, {}, w);
             if (ss["name"]) ts.sliding = str(ss["name"], "mesh_3d.sliding_surface.name");
             if (cad) {
                 gs.slidingName = ts.sliding;
-                gs.slidingRadius = num(ss["radius"], "mesh_3d.sliding_surface.radius");
+                require((ss["radius"] ? 1 : 0) + (ss["z"] ? 1 : 0) + (ss["profile"] ? 1 : 0) == 1,
+                        "mesh_3d.sliding_surface needs exactly one of radius [m] (a radial gap), z [m] (an axial gap) and profile [[r, z], ...] (any other)");
+                if (ss["radius"]) {
+                    gs.slidingRadius = num(ss["radius"], "mesh_3d.sliding_surface.radius");
+                    require(gs.slidingRadius > 0, "mesh_3d.sliding_surface.radius must be positive");
+                } else if (ss["z"]) {
+                    gs.slidingZ = num(ss["z"], "mesh_3d.sliding_surface.z");
+                } else {
+                    require(ss["profile"].IsSequence() && ss["profile"].size() >= 2, "mesh_3d.sliding_surface.profile: two points [r, z] or more");
+                    for (const auto& p : ss["profile"]) {
+                        const auto v = list(p, 2, "mesh_3d.sliding_surface.profile[]");
+                        require(v[0] >= 0, "mesh_3d.sliding_surface.profile: points [r, z] with r >= 0");
+                        gs.slidingProfile.push_back({v[0], v[1]});
+                    }
+                }
                 gs.sectors = integer(ss["sectors"], gs.sectors, "mesh_3d.sliding_surface.sectors");
-                gs.axialSize = numOr(ss["axial_size"], 0, "mesh_3d.sliding_surface.axial_size");
-                require(gs.slidingRadius > 0 && gs.sectors >= 8 && gs.sectors % 4 == 0 && gs.axialSize >= 0,
-                        "mesh_3d.sliding_surface: radius > 0, sectors a multiple of 4 (at least 8), axial_size >= 0");
+                // axial_size: the name while the surface was always a cylinder
+                require(!ss["ring_size"] || !ss["axial_size"], "mesh_3d.sliding_surface: ring_size and axial_size are the same, give one");
+                gs.ringSize = numOr(ss["ring_size"] ? ss["ring_size"] : ss["axial_size"], 0, "mesh_3d.sliding_surface.ring_size");
+                require(gs.sectors >= 8 && gs.sectors % 4 == 0 && gs.ringSize >= 0,
+                        "mesh_3d.sliding_surface: sectors a multiple of 4 (at least 8), ring_size >= 0");
             } else {
-                require(!ss["radius"] && !ss["sectors"] && !ss["axial_size"], "mesh_3d.sliding_surface: a mesh brings its own (only its name is read)");
+                for (const char* k : {"radius", "z", "profile", "sectors", "ring_size", "axial_size"})
+                    require(!ss[k], "mesh_3d.sliding_surface: a mesh brings its own (only its name is read)");
             }
         }
         if (const YAML::Node sz = t["sizes"]) {
@@ -722,6 +773,7 @@ MachineCase readMachineCase(const fs::path& yamlPath) {
             ts.torqueR1 = r[0];
             ts.torqueR2 = r[1];
             require(r[0] > 0 && r[1] > r[0], "mesh_3d.torque_radii: [r1, r2] with 0 < r1 < r2 (the weight's ramp in the air gap)");
+            require(!cad || gs.slidingRadius > 0, "mesh_3d.torque_radii: with sliding_surface.radius only (across another gap the weight falls between the parts nearest to it)");
         }
     } else {
         // the section
@@ -917,7 +969,7 @@ MachineCase readMachineCase(const fs::path& yamlPath) {
             require(presets && presets[preset] && presets[preset].IsMap(), "materials." + name + ": unknown preset " + preset);
             v = merge(presets[preset], v);
         }
-        c.materials.push_back(readMaterial(name, v, ex, w));
+        c.materials.push_back(readMaterial(name, v, ex, c.tetModel, w));
     }
     for (const auto& r : c.partRules) require(c.material(r.material) >= 0, "section.parts: unknown material " + r.material);
 
@@ -1773,7 +1825,7 @@ int runMachineCase(const fs::path& yaml, const fs::path& output, const CaseHooks
                     if (ma.magnetization && mb.magnetization) {
                         const double ang = 2 * kPi * m / copies, ca = std::cos(ang), sa = std::sin(ang), sg = copySign(m);
                         const P2 x = inside[f], xr{ca * x[0] - sa * x[1], sa * x[0] + ca * x[1]};
-                        const P2 Ma = ma.magnetization(x), Mb = mb.magnetization(xr);
+                        const Vec Ma = ma.magnetization({x[0], x[1], 0}), Mb = mb.magnetization({xr[0], xr[1], 0});
                         const P2 want{sg * (ca * Ma[0] - sa * Ma[1]), sg * (sa * Ma[0] + ca * Ma[1])};
                         const double scale = std::max({std::hypot(Ma[0], Ma[1]), std::hypot(Mb[0], Mb[1]), 1e-300});
                         if (std::hypot(Mb[0] - want[0], Mb[1] - want[1]) > 1e-6 * scale)
@@ -1835,7 +1887,11 @@ int runMachineCase(const fs::path& yaml, const fs::path& output, const CaseHooks
             const CaseMaterial& cm = c.materials[size_t(faceMaterial[f])];
             mm.mur = cm.mur;
             mm.bh = cm.bh;
-            mm.magnetization = cm.magnetization;
+            if (cm.magnetization)
+                mm.magnetization = [M0 = cm.magnetization](const P2& x) {
+                    const Vec v = M0({x[0], x[1], 0});
+                    return P2{v[0], v[1]};
+                };
             mm.stackingFactor = cm.stackingFactor;
             mm.laminateInPlane = cm.laminateInPlane;
             mm.phase = groupOf[size_t(faceMaterial[f])];

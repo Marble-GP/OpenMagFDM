@@ -211,10 +211,18 @@ int main(int argc, char** argv) {
             write(dir / "outer.yaml", y);
             check(run(dir / "outer.yaml", dir / "out-outer") == 0 && readJson(dir / "out-outer" / "fem_report.json")["torque"]["outer_rotor"] == true, "an outer rotor runs");
             const auto outer = csv(dir / "out-outer" / "Torque" / "torque.csv");
-            const size_t last = outer.at(0).size() - 1; // gap_inside_Nm, gap_outside_Nm
-            double d = 0;
-            for (size_t k : {size_t(2), last - 1, last}) d = std::max(d, std::abs(outer[0][k] + rows.at(0)[k]) / std::abs(rows[0][k]));
-            check(d < 1e-6, "outer rotor: the inner rotor's torque with the other sign, also inside and outside the sliding surface", d, 1e-6);
+            const size_t last = outer.at(0).size() - 1; // gap_rotor_side_Nm, gap_stator_side_Nm
+            double d = 0; // the sides of the sliding surface change places
+            for (const auto& [a, b] : {std::pair{size_t(2), size_t(2)}, std::pair{last - 1, last}, std::pair{last, last - 1}})
+                d = std::max(d, std::abs(outer[0][a] + rows.at(0)[b]) / std::abs(rows[0][b]));
+            check(d < 1e-6, "outer rotor: the inner rotor's torque with the other sign, also on either side of the sliding surface", d, 1e-6);
+        }
+        {
+            // torque_radii at the very radii of the parts: the default ramp, whatever the rounding of the nodes' radii
+            write(dir / "radii.yaml", caseYaml("mesh_3d: {msh: machine.msh, rotor: [rotor_iron, magnet], torque_radii: [0.01, 0.0105]}\n", 1));
+            check(run(dir / "radii.yaml", dir / "out-radii") == 0, "torque_radii at the parts' radii runs");
+            const double same = csv(dir / "out-radii" / "Torque" / "torque.csv").at(0)[2] / rows.at(0)[2] - 1;
+            check(std::abs(same) < 1e-9, "torque_radii at the parts' radii: the default's torque", same, 1e-9);
         }
         if (rows.size() == 3 && flux.size() == 3) {
             MagnetoOptions opt;
@@ -330,11 +338,11 @@ int main(int argc, char** argv) {
             check(header(dir / "out" / "FluxLinkage" / "flux_linkage.csv") == "step,Phi_A,Phi_B,Phi_C", "flux_linkage.csv columns");
             check(header(dir / "out" / "Torque" / "torque.csv") ==
                       "step,rotor_angle_deg,torque_Nm,coenergy_J,energy_J,converged,newton_iterations,cg_iterations,residual,preconditioner_builds,seconds,"
-                      "gap_inside_Nm,gap_outside_Nm",
+                      "gap_rotor_side_Nm,gap_stator_side_Nm",
                   "torque.csv columns");
             // the ramp's two halves average to the whole ramp's torque (the sliding surface lies in the gap's middle)
             const auto t0 = csv(dir / "out" / "Torque" / "torque.csv")[0];
-            check(std::abs(.5 * (t0[11] + t0[12]) / t0[2] - 1) < 1e-9, "the torques inside and outside the sliding surface average to the torque",
+            check(std::abs(.5 * (t0[11] + t0[12]) / t0[2] - 1) < 1e-9, "the torques on the sliding surface's two sides average to the torque",
                   .5 * (t0[11] + t0[12]) / t0[2] - 1, 1e-9);
             const std::string vtu = read(dir / "out" / "Fields" / "step_0001.vtu");
             bool all = true;
@@ -472,7 +480,7 @@ int main(int argc, char** argv) {
             std::string coarse = y.str(), flat = y.str();
             coarse.replace(coarse.find("sectors: 180"), 12, "sectors: 72");
             coarse.replace(coarse.find("angle_deg: 2,"), 13, "angle_deg: 5,");
-            flat.replace(flat.find("sectors: 180"), 12, "sectors: 180, axial_size: 0.005");
+            flat.replace(flat.find("sectors: 180"), 12, "sectors: 180, ring_size: 0.005");
             write(dir / "coarse.yaml", coarse);
             write(dir / "flat.yaml", flat);
             check(run(dir / "coarse.yaml", dir / "out-coarse", true) == 0 && hasWarning(readJson(dir / "out-coarse" / "fem_report.json"), "times the air gap"),
@@ -484,7 +492,7 @@ int main(int argc, char** argv) {
             // the spread depends on the gmsh's mesh (37 % with gmsh 4.15 and Netgen's optimiser, 4.7 % with Ubuntu's 4.14, which
             // has none): its warning comes above 5 %, and only then
             check(hasWarning(flatReport, "badly shaped"), "rings far apart: warns of the shapes");
-            check(hasWarning(flatReport, "inside and outside the sliding surface") == (flatReport["torque"]["relative_gap_spread"].get<double>() > .05),
+            check(hasWarning(flatReport, "side of the sliding surface differ by") == (flatReport["torque"]["relative_gap_spread"].get<double>() > .05),
                   "the torque's spread is told above 5 %, and only then");
             if (!ec && !gmshRelative.empty()) {
                 std::ifstream f(dir / "out-cad" / ".inputs" / "config.yaml");

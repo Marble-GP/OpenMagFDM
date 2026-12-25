@@ -352,10 +352,11 @@ and takes 40 % of the whole model's time.
 Instead of a section extruded along z, `mesh_3d` takes the whole machine in
 3D: a CAD model that Gmsh meshes with tetrahedra, or a finished Gmsh mesh.
 End windings, skewed rotors and other shapes that change along z are modelled
-as drawn. The rotor turns about the z axis by whole steps of a sliding surface
-in the air gap, a cylinder whose triangulation is structured. `mesh_3d`
-replaces `section`, `gap_band`, `section_mesh` and `stack`; the other blocks
-are the same.
+as drawn, and the air gap may have any shape round the axis: radial, axial,
+conical, or several of them joined. The rotor turns about the z axis by whole
+steps of a [sliding surface](#sliding-surface) in the air gap, whose
+triangulation is structured. `mesh_3d` replaces `section`, `gap_band`,
+`section_mesh` and `stack`; the other blocks are the same.
 
 ```yaml
 mesh_3d:
@@ -369,9 +370,9 @@ mesh_3d:
     coil_B_pos: { solids: "26-29, 50-53", max_size: 0.002 }   # with a largest element size [m]
   rotor: [rotor_core, magnet]    # the parts that turn
   sliding_surface:
-    radius: 0.04025        # [m], in the air gap; it must cut no solid
+    radius: 0.04025        # [m], in a radial air gap; or z: (axial gap), or profile: (any other), see below
     sectors: 720           # steps per turn, a multiple of 4
-    axial_size: 0          # spacing of its rings along z [m]; 0: twice sizes.gap
+    ring_size: 0           # spacing of its rings along the gap [m]; 0: twice sizes.gap
   sizes:
     gap: 0                 # element size at the sliding surface [m]; 0: its angular step
     max: 0                 # largest element [m]; 0: 16 times gap
@@ -387,7 +388,7 @@ mesh_3d:
   coils:
     stranded: true         # false: solid conductors (the conduction current)
     axis: [0, 0, 1]        # the positive sense of the coils' current; default: automatic
-  torque_radii: [0.040, 0.0405]   # the torque weight's ramp [m]; default: the rotor's and the stator's radii at the gap
+  torque_radii: [0.040, 0.0405]   # with radius: the torque weight's ramp [m]; default: the rotor's and the stator's radii at the gap
 ```
 
 Gmsh is not part of MagFEM3D: the run writes a `.geo` script and runs the
@@ -396,7 +397,40 @@ Gmsh is not part of MagFEM3D: the run writes a `.geo` script and runs the
 own unit and converted to metres. A `.geo` file instead of a CAD file holds
 Gmsh commands of the OpenCASCADE factory, in metres, that make the solids.
 Every solid must be in exactly one part. The air round the solids is meshed
-too, and the sliding surface runs from the air's bottom to its top.
+too.
+
+### Sliding surface
+
+The sliding surface divides the model in two: everything on the rotor's side
+turns, the rest stands. It is a line in the (r, z) half plane turned about the
+z axis, given by one of three keys, and it must lie in air, without cutting a
+solid:
+
+- `radius`: a cylinder, for a radial gap. An outer rotor is detected.
+- `z`: a plane, for an axial gap between discs. It runs from the axis to the
+  air's side, so a shaft through it needs a `profile`.
+- `profile: [[r, z], [r, z], ...]`: a line through two or more points [m], for
+  any other gap. Its first and last pieces run on in their direction to the axis
+  or to the boundary of the air.
+
+```yaml
+# a conical gap: the line through the middle of the gap
+sliding_surface: { profile: [[0.021, -0.001], [0.019, 0.001]], sectors: 360 }
+# a disc rotor between two stators, on a shaft of 4 mm radius: up beside the shaft, round the disc and up again
+sliding_surface: { profile: [[0.005, -0.004], [0.005, -0.00135], [0.018, -0.00135],
+                             [0.018, 0.00135], [0.005, 0.00135], [0.005, 0.004]], sectors: 360 }
+# an outer rotor with an end disc above the stator: up through the radial gap, then inwards to the axis
+sliding_surface: { profile: [[0.0402, 0], [0.0402, 0.065], [0, 0.065]], sectors: 720 }
+```
+
+Put it in the middle of the gap. `sectors` is a multiple of 4; its step of
+360 / `sectors` degrees should be no wider than the air gap at the largest radius of the gap, and `ring_size`
+about one to four such steps.
+
+For the magnets and the sheets of such machines see `axial_array`, `elevation`
+and `lamination.normal` under [Materials](#materials).
+
+### Finished meshes
 
 A finished mesh is given as `msh: machine.msh` (Gmsh format 4.1 or 2.2,
 metres). It needs a physical surface `sliding` (or the name in
@@ -405,18 +439,19 @@ surface: rings about the z axis with the same number of equally spaced nodes,
 and a triangulation that repeats with every step. The rotor side is
 everything connected to the `rotor` volumes through faces off that surface.
 With `msh`, the Gmsh keys (`gmsh`, `parts`, `sizes`, `air`, and the sliding
-surface's radius, sectors and axial size) are errors; `natural: [names]`
-lists physical surfaces that are symmetry planes (flux normal to them).
+surface's shape, sectors and ring size) are errors; `natural: [names]`
+lists physical surfaces that are symmetry planes (flux normal to them). Where
+the surface meets the axis, its ring is the one node there.
 
-Names and materials:
+### Names, coils and torque
 
 - Each part (or physical volume) takes the material of its name. The air
   that Gmsh adds is `air`: the `air` material when there is one, else
   vacuum. A name listed in `rotor` needs no material (vacuum that turns).
   Tetrahedra in no named physical volume are vacuum, with a warning.
 - The materials are those of the section models: `mu_r`, `bh`,
-  `magnetization` (evaluated at each tetrahedron's centroid, x and y),
-  `lamination` (laminated along z), `jz`. `calc_force` reports the force on
+  `magnetization` (evaluated at each tetrahedron's centroid, also with a part
+  along z), `lamination` (sheets in any direction), `jz`. `calc_force` reports the force on
   the part, as for the section models (see [Forces](#forces)).
 - The exterior surface is flux-parallel (tangential A = 0), apart from
   `natural` surfaces.
@@ -446,19 +481,22 @@ the slot's, so at the same `jz` the coil carries less current. For a current
 density J in a slot of area S (one conductor in the material), write
 `jz: "J*S/$A"`.
 The positive sense is automatic: along +z for a coil side or a bar, the
-outward radius for a tooth coil's moment, +z for a coil about the axis.
+outward radius for a tooth coil's moment, +z for a coil about the axis and for
+the tooth coils of an axial gap.
 `coils.axis` sets it for bars and loops (a hairpin's sense stays automatic).
+Give it for the tooth coils of a conical gap, whose moments lie between the
+radius and the axis (`axis: [0, 0, 1]`).
 `fem_report.json` lists each conductor (`coils`: kind, tetrahedra, section,
 mean length, rotor side).
 
 Steps and torque: the turn per step and the initial angle must be whole
 steps of the sliding surface (360 / `sectors` degrees). The torque on the
-rotor side is the virtual work of a turn whose weight falls linearly in r from
-1 at the rotor's outer radius to 0 at the stator's inner radius (in a radial
-gap Arkkio's formula); an outer rotor is detected. `torque_radii` sets the
+rotor side is the virtual work of a turn whose weight falls linearly across
+the air gap, with the distance from the sliding surface: from 1 at the
+rotor's part nearest to it to 0 at the stator's (in a radial
+gap Arkkio's formula). With a cylinder, `torque_radii` sets the
 ramp; it must leave the weight 1 on every rotor part and 0 on every stator
-part, so a part that reaches across the gap's radius (an outer rotor's end
-disk, an iron end shield) cannot be modelled yet. Each step starts from the
+part. Each step starts from the
 last converged one: the rotor side's edge values turn with it, and its edges
 to the sliding surface start from paths along the surface.
 
@@ -470,9 +508,9 @@ first two already with `--mesh-only`:
   0.7 and 12 % at 1.8. The warning names the sectors needed.
 - more than 1 % of the tetrahedra are badly shaped (quality below 0.1),
   mostly when the sliding surface's rings lie much farther apart than its
-  steps: torque errors of 5 to 20 % were seen. Lower `axial_size`.
-- the torques taken from the gap inside and outside the sliding surface alone
-  (`gap_inside_Nm`, `gap_outside_Nm`) differ by more than 5 % of the largest
+  steps: torque errors of 5 to 20 % were seen. Lower `ring_size`.
+- the torques taken from the gap on the rotor's and on the stator's side of
+  the sliding surface alone (`gap_rotor_side_Nm`, `gap_stator_side_Nm`) differ by more than 5 % of the largest
   torque. They are equal in an exact field; on good meshes they differed by
   0.1 to 3 %.
 
@@ -492,7 +530,10 @@ from the rings'). On the IEEJ-D model from its STEP file (2 million
 tetrahedra, nonlinear iron, open coil sides) the torque is 2 % below the
 section model with `confined` coil ends; a step that starts from the
 previous one takes 11 or 12 Newton iterations instead of 37, about 140 s
-instead of 360 s. On CG's tolerance with tetrahedra, see Solver.
+instead of 360 s. On small machines with an axial gap, a conical gap and a
+rotor between two stators, meshed by Gmsh at 180 sectors, the torque agrees
+with the derivative of the co-energy within 0.2 %. On CG's tolerance with
+tetrahedra, see Solver.
 
 ## Air-gap band and section mesh
 
@@ -660,7 +701,14 @@ materials:
   outward | inward, centre `cx`, `cy`), `halbach_continuous`, `radial_array`,
   `parallel_array` (`p` poles, `orientation_offset` [deg], `angle`),
   `polar_anisotropy` (`p`, `R_pc`) and `custom` (`Mx`, `My` of `x`, `y`, `r`,
-  `theta`). The pattern is evaluated at each triangle's centroid with the
+  `theta`). With `mesh_3d` magnets may also point along z: `axial`
+  (`direction`: +z | -z), `axial_array` (`p` poles in turn, the first towards
+  `direction` from `orientation_offset` on, for the magnets of an axial gap),
+  `elevation` [deg], which lifts `parallel`, `radial`, `radial_array` and
+  `parallel_array` out of the section towards +z (a reversed pole points the
+  opposite way; `radial_array` with `elevation: 45` for a cone), and `Mz` in
+  `custom`, where `z` is a variable too. The pattern is evaluated at each triangle's
+  (tetrahedron's) centroid with the
   rotor at angle 0 and turns with the rotor. Coordinates are about the
   rotation axis: a 2D Cartesian image measures `cx`, `cy` and the custom `x`,
   `y` from the image corner, so shift them when reusing a 2D file.
@@ -672,7 +720,10 @@ materials:
   H_z = kf h(B_z) + (1 - kf) B_z / mu0 (h the B-H law or mu_r); in-plane in
   parallel, B = kf B(H) + (1 - kf) mu0 H. With `in_plane: false` the in-plane
   law is used as given (it already describes the stack, as a 2D model without
-  a stacking factor assumes) and only the axial law changes. Iron only.
+  a stacking factor assumes) and only the axial law changes. Iron only. With
+  `mesh_3d`, `normal` gives the direction across the sheets: `z` (the
+  default), `radial` for a core wound of tape round the axis, as in many axial
+  machines, or `[nx, ny, nz]` with the rotor at angle 0.
 - `calc_force: true`: report the force and torque on the material in
   `Forces/forces.csv` (see Forces below).
 
@@ -818,16 +869,19 @@ With `mesh_3d` the folder differs as follows:
 - `Torque/torque.csv`: `step`, `rotor_angle_deg`, `torque_Nm` (virtual
   work), `coenergy_J`, `energy_J`, `converged`, `newton_iterations`,
   `cg_iterations`, `residual`, `preconditioner_builds`, `seconds`,
-  `gap_inside_Nm`, `gap_outside_Nm` (the torque from the part of the ramp
-  inside and outside the sliding surface).
+  `gap_rotor_side_Nm`, `gap_stator_side_Nm` (the torque from the part of the ramp
+  on either side of the sliding surface).
 - `Mesh/`: `mesh_check.json` (nodes, tetrahedra, edges, the shape quality
   12 (3V)^(2/3) / the sum of squared edge lengths: smallest, median and the
-  count below 0.1; the sliding surface; the air gap with its element size
-  per gap width; per material its tetrahedra and volume) and `mesh.vtu` (each tetrahedron's material and side); with `cad`
+  count below 0.1; the sliding surface; the air gap where the element size
+  per gap width is largest: that ratio, the width, how far the rotor and the
+  stator are from the sliding surface, the radius; per material its tetrahedra
+  and volume) and `mesh.vtu` (each tetrahedron's material and side); with `cad`
   also Gmsh's `machine.msh`, `machine.geo` and `gmsh.log`.
 - `Fields/step_NNNN.vtu`: tetrahedra in the step's position, the same arrays.
 - `fem_report.json`: `mesh` (as `mesh_check.json`), `coils`, `torque` (the
-  weight's radii, `outer_rotor`, `largest_gap_spread_Nm`,
+  weight's ramp as distances from the sliding surface, positive on the rotor's
+  side; with a cylinder also its radii and `outer_rotor`; `largest_gap_spread_Nm`,
   `relative_gap_spread`), `steps` (`sliding_steps_per_step`,
   `initial_angle_deg`, `step_angle_deg`), `solver` and `estimate` (with
   `tetrahedra` for `prisms`); no section or band.

@@ -49,6 +49,15 @@ struct UnionFind {
 };
 } // namespace
 
+double SlidingSurface::cylinderRadius() const {
+    if (profile.empty()) return 0;
+    const double r = profile[0].a[0];
+    for (const ProfileSegment& s : profile)
+        for (const ProfilePoint& p : {s.a, s.b})
+            if (std::abs(p[0] - r) > 1e-6 * r) return 0;
+    return r;
+}
+
 MachineMesh machineMesh(TetMesh mesh, int slidingGroup, const std::vector<int>& rotorGroups) {
     require(!mesh.tetEdges.empty(), "machineMesh: the mesh is not finished");
     const size_t T = mesh.tets.size(), N = mesh.nodes.size();
@@ -91,21 +100,31 @@ MachineMesh machineMesh(TetMesh mesh, int slidingGroup, const std::vector<int>& 
         }
         i = j;
     }
+    const auto onAxis = [&](const std::vector<P>& ring) { return ring[0].rho <= tol; };
     s.rings = int(rings.size());
-    s.sectors = int(rings[0].size());
+    for (const auto& ring : rings)
+        if (!onAxis(ring)) {
+            s.sectors = int(ring.size());
+            break;
+        }
     require(s.sectors >= 3, "Sliding surface: a ring has fewer than three nodes");
     const double step = s.step();
     s.node.assign(size_t(s.rings) * size_t(s.sectors), -1);
     out.slidingIndex.assign(N, -1);
     for (size_t j = 0; j < rings.size(); ++j) {
         auto& ring = rings[j];
+        if (onAxis(ring)) {
+            require(ring.size() == 1, "Sliding surface: several nodes at one point of the rotation axis");
+            for (int k = 0; k < s.sectors; ++k) s.node[j * size_t(s.sectors) + size_t(k)] = ring[0].node;
+            out.slidingIndex[size_t(ring[0].node)] = int(j) * s.sectors;
+            continue;
+        }
         if (int(ring.size()) != s.sectors) {
             std::ostringstream msg;
             msg << "Sliding surface: ring " << j << " (z " << ring[0].z << ", r " << ring[0].rho << ") has " << ring.size()
                 << " nodes, the first " << s.sectors << " (every ring needs the same number, equally spaced)";
             throw std::runtime_error(msg.str());
         }
-        require(ring[0].rho > tol, "Sliding surface: a node on the rotation axis");
         std::sort(ring.begin(), ring.end(), [](const P& a, const P& b) { return a.theta < b.theta; });
         const double theta0 = ring[0].theta;
         for (size_t k = 0; k < ring.size(); ++k) {
@@ -127,7 +146,7 @@ MachineMesh machineMesh(TetMesh mesh, int slidingGroup, const std::vector<int>& 
         for (size_t a = 0; a < 3; ++a) {
             const int i = out.slidingIndex[size_t(f[a])];
             const int ring = i / s.sectors, sec = (i % s.sectors + shift) % s.sectors;
-            c[a] = ring * s.sectors + sec;
+            c[a] = ring * s.sectors + (onAxis(rings[size_t(ring)]) ? 0 : sec);
         }
         return sorted3(c);
     };
@@ -139,6 +158,12 @@ MachineMesh machineMesh(TetMesh mesh, int slidingGroup, const std::vector<int>& 
                 throw std::runtime_error("Sliding surface: the triangulation does not repeat with every angular step (triangle " +
                                          std::to_string(f) + ")");
         require(faces.size() == s.faces.size(), "Sliding surface: a triangle is listed twice");
+        std::set<std::array<int, 2>> pairs; // rings a triangle joins
+        for (const auto& f : faces)
+            for (const auto& [a, b] : {std::pair{f[0], f[1]}, std::pair{f[1], f[2]}, std::pair{f[0], f[2]}})
+                if (a / s.sectors != b / s.sectors) pairs.insert({a / s.sectors, b / s.sectors});
+        const auto at = [&](int ring) { return ProfilePoint{rings[size_t(ring)][0].rho, rings[size_t(ring)][0].z}; };
+        for (const auto& [a, b] : pairs) s.profile.push_back({at(a), at(b)});
     }
 
     // sides: tetrahedra joined through faces off the sliding surface
@@ -278,6 +303,28 @@ std::vector<double> radialWeight(const TetMesh& mesh, double r1, double r2) {
         const double r = std::hypot(mesh.nodes[i][0], mesh.nodes[i][1]);
         psi[i] = std::clamp((r2 - r) / (r2 - r1), 0.0, 1.0);
     }
+    return psi;
+}
+
+std::vector<double> slidingDistance(const MachineMesh& machine, std::vector<double>* footRadius) {
+    const auto& nodes = machine.mesh.nodes;
+    std::vector<double> out(nodes.size(), 0.0);
+    if (footRadius) footRadius->assign(nodes.size(), 0.0);
+#pragma omp parallel for schedule(static)
+    for (int64_t n = 0; n < int64_t(nodes.size()); ++n) {
+        const size_t i = size_t(n);
+        const double r = std::hypot(nodes[i][0], nodes[i][1]);
+        const ProfileFoot foot = profileFoot(machine.sliding.profile, {r, nodes[i][2]});
+        if (footRadius) (*footRadius)[i] = foot.at[0];
+        if (machine.slidingIndex[i] < 0) out[i] = machine.rotorNode[i] ? foot.distance : -foot.distance;
+    }
+    return out;
+}
+
+std::vector<double> gapWeight(const std::vector<double>& distance, double from, double to) {
+    require(to > from, "gapWeight: the weight's end must lie on the rotor's side of its start");
+    std::vector<double> psi(distance.size());
+    for (size_t i = 0; i < psi.size(); ++i) psi[i] = std::clamp((distance[i] - from) / (to - from), 0.0, 1.0);
     return psi;
 }
 

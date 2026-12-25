@@ -181,7 +181,8 @@ See [Operations](docs/OPERATIONS.md#assistant).
 - Nonlinear B-H materials, Newton-Krylov, AMGCL, OpenMP and optional domain decomposition.
 - Transient prescribed rotation/motion, flux linkage, force and torque evaluation.
 - Rotating machines in 3D from polygon sections, label images, CAD sections or whole CAD
-  models, with sector models, skew, end windings and laminated cores.
+  models, with radial, axial or conical air gaps, sector models, skew, end windings and
+  laminated cores.
 - TIFF/CSV field output, distribution/time-series plots and Az field lines without input images.
 - Shared WebUI/REST/MCP job management, frozen inputs and revision-checked mutations.
 - Per-workspace file limits, account ownership and explicit HTTPS sharing.

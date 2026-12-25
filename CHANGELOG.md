@@ -7,7 +7,8 @@ investigations remain under `docs/archive/research/`.
 
 - 3D: the solver `MagFEM3D` for rotating machines is a part of the solver packages
   for Windows, Linux and macOS: machine sections (polygons, label images, STEP or STL
-  sections; full turn or sector) and whole CAD models or Gmsh meshes, nonlinear iron,
+  sections; full turn or sector) and whole CAD models or Gmsh meshes with an air gap
+  of any shape round the axis (radial, axial, conical), nonlinear iron,
   permanent magnets, laminated cores, windings, rotor steps, torque, flux linkage and
   forces (`docs/CONFIGURATION_3D.md`), also through MCP. Whole CAD models need Gmsh, a
   separate program. From the source: `-DOMFDM_BUILD_3D=ON`.

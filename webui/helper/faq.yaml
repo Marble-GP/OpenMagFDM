@@ -75,6 +75,9 @@
 - section: CONFIGURATION_3D / Whole 3D models (mesh_3d)
   ja: [断面の押し出しではなく、CAD の立体形状をそのまま解析するには?, 'mesh_3d に cad: と部品名の対応 parts、回る部品 rotor、滑り面 sliding_surface を書きます。Gmsh が四面体に分割します。コイルエンドも描いた形のまま扱えます。']
   en: [How do I analyse the full CAD shape instead of an extruded section?, 'Use mesh_3d with cad, the names in parts, the turning ones in rotor and a sliding_surface. Gmsh meshes it with tetrahedra; end windings are taken as drawn.']
+- section: CONFIGURATION_3D / Sliding surface
+  ja: [アキシャルギャップや円錐形のギャップのモータも解析できますか?, 'はい。mesh_3d を使います。sliding_surface に、アキシャルギャップなら z、円錐やその他の形なら profile: [[r, z], ...] を書きます。ラジアルギャップは radius です。回転軸は z 軸です。']
+  en: [Can I analyse a motor with an axial or a conical air gap?, 'Yes, with mesh_3d: sliding_surface takes z for an axial gap, profile: [[r, z], ...] for a cone or any other shape, and radius for a radial gap. The rotor turns about the z axis.']
 - section: CONFIGURATION_3D / Air-gap band and section mesh
   ja: [gap_band とは何で、どこに置きますか?, '回転子を回すための、規則正しいメッシュの帯です。r_inner と r_outer を空隙の中に置きます。帯は空気だけを覆えます。']
   en: [What is gap_band and where does it go?, 'A structured band of mesh in which the rotor turns. r_inner and r_outer lie inside the air gap; it may cover only air.']

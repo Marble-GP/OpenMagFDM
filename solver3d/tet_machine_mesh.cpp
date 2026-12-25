@@ -76,7 +76,7 @@ int main(int argc, char** argv) {
         }
         const fs::path out = kv["out"];
         auto t0 = std::chrono::steady_clock::now();
-        const std::vector<GmshSolid> solids = probeGmsh(gmsh, spec.geometry, out);
+        const std::vector<GmshSolid> solids = probeGmsh(gmsh, spec.geometry, out, true);
         std::cout << solids.size() << " solids (" << seconds(t0) << " s)\n";
         bool anyPart = false;
         for (const auto& [k, v] : kv) anyPart = anyPart || k.rfind("part.", 0) == 0;
@@ -94,10 +94,16 @@ int main(int argc, char** argv) {
                 if (kv.count("size." + p.name)) p.size = std::stod(kv["size." + p.name]);
                 spec.parts.push_back(p);
             }
-        if (!kv.count("rs")) throw std::runtime_error("rs= (the sliding surface's radius) is required");
-        spec.slidingRadius = std::stod(kv["rs"]);
+        if (kv.count("rs") + kv.count("zs") + kv.count("line") != 1) throw std::runtime_error("the sliding surface: one of rs=RADIUS, zs=Z and line=r,z,r,z,...");
+        if (kv.count("rs")) spec.slidingRadius = std::stod(kv["rs"]);
+        if (kv.count("zs")) spec.slidingZ = std::stod(kv["zs"]);
+        if (kv.count("line")) {
+            const auto v = split(kv["line"]);
+            if (v.size() < 4 || v.size() % 2) throw std::runtime_error("line=r,z,r,z,...: two points or more");
+            for (size_t k = 0; k < v.size(); k += 2) spec.slidingProfile.push_back({std::stod(v[k]), std::stod(v[k + 1])});
+        }
         if (kv.count("sectors")) spec.sectors = std::stoi(kv["sectors"]);
-        if (kv.count("hz")) spec.axialSize = std::stod(kv["hz"]);
+        if (kv.count("hz")) spec.ringSize = std::stod(kv["hz"]);
         if (kv.count("hgap")) spec.gapSize = std::stod(kv["hgap"]);
         if (kv.count("hmax")) spec.maxSize = std::stod(kv["hmax"]);
         if (kv.count("growth")) spec.growth = std::stod(kv["growth"]);
@@ -111,9 +117,10 @@ int main(int argc, char** argv) {
             spec.airZ0 = std::stod(a[1]);
             spec.airZ1 = std::stod(a[2]);
         }
-        const std::vector<double> rings = slidingRings(spec, solids);
-        std::cout << "sliding surface: r " << spec.slidingRadius << " m, " << spec.sectors << " sectors, " << rings.size() << " rings (z "
-                  << rings.front() << " .. " << rings.back() << ")\n";
+        const std::vector<ProfilePoint> rings = slidingRings(spec, solids);
+        std::cout << "sliding surface: " << spec.sectors << " sectors, " << rings.size() << " rings; (r, z)";
+        for (const ProfilePoint& p : slidingLine(spec, solids)) std::cout << " (" << p[0] << ", " << p[1] << ")";
+        std::cout << " m\n";
         const fs::path msh = out / "machine.msh";
         t0 = std::chrono::steady_clock::now();
         meshMachine(gmsh, spec, solids, out, msh);

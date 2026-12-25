@@ -41,12 +41,15 @@ struct CaseMaterial {
     // least 1) and the coercivity curveHcb [A/m] where B = 0 (0 when the curve does not reach it). The magnet is linear.
     bool demagnetisation = false;
     double curveBr = 0, curveHcb = 0;
-    // M0 [A/m] at a point of the section with the rotor at angle 0 (null: no magnet)
-    std::function<std::array<double, 2>(const std::array<double, 2>&)> magnetization;
+    // M0 [A/m] at a point with the rotor at angle 0 (null: no magnet); without a part along z but in a whole 3D model
+    std::function<Vec(const Vec&)> magnetization;
     std::string jz;       // current density along +z [A/m^2]: an expression of $step and $A (the material's section area)
     bool winding = false; // a group of coil sides with its current (jz) and flux linkage
     double stackingFactor = 1;   // laminated iron (MachineMaterial::stackingFactor)
     bool laminateInPlane = true;
+    // the sheets' normal: one direction (z but in a whole 3D model), or the radius (a wound core)
+    enum class Sheets { Flat, Radial } sheets = Sheets::Flat;
+    Vec sheetNormal{0, 0, 1};
     bool calcForce = false;      // report the force on this material (Forces/forces.csv)
     bool air() const { return mur == 1 && !bh && !magnetization && !winding; }
 };
@@ -91,7 +94,7 @@ struct TetCaseSpec {
     std::string sliding = "sliding";  // the sliding surface's physical surface
     std::vector<std::string> natural; // natural (flux-normal) exterior surfaces of a mesh
     CoilOptions coils;
-    double torqueR1 = 0, torqueR2 = 0; // the torque weight falls from 1 to 0 between these radii; 0: the air gap's
+    double torqueR1 = 0, torqueR2 = 0; // cylinders: the torque weight falls from 1 to 0 between these radii; 0: the air gap's
 };
 
 struct MachineCase {

@@ -677,51 +677,58 @@
   split: test
   lang: ja
   question: '自作の .msh メッシュを使うとき、滑り面の物理サーフェスには何という名前を付けますか?'
-  source: {doc: CONFIGURATION_3D.md, section: 'Whole 3D models (mesh_3d)'}
+  source: {doc: CONFIGURATION_3D.md, section: 'Finished meshes'}
   expect: {all: ['\bsliding\b']}
   reference: 'sliding です。別の名前なら sliding_surface の name に書きます。'
 - id: msh-versions
   split: test
   lang: en
   question: 'Which versions of the Gmsh mesh format can MagFEM3D read?'
-  source: {doc: CONFIGURATION_3D.md, section: 'Whole 3D models (mesh_3d)'}
+  source: {doc: CONFIGURATION_3D.md, section: 'Finished meshes'}
   expect: {all: ['4\.1', '2\.2']}
   reference: '4.1 and 2.2.'
 - id: symmetry-plane
   split: test
   lang: ja
   question: 'mesh_3d の msh で、磁束が垂直に通る対称面を指定するキーは何ですか?'
-  source: {doc: CONFIGURATION_3D.md, section: 'Whole 3D models (mesh_3d)'}
+  source: {doc: CONFIGURATION_3D.md, section: 'Finished meshes'}
   expect: {all: ['\bnatural\b']}
   reference: 'natural に物理サーフェスの名前を並べます。'
 - id: mesh3d-force
   split: test
   lang: en
   question: 'With mesh_3d, do I get the force on each magnet from calc_force?'
-  source: {doc: CONFIGURATION_3D.md, section: 'Whole 3D models (mesh_3d)'}
+  source: {doc: CONFIGURATION_3D.md, section: 'Names, coils and torque'}
   expect: {all: [['\byes\b', 'forces\.csv', 'per material']], none: ['^no\b', 'not evaluated']}
   reference: 'Yes, in Forces/forces.csv, one row per material: make each magnet a part and material of its own.'
 - id: conductor-kinds
   split: test
   lang: en
   question: 'Which kinds of conductors does mesh_3d tell apart?'
-  source: {doc: CONFIGURATION_3D.md, section: 'Whole 3D models (mesh_3d)'}
+  source: {doc: CONFIGURATION_3D.md, section: 'Names, coils and torque'}
   expect: {all: [terminals, '\bopen\b', '\bloop']}
   reference: 'terminals, open and loop.'
 - id: slot-current
   split: test
   lang: ja
   question: 'mesh_3d で、面積 S のスロットの電流密度を J にしたいとき、jz にはどんな式を書きますか?'
-  source: {doc: CONFIGURATION_3D.md, section: 'Whole 3D models (mesh_3d)'}
+  source: {doc: CONFIGURATION_3D.md, section: 'Names, coils and torque'}
   expect: {all: ['js/a']}
   reference: '"J*S/$A" と書きます。'
+- id: wound-core
+  split: test
+  lang: en
+  question: 'The stator core of my disc motor is wound from steel tape round the shaft axis. Which normal do I give under lamination?'
+  source: {doc: CONFIGURATION_3D.md, section: Materials}
+  expect: {all: ['\bradial\b']}
+  reference: 'normal: radial (with mesh_3d).'
 - id: bad-tets
   split: test
   lang: en
   question: 'Many tetrahedra are badly shaped because the rings of the sliding surface lie far apart. Which key should I lower?'
-  source: {doc: CONFIGURATION_3D.md, section: 'Whole 3D models (mesh_3d)'}
-  expect: {all: ['axial_size']}
-  reference: 'axial_size'
+  source: {doc: CONFIGURATION_3D.md, section: 'Names, coils and torque'}
+  expect: {all: ['ring_size']}
+  reference: 'ring_size'
 - id: band-layers
   split: test
   lang: ja
