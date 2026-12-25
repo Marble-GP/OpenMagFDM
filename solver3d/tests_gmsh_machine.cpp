@@ -206,6 +206,24 @@ int main(int argc, char** argv) {
             const ScopedEnvironment limit("OMFDM_MAX_MEMORY_GB", "0.5");
             refuses("a Gmsh that just ends under a memory limit: the limit and the last lines", "if it needs more\n  reading\n  OpenBLAS threads: 1", run);
         }
+#ifdef _WIN32
+        {
+            // a program that writes only into the log file it is given, as gmsh.info's Gmsh 4.15.2 does: any.geo -log NAME
+            const fs::path quiet = fs::absolute(work / "quiet.cmd");
+            std::ofstream(quiet) << "@echo off\necho OMFDM solid 1 0 0 0 1 2 3 > %3\necho Error   : said in the log only>> %3\nexit /b %QUIET_EXIT%\n";
+            const auto run = [&] { runGmsh(quiet, work, {"any.geo"}, "quiet.log"); };
+            {
+                const ScopedEnvironment fails("QUIET_EXIT", "1");
+                refuses("a Gmsh with nothing in its output: the error of its log file", "said in the log only", run);
+            }
+            const ScopedEnvironment ends("QUIET_EXIT", "0");
+            run();
+            std::ifstream in(work / "quiet.log");
+            std::string first;
+            std::getline(in, first);
+            check(first.rfind("OMFDM solid 1 0 0 0 1 2 3", 0) == 0 && !fs::exists(work / "quiet.log.own"), "a Gmsh with nothing in its output: one log, with its lines");
+        }
+#endif
 
         // with gmsh: the test machine
         const fs::path gmsh = testGmsh();

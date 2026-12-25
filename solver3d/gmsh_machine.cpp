@@ -400,10 +400,22 @@ void runGmsh(const fs::path& gmsh, const fs::path& dir, const std::vector<std::s
     std::string cmd = "cd " + shellQuote(fs::absolute(dir).u8string()) + " && OPENBLAS_NUM_THREADS=1 " + shellQuote(gmsh.u8string());
 #endif
     for (const auto& a : args) cmd += " " + shellQuote(a);
-    cmd += " > " + shellQuote(logName) + " 2>&1";
     const fs::path log = dir / logName;
+#ifdef _WIN32
+    // gmsh.info's Gmsh 4.15.2 for Windows writes nothing into redirected output, but into a log file of its own
+    const std::string ownName = logName + ".own";
+    const fs::path own = dir / ownName;
+    std::error_code ec;
+    fs::remove(own, ec);
+    cmd += " -log " + shellQuote(ownName);
+#endif
+    cmd += " > " + shellQuote(logName) + " 2>&1";
     const double memoryGB = limitOfEnvironment("OMFDM_MAX_MEMORY_GB");
     const int status = runCommand(cmd, memoryGB);
+#ifdef _WIN32
+    if (fs::is_empty(log, ec) && !ec && fs::exists(own, ec)) fs::copy_file(own, log, fs::copy_options::overwrite_existing, ec);
+    fs::remove(own, ec);
+#endif
     if (status == 0) return;
     std::ifstream in(log);
     std::string line, errors, ending;
