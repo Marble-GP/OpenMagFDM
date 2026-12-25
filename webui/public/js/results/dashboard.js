@@ -103,9 +103,20 @@ function keepLayout() {
     standard = null;
     remember('plots', plots);
 }
+// A plot came or went.
 function plotsChanged() {
     standard = null;
-    keepLayout();
+    const grid = AppState.gridStack, columns = grid?.getColumn();
+    if (!grid || arranging || columns === COLUMNS) keepLayout();
+    else {
+        // In one column the choice of the plots counts too, with their places in the full width.
+        arranging = true;
+        try {
+            grid.column(COLUMNS);
+            remember('plots', layout());
+            grid.column(columns);
+        } finally { arranging = false; }
+    }
     ResultsWorkspace.refresh();
 }
 

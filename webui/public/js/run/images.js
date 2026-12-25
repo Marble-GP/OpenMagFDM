@@ -13,7 +13,9 @@ export async function handleImageUpload(event) {
 
     // Show preview
     const reader = new FileReader();
+    let failed = false;
     reader.onload = (e) => {
+        if (failed) return;
         const img = document.getElementById('uploadedImage');
         img.src = e.target.result;
         AppState.uploadedImage = file;
@@ -51,6 +53,14 @@ export async function handleImageUpload(event) {
         // open Detect Colors or Polar Preprocess first.
         checkInputImageNoise(result.filename);
     } catch (error) {
+        failed = true;
+        // Not on the server: show the image that a run would take, if there is one.
+        if (AppState.uploadedImageFilename) {
+            document.getElementById('uploadedImage').src = `/uploads/${AppState.userId}/${AppState.uploadedImageFilename}?reload=${Date.now()}`;
+        } else {
+            document.getElementById('uploadedImage').removeAttribute('src');
+            showImage(false);
+        }
         showStatus('solverStatus', `Upload error: ${error.message}`, 'error');
     }
 }

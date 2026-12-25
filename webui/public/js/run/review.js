@@ -12,7 +12,8 @@ import { Workbench } from '../shell/workbench.js';
 
 const el = id => document.getElementById(id);
 const short = value => String(Number(value.toPrecision(4)));
-const isOn = value => value === true || value === 'true';
+// The solver also takes the words of YAML 1.1, which are texts for the parser of this page.
+const isOn = value => value === true || /^(?:true|yes|on|y)$/i.test(value);
 
 // ---- the image ----
 const MANY = 64;            // beyond this the image is noisy, and its colours are not the materials
@@ -51,6 +52,9 @@ function materialsText(materials) {
 }
 
 // ---- the values ----
+// Without nonlinear_solver.enabled the solver iterates as soon as a material needs it; what a preset holds is not known here.
+const mayBeNonlinear = ({ materials, variables }) => Object.values(materials || {}).some(material => material && (material['B-H'] !== undefined || material.preset !== undefined
+    || Array.isArray(material.mu_r) || (typeof material.mu_r === 'string' && formulaValue(material.mu_r, variables) === null)));
 // Rows [label, text, tone] for a configuration. Pure function: shared with the tests.
 export function reviewOf(doc, summary) {
     if (!summary || summary.kind === 'materials') return [];
@@ -81,7 +85,7 @@ export function reviewOf(doc, summary) {
     if (AppState.selectedLibrary) rows.push(['Library', AppState.selectedLibrary]);
     const nonlinear = doc.nonlinear_solver || {};
     if (three) rows.push(['Nonlinear', 'By the materials']);
-    else rows.push(['Nonlinear', isOn(nonlinear.enabled) ? ['On', nonlinear.solver_type, nonlinear.tolerance === undefined ? '' : `tolerance ${text(nonlinear.tolerance)}`].filter(Boolean).join(', ') : 'Off']);
+    else rows.push(['Nonlinear', isOn(nonlinear.enabled) || ((nonlinear.enabled ?? null) === null && mayBeNonlinear(doc)) ? [isOn(nonlinear.enabled) ? 'On' : 'By the materials', nonlinear.solver_type, nonlinear.tolerance === undefined ? '' : `tolerance ${text(nonlinear.tolerance)}`].filter(Boolean).join(', ') : 'Off']);
     const transient = doc.transient || {};
     rows.push(['Steps', isOn(transient.enabled) ? transient.total_steps === undefined ? 'As the solver sets them' : text(transient.total_steps) : '1, nothing moves']);
     const threads = number(doc.omp?.threads, 0), chunks = number(transient.parallel_chunks, 1);
@@ -123,7 +127,7 @@ export function followLastRun() {
     let shown = null;
     JobsPanel.subscribe(({ jobs }) => {
         const job = jobs.filter(entry => !isActive(entry) && entry.finished).reduce((newest, entry) => !newest || entry.finished > newest.finished ? entry : newest, null);
-        const key = job ? `${job.jobId} ${job.status}` : '';
+        const key = job ? `${job.jobId} ${job.status} ${job.resultId}` : ''; // the user may rename the result
         if (key === shown) return;
         shown = key;
         const line = el('lastRun');

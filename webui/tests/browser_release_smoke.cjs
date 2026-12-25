@@ -111,6 +111,25 @@ async function browser(exe, label, url, base, root) {
         assert.match(await cdp.evaluate("document.getElementById('resultSelect').selectedOptions[0].textContent"),/^browser\.yaml, .*4 steps$/);
         const screenshot = await cdp.send('Page.captureScreenshot',{format:'png'});
         await fs.writeFile(path.join(root,`${label}.png`),Buffer.from(screenshot.data,'base64'));
+        // Also in one column a plot that is added is there at the next visit, with a place of its own in the full width.
+        const size = width => cdp.send('Emulation.setDeviceMetricsOverride',{width,height:1200,deviceScaleFactor:1,mobile:false}), columns = 'AppState.gridStack.getColumn()';
+        const places = "AppState.gridStack.engine.nodes.map(({el,x,y,w,h})=>[el.dataset.plotType,x,y,w,h].join()).sort().join(' ')", widePlaces = await cdp.evaluate(places);
+        await size(500);await until(()=>cdp.evaluate(`${columns}===1`),`${label} one column`);
+        await cdp.evaluate("addPlotWidget('energy_time')");
+        assert.equal(await cdp.evaluate(columns),1);
+        await reload();await until(()=>cdp.evaluate(`${plotTypes}.includes('energy_time')`),`${label} the added plot at the next visit`);
+        await size(1600);await until(()=>cdp.evaluate(`${columns}===12`),`${label} full width`);
+        const nowPlaces = (await cdp.evaluate(places)).split(' ');
+        for (const place of widePlaces.split(' ')) assert.ok(nowPlaces.includes(place),`${label} ${place} keeps its place: ${nowPlaces.join(' ')}`);
+        assert.match(nowPlaces.find(place=>place.startsWith('energy_time')),/,6,3$/);
+        // The run page shows this 2D result beside a 2D configuration, not beside a 3D one.
+        const configure = text => cdp.evaluate(`import('/js/shell/workbench.js').then(({Workbench})=>{AppState.aceEditor.setValue(${JSON.stringify(text)},-1);Workbench.refresh();return document.body.dataset.dimension;})`);
+        const plane = await cdp.evaluate('AppState.aceEditor.getValue()'), drawn = "document.querySelectorAll('#resultPreview .main-svg').length", height = "document.getElementById('resultPreview').offsetHeight";
+        assert.equal(await configure('dimension: 3\n'),'3');
+        await cdp.evaluate("switchTab('run')");await delay(1500);
+        assert.deepEqual([await cdp.evaluate(height),await cdp.evaluate(drawn)],[0,0],`${label} no 2D result beside a 3D configuration`);
+        assert.equal(await configure(plane),'2');
+        await until(()=>cdp.evaluate(`${height}>100 && ${drawn}>0`),`${label} preview beside a 2D configuration`);
         // Opened by its URL, the Files page draws a result preview without the Results page.
         const open = async path => {const loaded=cdp.event('Page.loadEventFired');await cdp.send('Page.navigate',{url:url+path});await loaded;await ready();};
         await open('/files');

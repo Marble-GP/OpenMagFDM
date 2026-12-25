@@ -43,7 +43,7 @@ export function updatePolarControls() {
         polarInfo.textContent = `The model covers ${(thetaRange * 180 / Math.PI).toFixed(1)}°, 1/${multiplier} of the machine.`;
     } else {
         fullModelMultiplier.textContent = '1';
-        polarInfo.textContent = `The model covers ${(thetaRange * 180 / Math.PI).toFixed(1)}°, which is no whole part of a turn: the full machine cannot be drawn.`;
+        polarInfo.textContent = `The model covers ${(thetaRange * 180 / Math.PI).toFixed(1)}${Math.abs(thetaRange - 2 * Math.PI) < 0.02 ? '°, the whole machine.' : '°. The full machine cannot be drawn from it.'}`;
     }
     document.getElementById('polarFullModel').disabled = multiplier <= 1;
     if (multiplier <= 1) { AppState.polarFullModel = false; document.getElementById('polarFullModel').checked = false; }

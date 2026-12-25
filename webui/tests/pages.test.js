@@ -58,6 +58,9 @@ test('numbers of a configuration are evaluated without running what the file say
     for (const text of ['$step*2', '$H', 'sin(1)', 'process.exit()', '1;2', '1,2', '', 'pi()', '1 2', 'a'.repeat(9), null, true, [1]]) assert.equal(value(text), null, String(text));
     assert.equal(value('$a', { a: '$a' }), null, 'a variable of itself'); assert.equal(value('$constructor', {}), null);
     assert.equal(value('1/0'), null);
+    // the order of the solver, which is not that of JavaScript
+    for (const [text, result] of [['2^3^2', 64], ['2**3**2', 64], ['-2^2', 4], ['5-2^2', 1], ['5*-2^2', 20], ['2^-2', 0.25], ['--3', 3], ['8/4/2', 1], ['7-4-2', 1], ['-(1+2)*3', -9], ['1e3/2.5E+2', 4], ['.5+1.', 1.5]]) assert.equal(value(text), result, text);
+    for (const text of ['4//2', '(1+2', '1+2)', '2(3)', '()', '1+', '*2', '1.2.3', '1/*2*/', '('.repeat(1e5)]) assert.equal(value(text), null, text.slice(0, 9));
 });
 
 test('the run card says what will run in words and evaluated numbers', () => {
@@ -77,6 +80,13 @@ test('the run card says what will run in words and evaluated numbers', () => {
     assert.deepEqual(polar.Coordinates, ['Polar, r 20 to 50 mm, 30°']); assert.deepEqual(polar.Steps, ['1, nothing moves']);
     assert.deepEqual(polar.Materials, ['The only colour of the image has one']); assert.match(polar.Nonlinear[0], /^On.*tolerance 0\.0001$/);
     assert.deepEqual(plain(context.reviewOf({}, null)), []);
+    // as the solver reads them: on unless it is turned off, and the booleans of YAML 1.1
+    const nonlinear = (material, rest = '') => review(`materials: {iron: {rgb: [1,2,3], ${material}}}\n${rest}`).Nonlinear[0];
+    for (const material of ['"B-H": [[0, 1], [0, 1]]', 'preset: steel', 'mu_r: [[0, 1], [9, 8]]', 'mu_r: "100/(1+$H)"']) assert.equal(nonlinear(material), 'By the materials', material);
+    assert.equal(nonlinear('mu_r: "$m"', 'variables: {m: 500}\n'), 'Off'); assert.equal(nonlinear('preset: steel', 'nonlinear_solver: {enabled: false}\n'), 'Off');
+    assert.equal(nonlinear('preset: steel', 'nonlinear_solver: {tolerance: 1e-3}\n'), 'By the materials, tolerance 0.001');
+    assert.equal(nonlinear('mu_r: 1', 'nonlinear_solver: {enabled: yes}\n'), 'On');
+    assert.deepEqual(review('materials: {}\ntransient: {enabled: on, total_steps: 5}\n').Steps, ['5']);
 });
 
 test('the manuals are listed and served by name, and nothing else is', async t => {
@@ -173,8 +183,12 @@ test('the standard plots follow the result until someone changes them, and only 
     moved.context.AppState.gridStack.engine.nodes[1].y = 3; moved.context.keepLayout();
     assert.equal(moved.stored.plots[1].y, 3);
     const phone = dashboard({ steps: 1, columns: 1 }); await phone.context.openPlots();
-    phone.context.plotsChanged();
-    assert.equal(phone.width(), 1); assert.equal(phone.stored.plots, null, 'the one column of a phone is not a layout to keep');
+    phone.context.keepLayout();
+    assert.equal(phone.stored.plots, null, 'the one column of a phone is not a layout to keep');
+    phone.context.insertPlot('torque_time', 0, 3, 6, 3); phone.context.plotsChanged();
+    assert.equal(phone.width(), 1); assert.deepEqual(phone.stored.plots.map(plot => plot.type), ['b_magnitude', 'az_boundary', 'torque_time'], 'but the choice of the plots is');
+    phone.context.AppState.gridStack.engine.nodes = []; phone.context.plotsChanged();
+    assert.deepEqual(phone.stored.plots, []);
 });
 
 test('what is remembered belongs to the workspace, and a browser that stores nothing is no error', () => {
@@ -200,6 +214,46 @@ test('the only image of a workspace is opened without a choice, the last one whe
     assert.equal(opened(['a.png'], null), 'a.png'); assert.equal(opened(['a.png', 'b.png'], null), null);
     assert.equal(opened(['a.png', 'b.png'], 'b.png'), 'b.png'); assert.equal(opened(['a.png', 'b.png'], 'gone.png'), null);
     assert.equal(opened(['a.png'], null, 'c.png'), null); assert.equal(opened([], null), null);
+});
+
+test('an image that could not be uploaded gives way to the one that a run would take', async () => {
+    for (const current of ['b.png', null]) {
+        let read;
+        const elements = {}, element = id => elements[id] ??= { hidden: false, classList: { toggle() {} }, removeAttribute(name) { delete this[name]; } }, said = [];
+        const context = page({ document: { getElementById: element }, showStatus: (...given) => said.push(given), FormData: class { append() {} },
+            FileReader: class { readAsDataURL() { read = () => this.onload({ target: { result: 'data:c' } }); } }, fetch: async () => ({ ok: false, json: async () => ({ error: 'too large' }) }) });
+        context.AppState.uploadedImageFilename = current;
+        vm.runInContext(declarations('handleImageUpload', 'showImage'), context);
+        const upload = context.handleImageUpload({ target: { files: [{ name: 'c.png' }] } });
+        if (current) read(); // before the answer of the server, or after it
+        await upload;
+        if (!current) read();
+        assert.match(said.at(-1)[1], /too large/);
+        if (current) assert.match(elements.uploadedImage.src, /^\/uploads\/wa\/b\.png\?/);
+        else { assert.equal(elements.uploadedImage.src, undefined); assert.deepEqual([elements.imageTools.hidden, elements.imageDrop.hidden], [true, false]); }
+    }
+});
+
+test('the last run on the run page follows a renamed result', async () => {
+    const line = new Element(), opened = [];
+    let tell;
+    const context = page({ el: () => line, JobsPanel: { subscribe: listener => { tell = listener; }, openResult: job => opened.push(job.resultId) }, isActive: () => false, jobState: () => ({ text: 'Completed', tone: 'ok' }), jobName: () => 'a.yaml', when: String,
+        actionButton: (text, act) => Object.assign(new Element('button'), { act }) });
+    vm.runInContext(declarations('followLastRun'), context);
+    context.followLastRun();
+    for (const resultId of ['results/one', 'results/one', 'results/two']) tell({ jobs: [{ jobId: 1, status: 'completed', completed: true, finished: '2026-12-01T10:00:00Z', resultId }] });
+    line.lastChild.act();
+    assert.deepEqual(opened, ['results/two']); assert.equal(line.children.length, 2);
+});
+
+test('the results menu says how much of the machine a polar model covers', () => {
+    const elements = {}, context = page({ document: { getElementById: id => elements[id] ??= { style: {} } } });
+    evaluate(context, 'results/polar-transform.js');
+    vm.runInContext(declarations('updatePolarControls'), context);
+    const told = angle => { context.AppState.analysisConditions = { coordinate_system: 'polar', theta_range: angle }; context.updatePolarControls(); return elements.polarInfo.textContent; };
+    assert.equal(told(Math.PI / 2), 'The model covers 90.0°, 1/4 of the machine.');
+    assert.equal(told(2 * Math.PI), 'The model covers 360.0°, the whole machine.');
+    assert.equal(told(2 * Math.PI / 7), 'The model covers 51.4°. The full machine cannot be drawn from it.');
 });
 
 test('all pages take their colours from the theme', async () => {
