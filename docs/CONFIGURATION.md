@@ -83,7 +83,8 @@ that does not evaluate to a number is an error.
 
 ## Materials, presets and magnetisation
 
-Every image colour used by the model should map to one `materials` entry.
+Every image colour used by the model should map to one `materials` entry. Of
+materials with the same `rgb` the last one holds the pixels.
 
 ```yaml
 material_presets:
@@ -105,6 +106,14 @@ solver. Magnetisation patterns include `parallel`, `parallel_array`,
 `halbach_continuous`, `polar_anisotropy`, and `custom`; consult autocomplete
 for the pattern-specific parameters. `magnetization.angle` is in degrees, unlike
 `theta_range`, which is in radians.
+
+Positions in a pattern are metres: the centre `cx`, `cy` (default 0) and the
+variables `x`, `y`, `r` and `theta` in `Mx` and `My` of `custom`. In a Cartesian
+model they are measured from the bottom left pixel of the image, so a ring of
+magnets in the middle of the image needs `cx` and `cy`. In a polar model they
+are measured from the centre of the circles. The 3D solver measures them from
+the rotation axis (see Magnets in the
+[3D reference](CONFIGURATION_3D.md#magnets)).
 
 A magnet follows `B = mu0 * mu_r * (H + M0)` with its linear (recoil) `mu_r`.
 `Br` is the remanence (`B = Br` at `H = 0`), so `M0 = Br / (mu0 * mu_r)`; `Hc`
@@ -208,6 +217,9 @@ transient:
 - `wrap_mode`: `auto`, `periodic`, `antiperiodic`, or `vacuum`.
 - `parallel_chunks: 2..4` improves long-sweep throughput but creates one cold
   first step per chunk and multiplies memory use by the chunk count.
+- `export_fields: [Az, Forces]` writes only these fields in each step, all when
+  it is missing. The names are under
+  [Result files and exported fields](#result-files-and-exported-fields).
 
 Rectangle motion is Cartesian-only:
 
@@ -267,6 +279,11 @@ the FDM result folders on the same pixel lattice, plus `Energy.txt` (total
 co-energy), `Mesh/` and `fem_report.json` (`fem_steps.csv` for a transient
 run).
 
+### FEM mesh and element size
+
+The mesh and its refinement are set under `solver.fem`. They need `engine: fem`:
+without it the FDM runs and ignores them without a warning.
+
 ```yaml
 solver:
   engine: fem
@@ -285,6 +302,11 @@ materials:
   magnet: { rgb: [255, 0, 0], mu_r: 1.05, fem_max_spacing: 0.0005 }
 ```
 
+`max_spacing` is the element size inside all regions; the default is `10*dx`.
+`fem_max_spacing` [m] in a material replaces it inside that material: a smaller
+one for thin magnets or for a small body whose force matters, a larger one
+where the field hardly changes. It must not be below `min_spacing`.
+
 Other mesh keys are `boundary_tolerance`, `min_angle_deg` and `max_nodes`;
 refinement also takes `theta` and `target_relative_error`. With a
 `calc_force` material the mesh is refined for the forces automatically.
@@ -296,9 +318,11 @@ it. It is no memory limit; a nonlinear motor model of 1.1 million nodes
 peaked at 3.1 GB, while writing the results. Above about 150000 unknowns the
 Newton steps are solved iteratively (AMG + CG), below directly.
 
-FEM forces: every `calc_force` material gets the virtual work of a rigid
-motion of its elements, whether it touches other bodies, the domain boundary
-or a periodic seam or not.
+### FEM forces
+
+Every `calc_force` material gets the virtual work of a rigid motion of its
+elements, whether it touches other bodies, the domain boundary or a periodic
+seam or not.
 
 - Between touching bodies the row is the force across a vanishing air gap
   (a magnet on iron is pulled onto it, as in the FDM). The contact moves
@@ -331,12 +355,12 @@ or a periodic seam or not.
   also stops before a mesh of more than 200000 nodes (status `node_limit` in
   `fem_report.json`), because it runs in every step and every parallel chunk;
   setting `max_nodes` replaces that limit.
-- The force on a small body far from the others follows the mesh close to it.
-  On a coarse mesh without refinement such a row had an error of about 3 %
-  where v1.8.0 had 1 %; with the automatic refinement most rows stay within
-  about 2 %. Give such a body a `fem_max_spacing`.
+- The force on a small body far from the others is only as accurate as the mesh
+  close to it: set a small `fem_max_spacing` in its material. On a coarse mesh
+  without refinement such a row had an error of about 3 % where v1.8.0 had 1 %;
+  with the automatic refinement most rows stay within about 2 %.
 
-Known limits:
+### Limits of the FEM
 
 - `domain_decomposition` is an FDM mode; the FEM warns and solves the whole
   domain.
@@ -354,12 +378,12 @@ Known limits:
 `calc_force: true` selects materials for the force calculation in both static
 and transient analyses. In both engines every `calc_force` material gets the
 virtual work of a rigid motion of it (its pixels in the FDM, its elements in
-the FEM above), whether it touches other bodies, a side of the domain or a
-periodic seam or not. Touching bodies are also reported together as a
-`_GROUP:a+b` row, the force on them as one rigid body (the sum of their
-rows when every member has `calc_force`).
+the FEM, see [FEM forces](#fem-forces)), whether it touches other bodies, a
+side of the domain or a periodic seam or not. Touching bodies are also reported
+together as a `_GROUP:a+b` row, the force on them as one rigid body (the sum of
+their rows when every member has `calc_force`).
 
-FDM forces:
+### FDM forces
 
 - Between touching bodies the row is the force across a vanishing air gap.
 - A body of non-magnetic materials only (a coil) gets its Lorentz force; the
@@ -387,6 +411,8 @@ FDM forces:
 Legacy Maxwell-stress implementations remain research APIs but are not the
 default export path.
 
+### Flux linkage
+
 `flux_linkage` supports a point/path form and an area-averaged material form in
 both Cartesian and polar coordinates. In polar coordinates the average uses the
 physical-area Jacobian (`r * dr * dtheta`), and a path point `[x, y]` is in
@@ -400,6 +426,11 @@ flux_linkage:
   - { name: phase_U, material_a: coil_U_pos, material_b: coil_U_neg }
   - { name: phase_V_half, material_a: coil_V_pos } # +mean(Az) over this section
   - { name: phase_W_half, material_b: coil_W_neg } # -mean(Az) over this section
+```
+
+### Result files and exported fields
+
+```yaml
 export:
   format: tiff
   precision: double
@@ -408,10 +439,11 @@ export:
   tiff: { compression: deflate, predictor: 3 }
 ```
 
-TIFF/float64/async is the default. `format: csv` is retained for compatibility;
-`format: both` writes both. `transient.export_fields` may restrict output to
-`Az`, `Mu`, `H`, `Jz`, `InputImg`, `BoundaryImg`, `Forces`, and
-`EnergyDensity`. `async_queue_depth` must be in `1..16`; a larger queue can
+By default the field files are TIFF with 64-bit numbers (`precision: double`),
+written in the background (`async: true`). `format: csv` writes CSV files
+instead (kept for compatibility); `format: both` writes both.
+`transient.export_fields` may restrict output to `Az`, `Mu`, `H`, `Jz`,
+`InputImg`, `BoundaryImg`, `Forces`, and `EnergyDensity`. `async_queue_depth` must be in `1..16`; a larger queue can
 overlap more disk I/O but retains more full-field snapshots, so the default is
 recommended unless storage profiling shows that writes are the bottleneck.
 

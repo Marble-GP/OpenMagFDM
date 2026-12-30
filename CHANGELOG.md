@@ -2,6 +2,15 @@
 
 All notable user-facing changes are summarized here.
 
+## Unreleased
+
+- Manuals: where the positions in a magnetisation pattern are measured from in 2D and
+  in 3D, and how to reuse a 2D file with such magnets in 3D; what `fem_max_spacing` is
+  for, and that the mesh keys of the 2D FEM need `engine: fem`. Long sections are split
+  under headings of their own.
+- Assistant: it reads up to five sections of the manuals for an answer, one more than
+  before.
+
 ## 2.0.0 — 2026-12-25
 
 - 3D: the solver `MagFEM3D` for rotating machines is a part of the solver packages

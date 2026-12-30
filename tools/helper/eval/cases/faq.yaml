@@ -677,21 +677,21 @@
   split: test
   lang: ja
   question: '自作の .msh メッシュを使うとき、滑り面の物理サーフェスには何という名前を付けますか?'
-  source: {doc: CONFIGURATION_3D.md, section: 'Finished meshes'}
+  source: {doc: CONFIGURATION_3D.md, section: 'Finished Gmsh meshes (msh)'}
   expect: {all: ['\bsliding\b']}
   reference: 'sliding です。別の名前なら sliding_surface の name に書きます。'
 - id: msh-versions
   split: test
   lang: en
   question: 'Which versions of the Gmsh mesh format can MagFEM3D read?'
-  source: {doc: CONFIGURATION_3D.md, section: 'Finished meshes'}
+  source: {doc: CONFIGURATION_3D.md, section: 'Finished Gmsh meshes (msh)'}
   expect: {all: ['4\.1', '2\.2']}
   reference: '4.1 and 2.2.'
 - id: symmetry-plane
   split: test
   lang: ja
   question: 'mesh_3d の msh で、磁束が垂直に通る対称面を指定するキーは何ですか?'
-  source: {doc: CONFIGURATION_3D.md, section: 'Finished meshes'}
+  source: {doc: CONFIGURATION_3D.md, section: 'Finished Gmsh meshes (msh)'}
   expect: {all: ['\bnatural\b']}
   reference: 'natural に物理サーフェスの名前を並べます。'
 - id: mesh3d-force

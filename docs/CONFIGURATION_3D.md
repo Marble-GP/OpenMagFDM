@@ -350,7 +350,8 @@ and takes 40 % of the whole model's time.
 ## Whole 3D models (mesh_3d)
 
 Instead of a section extruded along z, `mesh_3d` takes the whole machine in
-3D: a CAD model that Gmsh meshes with tetrahedra, or a finished Gmsh mesh.
+3D: a CAD model that Gmsh meshes with tetrahedra, or a
+[finished Gmsh mesh](#finished-gmsh-meshes-msh).
 End windings, skewed rotors and other shapes that change along z are modelled
 as drawn, and the air gap may have any shape round the axis: radial, axial,
 conical, or several of them joined. The rotor turns about the z axis by whole
@@ -427,13 +428,18 @@ Put it in the middle of the gap. `sectors` is a multiple of 4; its step of
 360 / `sectors` degrees should be no wider than the air gap at the largest radius of the gap, and `ring_size`
 about one to four such steps.
 
-For the magnets and the sheets of such machines see `axial_array`, `elevation`
-and `lamination.normal` under [Materials](#materials).
+For the magnets of such machines see `axial_array` and `elevation` under
+[Magnets](#magnets), for the sheets `normal` under
+[Laminated iron](#laminated-iron).
 
-### Finished meshes
+### Finished Gmsh meshes (msh)
 
-A finished mesh is given as `msh: machine.msh` (Gmsh format 4.1 or 2.2,
-metres). It needs a physical surface `sliding` (or the name in
+A mesh that you have made in Gmsh yourself is given as `msh: machine.msh`
+instead of `cad`. MagFEM3D reads the Gmsh mesh formats 4.1 (text or binary) and
+2.2 (text only), with lengths in metres. The names of the physical volumes are
+the part names.
+
+The mesh needs a physical surface `sliding` (or the name in
 `sliding_surface: { name: ... }`) whose triangles form the structured sliding
 surface: rings about the z axis with the same number of equally spaced nodes,
 and a triangulation that repeats with every step. The rotor side is
@@ -444,6 +450,8 @@ lists physical surfaces that are symmetry planes (flux normal to them). Where
 the surface meets the axis, its ring is the one node there.
 
 ### Names, coils and torque
+
+#### Names and materials
 
 - Each part (or physical volume) takes the material of its name. The air
   that Gmsh adds is `air`: the `air` material when there is one, else
@@ -456,10 +464,13 @@ the surface meets the axis, its ring is the one node there.
 - The exterior surface is flux-parallel (tangential A = 0), apart from
   `natural` surfaces.
 
-Coils: every material with `jz` (or one named in `flux_linkage`) is a
+#### Coils and conductors
+
+Every material with `jz` (or one named in `flux_linkage`) is a
 winding. Each connected piece of it is a conductor; the current follows the
 conductor's own shape from a conduction problem inside it, so bends, end
-windings and skewed sides need no drawn path. A conductor can be:
+windings and skewed sides need no drawn path (`coil_ends` belongs to the
+`stack` of the section models). A conductor can be:
 
 - `terminals`: it reaches the flux-parallel boundary in exactly two patches,
   such as a bar through the whole model: the current enters through one and
@@ -489,7 +500,9 @@ radius and the axis (`axis: [0, 0, 1]`).
 `fem_report.json` lists each conductor (`coils`: kind, tetrahedra, section,
 mean length, rotor side).
 
-Steps and torque: the turn per step and the initial angle must be whole
+#### Steps and torque
+
+The turn per step and the initial angle must be whole
 steps of the sliding surface (360 / `sectors` degrees). The torque on the
 rotor side is the virtual work of a turn whose weight falls linearly across
 the air gap, with the distance from the sliding surface: from 1 at the
@@ -499,6 +512,8 @@ ramp; it must leave the weight 1 on every rotor part and 0 on every stator
 part. Each step starts from the
 last converged one: the rotor side's edge values turn with it, and its edges
 to the sliding surface start from paths along the surface.
+
+#### Warnings about coarse or badly shaped meshes
 
 A mesh too coarse for the torque warns (`fem_report.json`: `warnings`), the
 first two already with `--mesh-only`:
@@ -515,6 +530,8 @@ first two already with `--mesh-only`:
   0.1 to 3 %.
 
 No warning is no proof: check a result that matters on a finer mesh.
+
+#### Measured accuracy
 
 Measured on a small two-pole test machine: the same model in tetrahedra (its
 prisms split, through `msh`) gives the torque within 1 % of the peak and the
@@ -681,54 +698,75 @@ materials:
   `dmu_r_extrapolation` is 2D only (ignored with a warning). A magnet needs a
   constant `mu_r`.
 - `B-H`: a formula of `$H` (B in T, H in A/m) or a table `[[H...], [B...]]`
-  with H >= 0 for soft iron. A magnet may give its demagnetisation curve
-  instead of `Br` and `mu_r`, read as in 2D: a table with H < 0, or a formula
-  with B != 0 at H = 0 (`bh_type: auto`, the default) or with
-  `bh_type: magnet`. A table through both quadrants with B = 0 at H = 0
-  (a symmetric curve), or any table with `bh_type: soft`, is soft iron (its
-  H >= 0 half). The remanence Br is B at H = 0 (the table's segment
-  across or nearest to H = 0, extended to it), the recoil `mu_r` the slope there (at
-  least 1), and the magnet is the linear one with these values: the curve's
-  knee is not followed. `magnetization` then needs no `Br`; without it the
-  magnet is parallel along x (a warning). `bh_type: soft` reads a formula
-  with B != 0 at H = 0 as soft iron. A table with B != 0 at H = 0 and no
-  H < 0 is an error, as in the 2D FEM. The run logs Br, the recoil `mu_r`
-  and Hcb (where B = 0) and writes them to `fem_report.json`
-  (`demagnetisation_curves`).
+  with H >= 0 for soft iron. A table through both quadrants with B = 0 at
+  H = 0 (a symmetric curve), or any table with `bh_type: soft`, is soft iron
+  (its H >= 0 half), and `bh_type: soft` reads a formula with B != 0 at H = 0
+  as soft iron. A table with B != 0 at H = 0 and no H < 0 is an error, as in
+  the 2D FEM. The demagnetisation curve of a magnet goes here too (see
+  Magnets below).
 - `preset`: merges a `material_presets` entry under the material's own keys.
-- `magnetization`: `Br` (M0 = Br / (mu0 mu_r)) or `Hc`, and the 2D patterns
-  `parallel` (`angle` [deg]), `radial`, `tangential` (`direction`:
-  outward | inward, centre `cx`, `cy`), `halbach_continuous`, `radial_array`,
-  `parallel_array` (`p` poles, `orientation_offset` [deg], `angle`),
-  `polar_anisotropy` (`p`, `R_pc`) and `custom` (`Mx`, `My` of `x`, `y`, `r`,
-  `theta`). With `mesh_3d` magnets may also point along z: `axial`
-  (`direction`: +z | -z), `axial_array` (`p` poles in turn, the first towards
-  `direction` from `orientation_offset` on, for the magnets of an axial gap),
-  `elevation` [deg], which lifts `parallel`, `radial`, `radial_array` and
-  `parallel_array` out of the section towards +z (a reversed pole points the
-  opposite way; `radial_array` with `elevation: 45` for a cone), and `Mz` in
-  `custom`, where `z` is a variable too. The pattern is evaluated at each triangle's
-  (tetrahedron's) centroid with the
-  rotor at angle 0 and turns with the rotor. Coordinates are about the
-  rotation axis: a 2D Cartesian image measures `cx`, `cy` and the custom `x`,
-  `y` from the image corner, so shift them when reusing a 2D file.
+- `magnetization`: the strength and direction of a magnet, see Magnets below.
 - `jz`: the current density [A/m^2] along z, a constant or an expression of
   `$step`, `$rotor_angle` and `$A`. Each material with a `jz` expression, or used in
   `flux_linkage`, is a winding group (a constant `jz: 0` is not).
-- `lamination`: iron of sheets stacked along z with `stacking_factor` kf in
-  (0, 1]. Along z the sheets and the gaps between them are in series,
-  H_z = kf h(B_z) + (1 - kf) B_z / mu0 (h the B-H law or mu_r); in-plane in
-  parallel, B = kf B(H) + (1 - kf) mu0 H. With `in_plane: false` the in-plane
-  law is used as given (it already describes the stack, as a 2D model without
-  a stacking factor assumes) and only the axial law changes. Iron only. With
-  `mesh_3d`, `normal` gives the direction across the sheets: `z` (the
-  default), `radial` for a core wound of tape round the axis, as in many axial
-  machines, or `[nx, ny, nz]` with the rotor at angle 0.
+- `lamination`: iron built of sheets, see Laminated iron below.
 - `calc_force: true`: report the force and torque on the material in
   `Forces/forces.csv` (see Forces below).
 
 An air material has `mu_r: 1` and no B-H curve, magnetisation or winding. A material with a B-H curve is iron; a material with magnetisation is a
 magnet and needs a linear `mu_r`.
+
+### Magnets
+
+`magnetization` takes the strength, `Br` (M0 = Br / (mu0 mu_r)) or `Hc`, and a
+`pattern`:
+
+- As in 2D: `parallel` (`angle` [deg]), `radial`, `tangential` (`direction`:
+  outward | inward, centre `cx`, `cy`), `halbach_continuous`, `radial_array`,
+  `parallel_array` (`p` poles, `orientation_offset` [deg], `angle`),
+  `polar_anisotropy` (`p`, `R_pc`) and `custom` (`Mx`, `My` of `x`, `y`, `r`,
+  `theta`).
+- With `mesh_3d` magnets may also point along z: `axial` (`direction`:
+  +z | -z), `axial_array` (`p` poles in turn, the first towards `direction`
+  from `orientation_offset` on, for the magnets of an axial gap), `elevation`
+  [deg], which lifts `parallel`, `radial`, `radial_array` and
+  `parallel_array` out of the section towards +z (a reversed pole points the
+  opposite way; `radial_array` with `elevation: 45` for a cone), and `Mz` in
+  `custom`, where `z` is a variable too.
+
+The pattern is evaluated at each triangle's (tetrahedron's) centroid with the
+rotor at angle 0 and turns with the rotor.
+
+Positions in a pattern differ from 2D. In 3D the centre `cx`, `cy` (default 0)
+and the variables `x`, `y`, `r` and `theta` of `custom` are measured from the
+rotation axis, also when the section is an image. A Cartesian 2D model measures
+them from the bottom left pixel of its image. To reuse such a 2D file whose
+axis is at (xa, ya), subtract xa from `cx` and ya from `cy`, and rewrite the
+formulas of `custom` for positions about the axis: `(x + xa)` for `x`, `(y + ya)`
+for `y`, `sqrt((x + xa)^2 + (y + ya)^2)` for `r` and `atan2(y + ya, x + xa)`
+for `theta`.
+
+Instead of `Br` and `mu_r` a magnet may give its demagnetisation curve as
+`B-H`, read as in 2D: a table with H < 0, or a formula with B != 0 at H = 0
+(`bh_type: auto`, the default) or with `bh_type: magnet`. The remanence Br is B
+at H = 0 (the table's segment across or nearest to H = 0, extended to it), the
+recoil `mu_r` the slope there (at least 1), and the magnet is the linear one
+with these values: the curve's knee is not followed. `magnetization` then needs
+no `Br`; without `magnetization` the magnet is parallel along x (a warning). The
+run logs Br, the recoil `mu_r` and Hcb (where B = 0) and writes them to
+`fem_report.json` (`demagnetisation_curves`).
+
+### Laminated iron
+
+`lamination` describes iron of sheets stacked along z with `stacking_factor` kf
+in (0, 1]. Along z the sheets and the gaps between them are in series,
+H_z = kf h(B_z) + (1 - kf) B_z / mu0 (h the B-H law or mu_r); in-plane in
+parallel, B = kf B(H) + (1 - kf) mu0 H. With `in_plane: false` the in-plane
+law is used as given (it already describes the stack, as a 2D model without
+a stacking factor assumes) and only the axial law changes. Iron only. With
+`mesh_3d`, `normal` gives the direction across the sheets: `z` (the
+default), `radial` for a core wound of tape round the axis, as in many axial
+machines, or `[nx, ny, nz]` with the rotor at angle 0.
 
 ## Flux linkage
 
