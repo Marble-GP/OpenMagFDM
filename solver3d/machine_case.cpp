@@ -1106,7 +1106,6 @@ MachineCase readMachineCase(const fs::path& yamlPath) {
                 require(std::any_of(parts.begin(), parts.end(), [&](const GmshPart& p) { return p.name == r; }), "mesh_3d.rotor: " + r + " is not in mesh_3d.parts");
         }
         if (c.virtualWork) w.push_back("torque.partition_virtual_work: mesh_3d's torque is always by virtual work");
-        if (c.stepSplits != 3) w.push_back("solver_3d.newton.step_splits is not used with mesh_3d");
         // measured on the test machine split from prisms (gap tetrahedra 0.125 x 0.18 x 5 mm): CG's true residual stops
         // near 5e-10, and a warm start begins some 50 times above the source
         if (c.linear.tolerance < 1e-9)

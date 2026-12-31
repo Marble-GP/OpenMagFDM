@@ -881,7 +881,7 @@ torque:
 
 With `mesh_3d`: the Newton iterations default to 60 unless given (a cold
 start of a whole machine takes more than a section model's), and
-`step_splits` and `partition_virtual_work` are not used. Long thin
+`partition_virtual_work` is not used. Long thin
 tetrahedra in the air gap raise CG's rounding floor: on the test machine the
 true residual stops near 5e-10, and a step that starts from the last one
 begins some 50 times above the source. A linear tolerance below 1e-9 warns
@@ -912,7 +912,7 @@ With `mesh_3d` the folder differs as follows:
   work), `coenergy_J`, `energy_J`, `converged`, `newton_iterations`,
   `cg_iterations`, `residual`, `preconditioner_builds`, `seconds`,
   `gap_rotor_side_Nm`, `gap_stator_side_Nm` (the torque from the part of the ramp
-  on either side of the sliding surface).
+  on either side of the sliding surface), `step_splits`.
 - `Mesh/`: `mesh_check.json` (nodes, tetrahedra, edges, the shape quality
   12 (3V)^(2/3) / the sum of squared edge lengths: smallest, median and the
   count below 0.1; the sliding surface; the air gap where the element size
@@ -967,10 +967,11 @@ A step that does not converge is written with `converged` 0 and the run
 ends with exit code 2. With B-H curves the next step starts from the last
 converged solution, not from that one, and with `warm_start` the step is
 first solved again from the last converged solution in 2, then 4, ...
-substeps (`step_splits` halvings; the rotor angle rounded to whole band
-steps, the currents in between linear); `step_splits` in `torque.csv` is
-the halvings it took. A turn by one band step at fixed currents cannot be
-split: raise `newton.max_iterations` instead.
+substeps (`step_splits` halvings; the rotor angle rounded to whole steps of
+the band or the sliding surface, the currents in between linear);
+`step_splits` in `torque.csv` is the halvings it took. A turn by one such
+step at fixed currents cannot be split, nor can the first step of the run:
+raise `newton.max_iterations` instead.
 
 ## Not in 3D
 

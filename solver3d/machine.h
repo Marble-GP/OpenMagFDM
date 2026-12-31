@@ -87,6 +87,29 @@ struct MachineState {
     int steps = 0;                          // rotor position in band steps (counter-clockwise)
     std::vector<double> phaseCurrentDensity; // per phase [A/m^2]
 };
+// The states on the way from one to another in n parts, the last being the end: rotor steps rounded, current densities
+// linear; states equal to the one before are left out.
+std::vector<MachineState> substeps(const MachineState& from, const MachineState& to, int n);
+// A step that did not converge, again from the last converged state start() in 2, 4, ... substeps, at most maxSplits
+// halvings. solve(state) says whether it converged; each converged substep is the next start(). The step itself is solved
+// last, also when a substep of the last halving fails. The halvings made: 0 when no state lies on the way.
+template <class Start, class Solve>
+int solveInSubsteps(const MachineState& step, int maxSplits, const Start& start, const Solve& solve) {
+    int splits = 0;
+    bool converged = false, last = true; // last: the step itself was solved last
+    while (!converged && splits < maxSplits) {
+        const std::vector<MachineState> way = substeps(start(), step, 1 << (splits + 1));
+        if (way.size() < 2) break;
+        ++splits;
+        for (const MachineState& state : way) {
+            converged = solve(state);
+            last = &state == &way.back();
+            if (!converged) break;
+        }
+    }
+    if (!last) solve(step);
+    return splits;
+}
 
 // Arkkio torque on the rotor from the band: T = 1/(mu0 (r2 - r1)) int r Br Btheta dV over all z layers, the torque on
 // everything inside the band; an outer rotor (BandSpec::outerRotor) takes -T (an outer boundary without torque).

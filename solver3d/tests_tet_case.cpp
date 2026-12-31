@@ -211,7 +211,7 @@ int main(int argc, char** argv) {
             write(dir / "outer.yaml", y);
             check(run(dir / "outer.yaml", dir / "out-outer") == 0 && readJson(dir / "out-outer" / "fem_report.json")["torque"]["outer_rotor"] == true, "an outer rotor runs");
             const auto outer = csv(dir / "out-outer" / "Torque" / "torque.csv");
-            const size_t last = outer.at(0).size() - 1; // gap_rotor_side_Nm, gap_stator_side_Nm
+            const size_t last = outer.at(0).size() - 2; // gap_rotor_side_Nm, gap_stator_side_Nm
             double d = 0; // the sides of the sliding surface change places
             for (const auto& [a, b] : {std::pair{size_t(2), size_t(2)}, std::pair{last - 1, last}, std::pair{last, last - 1}})
                 d = std::max(d, std::abs(outer[0][a] + rows.at(0)[b]) / std::abs(rows[0][b]));
@@ -338,7 +338,7 @@ int main(int argc, char** argv) {
             check(header(dir / "out" / "FluxLinkage" / "flux_linkage.csv") == "step,Phi_A,Phi_B,Phi_C", "flux_linkage.csv columns");
             check(header(dir / "out" / "Torque" / "torque.csv") ==
                       "step,rotor_angle_deg,torque_Nm,coenergy_J,energy_J,converged,newton_iterations,cg_iterations,residual,preconditioner_builds,seconds,"
-                      "gap_rotor_side_Nm,gap_stator_side_Nm",
+                      "gap_rotor_side_Nm,gap_stator_side_Nm,step_splits",
                   "torque.csv columns");
             // the ramp's two halves average to the whole ramp's torque (the sliding surface lies in the gap's middle)
             const auto t0 = csv(dir / "out" / "Torque" / "torque.csv")[0];
@@ -353,6 +353,39 @@ int main(int argc, char** argv) {
             check(run(dir / "out" / ".inputs" / "config.yaml", dir / "out-rerun") == 0 &&
                       csv(dir / "out-rerun" / "Torque" / "torque.csv")[2][2] == rows[2][2],
                   "the snapshot reruns to the same torque");
+        }
+
+        // a step that does not converge: the states on the way, and saturated iron with the current switched on at once.
+        // Newton is limited to 10 iterations (the cold start with weak magnets takes 8, this step 15, each half about 6):
+        // in halves it comes to the torque of a run without the limit
+        {
+            const auto way = substeps({4, {0, 6e6}}, {6, {2e6, 0}}, 4);
+            check(way.size() == 4 && way[0].steps == 5 && way[1].steps == 5 && way[2].steps == 6 && way[3].steps == 6 &&
+                      way[0].phaseCurrentDensity == std::vector<double>({5e5, 4.5e6}) && way[3].phaseCurrentDensity == std::vector<double>({2e6, 0}) &&
+                      substeps({4, {1e6}}, {5, {1e6}}, 2).size() == 1,
+                  "substeps: the turn in whole steps, the currents linear; one step at fixed currents has none on the way", double(way.size()));
+            const auto saturated = [&](int steps, const std::string& density, const std::string& newton) {
+                std::ostringstream y;
+                y << "dimension: 3\n" << kMsh
+                  << "material_presets:\n  pure:\n    B-H: \"($H/(40 + 0.52*$H) + 4*pi*1e-7*$H) * (1.0/(1.0 + exp(-0.1*($H - 40))))\"\n"
+                  << "materials:\n  air: {mu_r: 1}\n  iron: {preset: pure}\n  rotor_iron: {preset: pure}\n"
+                  << "  magnet: {mu_r: 1.05, magnetization: {Br: 0.4, pattern: parallel, angle: 0}}\n";
+                for (const char* name : {"A_pos", "A_neg", "B_pos", "B_neg", "C_pos", "C_neg"})
+                    y << "  coil_" << name << ": {jz: \"" << (name[2] == 'n' ? "-" : "") << (name[0] == 'A' ? "1.0" : "(-0.5)") << "*" << density << "\"}\n";
+                y << "transient: {enabled: true, total_steps: " << steps << "}\n"
+                  << "solver_3d: {linear: {tolerance: 1.0e-9}, newton: " << newton << "}\nexport: {fields: [B]}\n";
+                return y.str();
+            };
+            write(dir / "split.yaml", saturated(2, "5.0e7*$step", "{max_iterations: 10}"));
+            write(dir / "whole.yaml", saturated(1, "5.0e7", "{max_iterations: 60}"));
+            const bool ran = run(dir / "split.yaml", dir / "out-split") == 0 && run(dir / "whole.yaml", dir / "out-whole") == 0;
+            check(ran, "a step in halves converges");
+            if (ran) {
+                const auto halves = csv(dir / "out-split" / "Torque" / "torque.csv").at(1), whole = csv(dir / "out-whole" / "Torque" / "torque.csv").at(0);
+                check(halves.back() == 1 && halves.at(6) > 10 && readJson(dir / "out-split" / "fem_report.json")["steps"]["split"] == 1,
+                      "torque.csv and fem_report: one halving, the iterations of all its solves", halves[6]);
+                check(std::abs(halves[2] / whole.at(2) - 1) < 1e-5, "in halves: the torque of the step itself", halves[2] / whole[2] - 1, 1e-5);
+            }
         }
 
         // the size estimate and its limit (an estimate above it stops before the solve; --mesh-only warns)

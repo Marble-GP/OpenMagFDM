@@ -286,56 +286,45 @@ void QuasiStaticMachine::setupRings() {
     }
 }
 
-// A step that does not converge is solved again from the last converged solution in 2, 4, ... substeps
-// (MachineModel::stepSplits), each converged substep the next start; the requested state is solved last, so mesh() and
-// field() are its.
-MachineSolution QuasiStaticMachine::solve(const MachineState& state, bool warmStart) {
-    const auto begin = std::chrono::steady_clock::now();
-    MachineSolution out = solveStep(state, warmStart);
-    int iterations = out.iterations, newton = out.newtonIterations, builds = out.preconditionerBuilds, splits = 0;
-    const auto add = [&](const MachineSolution& r) {
-        iterations += r.iterations;
-        newton += r.newtonIterations;
-        builds += r.preconditionerBuilds;
-    };
+std::vector<MachineState> substeps(const MachineState& from, const MachineState& to, int n) {
     const auto same = [](const MachineState& x, const MachineState& y) {
         return x.steps == y.steps && x.phaseCurrentDensity == y.phaseCurrentDensity;
     };
-    bool requested = true; // the last solve was the requested state
-    while (!out.converged && warmStart && last_->nonlinear && start_ && splits < model_.stepSplits) {
-        // the substeps from the start to the requested state, each distinct from the one before
-        const MachineState from = start_->state;
-        const int n = 1 << (splits + 1);
-        std::vector<MachineState> sub;
-        for (int i = 1; i <= n; ++i) {
-            const double f = double(i) / n;
-            MachineState x = state;
-            if (i < n) {
-                x.steps = from.steps + int(std::lround(f * (state.steps - from.steps)));
-                for (size_t k = 0; k < x.phaseCurrentDensity.size(); ++k) {
-                    const double j0 = k < from.phaseCurrentDensity.size() ? from.phaseCurrentDensity[k] : 0;
-                    x.phaseCurrentDensity[k] = j0 + f * (state.phaseCurrentDensity[k] - j0);
-                }
+    std::vector<MachineState> way;
+    for (int i = 1; i <= n; ++i) {
+        const double f = double(i) / n;
+        MachineState x = to;
+        if (i < n) {
+            x.steps = from.steps + int(std::lround(f * (to.steps - from.steps)));
+            for (size_t k = 0; k < x.phaseCurrentDensity.size(); ++k) {
+                const double j0 = k < from.phaseCurrentDensity.size() ? from.phaseCurrentDensity[k] : 0;
+                x.phaseCurrentDensity[k] = j0 + f * (to.phaseCurrentDensity[k] - j0);
             }
-            if (!same(x, from) && (sub.empty() || !same(x, sub.back()))) sub.push_back(std::move(x));
         }
-        if (sub.size() < 2) break; // no state between the start and the requested one
-        ++splits;                  // a halving counts only when its substeps are solved
-        for (const MachineState& x : sub) {
+        if (!same(x, from) && (way.empty() || !same(x, way.back()))) way.push_back(std::move(x));
+    }
+    return way;
+}
+
+// A step that does not converge is solved again from the last converged solution (MachineModel::stepSplits); the
+// requested state is solved last, so mesh() and field() are its.
+MachineSolution QuasiStaticMachine::solve(const MachineState& state, bool warmStart) {
+    const auto begin = std::chrono::steady_clock::now();
+    MachineSolution out = solveStep(state, warmStart);
+    if (!out.converged && warmStart && last_->nonlinear && start_) {
+        int iterations = out.iterations, newton = out.newtonIterations, builds = out.preconditionerBuilds;
+        const int splits = solveInSubsteps(state, model_.stepSplits, [&] { return start_->state; }, [&](const MachineState& x) {
             out = solveStep(x, true);
-            add(out);
-            requested = &x == &sub.back();
-            if (!out.converged) break;
-        }
+            iterations += out.iterations;
+            newton += out.newtonIterations;
+            builds += out.preconditionerBuilds;
+            return out.converged;
+        });
+        out.iterations = iterations;
+        out.newtonIterations = newton;
+        out.preconditionerBuilds = builds;
+        out.splits = splits;
     }
-    if (!requested) { // a substep failed at the last halving: the requested state from the last converged one
-        out = solveStep(state, true);
-        add(out);
-    }
-    out.iterations = iterations;
-    out.newtonIterations = newton;
-    out.preconditionerBuilds = builds;
-    out.splits = splits;
     out.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - begin).count();
     return out;
 }

@@ -489,7 +489,7 @@ int runTetCase(const MachineCase& c, const fs::path& output, bool meshOnly, Json
     fs::create_directories(output / "Torque");
     std::ofstream torque = csvFile(output / "Torque" / "torque.csv");
     torque << "step,rotor_angle_deg,torque_Nm,coenergy_J,energy_J,converged,newton_iterations,cg_iterations,residual,preconditioner_builds,seconds,"
-              "gap_rotor_side_Nm,gap_stator_side_Nm\n";
+              "gap_rotor_side_Nm,gap_stator_side_Nm,step_splits\n";
     std::ofstream flux, windings;
     if (!c.flux.empty() || !groups.empty()) {
         fs::create_directories(output / "FluxLinkage");
@@ -510,17 +510,21 @@ int runTetCase(const MachineCase& c, const fs::path& output, bool meshOnly, Json
     if (c.fields) fs::create_directories(output / "Fields");
 
     bool allConverged = true;
-    int solved = 0, convergedSteps = 0, maxNewton = 0, maxCg = 0;
+    int solved = 0, convergedSteps = 0, splitSteps = 0, maxNewton = 0, maxCg = 0;
     double maxResidual = 0, maxTorque = 0, maxSpread = 0, maxPressure = 0;
-    std::vector<double> previous;
+    std::vector<double> previous; // the last converged solution, on previousEdges and at previousState
     std::vector<std::array<int, 2>> previousEdges;
-    int previousSteps = 0;
-    for (int step = 0; step < c.totalSteps; ++step) {
-        const auto stepStart = Clock::now();
-        const int s = first + step * perStep;
+    MachineState previousState;
+    // the mesh and the model of a state (phaseCurrentDensity: of the winding groups) and its solution
+    TetMesh turned;
+    TetModel mk;
+    TetResult r;
+    const auto solveState = [&](const MachineState& state) {
+        const int s = state.steps;
+        const std::vector<double>& jz = state.phaseCurrentDensity;
         const double angle = s * dphi, ca = std::cos(angle), sa = std::sin(angle);
-        const TetMesh turned = rotatedMesh(machine, s);
-        TetModel mk = base;
+        turned = rotatedMesh(machine, s);
+        mk = base;
         mk.mesh = &turned;
         if (anyM) {
             mk.magnetization = M0;
@@ -530,14 +534,10 @@ int runTetCase(const MachineCase& c, const fs::path& output, bool meshOnly, Json
         if (sheetsTurn)
             for (size_t t = 0; t < T; ++t)
                 if (machine.rotorTet[t]) mk.laminationNormal[t] = turn(base.laminationNormal[t], ca, sa);
-        std::vector<double> jz(groups.size(), 0.0);
         if (!groups.empty()) {
             mk.current.assign(T, Vec{0, 0, 0});
             mk.windings.assign(groups.size(), {});
             for (size_t k = 0; k < groups.size(); ++k) {
-                const CaseMaterial& cm = c.materials[size_t(groups[k])];
-                jz[k] = c.expressions.value(cm.jz.empty() ? "0" : cm.jz, {{"step", step}, {"rotor_angle", angle}, {"A", materialArea[size_t(groups[k])]}},
-                                            "materials." + cm.name + ".jz");
                 for (const CaseCoil& coil : coils[size_t(groups[k])]) {
                     const Conductor& cd = coil.conductor;
                     for (size_t i = 0; i < cd.tets.size(); ++i) {
@@ -561,7 +561,7 @@ int runTetCase(const MachineCase& c, const fs::path& output, bool meshOnly, Json
         // alone leave the gauge's part on the surface unmatched: hundreds of tesla in the rotor's gap tetrahedra.)
         std::vector<double> initial;
         if (c.warmStart && !previous.empty()) {
-            const int ds = s - previousSteps;
+            const int ds = s - previousState.steps;
             std::unordered_map<uint64_t, double> old;
             old.reserve(previousEdges.size());
             for (size_t e = 0; e < previousEdges.size(); ++e) old.emplace(uint64_t(previousEdges[e][0]) * N + uint64_t(previousEdges[e][1]), previous[e]);
@@ -588,7 +588,40 @@ int runTetCase(const MachineCase& c, const fs::path& output, bool meshOnly, Json
             }
             mk.initial = &initial;
         }
-        const TetResult r = solveTet(mk, linear, newton);
+        r = solveTet(mk, linear, newton);
+        mk.initial = nullptr;
+        if (r.converged) { // the next solve starts from it
+            previous = r.a;
+            previousEdges = turned.edges;
+            previousState = state;
+        }
+    };
+    for (int step = 0; step < c.totalSteps; ++step) {
+        const auto stepStart = Clock::now();
+        MachineState state{first + step * perStep, std::vector<double>(groups.size(), 0.0)};
+        const double angle = state.steps * dphi;
+        for (size_t k = 0; k < groups.size(); ++k) {
+            const CaseMaterial& cm = c.materials[size_t(groups[k])];
+            state.phaseCurrentDensity[k] =
+                c.expressions.value(cm.jz.empty() ? "0" : cm.jz, {{"step", step}, {"rotor_angle", angle}, {"A", materialArea[size_t(groups[k])]}},
+                                    "materials." + cm.name + ".jz");
+        }
+        solveState(state);
+        int splits = 0;
+        if (!r.converged && c.warmStart && nonlinear && !previous.empty()) {
+            int newtonIterations = r.newtonIterations, iterations = r.iterations, builds = r.preconditionerBuilds;
+            splits = solveInSubsteps(state, c.stepSplits, [&] { return previousState; }, [&](const MachineState& x) {
+                solveState(x);
+                newtonIterations += r.newtonIterations;
+                iterations += r.iterations;
+                builds += r.preconditionerBuilds;
+                return r.converged;
+            });
+            r.newtonIterations = newtonIterations;
+            r.iterations = iterations;
+            r.preconditionerBuilds = builds;
+            splitSteps += splits > 0 ? 1 : 0;
+        }
         const double tq = virtualWorkTorque(mk, r.B, psi);
         const bool spread = !psiRotor.empty();
         const double rotorSide = spread ? virtualWorkTorque(mk, r.B, psiRotor) : tq, statorSide = spread ? virtualWorkTorque(mk, r.B, psiStator) : tq;
@@ -611,7 +644,7 @@ int runTetCase(const MachineCase& c, const fs::path& output, bool meshOnly, Json
         maxResidual = std::max(maxResidual, residual);
         const double stepSeconds = since(stepStart);
         torque << step << ',' << angle * 180 / kPi << ',' << tq << ',' << r.coenergy << ',' << r.energy << ',' << (r.converged ? 1 : 0) << ','
-               << r.newtonIterations << ',' << r.iterations << ',' << residual << ',' << r.preconditionerBuilds << ',' << stepSeconds << ',' << rotorSide << ',' << statorSide << '\n'
+               << r.newtonIterations << ',' << r.iterations << ',' << residual << ',' << r.preconditionerBuilds << ',' << stepSeconds << ',' << rotorSide << ',' << statorSide << ',' << splits << '\n'
                << std::flush;
         if (!tetBody.empty()) forces.write(step, angle, tetBodyForces(mk, r.B, tetBody, tetKind, int(forces.names.size())));
         if (flux.is_open() || windings.is_open()) {
@@ -630,7 +663,7 @@ int runTetCase(const MachineCase& c, const fs::path& output, bool meshOnly, Json
             }
             if (windings.is_open()) {
                 windings << step;
-                for (double j : jz) windings << ',' << j;
+                for (double j : state.phaseCurrentDensity) windings << ',' << j;
                 for (int mi : groups) windings << ',' << psiSum[size_t(mi)];
                 windings << '\n' << std::flush;
             }
@@ -687,13 +720,8 @@ int runTetCase(const MachineCase& c, const fs::path& output, bool meshOnly, Json
             writeTetVtu(output / "Fields" / name, turned, vectors, scalars);
         }
         log << "step " << step + 1 << "/" << c.totalSteps << ": rotor " << angle * 180 / kPi << " deg, torque " << tq << " N*m"
-            << (r.converged ? "" : " NOT converged") << ", " << (nonlinear ? "Newton " + std::to_string(r.newtonIterations) + ", " : "") << "CG " << r.iterations
+            << (r.converged ? "" : " NOT converged") << (splits ? ", step halved " + std::to_string(splits) + "x" : "") << ", " << (nonlinear ? "Newton " + std::to_string(r.newtonIterations) + ", " : "") << "CG " << r.iterations
             << ", " << stepSeconds << " s\n";
-        if (r.converged) { // the next step starts from the last converged solution
-            previous = r.a;
-            previousEdges = turned.edges;
-            previousSteps = s;
-        }
     }
     // the spread against the largest torque, or 1 % of the pressure's when the steps hold no torque to speak of
     const double scale = std::max(maxTorque, kIdleTorque * maxPressure);
@@ -708,6 +736,7 @@ int runTetCase(const MachineCase& c, const fs::path& output, bool meshOnly, Json
     report["steps"] = {{"total", c.totalSteps},
                        {"solved", solved},
                        {"converged", convergedSteps},
+                       {"split", splitSteps},
                        {"sliding_steps_per_step", perStep},
                        {"initial_angle_deg", first * 360.0 / S},
                        {"step_angle_deg", perStep * 360.0 / S},
