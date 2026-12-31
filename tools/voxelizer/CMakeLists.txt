@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(OpenMagVoxelizer VERSION 2.0.0 LANGUAGES CXX)
+project(OpenMagVoxelizer VERSION 2.1.0 LANGUAGES CXX)
 
 include(CTest)
 # Standalone build: no dependency on the 2D solver, OpenCV, or VTK.

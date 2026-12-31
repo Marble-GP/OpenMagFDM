@@ -9,8 +9,17 @@ provides configuration editing, image preprocessing and result visualization.
 It supports nonlinear B-H materials, permanent magnets, and transient analyses with
 prescribed motion.
 
-**Latest release: v2.0.0** · [Release notes](docs/releases/RELEASE_NOTES_v2.0.0.md) ·
+**Latest release: v2.1.0** · [Release notes](docs/releases/RELEASE_NOTES_v2.1.0.md) ·
 [Changelog](CHANGELOG.md) · [Documentation](docs/README.md)
+
+## v2.1.0
+
+Permanent magnets in 2D models now keep their magnetisation as they move, in every
+pattern, and `halbach_continuous` gives a field of `p` poles, inside or outside the
+ring. **Some results of earlier versions are wrong and must be run again;** the release
+notes list the cases. The WebUI shows the forces on the parts of a 3D result, and its
+plots of polar results are corrected.
+See the [v2.1.0 release notes](docs/releases/RELEASE_NOTES_v2.1.0.md).
 
 ## v2.0.0
 

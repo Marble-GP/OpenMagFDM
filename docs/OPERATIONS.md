@@ -1,6 +1,6 @@
 # Server operations
 
-The release baseline is v2.0.0.
+The release baseline is v2.1.0.
 See [CLI](CLI.md), [REST API](REST_API.md) and [MCP](MCP_INTEGRATION.md).
 
 ## Installation and startup

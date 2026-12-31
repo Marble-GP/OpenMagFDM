@@ -2,7 +2,7 @@
 
 All notable user-facing changes are summarized here.
 
-## Unreleased
+## 2.1.0
 
 - 2D models with moving magnets, FDM and FEM: the magnetisation now moves and turns with
   the magnet in every pattern. **Results of v2.0.0 and earlier are wrong from the second
@@ -19,7 +19,7 @@ All notable user-facing changes are summarized here.
     `parallel`): the pattern stayed in place while the magnet moved through it.
 
   Static analyses, full turns with `radial`, `radial_array` or `parallel_array` about the
-  axis, and the 3D solver are not affected.
+  axis, and the 3D solver are not affected by this.
 - `halbach_continuous`, 2D and 3D: the field now has `p` poles, as the manual says; before
   it had `p - 2` (none at all for `p: 2`). **Results of models with this pattern change;
   run them again.** The new key `field_side: inside | outside` chooses the side of the ring
@@ -29,7 +29,8 @@ All notable user-facing changes are summarized here.
 - WebUI: the preview of `polar_anisotropy` on the image drew its arrows for a pitch circle
   1.6 times too large.
 - `polar_domain.theta_offset` also turns the positions of `radial`, `tangential`,
-  `halbach_continuous` and `custom`. The bands of `domain_decomposition` and the
+  `halbach_continuous` and `custom`. **Results with such a pattern and an offset other
+  than 0 change, also static ones.** The bands of `domain_decomposition` and the
   magnetisation preview in the WebUI follow it too.
 - WebUI: the page 3D View shows the forces and torques on the `calc_force` parts for the
   step shown, and each of them over the steps. The assistant and MCP get their mean and
@@ -45,6 +46,9 @@ All notable user-facing changes are summarized here.
   since v1.7.1. In polar results the profile is drawn over the length in the machine and
   gives the radial and the circumferential components.
 - WebUI: field lines and the two plots above no longer need a saved input image.
+- 3D, whole models (`mesh_3d`): a step that does not converge is solved again in substeps,
+  as in the section models (`solver_3d.newton.step_splits`). `Torque/torque.csv` has the
+  new last column `step_splits`.
 - Manuals: where the positions in a magnetisation pattern are measured from in 2D and
   in 3D, and how to reuse a 2D file with such magnets in 3D; what `fem_max_spacing` is
   for, and that the mesh keys of the 2D FEM need `engine: fem`. Long sections are split

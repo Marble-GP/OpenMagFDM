@@ -1,6 +1,6 @@
 # MCP integration
 
-This manual covers the local integration shipped with v2.0.0. Agents access a
+This manual covers the local integration shipped with v2.1.0. Agents access a
 fixed workspace and perform explicitly permitted operations. See [REST API](REST_API.md)
 for ordinary HTTP clients.
 
