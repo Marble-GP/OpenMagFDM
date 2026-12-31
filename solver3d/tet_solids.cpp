@@ -1,4 +1,5 @@
 #include "tet_parts.h"
+#include "case_loss.h"
 #include "tet_force.h"
 #include <algorithm>
 #include <chrono>
@@ -289,6 +290,21 @@ int runTetSolids(const MachineCase& c, const fs::path& output, bool meshOnly, Js
     TetLinkages linkages;
     linkages.open(c, parts, output);
     if (c.fields) fs::create_directories(output / "Fields");
+    // the iron loss of the first mesh's tetrahedra. On the meshes of other positions they are points that moved with their
+    // parts (TetFluxSampler); then also on the first mesh, or the way of taking the flux density would change with the step
+    CaseIronLoss ironLoss;
+    TetMesh firstMesh;
+    std::vector<int> firstMaterial;
+    std::vector<Vec> sheets; // the normal of laminated iron
+    const std::vector<Vec> firstOffset = offsets(placements[0]);
+    bool remeshed = false;
+    for (const Placement& p : placements) remeshed = remeshed || !same(p, placements[0]);
+    if (c.ironLoss) {
+        ironLoss.open(c, parts.material, [&](size_t t) { return parts.mesh().volume(t); }, log);
+        firstMesh = parts.mesh();
+        firstMaterial = parts.material;
+        sheets = parts.model.laminationNormal;
+    }
 
     const MagnetoOptions linear = tetLinearOptions(c);
     const NewtonOptions newton = tetNewtonOptions(c);
@@ -349,12 +365,36 @@ int runTetSolids(const MachineCase& c, const fs::path& output, bool meshOnly, Js
         steps << '\n' << std::flush;
         if (!parts.body.empty()) forces.write(step, 0, tetBodyForces(mk, r.B, parts.body, parts.kind, int(forces.names.size())));
         linkages.write(c, parts, step, state.phaseCurrentDensity, r.linkage);
+        if (ironLoss.records(step)) {
+            if (!remeshed) {
+                ironLoss.record(step, [&](size_t t, Vec& b, Vec& normal) {
+                    b = r.B[t];
+                    if (!sheets.empty()) normal = sheets[t];
+                    return true;
+                });
+            } else {
+                std::vector<uint8_t> wanted(c.materials.size());
+                for (size_t mi = 0; mi < wanted.size(); ++mi) wanted[mi] = c.materials[mi].loss.has_value();
+                const TetFluxSampler sampler(parts.mesh(), parts.material, wanted, r.B);
+                const std::vector<Vec> offset = offsets(placements[size_t(step)]);
+                ironLoss.record(step, [&](size_t t, Vec& b, Vec& normal) {
+                    const size_t mi = size_t(firstMaterial[t]);
+                    if (!sheets.empty()) normal = sheets[t];
+                    Vec at = firstMesh.centroid(t);
+                    for (size_t i = 0; i < 3; ++i) at[i] += offset[mi][i] - firstOffset[mi][i];
+                    return sampler.at(at, int(mi), b);
+                });
+            }
+        }
         if (c.fields && step % c.fieldEvery == 0) writeTetFields(c, parts, output, step, parts.mesh(), mk, r);
         log << "step " << step + 1 << "/" << c.totalSteps << ": ";
         for (size_t k = 0; k < ts.slides.size(); ++k) log << ts.slides[k].name << " at " << millimetres(placements[size_t(step)].slides[k]) << ", ";
         log << "co-energy " << r.coenergy << " J" << (r.converged ? "" : " NOT converged") << (splits ? ", step halved " + std::to_string(splits) + "x" : "") << ", "
             << (parts.nonlinear ? "Newton " + std::to_string(r.newtonIterations) + ", " : "") << "CG " << r.iterations << ", " << seconds << " s\n";
     }
+    ironLoss.finish(output, 1, report, log, [&](const fs::path& file, const CaseIronLoss::Densities& densities) {
+        writeTetLosses(firstMaterial, firstMesh, file, densities);
+    });
     std::error_code ec;
     fs::remove_all(stepDir, ec); // the last step's mesh: every step's field file has its own
     if (meshes > 1) report["motion"].update({{"meshes", meshes}, {"mesh_seconds", meshSeconds}, {"most_tetrahedra", mostTetrahedra}});

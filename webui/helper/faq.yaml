@@ -42,6 +42,18 @@
 - section: CONFIGURATION / Transient motion
   ja: [スライドした端からはみ出した部分はどうなりますか?, 'wrap_mode で決まります。auto、periodic、antiperiodic、vacuum(真空で埋める)から選びます。']
   en: [What happens to content that slides out at the edge?, 'wrap_mode decides: auto, periodic, antiperiodic or vacuum.']
+- section: CONFIGURATION / Period and steps of the iron loss
+  ja: [鉄損を求めるとき、過渡解析は何度分・何ステップ回せばよいですか?, 'ちょうど 1 周期分です。固定子は電気角 1 周期、回転子はスロットも同じ位置に戻る 360 / gcd(スロット数, 極対数) 度です。周期の始点と終点を重ねて数えず、60 ステップなら 1 周期を 60 等分します。']
+  en: ['How far and in how many steps must the machine turn for the iron loss?', 'Exactly one period: one electrical period for a stator, 360 / gcd(slots, pole pairs) degrees for a rotor, where the slots lie as before too. The first step of the next period does not belong to it: 60 steps divide the period by 60.']
+- section: CONFIGURATION / Iron loss
+  ja: [電磁鋼板の損失が W/kg で分かっているときは?, 'materials.<名前>.iron_loss に unit: W/kg と density [kg/m3] を書きます。c1、c2、k は周波数の違う 2 本の損失曲線から決められます。B が一定なら、損失 / f は f に対する直線になり、切片が c1 B^k、傾きが c2 B^2 です。']
+  en: ['The loss of my sheet is given in W/kg. How do I enter it?', 'Give unit: W/kg and density [kg/m3] in materials.<name>.iron_loss. Two loss curves at different frequencies give c1, c2 and k: at a constant B, loss / f is a straight line over f that starts at c1 B^k and has the slope c2 B^2.']
+- section: CONFIGURATION / Steps, mesh and harmonics of the iron loss
+  ja: [渦電流損が高い次数の高調波ばかりで大きくなるのはなぜですか?, '画素単位の移動や粗いメッシュが、実際にはない高調波を作るためです。渦電流損は周波数の 2 乗で効きます。IronLoss/harmonics.csv を見て iron_loss.max_harmonic で打ち切り、ステップとメッシュを細かくします。']
+  en: ['Why does the eddy-current loss come mostly from high harmonics?', 'Movement by whole pixels and coarse meshes make harmonics that the real field does not have, and this term grows with the square of the frequency. Look at IronLoss/harmonics.csv, cut them off with iron_loss.max_harmonic, and use finer steps and meshes.']
+- section: CONFIGURATION / Result files of the iron loss
+  ja: [鉄損の結果はどこで見られますか?, '結果フォルダーの IronLoss/ にある iron_loss.csv(材料ごと)、harmonics.csv(次数ごと)、損失密度の分布です。WebUI では Results の「Over one period」と 3D View の「Iron loss」に出ます。2D の値は奥行き 1 m あたりなので、積厚を掛けます。']
+  en: ['Where do I find the iron loss of a result?', 'In IronLoss/ of the result: iron_loss.csv (by material), harmonics.csv (by harmonic) and the map of the density. The WebUI shows them on Results under "Over one period" and in the panel "Iron loss" of the 3D View. 2D values are per metre of depth: multiply them by the stack length.']
 - section: CONFIGURATION / Windows CPU use
   ja: [2D の計算を速くするには何をすればよいですか?, '長い掃引には parallel_chunks: 2~4 が有効です。スレッド数を物理コア数より増やしても、メモリ帯域で頭打ちになり、ほとんど速くなりません。']
   en: [How can I make 2D runs faster?, 'For long sweeps use parallel_chunks 2 to 4. More threads than physical cores hardly help, because memory bandwidth is the limit.']
@@ -109,8 +121,8 @@
   ja: [3D の非線形計算が収束しないときは?, 'solver_3d.newton の max_iterations を増やします。warm_start が有効なら、収束しないステップは step_splits の回数まで分割して解き直されます。']
   en: [What helps when a nonlinear 3D step does not converge?, 'Raise max_iterations in solver_3d.newton. With warm_start such a step is solved again in substeps, up to step_splits halvings.']
 - section: CONFIGURATION_3D / Results folder
-  ja: [3D の結果フォルダーには何が入りますか?, 'fem_report.json(要約と警告)、Torque/、Forces/、FluxLinkage/ の CSV、Fields/ の .vtu(磁界)、Mesh/ です。.vtu は ParaView でも開けます。']
-  en: [What is in the folder of a 3D result?, 'fem_report.json (summary and warnings), CSV files in Torque/, Forces/ and FluxLinkage/, the fields as .vtu in Fields/, and Mesh/. ParaView opens .vtu files.']
+  ja: [3D の結果フォルダーには何が入りますか?, 'fem_report.json(要約と警告)、Torque/、Forces/、FluxLinkage/、IronLoss/ の CSV、Fields/ の .vtu(磁界)、Mesh/ です。.vtu は ParaView でも開けます。']
+  en: [What is in the folder of a 3D result?, 'fem_report.json (summary and warnings), CSV files in Torque/, Forces/, FluxLinkage/ and IronLoss/, the fields as .vtu in Fields/, and Mesh/. ParaView opens .vtu files.']
 - section: OPERATIONS / Installation and startup
   ja: [インストールに必要な環境は?, 'Windows 版ソルバーは AVX2 対応の CPU、Linux 版は x86_64 が必要です。配布版の WebUI は Node を内蔵しています。ソースから動かす場合は Node.js 24.22.1 を使います。']
   en: [What are the system requirements?, 'AVX2 for the Windows solver, x86_64 on Linux. The packaged WebUI embeds Node; from source use Node.js 24.22.1.']

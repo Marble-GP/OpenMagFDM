@@ -2,7 +2,9 @@
 #include <algorithm>
 #include <fstream>
 #include <iosfwd>
+#include <optional>
 #include <set>
+#include "IronLoss.h"
 #include "gmsh_machine.h"
 #include "machine.h"
 #include "section_image.h"
@@ -51,6 +53,7 @@ struct CaseMaterial {
     enum class Sheets { Flat, Radial } sheets = Sheets::Flat;
     Vec sheetNormal{0, 0, 1};
     bool calcForce = false;      // report the force on this material (Forces/forces.csv)
+    std::optional<IronLossLaw> loss; // iron_loss: its coefficients
     bool air() const { return mur == 1 && !bh && !magnetization && !winding; }
 };
 
@@ -170,6 +173,7 @@ struct MachineCase {
     int initialBandSteps = 0;
     bool virtualWork = false;
     std::vector<FluxEntry> flux;
+    std::optional<IronLossSettings> ironLoss; // iron_loss: the period of a run with more than one step (case_loss.h)
     bool fields = true;
     // the arrays of Fields/step_NNNN.vtu besides B and B_magnitude (export.fields as a list, else the 2D
     // transient.export_fields); H also writes H_magnitude

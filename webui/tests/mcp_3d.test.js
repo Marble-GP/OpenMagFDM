@@ -277,6 +277,7 @@ test('a 3D result: summary, pictures, values and a mesh-only run', async t => {
     assert.deepEqual([summary.torque.mean_Nm, summary.torque.peak_to_peak_Nm, summary.torque.not_converged_steps], [.5, 2, [1]]);
     assert.deepEqual(summary.forces.bodies.map(b => [b.body, b.steps, b.mean_force_N[0], b.peak_to_peak_force_N[0], b.mean_torque_Nm[2], b.peak_to_peak_torque_Nm[2]]), [['magnet', 2, 2, 2, .5, 3], ['_other', 2, -2, 2, -.5, 3]]);
     assert.equal(summary.motion, null);
+    assert.equal(summary.iron_loss, null);
     assert.deepEqual(summary.warnings, ['3D: some steps did not converge; their results are diagnostic.', `3D: coarse mesh in results${path.sep}run`]);
     const slice = await f.call('result_field3d_slice', { id, field: 'material' });
     assert.deepEqual([slice.step, slice.file, slice.materials[0].rgb], [1, `${id}/Fields/step_0001.vtu`, [9, 8, 7]]);
@@ -286,6 +287,19 @@ test('a 3D result: summary, pictures, values and a mesh-only run', async t => {
     const circle = await f.call('result_field3d_sample', { id, step: 0, circle: { radius: .5, z: .5, count: 3, start_deg: 15, span_deg: 90 } });
     assert.deepEqual([circle.columns[0], circle.rows.map(row => row[0]), circle.outside], ['theta_deg', [15, 45, 75], 0]);
     for (const wrong of [{}, { points: [[0, 0, 0]], circle: { radius: 1, z: 0 } }]) await assert.rejects(f.call('result_field3d_sample', { id, ...wrong }), { code: 'INVALID_INPUT' });
+
+    // the iron loss belongs to the run: its own file on the mesh of the first step
+    await assert.rejects(f.call('result_field3d_slice', { id, field: 'loss_density' }), { code: 'NOT_FOUND', message: /no iron loss/ });
+    const row = { hysteresis: 1, eddy: 2, total: 3 };
+    await write('IronLoss/iron_loss.json', JSON.stringify({ period_s: .02, steps: 2, unit: 'W', materials: [{ material: 'iron', ...row }], total: row, warnings: ['kept in the report'] }));
+    await write('IronLoss/density.vtu', vtu(BOX, WEDGES, [['loss_density', 'Float64', 1, [7, 7, 0, 0]], ['material', 'Int32', 1, [1, 1, 2, 2]]]));
+    const lossy = await f.call('result_summary', { id });
+    assert.deepEqual([lossy.iron_loss.file, lossy.iron_loss.total, lossy.iron_loss.materials[0].material], [`${id}/IronLoss/iron_loss.json`, row, 'iron']);
+    assert.deepEqual(lossy.warnings, summary.warnings, 'its warnings are those of the report');
+    const loss = await f.call('result_field3d_slice', { id, field: 'loss_density', step: 1 });
+    assert.deepEqual([loss.step, loss.file, loss.materials.map(m => m.max)], [null, `${id}/IronLoss/density.vtu`, [7, 0]]);
+    assert.deepEqual((await f.call('result_field3d_sample', { id, fields: ['loss_density'], points: [[.5, .25, .5]] })).rows[0].slice(3), ['iron', 7]);
+    await assert.rejects(f.call('result_field3d_sample', { id, fields: ['B', 'loss_density'], points: [[0, 0, 0]] }), { code: 'INVALID_INPUT', message: /ask for it alone/ });
 
     // a model without a rotor: its steps in place of the torque
     await fs.rename(path.join(f.base, 'outputs', 'user_a', 'run', 'Torque'), path.join(f.temp, 'Torque'));

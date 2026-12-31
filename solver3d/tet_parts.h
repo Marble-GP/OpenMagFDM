@@ -75,6 +75,10 @@ private:
 // Fields/step_NNNN.vtu with the case's field arrays
 void writeTetFields(const MachineCase& c, const TetParts& p, const fs::path& output, int step, const TetMesh& mesh, const TetModel& model, const TetResult& r);
 
+// The losses per tetrahedron (CaseIronLoss::finish) on a mesh, with its materials
+void writeTetLosses(const std::vector<int>& material, const TetMesh& mesh, const fs::path& file,
+                    std::vector<std::pair<std::string, const std::vector<double>*>> densities);
+
 // The run of a model without a rotor (tet_solids.cpp).
 int runTetSolids(const MachineCase& c, const fs::path& output, bool meshOnly, Json& report, std::ostream& log);
 } // namespace omfdm::d3

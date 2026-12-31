@@ -8,8 +8,8 @@ import { arrived, Loading } from './loading.js';
 import { Stopped, Viewer } from './viewer.js';
 
 const el = id => document.getElementById(`view3d${id}`);
-const UNITS = { B: 'T', B_magnitude: 'T', H: 'A/m', A: 'Wb/m', J: 'A/m²', M: 'A/m', mu_r: '', energy_density: 'J/m³' };
-const NAMES = { B: 'flux density B', B_magnitude: 'flux density |B|', H: 'field strength H', A: 'vector potential A', J: 'current density J', M: 'magnetization M', mu_r: 'relative permeability', energy_density: 'energy density' };
+const UNITS = { B: 'T', B_magnitude: 'T', H: 'A/m', A: 'Wb/m', J: 'A/m²', M: 'A/m', mu_r: '', energy_density: 'J/m³', loss_density: 'W/m³' };
+const NAMES = { B: 'flux density B', B_magnitude: 'flux density |B|', H: 'field strength H', A: 'vector potential A', J: 'current density J', M: 'magnetization M', mu_r: 'relative permeability', energy_density: 'energy density', loss_density: 'iron loss density' };
 const METRICS = { shape: ['element shape', 'shape below', .2, ''], aspect: ['longest / shortest edge', 'edge ratio above', 10, ''], size: ['element size', 'size below', null, 'mm'] };
 const AIR = [214, 224, 230];
 // name, unit, the row's vector and its component
@@ -297,7 +297,7 @@ function describe(element) {
 // ---- the run ----
 function showRun() {
     const report = info?.report;
-    el('Run').hidden = !info; el('Forces').hidden = !info?.forces.length;
+    el('Run').hidden = !info; el('Forces').hidden = !info?.forces.length; el('Loss').hidden = !info?.ironLoss;
     if (!info) return;
     const states = { ok: 'finished', mesh_only: 'mesh only, no fields', not_converged: 'some steps did not converge', error: 'failed' };
     data(el('RunData'), [
@@ -311,6 +311,13 @@ function showRun() {
     if (info.torque.length) stepChart(el('Torque'), { name: 'Torque', unit: 'N·m' }, info.torque.map(({ torque, ...row }) => ({ ...row, value: torque })), step, at => void goTo(at));
     else stepChart(el('Torque'), { name: 'Co-energy', unit: 'J' }, info.moves.map(row => ({ step: row.step, angle: null, converged: row.converged, value: row.coenergy })), step, at => void goTo(at));
     showForces();
+    if (info.ironLoss) showLoss(info.ironLoss);
+}
+function showLoss({ materials, total, period_s: period, steps, harmonics, first_step: first, last_step: last }) {
+    const rows = [...materials, ...(materials.length > 1 ? [{ ...total, material: 'Together' }] : [])];
+    el('LossTable').replaceChildren(table([['Material', row => row.material], ['Loss [W]', row => digits(row.total)], ['Hysteresis [W]', row => digits(row.hysteresis)], ['Eddy currents [W]', row => digits(row.eddy)],
+        ['Mean [W/m³]', row => digits(row.mean_W_per_m3)], ['Largest [W/m³]', row => digits(row.max_W_per_m3)]], rows));
+    el('LossNote').textContent = `Over one period of ${digits(period)} s: ${steps} steps, ${first} to ${last}, harmonics up to ${harmonics} times ${digits(1 / period)} Hz.${loaded?.arrays.some(a => a.name === 'loss_density') ? ' “Colour” shows where it arises.' : ''}`;
 }
 const bodyName = body => body === '_other' ? 'Everything else' : body;
 // The forces of the step shown (of the last one when it has none), and one of them over the steps.

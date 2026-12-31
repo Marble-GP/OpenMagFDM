@@ -708,6 +708,7 @@ int main(int argc, char* argv[]) {
             analyzer.performTransientAnalysis(base_folder);
         } else {
             // Static analysis: single solve
+            analyzer.beginIronLoss(); // not calculated for one step: checks the coefficients and says so
             analyzer.solve();
 
             // The same Forces rows as the transient analysis (contact virtual

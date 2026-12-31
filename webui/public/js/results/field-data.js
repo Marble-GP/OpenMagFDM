@@ -162,7 +162,8 @@ async function fetchDecodedFieldPayload(
     onDecoded = null
 ) {
     return await runSerializedFieldDecode(async () => {
-        const file = `${dataType}/${formatStepFilename(step)}`;
+        // the iron loss is one map for the whole run
+        const file = dataType === 'IronLoss' ? 'IronLoss/density.csv' : `${dataType}/${formatStepFilename(step)}`;
         const fetchStarted = Date.now();
         const response = await fetch(
             `/api/load-field?result=${encodeURIComponent(resultPath)}&file=${file}`,

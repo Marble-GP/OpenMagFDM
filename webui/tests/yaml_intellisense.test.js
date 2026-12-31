@@ -101,6 +101,20 @@ test('enum and cross-field radius checks', () => {
     assert.deepEqual(check('coordinate_system: polar\npolar_domain: {r_start: "$inner", r_end: "$outer"}'), []);
     assert.deepEqual(check('coordinate_system: polar\npolar_domain: {r_start: 0, r_end: 1}'), []);
 });
+test('iron loss: the period at the top, coefficients in a material or a preset', () => {
+    assert.deepEqual(captions('iron_loss:\n  |CURSOR|'), ['period', 'steps', 'max_harmonic']);
+    for (const root of ['materials', 'material_presets']) assert.deepEqual(captions(`${root}:\n  steel:\n    iron_loss:\n      |CURSOR|`), ['c1', 'c2', 'k', 'unit', 'density']);
+    assert.deepEqual(captions('materials:\n  steel:\n    iron_loss:\n      unit: |CURSOR|'), ['W/m3', 'W/kg']);
+    const file = (law, block = 'iron_loss: {period: "1/50", steps: 20}\n', transient = 'transient: {enabled: true, total_steps: 24}\n') => check(`materials:\n  steel: {rgb: [1, 2, 3], mu_r: 500${law}}\n${transient}${block}`).map(d => [d.type, d.text]);
+    const law = ', iron_loss: {c1: 180, c2: 1.2, k: 1.8}';
+    assert.deepEqual(file(law), []);
+    assert.deepEqual(check('material_presets:\n  m: {mu_r: 500, iron_loss: {c1: 1, c2: 2, k: 2}}\nmaterials:\n  steel: {rgb: [1, 2, 3], preset: m}\ntransient: {enabled: true}\niron_loss: {period: 0.02}'), []);
+    for (const [given, type, text] of [
+        [file(', iron_loss: {c1: 180, k: 1.8}'), 'error', /missing: c2/], [file(', iron_loss: {c1: 180, c2: 1, k: 1.8, unit: W/kg}'), 'error', /density/], [file(', iron_loss: {c1: 180, c2: 1, k: 1.8, unit: W}'), 'error', /one of: W\/m3, W\/kg/],
+        [file(law, 'iron_loss: {steps: 20}\n'), 'error', /Needs period/], [file(''), 'error', /No material has coefficients/], [file(law, 'iron_loss: {period: 0.02, steps: 25}\n'), 'error', /more steps than the run/],
+        [file(law, undefined, 'transient: {enabled: false}\n'), 'warning', /transient\.enabled/], [file(law, ''), 'warning', /block iron_loss/], [file(law, 'iron_loss: {period: 0.02, frequency: 50}\n'), 'warning', /Unknown or misplaced key/],
+    ]) { assert.equal(given.length, 1, JSON.stringify(given)); assert.equal(given[0][0], type); assert.match(given[0][1], text); }
+});
 test('EW comparison and Anderson limits include solver defaults', () => {
     assert.ok(check('nonlinear_solver:\n  eisenstat_walker: {eta_min: 0.5}').some(n => /eta_min <=/.test(n.text)));
     assert.ok(check('nonlinear_solver:\n  anderson: {depth: 0, beta: 2}').length >= 2);

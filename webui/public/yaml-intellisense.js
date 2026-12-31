@@ -11,7 +11,7 @@
         (i === 1 && ['materials', 'material_presets', 'variables'].includes(path[0])) ? '*' : p).join('.');
     const rootKeys = ['coordinate_system', 'variables', 'omp', 'mesh', 'polar_domain',
         'polar_boundary_conditions', 'boundary_conditions', 'materials', 'material_presets',
-        'flux_linkage', 'transient', 'nonlinear_solver', 'domain_decomposition', 'export', 'image_path', 'solver'];
+        'flux_linkage', 'transient', 'nonlinear_solver', 'iron_loss', 'domain_decomposition', 'export', 'image_path', 'solver'];
     const extra = {
         '': ['dx', 'dy', 'polar', 'boundary'], // accepted legacy CLI aliases, not suggested
         'nonlinear_solver': ['initial_az_path', 'gmres_restart', 'jacobian', 'line_search_objective',
@@ -26,7 +26,20 @@
         'solver.fem.refinement': ['enabled', 'max_rounds', 'theta', 'target_relative_error', 'force_tolerance'],
         'materials.*': ['coarsen', 'coarsen_ratio'],
     };
+    const steel = {
+        '': {description: 'Coefficients of the iron loss of this material: c1 f B^k + c2 (f B)^2 for every harmonic of the flux density (f in Hz, B in T). Calculated when the file also has the block iron_loss with the period.',
+            example: 'iron_loss: {c1: 180, c2: 1.2, k: 1.8}'},
+        '.c1': {type: 'number|string', description: 'Hysteresis coefficient: the loss density is c1 f B^k [W/m3, or W/kg with unit and density].'},
+        '.c2': {type: 'number|string', description: 'Eddy current coefficient: the loss density is c2 (f B)^2 [W/m3, or W/kg with unit and density].'},
+        '.k': {type: 'number|string', description: 'Exponent of the flux density in the hysteresis loss, often 1.6 to 2.2.'},
+        '.unit': {values: ['W/m3', 'W/kg'], type: 'string', description: 'What c1 and c2 give. Default: W/m3. W/kg also needs the density.'},
+        '.density': {type: 'number|string', description: 'Mass density [kg/m3], for coefficients in W/kg (electrical steel: about 7650).'},
+    };
     const fields = {
+        'iron_loss.period': {type: 'number|string', description: 'Period of the field [s], needed: a time after which the flux density of every part with coefficients repeats, seen from the part.', example: 'period: "1/50"'},
+        'iron_loss.steps': {type: 'number|string', description: 'Steps in one period: the last ones of the run, which end one step before the period repeats. Default: transient.total_steps.'},
+        'iron_loss.max_harmonic': {type: 'number|string', description: 'Highest harmonic that counts. Default: half the number of steps. A lower one leaves out the noise of a coarse mesh.'},
+        ...Object.fromEntries(['materials', 'material_presets'].flatMap(root => Object.entries(steel).map(([key, rule]) => [`${root}.*.iron_loss${key}`, rule]))),
         'polar_domain.theta_range': {type: 'number|string', description: 'Angular extent [rad], e.g. 2*pi or pi/3. Supports formulas; keep the image and angular boundary conditions consistent.'},
         'transient.slide_angle_rad': {type: 'number|string'},
         'transient.slide_angle_deg': {type: 'number|string'},
@@ -57,6 +70,7 @@
         else if (p === 'flux_linkage.*') keys = ['name', 'start', 'end', 'material_a', 'material_b'];
         else if (p === 'transient.slides.*') keys = ['name', 'kind', 'direction', 'region_start', 'region_end',
             'pixels_per_step', 'angle_rad', 'angle_deg', 'wrap_mode', 'vacuum_rgb', 'rect', 'dx', 'dy'];
+        else if (/^(materials|material_presets)\.\*\.iron_loss$/.test(p)) keys = ['c1', 'c2', 'k', 'unit', 'density'];
         else if (/^(polar_boundary_conditions|boundary_conditions)\.[^.]+$/.test(p))
             keys = ['type', 'value', 'alpha', 'beta', 'gamma', ...(p.startsWith('polar_') ? ['value_profile', 'gamma_profile'] : [])];
         else keys = schema.keywords[path.at(-1)]?.children;
@@ -190,6 +204,22 @@
             if (own(aa, 'beta') && number(aa.beta) !== null && !(number(aa.beta) >= 0 && number(aa.beta) <= 1))
                 report(['nonlinear_solver', 'anderson', 'beta'], 'Must be between 0 and 1.', 'error');
         }
+        // As the solver does; what a preset may bring is left to it.
+        const lossy = map(doc.materials) ? Object.entries(doc.materials).filter(([, m]) => map(m) && map(m.iron_loss)) : [];
+        for (const [name, m] of lossy) {
+            const lacks = ['c1', 'c2', 'k'].filter(key => !own(m.iron_loss, key));
+            if (lacks.length && !own(m, 'preset')) report(['materials', name, 'iron_loss'], `Needs c1, c2 and k; missing: ${lacks.join(', ')}.`, 'error');
+            if (m.iron_loss.unit === 'W/kg' && !own(m.iron_loss, 'density') && !own(m, 'preset')) report(['materials', name, 'iron_loss'], 'unit: W/kg needs the density [kg/m3].', 'error');
+        }
+        if (map(doc.iron_loss)) {
+            const on = v => v === true || /^(true|yes|on)$/i.test(String(v)), steps = number(doc.iron_loss.steps), total = number(doc.transient?.total_steps);
+            if (!own(doc.iron_loss, 'period')) report(['iron_loss'], 'Needs period, the period of the field [s].', 'error');
+            if (!lossy.length && !(map(doc.materials) && Object.values(doc.materials).some(m => map(m) && own(m, 'preset'))))
+                report(['iron_loss'], 'No material has coefficients: give c1, c2 and k in materials.<name>.iron_loss.', 'error');
+            if (!on(doc.transient?.enabled)) report(['iron_loss'], 'Not calculated: it needs a transient analysis over one period (transient.enabled: true).');
+            else if (steps !== null && total !== null && steps > total) report(['iron_loss', 'steps'], `One period has more steps than the run (transient.total_steps: ${total}).`, 'error');
+        } else if (lossy.length && !own(doc, 'iron_loss'))
+            report(['materials', lossy[0][0], 'iron_loss'], 'Not calculated: it needs the block iron_loss with the period of the field.', 'warning');
         if (map(doc.solver) && doc.solver.engine === 'fem') {
             // Mirrors the FEM engine's own refusals (FEM_UNSUPPORTED); the solver stays authoritative.
             const enabled = v => v === true || v === 'true';

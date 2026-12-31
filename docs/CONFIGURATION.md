@@ -36,6 +36,7 @@ flux_linkage: []
 nonlinear_solver: {}
 domain_decomposition: {}
 transient: {}
+iron_loss: {}
 export: {}
 ```
 
@@ -243,6 +244,109 @@ slides:
     dy: "$speed*sin(2*pi*$step/$N_step)"
     vacuum_rgb: [255, 255, 255]
 ```
+
+## Iron loss
+
+A transient analysis over one period of the field gives the iron loss of every
+material with the coefficients `c1`, `c2` and `k`, in the FDM, the FEM and the 3D
+solver:
+
+```yaml
+transient:
+  enabled: true
+  total_steps: 60        # one period: 60 steps of 1.5 deg
+  slides: [{ kind: band, region_start: 0.02, region_end: 0.05, angle_deg: 1.5 }]
+iron_loss:
+  period: 1/200          # T [s], here 200 Hz
+  steps: 60              # steps in T: the last ones of the run; default: all of them
+  max_harmonic: 20       # default: every harmonic the steps resolve (steps / 2)
+materials:
+  core:
+    rgb: [128, 128, 128]
+    preset: steel
+    iron_loss: { c1: 180, c2: 1.2, k: 1.8 }   # for W/m3
+    # the same in W/kg: { c1: 0.02353, c2: 1.569e-4, k: 1.8, unit: W/kg, density: 7650 }
+```
+
+At every point the flux density of the period is split into its harmonics
+`n = 1, 2, ...` with the frequencies `f = n / T`, and the loss density is the sum of
+
+```text
+c1 f B^k + c2 (f B)^2        [W/m3], f in Hz, B in T (peak value)
+```
+
+over them: the first term is the hysteresis loss, the second one the eddy-current
+loss. The mean of the field over the period gives no loss. Where a harmonic turns
+instead of swinging along a line, `B^k` and `B^2` are summed over the two half axes
+of its ellipse. The loss is calculated from the finished fields: it does not act back
+on them, and minor hysteresis loops get no extra loss.
+
+`c1`, `c2` and `k` stand in `iron_loss` of the material or of its preset. They come from
+the loss curves of the sheet: `loss / f` at a constant B is a straight line over `f`
+that starts at `c1 B^k` and rises by `c2 B^2` per Hz. Two curves at different
+frequencies give all three. Without the block `iron_loss` at the top the coefficients
+are read but no loss is calculated.
+
+### Period and steps of the iron loss
+
+The last `steps` steps of the run must be exactly one period, without the first
+step of the next one: 60 steps of 1.5 deg for a period of 90 deg. The first steps of a
+longer run are left out.
+
+The field of every part must repeat after the period, as seen from the part itself.
+A stator repeats after one electrical period. A rotor repeats when also the slots
+lie as before: in a machine with `Q` slots and `p` pole pairs after a turn of
+`360 / gcd(Q, p)` degrees. With 48 slots and 4 pole pairs that is 90 deg, one
+electrical period; with 9 slots and 4 pole pairs a full turn, four electrical
+periods. `period` is the time of that turn: its degrees divided by `6 n`, with `n` in
+revolutions per minute.
+
+A warning tells when the field changes more than twice as much from the last step back
+to the first one as between two steps in a row: then the steps are not one period.
+
+### Steps, mesh and harmonics of the iron loss
+
+- At least 3 steps are needed; harmonic `n` needs more than `2 n` of them. Slot
+  harmonics count: with 12 slots per electrical period, 60 steps resolve them up to
+  the second order.
+- A part that moves by whole pixels meets the pixel steps of its neighbours as
+  harmonics that the real field does not have. The eddy-current term grows with
+  `f^2` and overstates them. Look at `IronLoss/harmonics.csv` and cut them off with
+  `max_harmonic`.
+- The FEM meshes every step anew. Its flux density is averaged at the nodes within a
+  material first. A finer mesh in the iron (`fem_max_spacing` of the material)
+  makes the loss smoother and more accurate.
+- The flux density of the period is kept in memory: 8 bytes per step and pixel of
+  lossy material, 480 MB for a million pixels and 60 steps. With `parallel_chunks` it is
+  held once.
+- Pixels count when their colour is that of the material. Blended pixels on an
+  edge belong to none, and a part that leaves the image or is covered by another
+  one in some step is left out there, with a warning.
+
+### Iron loss of a stack in 2D
+
+2D losses are per metre of depth [W/m] and for the part of the machine in the model:
+multiply them by the length of the stack, and those of a sector by the number of
+sectors. The WebUI does the latter in the view of the full machine.
+
+When the length includes the insulation between the sheets (stacking factor `kf`),
+the flux density in the sheets is higher than that of the model by `1 / kf`. Then
+give the coefficients `c1 kf^(1 - k)` and `c2 / kf`. The 3D solver does this itself
+for materials with `lamination`.
+
+### Result files of the iron loss
+
+The folder `IronLoss` of the result holds:
+
+| File | Content |
+|---|---|
+| `iron_loss.csv` | per material and `_TOTAL`: `area_m2`, `hysteresis_W_per_m`, `eddy_W_per_m`, `total_W_per_m`, `mean_W_per_m3`, `max_W_per_m3` |
+| `harmonics.csv` | per material and harmonic: `frequency_Hz`, `amplitude_T` (the mean over the material, as a root of the mean square), `hysteresis_W_per_m`, `eddy_W_per_m` |
+| `density.tiff` or `density.csv` | map of the loss density [W/m3], the parts where they are in the first step; `export_fields` does not leave it out |
+| `iron_loss.json` | the same sums with the period, the steps used and the warnings |
+
+The page Results of the WebUI shows them under "Over one period": "Iron loss", "Iron
+loss by harmonic" and "Iron loss density".
 
 ## Windows CPU use
 

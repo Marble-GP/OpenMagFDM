@@ -1149,3 +1149,19 @@
   source: {doc: REST_API.md, section: '5. Persistent jobs'}
   expect: {all: ['(?<!\d)128(?!\d)']}
   reference: 'At most 128 characters.'
+- id: iron-loss
+  split: test
+  lang: ja
+  question: '鉄損をスタインメッツの式で計算する設定を教えてください。'
+  source: {doc: CONFIGURATION.md, section: Iron loss}
+  also: [{doc: CONFIGURATION_3D.md, section: Iron loss}]
+  expect: {all: ['iron_loss', '\bperiod\b', '\bc1\b', '\bc2\b', '\bk\b']}
+  reference: '最上位の iron_loss に period(周期 [s])を書き、材料の iron_loss に係数 c1、c2、k を書いて、ちょうど 1 周期分の過渡解析を行います。'
+- id: hysteresis
+  split: test
+  lang: ja
+  question: ヒステリシス損失を計算する material のキー名は何ですか?
+  source: {doc: CONFIGURATION.md, section: Iron loss}
+  also: [{doc: CONFIGURATION_3D.md, section: Iron loss}]
+  expect: {all: ['iron_loss|\bc1\b']}
+  reference: 'materials の iron_loss です。係数 c1 と指数 k がヒステリシス損失、c2 が渦電流損を決めます。'

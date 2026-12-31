@@ -330,6 +330,18 @@ test('results and model files go to the browser as meshes and fields', async t =
     assert.deepEqual([...read.mesh.points], [...mesh.points]); assert.deepEqual([...read.mesh.connectivity], [...mesh.connectivity]); assert.deepEqual([...read.mesh.group], [...mesh.group].map(k => k - 1));
     assert.deepEqual([...new Float32Array(await (await get('/results/full/field?step=2&field=B')).arrayBuffer())], [...Float32Array.from(B)]);
     assert.throws(() => readMesh(new Uint8Array(0).buffer));
+    assert.equal(result.ironLoss, null);
+
+    // the iron loss of the run is a field of the steps that have the mesh of the first one
+    const density = Float64Array.from({ length: n }, (_, k) => k), other = box(2, 2, 2, 2);
+    await run('lossy', { 'fem_report.json': JSON.stringify(report), 'Fields/step_0000.vtu': field, 'Fields/step_0001.vtu': vtu(other, [['material', 'Int32', 1, new Int32Array(other.cells)]]),
+        'IronLoss/density.vtu': vtu(mesh, [['loss_density', 'Float64', 1, density]]), 'IronLoss/iron_loss.json': JSON.stringify({ materials: [{ material: 'iron', total: 2 }], total: { total: 2 } }) });
+    assert.equal((await (await get('/results/lossy')).json()).result.ironLoss.total.total, 2);
+    const arrays = async step => readMesh(await (await get(`/results/lossy/mesh?step=${step}`)).arrayBuffer()).header.arrays.map(a => a.name);
+    assert.deepEqual([await arrays(0), await arrays(1)], [['B', 'loss_density'], []]);
+    assert.deepEqual([...new Float32Array(await (await get('/results/lossy/field?step=0&field=loss_density')).arrayBuffer())], [...density]);
+    assert.deepEqual(await problem('/results/lossy/field?step=1&field=loss_density'), [404, 'NOT_FOUND']);
+    assert.deepEqual(await problem('/results/full/field?step=0&field=loss_density'), [404, 'NOT_FOUND']);
 
     // while the solver runs there is no report: the names come from the configuration
     await run('running', { 'Fields/step_0000.vtu': field, '.inputs/config.yaml': 'materials:\n  iron: {rgb: [1, 2, 3], mu_r: 1000}\n' });

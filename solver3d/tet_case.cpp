@@ -1,4 +1,5 @@
 #include "tet_parts.h"
+#include "case_loss.h"
 #include "tet_force.h"
 #include <algorithm>
 #include <chrono>
@@ -265,6 +266,8 @@ int runTetCase(const MachineCase& c, const fs::path& output, bool meshOnly, Json
     TetLinkages linkages;
     linkages.open(c, parts, output);
     if (c.fields) fs::create_directories(output / "Fields");
+    CaseIronLoss ironLoss;
+    ironLoss.open(c, tetMaterial, [&](size_t t) { return m.volume(t); }, log);
 
     bool allConverged = true;
     int solved = 0, convergedSteps = 0, splitSteps = 0, maxNewton = 0, maxCg = 0;
@@ -381,11 +384,24 @@ int runTetCase(const MachineCase& c, const fs::path& output, bool meshOnly, Json
                << std::flush;
         if (!parts.body.empty()) forces.write(step, angle, tetBodyForces(mk, r.B, parts.body, parts.kind, int(forces.names.size())));
         linkages.write(c, parts, step, state.phaseCurrentDensity, r.linkage);
+        if (ironLoss.records(step)) {
+            // the tetrahedra keep their numbers; the rotor's flux density and sheets turned back with it
+            const double ca = std::cos(angle), sa = -std::sin(angle);
+            ironLoss.record(step, [&](size_t t, Vec& b, Vec& normal) {
+                b = r.B[t];
+                if (!parts.model.laminationNormal.empty()) normal = parts.model.laminationNormal[t]; // with the rotor at angle 0
+                if (machine.rotorTet[t]) b = turnedAboutZ(b, ca, sa);
+                return true;
+            });
+        }
         if (c.fields && step % c.fieldEvery == 0) writeTetFields(c, parts, output, step, turned, mk, r);
         log << "step " << step + 1 << "/" << c.totalSteps << ": rotor " << angle * 180 / kPi << " deg, torque " << tq << " N*m"
             << (r.converged ? "" : " NOT converged") << (splits ? ", step halved " + std::to_string(splits) + "x" : "") << ", " << (nonlinear ? "Newton " + std::to_string(r.newtonIterations) + ", " : "") << "CG " << r.iterations
             << ", " << stepSeconds << " s\n";
     }
+    ironLoss.finish(output, 1, report, log, [&](const fs::path& file, const CaseIronLoss::Densities& densities) {
+        writeTetLosses(tetMaterial, rotatedMesh(machine, first), file, densities);
+    });
     // the spread against the largest torque, or 1 % of the pressure's when the steps hold no torque to speak of
     const double scale = std::max(maxTorque, kIdleTorque * maxPressure);
     report["torque"]["largest_gap_spread_Nm"] = maxSpread;

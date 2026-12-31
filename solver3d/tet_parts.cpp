@@ -1,4 +1,5 @@
 #include "tet_parts.h"
+#include "case_loss.h"
 #include "sysinfo.h"
 #include "tet_force.h"
 #include <algorithm>
@@ -66,8 +67,16 @@ void checkTetMemory(const MachineCase& c, const TetParts& p, const std::string& 
     bool curves = false;
     for (size_t i = 0; i < c.materials.size(); ++i) curves = curves || (used[i] && c.materials[i].bh);
     const double high = (kMemoryBase + (curves ? kMemoryPerEdgeNonlinear : kMemoryPerEdge) * double(m.edges.size())) / 1073741824.0;
-    checkMemory(c, {{"unknowns", m.edges.size()}, {"nodes", m.nodes.size()}, {"tetrahedra", m.tetrahedra()}}, high, high / kMemoryOverestimate,
+    const double loss = CaseIronLoss::memoryGB(c, p.material);
+    checkMemory(c, {{"unknowns", m.edges.size()}, {"nodes", m.nodes.size()}, {"tetrahedra", m.tetrahedra()}}, high + loss, high / kMemoryOverestimate + loss,
                 coarsen, meshOnly, report, log);
+}
+
+void writeTetLosses(const std::vector<int>& material, const TetMesh& mesh, const fs::path& file,
+                    std::vector<std::pair<std::string, const std::vector<double>*>> densities) {
+    const std::vector<double> numbers(material.begin(), material.end());
+    densities.push_back({"material", &numbers});
+    writeTetVtu(file, mesh, {}, densities);
 }
 
 fs::path tetGmsh(const TetCaseSpec& ts) {

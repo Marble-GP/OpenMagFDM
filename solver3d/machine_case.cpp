@@ -1,5 +1,6 @@
 #include "machine_case.h"
 #include "section_geometry.h"
+#include "case_loss.h"
 #include "tet_case.h"
 #include "sysinfo.h"
 #include "tinyexpr/tinyexpr.h"
@@ -221,7 +222,7 @@ CaseMaterial readMaterial(const std::string& name, const YAML::Node& n, const Ex
     CaseMaterial m;
     m.name = name;
     const std::string where = "materials." + name;
-    checkKeys(n, where, {"rgb", "preset", "mu_r", "B-H", "bh_type", "jz", "magnetization", "lamination", "calc_force"},
+    checkKeys(n, where, {"rgb", "preset", "mu_r", "B-H", "bh_type", "jz", "magnetization", "lamination", "calc_force", "iron_loss"},
               {"fem_max_spacing", "coarsen", "coarsen_ratio", "dmu_r_extrapolation"}, warnings);
     if (n["rgb"]) {
         require(n["rgb"].IsSequence() && n["rgb"].size() == 3, where + ".rgb: three integers 0..255");
@@ -386,6 +387,16 @@ CaseMaterial readMaterial(const std::string& name, const YAML::Node& n, const Ex
         }
     }
     if (n["jz"]) m.jz = str(n["jz"], where + ".jz");
+    if (const YAML::Node l = n["iron_loss"]) {
+        const std::string at = where + ".iron_loss";
+        checkKeys(l, at, {"c1", "c2", "k", "unit", "density"}, {}, warnings);
+        const auto number = [&](const char* key) {
+            require(bool(l[key]), at + ": c1, c2 and k are needed (" + key + " is missing)");
+            return ex.value(l[key], {}, at + "." + key);
+        };
+        const double c1 = number("c1"), c2 = number("c2"), k = number("k");
+        m.loss = ironLossLaw(name, c1, c2, k, l["unit"] ? str(l["unit"], at + ".unit") : "W/m3", l["density"] ? ex.value(l["density"], {}, at + ".density") : 0);
+    }
     if (n["calc_force"]) {
         bool v = false;
         require(n["calc_force"].IsScalar() && YAML::convert<bool>::decode(n["calc_force"], v), where + ".calc_force must be true or false");
@@ -665,7 +676,7 @@ MachineCase readMachineCase(const fs::path& yamlPath) {
     auto& w = c.warnings;
     checkKeys(y, "",
               {"dimension", "variables", "omp", "section", "gap_band", "section_mesh", "stack", "mesh_3d", "material_presets", "materials",
-               "flux_linkage", "transient", "solver_3d", "torque", "export"},
+               "flux_linkage", "transient", "iron_loss", "solver_3d", "torque", "export"},
               {"coordinate_system", "mesh", "polar_domain", "boundary_conditions", "polar_boundary_conditions", "nonlinear_solver",
                "domain_decomposition", "solver"},
               w);
@@ -1146,6 +1157,23 @@ MachineCase readMachineCase(const fs::path& yamlPath) {
                 if (c.tetModel && c.tet.rotor.empty()) readLinearSlides(c, sl);
                 else readRotorSlide(c, sl);
             }
+        }
+    }
+
+    if (const YAML::Node l = y["iron_loss"]) {
+        checkKeys(l, "iron_loss", {"period", "steps", "max_harmonic"}, {}, w);
+        require(std::any_of(c.materials.begin(), c.materials.end(), [](const CaseMaterial& m) { return m.loss.has_value(); }),
+                "iron_loss: no material has coefficients (materials.<name>.iron_loss with c1, c2 and k)");
+        if (y["transient"] && flag(y["transient"]["enabled"], false, "transient.enabled")) {
+            IronLossSettings s;
+            s.totalSteps = c.totalSteps;
+            s.period = num(l["period"], "iron_loss.period");
+            s.steps = integer(l["steps"], c.totalSteps, "iron_loss.steps");
+            s.maxHarmonic = integer(l["max_harmonic"], 0, "iron_loss.max_harmonic");
+            checkIronLoss(s);
+            c.ironLoss = s;
+        } else {
+            w.push_back("iron_loss: not calculated; it needs a transient analysis over one period (transient.enabled)");
         }
     }
 
@@ -1975,7 +2003,11 @@ int runMachineCase(const fs::path& yaml, const fs::path& output, const CaseHooks
         {
             const bool nonlinear = std::any_of(c.materials.begin(), c.materials.end(), [](const CaseMaterial& m) { return m.bh != nullptr; });
             const CaseSize size = caseSize(sm.mesh, levels.size() - 1, nonlinear);
-            checkMemory(c, {{"unknowns", size.edges}, {"nodes", size.nodes}, {"prisms", size.prisms}}, size.memoryGB, size.memoryGB / kMemoryOverestimate,
+            // with the iron loss's record: at most every layer of the lossy faces
+            std::vector<int> lossy;
+            for (int f : sm.mesh.region) lossy.push_back(f == sm.bandFace ? -1 : faceMaterial[size_t(f)]);
+            const double loss = CaseIronLoss::memoryGB(c, lossy) * double(levels.size() - 1);
+            checkMemory(c, {{"unknowns", size.edges}, {"nodes", size.nodes}, {"prisms", size.prisms}}, size.memoryGB + loss, size.memoryGB / kMemoryOverestimate + loss,
                         "coarsen the section mesh (section_mesh), the band (gap_band.sectors) or the z layers (stack)", meshOnly, report, log);
         }
 
@@ -2175,6 +2207,22 @@ int runMachineCase(const fs::path& yaml, const fs::path& output, const CaseHooks
             }
         }
         if (c.fields) fs::create_directories(output / "Fields");
+        // the prisms' numbers stay theirs while the rotor turns; so does the side of the band they are on
+        CaseIronLoss ironLoss;
+        std::vector<uint8_t> rotorTriangle;
+        if (c.ironLoss) {
+            const PrismMesh mesh(rotatedSection(sm, c.initialBandSteps), levels);
+            const size_t T = mesh.sectionTriangles();
+            std::vector<int> material(mesh.prisms());
+            for (size_t p = 0; p < material.size(); ++p) material[p] = prismMaterial(mesh, p) ? faceMaterial[size_t(mesh.section.region[p % T])] : -1;
+            for (const auto& v : sm.mesh.triangles)
+                rotorTriangle.push_back(sm.rotorSide[size_t(v[0])] && sm.rotorSide[size_t(v[1])] && sm.rotorSide[size_t(v[2])]);
+            ironLoss.open(c, material, [&](size_t p) {
+                const auto& v = mesh.section.triangles[p % T];
+                const P2 &a = mesh.section.nodes[size_t(v[0])], &b = mesh.section.nodes[size_t(v[1])], &d = mesh.section.nodes[size_t(v[2])];
+                return .5 * std::abs((b[0] - a[0]) * (d[1] - a[1]) - (d[0] - a[0]) * (b[1] - a[1])) * (mesh.z[p / T + 1] - mesh.z[p / T]);
+            }, log);
+        }
         // side linkage -> mean of int A_z dz over a material's coil sides
         const std::vector<int>& coilFaces = machine.coilFaces();
         bool allConverged = true;
@@ -2229,6 +2277,21 @@ int runMachineCase(const fs::path& yaml, const fs::path& output, const CaseHooks
                    << r.iterations << ',' << r.relativeResidual << ',' << r.seconds << ',' << r.splits << '\n'
                    << std::flush;
             if (forces) table.write(step, r.angle, r.bodyForces);
+            if (ironLoss.records(step)) {
+                // The rotor's flux density turned back with it. A sector model shows the rotor turned past its last whole
+                // sector: the copy that is there has the field of the sector's own part, turned and, when anti-periodic,
+                // reversed by the whole sectors.
+                const int whole = sector ? int(std::floor(double(state.steps) / sm.steps)) : 0;
+                const double turn = dphi * (state.steps - whole * (sector ? sm.steps : 0)), ca = std::cos(turn), sa = std::sin(turn);
+                const double sign = sector && c.sector.anti && whole % 2 != 0 ? -1 : 1;
+                const std::vector<Vec>& B = machine.field().B;
+                const size_t T = mesh.sectionTriangles();
+                ironLoss.record(step, [&](size_t p, Vec& b, Vec&) { // sheets stacked along z
+                    b = B[p];
+                    if (rotorTriangle[p % T]) b = {sign * (ca * b[0] + sa * b[1]), sign * (ca * b[1] - sa * b[0]), sign * b[2]};
+                    return true;
+                });
+            }
             if (flux.is_open() || windings.is_open()) {
                 std::vector<double> psiSum(c.materials.size(), 0), areaSum(c.materials.size(), 0), groupPsi(groups.size(), 0);
                 // every coil side and (a sector) its copies: A_z there is the side's times the sign of their sector
@@ -2297,6 +2360,14 @@ int runMachineCase(const fs::path& yaml, const fs::path& output, const CaseHooks
                 << (nonlinear ? "Newton " + std::to_string(r.newtonIterations) + ", " : "")
                 << "CG " << r.iterations << ", " << r.seconds << " s\n";
         }
+        ironLoss.finish(output, copies, report, log, [&](const fs::path& file, const CaseIronLoss::Densities& densities) {
+            const PrismMesh mesh(rotatedSection(sm, c.initialBandSteps), levels);
+            std::vector<double> material(mesh.prisms());
+            for (size_t p = 0; p < material.size(); ++p) material[p] = prismMaterial(mesh, p) ? faceMaterial[size_t(mesh.section.region[p % mesh.sectionTriangles()])] : -1;
+            auto scalars = densities;
+            scalars.push_back({"material", &material});
+            writePrismVtu(file, mesh, {}, scalars);
+        });
         report["mesh"]["layers"] = machine.mesh().layers();
         report["mesh"]["prisms"] = machine.mesh().prisms();
         report["mesh"]["edges"] = machine.mesh().edges();

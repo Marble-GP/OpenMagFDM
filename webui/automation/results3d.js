@@ -4,6 +4,7 @@ const fs = require('node:fs/promises');
 const yaml = require('js-yaml');
 const { fail } = require('./workspace');
 const { sliceField, sampleFields } = require('./fields3d');
+const { DENSITY } = require('./iron-loss');
 const isFem3dReport = report => report?.engine === 'fem3d';
 const missing = e => { if (e.code !== 'ENOENT') throw e; return null; };
 
@@ -147,12 +148,18 @@ async function meshFile(ws, id) {
     const numbers = new Map(faces.map(face => [face.face, face.material ? names.indexOf(face.material) : -1]));
     return { id: `${id}/Mesh/section.vtu`, names, regions: region => numbers.get(region) ?? -1 };
 }
+// The iron loss of the run on the mesh of the first step: {step: null, id}
+async function lossFile(ws, id) {
+    if (!await exists(ws, `${id}/${DENSITY}`)) fail('NOT_FOUND', 'This result has no iron loss (iron_loss in the YAML, with the coefficients of the materials and a transient analysis over one period)', 404);
+    return { step: null, id: `${id}/${DENSITY}` };
+}
 async function fieldSlice(ws, input) {
     const id = folder(input.id);
     if (input.bounds && !(input.bounds[1] > input.bounds[0] && input.bounds[3] > input.bounds[2])) fail('INVALID_INPUT', 'bounds: [low, high, low, high] of the picture\'s two axes [m]');
     if (input.range && !(input.range[1] > input.range[0])) fail('INVALID_INPUT', 'range: [low, high]');
     const { materials, colours } = await materialsOf(ws, id);
-    let file = await stepFile(ws, id, input.step), regions = null, names = materials;
+    const loss = input.field === 'loss_density';
+    let file = loss ? await lossFile(ws, id) : await stepFile(ws, id, input.step), regions = null, names = materials;
     if (!file) {
         // a mesh-only run (or one without field files): the parts of the mesh
         if (input.field !== 'material') fail('NOT_FOUND', 'This result has no field files: a mesh-only or unfinished run, or export.fields is false. Only the field material can be drawn, from its mesh.', 404);
@@ -163,15 +170,16 @@ async function fieldSlice(ws, input) {
     }
     const { png, info } = await sliceField(await ws.resolve(file.id), {
         field: input.field, component: input.component, axis: input.axis, position: input.position ?? null, bounds: input.bounds ?? null, width: input.width,
-        range: input.range ?? null, materials: names, colours, regions, title: file.step === null ? '' : `step ${file.step}, `
+        range: input.range ?? null, materials: names, colours, regions, title: loss ? 'one period, ' : file.step === null ? '' : `step ${file.step}, `
     });
     return { png, info: { id, file: file.id, step: file.step, ...info } };
 }
 async function fieldSample(ws, input) {
     const id = folder(input.id);
     if (Boolean(input.points) === Boolean(input.circle)) fail('INVALID_INPUT', 'Give either points or circle');
-    const { materials } = await materialsOf(ws, id);
-    const file = await stepFile(ws, id, input.step);
+    const { materials } = await materialsOf(ws, id), loss = input.fields.includes('loss_density');
+    if (loss && input.fields.length > 1) fail('INVALID_INPUT', 'loss_density belongs to the whole run, not to a step: ask for it alone');
+    const file = loss ? await lossFile(ws, id) : await stepFile(ws, id, input.step);
     if (!file) fail('NOT_FOUND', 'This result has no field files: a mesh-only or unfinished run, or export.fields is false.', 404);
     let points = input.points, angles = null;
     if (input.circle) {

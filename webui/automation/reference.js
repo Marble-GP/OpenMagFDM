@@ -95,6 +95,8 @@ ${PHASES.flatMap(phase => [`    - {match: {winding: ${phase}+}, material: coil_$
 section_mesh: {max_size: 0.002}
 stack: {z0: 0, z1: 0.010, layers: 2}      # axial length [m]; add air layers and coil_ends for end effects
 ${materials}transient: {enabled: true, total_steps: 3, slides: [{kind: band, angle_deg: 5}]}   # rotor turn per step
+# Iron loss: turn the rotor by exactly one period, add iron_loss: {period: SECONDS} here and to the iron
+# iron_loss: {c1: ..., c2: ..., k: ...}, the coefficients of c1 f B^k + c2 (f B)^2 (config_reference, section Iron loss).
 export: {fields: [B], field_every: 1}
 `,
         model: { id: MODEL, content: exampleSection() }

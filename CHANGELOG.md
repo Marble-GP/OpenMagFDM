@@ -4,6 +4,21 @@ All notable user-facing changes are summarized here.
 
 ## 2.1.0
 
+- Iron loss, in the FDM, the FEM and the 3D solver: `iron_loss` with the period of the
+  field, and `c1`, `c2`, `k` in the materials, give `c1 f B^k + c2 (f B)^2` over the harmonics
+  of the flux density in every pixel or element, taken in the frame of the moving part. The
+  folder `IronLoss` has the hysteresis and eddy-current loss by material and by harmonic and
+  the map of the loss density. The WebUI draws them on Results ("Over one period") and in the
+  3D View, the editor completes and checks the keys, and MCP gives them with
+  `result_summary`.
+- 3D without a rotor: actuators, solenoids and other devices from a whole CAD model
+  (`mesh_3d` without `rotor`). Parts stand still or move along any path by
+  `transient.slides` with `kind: linear`; Gmsh meshes every position. A model may end at
+  planes of symmetry (`mesh_3d.natural`), and `mesh_3d.sizes.refine` makes elements smaller
+  in boxes. `Steps/steps.csv` has the energies of the steps.
+- 3D: the TEAM benchmark problems 13 (nonlinear steel plates round a coil) and 20 (force on
+  a plunger) in `benchmarks/team`, with the comparison with the published values. The
+  tests solve both.
 - 2D models with moving magnets, FDM and FEM: the magnetisation now moves and turns with
   the magnet in every pattern. **Results of v2.0.0 and earlier are wrong from the second
   step on in these cases; run such models again:**

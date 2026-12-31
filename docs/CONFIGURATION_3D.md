@@ -138,8 +138,8 @@ analysis can be turned into a 3D one by adding `dimension: 3`, the section and
 the 3D-only blocks.
 
 - Shared keys: `variables`, `omp`, `material_presets`, `materials`,
-  `flux_linkage` (the material form) and `transient` (`total_steps`, the
-  first slide and `export_fields`).
+  `flux_linkage` (the material form), `transient` (`total_steps`, the
+  first slide and `export_fields`) and `iron_loss`.
 - 3D-only keys: `section`, `gap_band`, `section_mesh`, `stack` (or
   `mesh_3d` in their place), `solver_3d`, `torque`, `export`.
 - 2D-only keys (`coordinate_system`, `mesh`, `polar_domain`,
@@ -172,6 +172,7 @@ material_presets: {}
 materials: {}
 flux_linkage: []
 transient: {}
+iron_loss: {}
 solver_3d: {}
 torque: {}
 export: {}
@@ -789,6 +790,8 @@ materials:
 - `lamination`: iron built of sheets, see Laminated iron below.
 - `calc_force: true`: report the force and torque on the material in
   `Forces/forces.csv` (see Forces below).
+- `iron_loss`: the coefficients `c1`, `c2`, `k` of the material's loss (see Iron
+  loss below).
 
 An air material has `mu_r: 1` and no B-H curve, magnetisation or winding. A material with a B-H curve is iron; a material with magnetisation is a
 magnet and needs a linear `mu_r`.
@@ -937,6 +940,46 @@ one step is solved with the rotor at 0; one step at another angle is
 `te: "$te0 + 2*$rotor_angle"`. Pixel-based slide keys of 2D give a warning
 and are ignored.
 
+## Iron loss
+
+```yaml
+transient: { enabled: true, total_steps: 60, slides: [ { kind: band, angle_deg: 1.5 } ] }
+iron_loss:
+  period: 1/200          # T [s], the time of the 60 steps
+  steps: 60              # steps in T: the last ones of the run; default: all of them
+  max_harmonic: 20       # default: every harmonic the steps resolve (steps / 2)
+materials:
+  core: { rgb: [128, 128, 128], preset: steel, lamination: { stacking_factor: 0.96 },
+          iron_loss: { c1: 180, c2: 1.2, k: 1.8 } }   # W/m3; or unit: W/kg with density
+```
+
+The loss density is the sum of `c1 f B^k + c2 (f B)^2` over the harmonics of the
+flux density in every element, as in 2D. What the terms and coefficients mean, how
+long the period of a stator and of a rotor is, and how many steps it takes is in the
+[2D reference](CONFIGURATION.md#iron-loss). In 3D:
+
+- The flux density is taken in the frame of the part: it turns with the rotor and
+  moves with the parts of [models without a rotor](#models-without-a-rotor). Those are
+  meshed anew at every position; the flux density is averaged at the nodes of a
+  material there, and a finer mesh in the moving iron makes its loss smoother.
+- In laminated iron the loss is that of the sheets: with the stacking factor `kf` the
+  flux density along them is higher by `1 / kf`, and they fill `kf` of the volume. Give
+  the coefficients of the sheet. Flux across the sheets counts with the same
+  coefficients, although its eddy currents are wider in reality: there the loss is
+  too low.
+- Losses are watts of the whole machine; a sector model of a section counts its
+  sectors. With `mesh_3d` they are those of the model: of a half or a quarter between
+  planes of symmetry, multiply them.
+- The flux density of the period takes 12 bytes per step and element of lossy
+  material; the memory estimate has it.
+- The loss is calculated from the finished fields and does not act back on them.
+
+The results are in `IronLoss/` (see Results folder), in `fem_report.json`
+(`iron_loss`) and in the page 3D View: the panel "Iron loss", and under "Colour" the
+field "iron loss density". In closed-form tests (rings that turn against each other,
+a coil with a third harmonic, a block that swings beside a magnet) the loss was within
+0.1 % for section models and 2 % for tetrahedra.
+
 ## Solver
 
 ```yaml
@@ -975,6 +1018,9 @@ and may not converge; the default 1e-8 is safe.
 | `Forces/forces.csv` | per step and `calc_force` body: `step`, `rotor_angle_deg`, `body`, `force_x_N`, `force_y_N`, `force_z_N`, `torque_x_Nm`, `torque_y_Nm`, `torque_z_Nm` (whole stack, about the origin), then `_other` |
 | `FluxLinkage/flux_linkage.csv` | `step` and one column per `flux_linkage` entry [Wb] (the 2D columns) |
 | `FluxLinkage/winding_linkage.csv` | per winding group: its current density and psi = integral of A . j over the group per unit current density [Wb m^2] |
+| `IronLoss/iron_loss.csv` | with `iron_loss`, per material and `_TOTAL`: `volume_m3`, `hysteresis_W`, `eddy_W`, `total_W`, `mean_W_per_m3`, `max_W_per_m3` |
+| `IronLoss/harmonics.csv` | per material and harmonic: `frequency_Hz`, `amplitude_T` (root of the mean square over the material), `hysteresis_W`, `eddy_W` |
+| `IronLoss/iron_loss.json`, `IronLoss/density.vtu` | the same sums with the period, the steps used and the warnings; the mesh of the first step with `loss_density`, `hysteresis_density` and `eddy_density` [W/m3] |
 | `Fields/step_NNNN.vtu` | prisms with B, H, A, J, M (vectors), `B_magnitude`, `H_magnitude`, `mu_r`, `energy_density` and `material` (its number in the report's `materials`, -1 for faces of no material; see Field output) |
 | `Mesh/section.vtu` | the section triangles with their region |
 | `Mesh/mesh.vtu` | the whole prism mesh with its `material`, of runs without field files (`--mesh-only`, `export.fields: false`) |
@@ -1066,4 +1112,5 @@ raise `newton.max_iterations` instead.
 The knee of a demagnetisation curve (irreversible demagnetisation; 2D does
 not follow it either), `dmu_r_extrapolation`, point and path flux linkage,
 domain decomposition, 2D boundary conditions, Amperian and Maxwell-stress
-force estimators (3D forces are virtual work), eddy currents.
+force estimators (3D forces are virtual work), eddy currents in the field (the
+[iron loss](#iron-loss) estimates those of the sheets afterwards).

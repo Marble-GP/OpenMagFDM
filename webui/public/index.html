@@ -195,6 +195,11 @@
                         </div>
                         <div id="view3dForceChart"></div>
                     </section>
+                    <section class="panel" id="view3dLoss" aria-labelledby="view3dLossHeading" hidden>
+                        <h3 id="view3dLossHeading">Iron loss</h3>
+                        <div id="view3dLossTable"></div>
+                        <p id="view3dLossNote" class="view3d-note"></p>
+                    </section>
                 </div>
             </div>
         </div>
@@ -502,6 +507,10 @@
                         <div class="palette-item" draggable="true" data-plot-type="back_emf_time">Back-EMF</div>
                         <div class="palette-item" draggable="true" data-plot-type="energy_time">Magnetic energy</div>
                         <div class="palette-item" draggable="true" data-plot-type="virtual_work">Virtual work (dW/dx)</div>
+                        <h4>Over one period</h4>
+                        <div class="palette-item" draggable="true" data-plot-type="iron_loss">Iron loss</div>
+                        <div class="palette-item" draggable="true" data-plot-type="iron_loss_harmonics">Iron loss by harmonic</div>
+                        <div class="palette-item" draggable="true" data-plot-type="iron_loss_density">Iron loss density</div>
                         <h4>Measure in the field</h4>
                         <div class="palette-item" draggable="true" data-plot-type="line_profile">Line profile</div>
                         <div class="palette-item" draggable="true" data-plot-type="flux_linkage_interactive">Flux between two points</div>

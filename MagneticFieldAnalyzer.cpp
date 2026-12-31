@@ -130,6 +130,12 @@ static YAML::Node mergeMaterialPreset(const YAML::Node& preset_props,
     return merged;
 }
 
+YAML::Node MagneticFieldAnalyzer::withMaterialPreset(const YAML::Node& material) const {
+    if (!material.IsMap() || !material["preset"]) return material;
+    const auto it = material_presets.find(material["preset"].as<std::string>());
+    return it == material_presets.end() ? material : mergeMaterialPreset(it->second, material);
+}
+
 MagneticFieldAnalyzer::MagneticFieldAnalyzer(const std::string& config_path,
                                              const std::string& image_path) {
     loadConfig(config_path);
@@ -2112,16 +2118,7 @@ void MagneticFieldAnalyzer::computeMagnetizationGrids() {
     cv::Mat image_flipped;
     cv::flip(image, image_flipped, 0);
 
-    auto antiperiodic = [](const BoundaryCondition& lo, const BoundaryCondition& hi) {
-        return lo.type == "periodic" && hi.type == "periodic" && (lo.value < 0.0 || hi.value < 0.0);
-    };
-    const bool anti_theta = is_polar && antiperiodic(bc_theta_min, bc_theta_max);
-    const bool anti_rows = is_polar ? (anti_theta && theta_on_rows) : antiperiodic(bc_bottom, bc_top);
-    const bool anti_cols = is_polar ? (anti_theta && !theta_on_rows) : antiperiodic(bc_left, bc_right);
-    const bool moved = slide_shift_map.rows == H && slide_shift_map.cols == W;
-    const bool has_signs = slide_sign_map.rows == H && slide_sign_map.cols == W;
-    // The number of whole axis lengths in k, rounded down.
-    auto turns = [](int k, int n) { return k >= 0 ? k / n : -((n - 1 - k) / n); };
+    const SlideOrigins origins = slideOrigins();
 
     for (const auto& [mat_name, mc] : material_magnetization) {
         if (!mc.enabled || mc.Hc == 0.0) continue;
@@ -2218,18 +2215,7 @@ void MagneticFieldAnalyzer::computeMagnetizationGrids() {
 
                 // The grid point (j0, i0) where the content was in the first step.
                 int j0 = j, i0 = i;
-                bool reversed = has_signs && slide_sign_map.at<schar>(H - 1 - j, i) < 0;
-                if (moved) {
-                    const cv::Vec2i shift = slide_shift_map.at<cv::Vec2i>(H - 1 - j, i);
-                    i0 -= shift[0];
-                    j0 += shift[1];  // image rows count downwards
-                    const int round_j = turns(j0, H), round_i = turns(i0, W);
-                    j0 -= round_j * H;
-                    i0 -= round_i * W;
-                    // Also with wrap_mode: periodic (the old slide_* keys),
-                    // which leaves slide_sign_map alone.
-                    if ((anti_rows && round_j % 2 != 0) != (anti_cols && round_i % 2 != 0)) reversed = true;
-                }
+                const bool reversed = origins.find(j, i, j0, i0);
 
                 if (is_polar) {
                     r_val     = r_start + (theta_on_rows ? i0 : j0) * dr;
@@ -12462,7 +12448,7 @@ void MagneticFieldAnalyzer::slideImageRegion() {
     if (slide_sign_map.empty()) {
         slide_sign_map = cv::Mat(image.rows, image.cols, CV_8S, cv::Scalar(1));
     }
-    if (slide_shift_map.empty() && !material_magnetization.empty()) {
+    if (slide_shift_map.empty() && (!material_magnetization.empty() || iron_loss_grid_)) {
         slide_shift_map = cv::Mat(image.rows, image.cols, CV_32SC2, cv::Scalar(0, 0));
     }
     // Carries slide_shift_map along with a band whose content moves by `move`
@@ -12756,12 +12742,18 @@ void MagneticFieldAnalyzer::performTransientAnalysis(const std::string& output_d
         return;
     }
 
+    // The chunks of a sweep record into the iron loss of the instance that
+    // dispatches them, which writes it at the end.
+    const bool whole_sweep = transient_step_end_ < 0;
+    if (whole_sweep) beginIronLoss();
+
     // Chunked sweep parallelism: split the step range into contiguous chunks
     // run by concurrent analyzer instances. Dispatch only when this instance
     // has no explicit chunk range yet (workers and the owner's own chunk have
     // transient_step_end_ >= 0 and fall through to the loop below).
-    if (transient_config.parallel_chunks > 1 && transient_step_end_ < 0) {
+    if (transient_config.parallel_chunks > 1 && whole_sweep) {
         runTransientChunks(output_dir);
+        finishIronLoss(output_dir);
         return;
     }
 
@@ -13642,6 +13634,7 @@ void MagneticFieldAnalyzer::performTransientAnalysis(const std::string& output_d
         // 3.1. Calculate total magnetic energy (reuses calculated field from step)
         double total_energy = calculateTotalMagneticEnergy(step);
         std::cout << "Step " << step+1 << " Total Magnetic Energy: " << total_energy << " J/m" << std::endl;
+        recordIronLoss(step);
 
         // <<PROFILING_TIMER_BEGIN>>
         prof_d_energy = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -13770,6 +13763,7 @@ void MagneticFieldAnalyzer::performTransientAnalysis(const std::string& output_d
     // Export flux linkage results to CSV (if any paths were defined).
     // Chunk workers skip it (chunk-local history; the dispatcher merges).
     if (!transient_chunk_worker_) exportFluxLinkageCSV(output_dir);
+    if (whole_sweep) finishIronLoss(output_dir);
 }
 
 // Chunked sweep parallelism (transient.parallel_chunks = K > 1): split the
@@ -13810,6 +13804,7 @@ void MagneticFieldAnalyzer::runTransientChunks(const std::string& output_dir) {
         auto w = std::make_unique<MagneticFieldAnalyzer>(config_path, image_path_);
         w->setTransientChunkRange(bounds[k], bounds[k + 1], /*is_worker=*/true);
         w->setQuietSolver(true);   // concurrent NK/AMGCL prints would garble the log
+        w->setIronLossGrid(iron_loss_grid_);
         workers.push_back(std::move(w));
     }
     setTransientChunkRange(bounds[0], bounds[1], /*is_worker=*/false);

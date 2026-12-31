@@ -8,7 +8,7 @@ const { drawText, textWidth } = require('./pixel-font');
 const AXES = { x: { axis: 0, u: 1, v: 2, names: ['y', 'z'] }, y: { axis: 1, u: 0, v: 2, names: ['x', 'z'] }, z: { axis: 2, u: 0, v: 1, names: ['x', 'y'] } };
 const FIELDS = {
     B: { unit: 'T', vector: true }, H: { unit: 'A/m', vector: true }, A: { unit: 'Wb/m', vector: true }, J: { unit: 'A/m^2', vector: true }, M: { unit: 'A/m', vector: true },
-    mu_r: { unit: '', logarithmic: true }, energy_density: { unit: 'J/m^3' }, material: { unit: '' }
+    mu_r: { unit: '', logarithmic: true }, energy_density: { unit: 'J/m^3' }, material: { unit: '' }, loss_density: { unit: 'W/m^3' }
 };
 const COMPONENTS = ['magnitude', 'x', 'y', 'z', 'r', 't'];
 // one hue from light to dark; signed values: two hues about a neutral grey

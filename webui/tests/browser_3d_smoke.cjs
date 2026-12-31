@@ -32,6 +32,9 @@ async function drive(exe, label, { url }, root) {
         assert.match(await text('model3dCheck'), /are readable.*3 steps, linear.*coil_C_neg/s);
         await picture('check');
 
+        // the iron loss of the three steps, as if they were a period; saved like an edit by hand
+        await evaluate("(e => { e.setValue(e.getValue().replace('mu_r: 1000}', 'mu_r: 1000, iron_loss: {c1: 180, c2: 1.2, k: 1.8}}') + 'iron_loss: {period: 0.02}\\n', -1); return saveConfig(); })(AppState.aceEditor)");
+
         // mesh only, then the run: jobs without an image
         const run = async action => {
             await evaluate(`${action}()`);
@@ -124,6 +127,15 @@ async function viewer({ evaluate, wait, picture, click, text, cdp }, mesh, field
     await set('ForceValue', '0');
     assert.match(await text('view3dForceChart'), /^Force x on .+ \[N\] over the rotor angle/);
     await picture('field');
+    // the iron loss of the run: its table, and its density as a field
+    assert.equal(await evaluate("document.getElementById('view3dLoss').hidden"), false);
+    assert.deepEqual(await evaluate("[...document.querySelectorAll('#view3dLossTable tbody tr')].map(r => r.children[0].textContent)"), ['iron']);
+    assert.match(await text('view3dLossNote'), /3 steps, 0 to 2/);
+    await set('Colour', 'field:loss_density');
+    await wait("/iron loss density \\[W\\/m³\\]/.test(document.getElementById('view3dLegend').textContent) && document.getElementById('view3dStatus').textContent === ''", 'the density of the iron loss');
+    await picture('loss-density');
+    await evaluate("document.getElementById('view3dLoss').scrollIntoView({ block: 'center' })");
+    await picture('loss');
     await evaluate("document.getElementById('view3dForces').scrollIntoView({ block: 'center' })");
     await picture('forces');
 

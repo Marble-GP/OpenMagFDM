@@ -32,7 +32,9 @@ add_library(omfdm_core STATIC
     MagneticFieldAnalyzer_stencil.cpp
     MagneticFieldAnalyzer_tangent.cpp
     MagneticFieldAnalyzer_dd.cpp
+    MagneticFieldAnalyzer_ironloss.cpp
     MagneticFieldAnalyzer.h
+    IronLoss.h
     AsyncWriter.cpp
     AsyncWriter.h
     FemMesh.cpp
@@ -182,6 +184,12 @@ if(BUILD_TESTING)
     target_link_libraries(magnet_motion_test PRIVATE omfdm_core)
     add_test(NAME magnet_motion COMMAND magnet_motion_test
         ${CMAKE_CURRENT_BINARY_DIR}/magnet_motion_fixture)
+    add_executable(iron_loss_test tests/iron_loss_test.cpp)
+    target_link_libraries(iron_loss_test PRIVATE omfdm_core)
+    foreach(PART signals errors fdm fem)
+        add_test(NAME iron_loss_${PART} COMMAND iron_loss_test
+            ${CMAKE_CURRENT_BINARY_DIR}/iron_loss_fixture_${PART} ${PART})
+    endforeach()
     add_executable(nonlinear_prediction_sweep_test tests/nonlinear_prediction_sweep_test.cpp)
     target_link_libraries(nonlinear_prediction_sweep_test PRIVATE omfdm_core)
     add_test(NAME nonlinear_prediction_sweep COMMAND nonlinear_prediction_sweep_test
