@@ -223,6 +223,12 @@ jobs:
         node tools/build-mcp-package.cjs --target win-x64 --output ../release/webui-server-win.exe
         node tools/build-mcp-package.cjs --target macos-x64 --output ../release/webui-server-macos
 
+        # The licences of what is inside these executables
+        mkdir -p ../release/licences
+        node tools/third-party-licences.cjs ../release/licences/webui-packages.txt
+        curl -fsSL --retry 5 -o ../release/licences/nodejs.txt "https://raw.githubusercontent.com/nodejs/node/v$(cat ../.node-version)/LICENSE"
+        grep -q "Node.js is licensed for use as follows" ../release/licences/nodejs.txt
+
     - name: Create WebUI packages
       run: |
         cd release
@@ -236,6 +242,7 @@ jobs:
         cp -r ../webui/icon OpenMagFDM-WebUI-Linux/
         cp -r ../docs OpenMagFDM-WebUI-Linux/
         cp ../README.md ../LICENCE OpenMagFDM-WebUI-Linux/
+        cp -r licences OpenMagFDM-WebUI-Linux/
         cp ../CHANGELOG.md OpenMagFDM-WebUI-Linux/
         cp ../.node-version OpenMagFDM-WebUI-Linux/
         cp ../sample_config.yaml OpenMagFDM-WebUI-Linux/   # default config the server loads on startup
@@ -251,6 +258,7 @@ jobs:
         cp -r ../webui/icon OpenMagFDM-WebUI-Windows/
         cp -r ../docs OpenMagFDM-WebUI-Windows/
         cp ../README.md ../LICENCE OpenMagFDM-WebUI-Windows/
+        cp -r licences OpenMagFDM-WebUI-Windows/
         cp ../CHANGELOG.md OpenMagFDM-WebUI-Windows/
         cp ../.node-version OpenMagFDM-WebUI-Windows/
         cp ../sample_config.yaml OpenMagFDM-WebUI-Windows/   # default config the server loads on startup
@@ -267,6 +275,7 @@ jobs:
         cp -r ../webui/icon OpenMagFDM-WebUI-macOS/
         cp -r ../docs OpenMagFDM-WebUI-macOS/
         cp ../README.md ../LICENCE OpenMagFDM-WebUI-macOS/
+        cp -r licences OpenMagFDM-WebUI-macOS/
         cp ../CHANGELOG.md OpenMagFDM-WebUI-macOS/
         cp ../.node-version OpenMagFDM-WebUI-macOS/
         cp ../sample_config.yaml OpenMagFDM-WebUI-macOS/   # default config the server loads on startup
@@ -325,7 +334,8 @@ jobs:
           case $archive in *.zip) 7z x -y -bso0 -bsp0 -ounpacked "$archive" ;; *) tar -xzf "$archive" -C unpacked ;; esac
         done
         for folder in unpacked/*; do cp -R "$folder"/. app/; done
-        ls -l app
+        ls -l app app/licences
+        for file in README.txt opencascade.txt nodejs.txt webui-packages.txt; do test -s "app/licences/$file"; done
 
     - name: Start on the oldest Linux systems
       if: runner.os == 'Linux'

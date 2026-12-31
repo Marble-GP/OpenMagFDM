@@ -37,6 +37,8 @@ All notable user-facing changes are summarized here.
   under headings of their own.
 - WebUI: `js-yaml` 4.3.3, on the server and in the browser. A YAML file of about 1 MB made
   for it could use up the server's memory and stop it (GHSA-2xrw-5p2q-h55j).
+- WebUI packages: the folder `licences` holds the licences of Node.js and of the npm
+  packages inside `webui-server`.
 - Assistant: it reads up to five sections of the manuals for an answer, one more than
   before.
 

@@ -244,5 +244,5 @@ archived historical records retain their original language.
 Report problems through [GitHub Issues](https://github.com/Marble-GP/OpenMagFDM/issues)
 with version, OS and reproduction steps. Remove credentials from shared logs/configurations.
 Dependency licenses are included with their source and vendor files, and in the folder
-`licences` of the solver packages. The packages contain Open CASCADE Technology (LGPL 2.1)
+`licences` of the packages. The solver packages contain Open CASCADE Technology (LGPL 2.1)
 as separate shared libraries; its source is offered beside them on the release page.
