@@ -69,6 +69,9 @@ All notable user-facing changes are summarized here.
 - 3D, whole models (`mesh_3d`): a step that does not converge is solved again in substeps,
   as in the section models (`solver_3d.newton.step_splits`). `Torque/torque.csv` has the
   new last column `step_splits`.
+- 3D, sector models of a section: once the rotor had turned past the sector, the field files
+  still named the materials of the magnets that had turned out of it. They now name those
+  of the magnets shown. `B`, `M` and the results were right.
 - Manuals: where the positions in a magnetisation pattern are measured from in 2D and
   in 3D, and how to reuse a 2D file with such magnets in 3D; what `fem_max_spacing` is
   for, and that the mesh keys of the 2D FEM need `engine: fem`. Long sections are split
