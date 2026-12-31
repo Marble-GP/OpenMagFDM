@@ -517,7 +517,12 @@ of the mesh and of a cold start.
 
 Checked against the closed form for two block magnets of 10 x 10 x 5 mm, 3 and
 5 mm apart and 4 mm aside: the force is within 2 % with elements of 0.7 mm in
-the gap, and its error falls with the square of the element size.
+the gap, and its error falls with the square of the element size. Two TEAM
+benchmark problems with saturated steel are in
+[benchmarks/team](https://github.com/Marble-GP/OpenMagFDM/tree/main/benchmarks/team),
+with their configurations: the flux density of problem 13 is within 2 % (root mean
+square over 25 sections) of the measurements, the force of problem 20 within 2 %
+of its reference.
 
 ### Names, coils and torque
 
@@ -564,6 +569,8 @@ density J in a slot of area S (one conductor in the material), write
 The positive sense is automatic: along +z for a coil side or a bar, the
 outward radius for a tooth coil's moment, +z for a coil about the axis and for
 the tooth coils of an axial gap.
+In a [model without a rotor](#models-without-a-rotor) whose parts move, every
+coil keeps the sense it has at the first step.
 `coils.axis` sets it for bars and loops (a hairpin's sense stays automatic).
 Give it for the tooth coils of a conical gap, whose moments lie between the
 radius and the axis (`axis: [0, 0, 1]`).
