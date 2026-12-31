@@ -35,6 +35,8 @@ All notable user-facing changes are summarized here.
   in 3D, and how to reuse a 2D file with such magnets in 3D; what `fem_max_spacing` is
   for, and that the mesh keys of the 2D FEM need `engine: fem`. Long sections are split
   under headings of their own.
+- WebUI: `js-yaml` 4.3.3, on the server and in the browser. A YAML file of about 1 MB made
+  for it could use up the server's memory and stop it (GHSA-2xrw-5p2q-h55j).
 - Assistant: it reads up to five sections of the manuals for an answer, one more than
   before.
 
