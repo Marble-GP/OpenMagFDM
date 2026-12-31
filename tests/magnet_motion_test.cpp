@@ -109,6 +109,7 @@ const std::vector<Pattern> kPatterns = {
     {"radial", "pattern: radial"},
     {"tangential", "pattern: tangential, direction: inward"},
     {"halbach_continuous", "pattern: halbach_continuous, p: 4, orientation_offset: 11"},
+    {"halbach_continuous outside", "pattern: halbach_continuous, p: 6, field_side: outside, direction: inward"},
     {"radial_array", "pattern: radial_array, p: 6, orientation_offset: 7"},
     {"parallel_array", "pattern: parallel_array, p: 6, orientation_offset: 7, angle: 13"},
     {"parallel_array off the axis", "pattern: parallel_array, p: 4, cx: 0.02, cy: 0.005"},
@@ -151,6 +152,7 @@ void sector(const fs::path& root) {
     const std::string alternating = "pattern: parallel_array, p: 4", outward = "pattern: radial_array, p: 4";
     const std::vector<std::pair<std::string, std::string>> cases = {
         {alternating, alternating}, {outward, outward}, {"pattern: parallel, angle: 45", alternating}, {"pattern: radial", outward},
+        {"pattern: halbach_continuous, p: 4, field_side: outside", "pattern: halbach_continuous, p: 4, field_side: outside"},
         {"pattern: custom, Mx: \"Hc*cos(atan(1))\", My: \"Hc*sin(atan(1))\"", alternating}};
     for (const auto& [one, all] : cases) {
         const auto want = run(root, polar(true, "2*pi", 1, magnet("m", kRed, all), slides(band("vertical", 0, 12, shift))), full, 9);

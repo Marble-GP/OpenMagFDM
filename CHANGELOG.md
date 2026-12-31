@@ -20,8 +20,17 @@ All notable user-facing changes are summarized here.
 
   Static analyses, full turns with `radial`, `radial_array` or `parallel_array` about the
   axis, and the 3D solver are not affected.
+- `halbach_continuous`, 2D and 3D: the field now has `p` poles, as the manual says; before
+  it had `p - 2` (none at all for `p: 2`). **Results of models with this pattern change;
+  run them again.** The new key `field_side: inside | outside` chooses the side of the ring
+  with the field, `outside` for an inner rotor. Without it the field is inside as before,
+  and the log says so. The first pole now begins at `orientation_offset`, as in the array
+  patterns, and `direction` sets its sign.
+- WebUI: the preview of `polar_anisotropy` on the image drew its arrows for a pitch circle
+  1.6 times too large.
 - `polar_domain.theta_offset` also turns the positions of `radial`, `tangential`,
-  `halbach_continuous` and `custom`.
+  `halbach_continuous` and `custom`. The bands of `domain_decomposition` and the
+  magnetisation preview in the WebUI follow it too.
 
 ## 2.0.0 — 2026-12-25
 

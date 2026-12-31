@@ -19,6 +19,9 @@
   ja: [磁石の着磁パターンには何がありますか?, 'parallel、parallel_array、halbach_continuous、polar_anisotropy、custom などです。magnetization の pattern に書きます。']
   en: [Which magnetisation patterns are there?, 'parallel, parallel_array, halbach_continuous, polar_anisotropy, custom and others, given as pattern in magnetization.']
 - section: CONFIGURATION / Materials, presets and magnetisation
+  ja: [halbach_continuous の p と field_side の意味は?, 'p は磁界の極数、field_side は磁界が出る側です。内側ロータには field_side: outside、外側ロータや内径側の磁界には inside(既定)を使います。反対側にはほとんど磁界が出ません。']
+  en: [What do p and field_side mean for halbach_continuous?, 'p is the number of poles of the field and field_side the side of the ring it is on: outside for an inner rotor, inside (default) for an outer rotor or a bore. The other side has next to no field.']
+- section: CONFIGURATION / Materials, presets and magnetisation
   ja: [飽和する鉄心(B-H カーブ)はどう定義しますか?, 材料かプリセットに B-H の表または式を書くか、H に依存する mu_r を書き、nonlinear_solver を有効にします。]
   en: [How do I define saturating iron with a B-H curve?, 'Give the material or its preset a B-H table or formula, or an H-dependent mu_r, and enable nonlinear_solver.']
 - section: CONFIGURATION / Materials, presets and magnetisation

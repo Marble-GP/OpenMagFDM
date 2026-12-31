@@ -1090,16 +1090,16 @@ private:
         // machine uses p=4. Should be even for a closed NS alternation
         // (odd values are accepted but the M field doesn't close at
         // θ=2π and the user typically wants p even). The halbach
-        // formula uses p/2 internally; the array / polar_anisotropy
-        // patterns use p sectors / p OJ centres directly.
+        // pattern turns by p/2 rounds against the radius; the array /
+        // polar_anisotropy patterns use p sectors / p OJ centres directly.
         int p = 4;
         double cx = 0.0, cy = 0.0; // Rotation center [m]
         double R_pc = 0.0;         // Pitch circle radius [m] (polar_anisotropy)
         // Phase E.4: per-pattern direction sign. +1 = outward / first
         // pole positive (default, backward compat); -1 = inward / first
         // pole negative. Applies to radial / tangential (uniform flip)
-        // and radial_array / parallel_array (sets pole 0's sign before
-        // alternation).
+        // and halbach_continuous / radial_array / parallel_array (sets
+        // pole 0's sign before alternation).
         double direction_sign = 1.0;
         // Phase D.7: orientation offset for halbach_continuous and
         // polar_anisotropy. Rotates the first pole's orientation centre

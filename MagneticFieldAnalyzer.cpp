@@ -1893,19 +1893,34 @@ void MagneticFieldAnalyzer::setupMaterialProperties() {
                 mc.cx = requireScalarAsDouble(mag["cx"], 0.0, "materials." + name + ".magnetization.cx");
                 mc.cy = requireScalarAsDouble(mag["cy"], 0.0, "materials." + name + ".magnetization.cy");
                 mc.orientation_offset_deg = requireScalarAsDouble(mag["orientation_offset"], 0.0, "materials." + name + ".magnetization.orientation_offset");
-                double orient_rad = mc.orientation_offset_deg * M_PI / 180.0;
-                // Phase J: p = number of poles. Halbach formula needs the
-                // pole-pair count (p/2), so we divide here. p=4 → cos(2θ)
-                // → M completes 2 rotations as θ sweeps 2π → 4 poles.
-                const double p_pair = mc.p / 2.0;
-                std::ostringstream sx, sy;
-                sx << std::setprecision(17) << mc.Hc << "*cos(" << p_pair << "*(atan2(y-(" << mc.cy << "),x-(" << mc.cx << "))-(" << orient_rad << ")))";
-                sy << std::setprecision(17) << mc.Hc << "*sin(" << p_pair << "*(atan2(y-(" << mc.cy << "),x-(" << mc.cx << "))-(" << orient_rad << ")))";
+                if (mc.p < 1) throw std::runtime_error("materials." + name + ".magnetization.p: the number of poles, 1 or more");
+                std::string dir = mag["direction"].as<std::string>("outward");
+                mc.direction_sign = (dir == "inward") ? -1.0 : 1.0;
+                const std::string side = mag["field_side"].as<std::string>("inside");
+                if (side != "inside" && side != "outside")
+                    throw std::runtime_error("materials." + name + ".magnetization.field_side: inside or outside");
+                // M turns by p/2 rounds against the radius over a full turn,
+                // forwards for a field inside the ring, backwards for one
+                // outside. The first pole spans [0, 360/p] deg from
+                // orientation_offset, as in the array patterns: M is radial
+                // at its middle.
+                const double turn = (side == "inside" ? 1.0 : -1.0) * mc.p / 2.0;
+                const double middle = mc.orientation_offset_deg * M_PI / 180.0 + M_PI / mc.p;
+                const double Hc_signed = mc.direction_sign * mc.Hc;
+                std::ostringstream angle, sx, sy;
+                angle << std::setprecision(17) << "((" << 1.0 + turn << ")*atan2(y-(" << mc.cy << "),x-(" << mc.cx << "))-(" << turn * middle << "))";
+                sx << std::setprecision(17) << Hc_signed << "*cos" << angle.str();
+                sy << std::setprecision(17) << Hc_signed << "*sin" << angle.str();
                 mc.Mx_expr = sx.str();
                 mc.My_expr = sy.str();
                 std::cout << "  [" << name << "] magnetization: halbach_continuous p=" << mc.p
-                          << " (poles), orientation_offset=" << mc.orientation_offset_deg
+                          << " (poles), field " << side << " the ring, dir=" << dir
+                          << ", orientation_offset=" << mc.orientation_offset_deg
                           << " deg, Hc=" << mc.Hc << " A/m" << std::endl;
+                if (!mag["field_side"])
+                    std::cout << "  [" << name << "] NOTE: field_side is not given, so the field is inside the ring; "
+                                 "give field_side: outside for an inner rotor. Since version 2.1.0 the field has "
+                                 "p poles (before: p - 2)." << std::endl;
             } else if (mc.pattern == "radial") {
                 // Radial magnetization: M points outward (direction=outward,
                 // default) or inward (direction=inward) along r̂ from

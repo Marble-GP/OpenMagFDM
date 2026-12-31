@@ -106,6 +106,13 @@ solver. Magnetisation patterns include `parallel`, `parallel_array`,
 for the pattern-specific parameters. `magnetization.angle` is in degrees, unlike
 `theta_range`, which is in radians.
 
+`halbach_continuous` is a ring whose field has `p` poles on one side and next to
+none on the other. `field_side: outside` is for an inner rotor; `field_side:
+inside`, the default, for an outer rotor or a field in the bore. The first pole
+spans `360/p` degrees from `orientation_offset` [deg] on and points outward, or
+inward with `direction: inward`, as in `radial_array`. Up to version 2.0.0 the
+field had `p - 2` poles and was always inside.
+
 A magnet follows `B = mu0 * mu_r * (H + M0)` with its linear (recoil) `mu_r`.
 `Br` is the remanence (`B = Br` at `H = 0`), so `M0 = Br / (mu0 * mu_r)`; `Hc`
 is the coercivity (`B = 0` at `H = -Hc`), so `M0 = Hc`. A demagnetisation
