@@ -155,10 +155,11 @@ async function measure(fit) {
 // ---- parts ----
 function showSteps() {
     const steps = info?.steps || [], k = steps.indexOf(step), row = info?.torque.find(r => r.step === step);
+    const places = (info?.moves.find(r => r.step === step)?.places || []).map(({ name, at }) => `, ${name} at ${at.map(mm).join(', ')} mm`).join('');
     el('Steps').hidden = steps.length < 2;
     el('Step').max = steps.length - 1; el('Step').value = k;
     el('Previous').disabled = k <= 0; el('Next').disabled = k < 0 || k >= steps.length - 1;
-    el('StepText').textContent = `step ${step}${row?.angle === null || row?.angle === undefined ? '' : `, ${digits(row.angle)}°`}`;
+    el('StepText').textContent = `step ${step}${row?.angle === null || row?.angle === undefined ? '' : `, ${digits(row.angle)}°`}${places}`;
 }
 function showParts() {
     el('Parts').replaceChildren(...loaded.groups.map(group => {
@@ -306,7 +307,9 @@ function showRun() {
         ['Result', info.name],
     ]);
     el('Warnings').replaceChildren(...(report?.warnings || []).map(text => node('li', '', text)));
-    stepChart(el('Torque'), { name: 'Torque', unit: 'N·m' }, info.torque.map(({ torque, ...row }) => ({ ...row, value: torque })), step, at => void goTo(at));
+    // without a rotor there is no torque: how the co-energy changes
+    if (info.torque.length) stepChart(el('Torque'), { name: 'Torque', unit: 'N·m' }, info.torque.map(({ torque, ...row }) => ({ ...row, value: torque })), step, at => void goTo(at));
+    else stepChart(el('Torque'), { name: 'Co-energy', unit: 'J' }, info.moves.map(row => ({ step: row.step, angle: null, converged: row.converged, value: row.coenergy })), step, at => void goTo(at));
     showForces();
 }
 const bodyName = body => body === '_other' ? 'Everything else' : body;
@@ -316,12 +319,12 @@ function showForces() {
     if (!bodies.length) return;
     const at = forces.some(row => row.step === step) ? step : forces.at(-1).step, shown = forces.filter(row => row.step === at);
     el('ForceTable').replaceChildren(table([['Part', row => bodyName(row.body)], ...FORCES.map(([name, unit, key, k]) => [`${name} [${unit}]`, row => digits(row[key][k])])], shown));
-    el('ForceNote').textContent = `Step ${at}, rotor at ${digits(shown[0].angle)}°, torques about the origin. ${bodies.includes('_other') ? 'Everything else: the parts without calc_force, the end rings and the boundary.' : ''}`;
+    el('ForceNote').textContent = `Step ${at}${info.moves.length ? '' : `, rotor at ${digits(shown[0].angle)}°`}, torques about the origin. ${bodies.includes('_other') ? 'Everything else: the parts without calc_force, the end rings and the boundary.' : ''}`;
     const part = el('ForcePart'), value = el('ForceValue'), before = part.value;
     part.replaceChildren(...bodies.map(body => { const item = node('option', '', bodyName(body)); item.value = body; return item; }));
     part.value = bodies.includes(before) ? before : bodies[0];
-    const [name, unit, key, k] = FORCES[value.value], unconverged = new Set(info.torque.filter(row => !row.converged).map(row => row.step));
-    const rows = forces.filter(row => row.body === part.value).map(row => ({ step: row.step, angle: row.angle, value: row[key][k], converged: !unconverged.has(row.step) }));
+    const [name, unit, key, k] = FORCES[value.value], unconverged = new Set([...info.torque, ...info.moves].filter(row => !row.converged).map(row => row.step));
+    const rows = forces.filter(row => row.body === part.value).map(row => ({ step: row.step, angle: info.moves.length ? null : row.angle, value: row[key][k], converged: !unconverged.has(row.step) }));
     el('ForceChoice').hidden = rows.length < 2;
     stepChart(el('ForceChart'), { name: `${name} on ${bodyName(part.value)}`, unit }, rows, step, to => void goTo(to));
 }

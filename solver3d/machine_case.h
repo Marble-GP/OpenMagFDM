@@ -84,15 +84,31 @@ struct FluxEntry {
     std::string name, a, b; // flux linkage: mean over material a minus mean over material b (either may be empty)
 };
 
-// The whole 3D model (mesh_3d): a CAD file Gmsh meshes (gmsh_machine.h) or a Gmsh mesh, with a sliding surface in the
-// air gap (tet_machine.h); its physical volumes are named after the materials (Gmsh's remaining air: "air").
+// Parts that move along a line in a model without a rotor (transient.slides, kind linear): the model is meshed anew
+// wherever they have moved.
+struct LinearSlide {
+    std::string name;
+    std::vector<std::string> parts;
+    std::array<std::string, 3> displacement; // from where the CAD file has them [m]: expressions of $step
+};
+// mesh_3d.sizes.refine: a box, expressions of $step, and the largest element in it
+struct RefineBox {
+    std::array<std::string, 6> box; // x0, y0, z0, x1, y1, z1 [m]
+    double size = 0;
+};
+
+// The whole 3D model (mesh_3d): a CAD file Gmsh meshes (gmsh_machine.h) or a Gmsh mesh; its physical volumes are named
+// after the materials (Gmsh's remaining air: "air"). With a rotor it has a sliding surface in the air gap (tet_machine.h);
+// without one its parts stand still, or move along lines.
 struct TetCaseSpec {
     fs::path cad, msh;          // exactly one: a CAD file (STEP, IGES, BREP), or a mesh (.msh)
     std::string gmsh;           // the gmsh executable (cad); empty: findGmsh's search
-    GmshMachineSpec mesher;     // cad: parts, sliding surface, sizes, air (geometry set at the run)
-    std::vector<std::string> rotor;   // the parts (physical volumes) that turn
+    GmshMachineSpec mesher;     // cad: parts, sliding surface, sizes, air (geometry, offsets and boxes set at the run)
+    std::vector<std::string> rotor;   // the parts (physical volumes) that turn; empty: no rotor
+    std::vector<LinearSlide> slides;  // without a rotor
+    std::vector<RefineBox> refine;
     std::string sliding = "sliding";  // the sliding surface's physical surface
-    std::vector<std::string> natural; // natural (flux-normal) exterior surfaces of a mesh
+    std::vector<std::string> natural; // natural (flux-normal) exterior surfaces: a mesh's, or sides of the air (cad)
     CoilOptions coils;
     double torqueR1 = 0, torqueR2 = 0; // cylinders: the torque weight falls from 1 to 0 between these radii; 0: the air gap's
 };
@@ -167,6 +183,10 @@ struct MachineCase {
 
     int material(const std::string& name) const; // index into materials, -1 if none
 };
+
+// Where a slide has moved its parts at a step [m], and a refinement box then.
+Vec linearOffset(const MachineCase& c, const LinearSlide& slide, int step);
+GmshRefinement refineBox(const MachineCase& c, size_t k, int step);
 
 // Reads and checks the case; file paths are resolved against the YAML's folder.
 MachineCase readMachineCase(const fs::path& yaml);

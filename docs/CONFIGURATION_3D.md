@@ -7,7 +7,9 @@ band that turns the rotor in whole band steps. The magnetic vector potential
 is solved with edge elements, with linear or nonlinear (B-H) iron, permanent
 magnets and current-driven windings; the torque comes from the Arkkio method
 in the band. A whole 3D model (a CAD model meshed by Gmsh with tetrahedra, or
-a Gmsh mesh) takes the place of the section with `mesh_3d`.
+a Gmsh mesh) takes the place of the section with `mesh_3d`. Such a model may
+also have no rotor: actuators, solenoids and other devices whose parts stand
+still or move along lines ([Models without a rotor](#models-without-a-rotor)).
 
 MagFEM3D is a part of the solver packages for Windows, Linux and macOS. From the
 source it is built with `-DOMFDM_BUILD_3D=ON`. Whole CAD models also need
@@ -381,6 +383,7 @@ mesh_3d:
     curvature_points: 12   # elements per full circle on curved faces; 0: off
     netgen: true           # Gmsh's Netgen optimiser after meshing (left out with a warning when gmsh was built without it, as in
                            # the packages of Debian and Ubuntu)
+  natural: [z0]            # optional: ends of the air that are symmetry planes with the flux normal to them (z0, z1)
   air:                     # the air cylinder about z round the model
     radius: 0              # [m]; 0: the solids' extent plus padding
     z0: -0.01              # bottom and top [m], both or neither; default: the solids' ends plus padding
@@ -398,7 +401,8 @@ Gmsh is not part of MagFEM3D: the run writes a `.geo` script and runs the
 own unit and converted to metres. A `.geo` file instead of a CAD file holds
 Gmsh commands of the OpenCASCADE factory, in metres, that make the solids.
 Every solid must be in exactly one part. The air round the solids is meshed
-too.
+too. Without `rotor` and `sliding_surface` the model has no rotor
+([Models without a rotor](#models-without-a-rotor)).
 
 ### Sliding surface
 
@@ -446,8 +450,74 @@ and a triangulation that repeats with every step. The rotor side is
 everything connected to the `rotor` volumes through faces off that surface.
 With `msh`, the Gmsh keys (`gmsh`, `parts`, `sizes`, `air`, and the sliding
 surface's shape, sectors and ring size) are errors; `natural: [names]`
-lists physical surfaces that are symmetry planes (flux normal to them). Where
+lists physical surfaces that are symmetry planes (flux normal to them), where
+`cad` takes the names of the air's sides. Where
 the surface meets the axis, its ring is the one node there.
+
+### Models without a rotor
+
+Leave out `rotor` and `sliding_surface`, and the parts stand still or move
+along lines. The currents may change with `$step` in both cases.
+
+```yaml
+# a quarter of an actuator: a plunger drawn into a coil, 20 steps of 0.5 mm
+mesh_3d:
+  cad: actuator.step
+  parts:
+    yoke: { solids: 1, max_size: 0.002 }
+    plunger: { solids: 2, max_size: 0.001 }
+    coil: 3
+  air: { x0: 0, y0: 0, padding: 0.05 }   # a box; the sides x0 and y0 are symmetry planes
+  sizes:
+    max: 0.01
+    refine:                              # smaller elements in boxes [x0, y0, z0, x1, y1, z1] [m]
+      - { box: [0, 0, "0.02 - 0.0005*$step", 0.006, 0.006, "0.021 - 0.0005*$step"], size: 0.0003 }
+materials:
+  yoke: { preset: pure_iron }
+  plunger: { preset: pure_iron, calc_force: true }
+  coil: { jz: "800/$A" }                 # 800 ampere turns
+transient:
+  enabled: true
+  total_steps: 20
+  slides:
+    - { name: plunger, kind: linear, parts: [plunger], displacement: [0, 0, "-0.0005*$step"] }
+```
+
+- `slides`, `kind: linear`: `parts` are moved by `displacement`, `[x, y, z]`
+  in metres from their places in the file, each a number or an expression of
+  `$step` and the `variables`. Several slides move independently; a part is in
+  one of them at most. The magnetisation moves with its part. The model is
+  meshed again wherever the parts have moved, so any path will do and parts may
+  touch at some step, but they must not overlap. `cad` only.
+- `air` is a box with the sides `x0`, `x1`, `y0`, `y1`, `z0`, `z1` [m]. A side
+  that is not given lies `padding` (default: the solids' largest extent) outside
+  the solids, over all steps. With `radius` it is a cylinder about z as in models
+  with a rotor.
+- Symmetry planes: give a part of the model and put the sides of the air on
+  the planes. On a side the flux is parallel to it (the default), as on a plane
+  that the current crosses at a right angle; the sides listed in `natural` have the flux
+  normal to them, as between the two poles of a pair or across the middle of a coil.
+  The solids end at the planes. The results are those of the part that is
+  modelled: multiply the energies, and the forces along the planes, by the
+  number of parts.
+- `sizes`: without a sliding surface there is no `gap`. A part without
+  `max_size` gets a twentieth of the solids' largest extent, and `max` is five
+  times that unless given. In the air the size grows with the distance from the
+  parts by `growth - 1` per unit length. A force needs three or more elements across an
+  air gap: use `refine`, whose boxes may move with `$step`.
+- `msh` works as with a rotor, without a surface `sliding`; its parts cannot
+  move.
+
+The results are those of a model with a rotor, with `Steps/steps.csv` in place of
+the torque (see [Results folder](#results-folder)). The force on the moving part
+is its row in `Forces/forces.csv` (`calc_force`). `--mesh-only` meshes the first
+step and checks for every other one that the parts lie in the air and do not
+overlap. A run takes Gmsh's time for every position: the time per step is that
+of the mesh and of a cold start.
+
+Checked against the closed form for two block magnets of 10 x 10 x 5 mm, 3 and
+5 mm apart and 4 mm aside: the force is within 2 % with elements of 0.7 mm in
+the gap, and its error falls with the square of the element size.
 
 ### Names, coils and torque
 
@@ -823,7 +893,9 @@ model's [N, N m], torques about the origin (the rotation axis is z).
 - In half a machine, cut by a symmetry plane across the axis (`mesh_3d`), the
   rows are the forces on the half. Twice `force_x_N`, `force_y_N` and
   `torque_z_Nm` is the whole part's; the other three hold the pull across the
-  cut, and by symmetry the whole part has none of them.
+  cut, and by symmetry the whole part has none of them. The same holds for the
+  planes x = 0 and y = 0 of [models without a rotor](#models-without-a-rotor):
+  the force along the plane counts, twice for each plane.
 
 The sum of the rows of an assembly (for example the rotor core and its
 magnets) is the assembly's force; the rotor's torque agrees with the
@@ -913,20 +985,29 @@ With `mesh_3d` the folder differs as follows:
   `cg_iterations`, `residual`, `preconditioner_builds`, `seconds`,
   `gap_rotor_side_Nm`, `gap_stator_side_Nm` (the torque from the part of the ramp
   on either side of the sliding surface), `step_splits`.
+- `Steps/steps.csv` replaces it in a model without a rotor: `step`,
+  `coenergy_J`, `energy_J`, `converged`, `newton_iterations`, `cg_iterations`,
+  `residual`, `preconditioner_builds`, `seconds` (Gmsh's time included),
+  `step_splits`, then per slide its displacement `NAME_x_m`, `NAME_y_m`,
+  `NAME_z_m`.
 - `Mesh/`: `mesh_check.json` (nodes, tetrahedra, edges, the shape quality
   12 (3V)^(2/3) / the sum of squared edge lengths: smallest, median and the
   count below 0.1; the sliding surface; the air gap where the element size
   per gap width is largest: that ratio, the width, how far the rotor and the
   stator are from the sliding surface, the radius; per material its tetrahedra
   and volume) and `mesh.vtu` (each tetrahedron's material and side); with `cad`
-  also Gmsh's `machine.msh`, `machine.geo` and `gmsh.log`.
+  also Gmsh's `machine.msh`, `machine.geo` and `gmsh.log`. With moving parts it is
+  the mesh of the first step; every field file holds the mesh of its own step.
 - `Fields/step_NNNN.vtu`: tetrahedra in the step's position, the same arrays.
 - `fem_report.json`: `mesh` (as `mesh_check.json`), `coils`, `torque` (the
   weight's ramp as distances from the sliding surface, positive on the rotor's
   side; with a cylinder also its radii and `outer_rotor`; `largest_gap_spread_Nm`,
   `relative_gap_spread`), `steps` (`sliding_steps_per_step`,
   `initial_angle_deg`, `step_angle_deg`), `solver` and `estimate` (with
-  `tetrahedra` for `prisms`); no section or band.
+  `tetrahedra` for `prisms`); no section or band. Without a rotor no `torque`,
+  but `motion`: `kind` (`none` or `linear`), the `slides` with their first and
+  last displacements, `meshes`, `mesh_seconds`, `most_tetrahedra`, and of a
+  mesh-only run `positions_checked`.
 - `.inputs/`: the YAML and a copy of the CAD file (`model.*`) or the mesh
   (`mesh.*`).
 

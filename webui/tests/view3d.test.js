@@ -292,6 +292,7 @@ test('results and model files go to the browser as meshes and fields', async t =
     await run('section', { 'fem_report.json': JSON.stringify({ ...report, status: 'mesh_only' }), 'Mesh/section.vtu': vtu(triangles, [['region', 'Int32', 1, Int32Array.of(4, 9)]]), 'Mesh/mesh_check.json': JSON.stringify({ faces: [{ face: 4, material: null }, { face: 9, material: 'iron' }] }) });
     await run('broken', { 'fem_report.json': JSON.stringify({ ...report, status: 'error', error: 'no memory' }), 'Mesh/mesh.vtu': field.subarray(0, 900) });
     await run('empty', { 'fem_report.json': JSON.stringify({ ...report, status: 'error', error: 'no part in /srv/app/models/a.step' }) });
+    await run('moved', { 'fem_report.json': JSON.stringify(report), 'Fields/step_0000.vtu': field, 'Steps/steps.csv': 'step,coenergy_J,converged,step_splits,pin_x_m,pin_y_m,pin_z_m\n0,2,1,0,0,0,0.001\n' });
     await run('flat', { 'fem_report.json': JSON.stringify({ engine: 'fem' }) });
     await fs.writeFile(await ws.resolve('models/a.step', { create: true }), 'step');
 
@@ -313,11 +314,12 @@ test('results and model files go to the browser as meshes and fields', async t =
     const problem = async address => { const response = await get(address), { code, success } = await response.json(); assert.equal(success, false); return [response.status, code]; };
 
     const listed = await (await get('')).json();
-    assert.deepEqual(listed.results.map(r => [r.name, r.steps, r.status, r.config]).sort(), [['broken', 0, 'error', null], ['empty', 0, 'error', null], ['full', 2, 'ok', 'm.yaml'], ['section', 0, 'mesh_only', null]]);
+    assert.deepEqual(listed.results.map(r => [r.name, r.steps, r.status, r.config]).sort(), [['broken', 0, 'error', null], ['empty', 0, 'error', null], ['full', 2, 'ok', 'm.yaml'], ['moved', 1, 'ok', null], ['section', 0, 'mesh_only', null]]);
     assert.deepEqual(listed.models.map(m => m.name), ['a.step']);
 
     const { result } = await (await get('/results/full')).json();
     assert.deepEqual([result.steps, result.hasMesh, result.sectionOnly, result.report.warnings, result.torque], [[0, 2], true, false, ['careful'], [{ step: 0, angle: 0, torque: 1.5, converged: true }, { step: 1, angle: 5, torque: 2.5, converged: false }]]);
+    assert.deepEqual([result.moves, (await (await get('/results/moved')).json()).result.moves], [[], [{ step: 0, coenergy: 2, converged: true, places: [{ name: 'pin', at: [0, 0, .001] }] }]]);
     // a value that is no number and a row cut off by the end of a run are left out
     assert.deepEqual(result.forces, [{ step: 0, angle: 0, body: 'iron, long', force: [1, 2, 3], torque: [4, 5, 6] }, { step: 0, angle: 0, body: '_other', force: [-1, -2, -3], torque: [-4, -5, -6] }]);
     // the length is known beforehand, for the progress in the browser

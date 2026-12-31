@@ -16,7 +16,24 @@ constexpr double kPi = 3.14159265358979323846;
 
 struct Air {
     double radius = 0, z0 = 0, z1 = 0;
+    bool box = false;
+    double x0 = 0, x1 = 0, y0 = 0, y1 = 0; // of a box
+    double size() const { return box ? std::max({x1 - x0, y1 - y0, z1 - z0}) : radius; }
 };
+constexpr const char* kSides[6] = {"x0", "x1", "y0", "y1", "z0", "z1"};
+
+double largestExtent(const std::vector<GmshSolid>& solids) {
+    double most = 0;
+    for (size_t i = 0; i < 3; ++i) {
+        double lo = INFINITY, hi = -INFINITY;
+        for (const auto& s : solids) {
+            lo = std::min(lo, s.lo[i]);
+            hi = std::max(hi, s.hi[i]);
+        }
+        most = std::max(most, hi - lo);
+    }
+    return most;
+}
 
 double solidsRadius(const std::vector<GmshSolid>& solids) {
     double r = 0;
@@ -24,8 +41,33 @@ double solidsRadius(const std::vector<GmshSolid>& solids) {
     return r;
 }
 
+Air boxOf(const GmshMachineSpec& spec, const std::vector<GmshSolid>& solids) {
+    Vec lo = solids[0].lo, hi = solids[0].hi;
+    for (const auto& s : solids)
+        for (size_t i = 0; i < 3; ++i) {
+            lo[i] = std::min(lo[i], s.lo[i]);
+            hi[i] = std::max(hi[i], s.hi[i]);
+        }
+    const double pad = spec.padding > 0 ? spec.padding : largestExtent(solids);
+    const auto side = [](double given, double otherwise) { return std::isnan(given) ? otherwise : given; };
+    Air a;
+    a.box = true;
+    a.x0 = side(spec.airX0, lo[0] - pad);
+    a.x1 = side(spec.airX1, hi[0] + pad);
+    a.y0 = side(spec.airY0, lo[1] - pad);
+    a.y1 = side(spec.airY1, hi[1] + pad);
+    a.z0 = side(spec.airZ0, lo[2] - pad);
+    a.z1 = side(spec.airZ1, hi[2] + pad);
+    require(a.x1 > a.x0 && a.y1 > a.y0 && a.z1 > a.z0, "The air box: x0 < x1, y0 < y1, z0 < z1");
+    for (const auto& s : solids)
+        require(s.lo[0] < a.x1 && s.hi[0] > a.x0 && s.lo[1] < a.y1 && s.hi[1] > a.y0 && s.lo[2] < a.z1 && s.hi[2] > a.z0,
+                "Solid " + std::to_string(s.tag) + " lies outside the air: enlarge the air");
+    return a;
+}
+
 Air airOf(const GmshMachineSpec& spec, const std::vector<GmshSolid>& solids) {
     require(!solids.empty(), "The geometry has no solids");
+    if (spec.airBox) return boxOf(spec, solids);
     double zlo = solids[0].lo[2], zhi = solids[0].hi[2];
     for (const auto& s : solids) {
         zlo = std::min(zlo, s.lo[2]);
@@ -63,6 +105,21 @@ double gapSizeOf(const GmshMachineSpec& spec, const std::vector<ProfilePoint>& l
         outer = std::max(outer, p[0]);
     }
     return 2 * kPi * std::max(inner, std::min(outer, solidsRadius(solids))) / spec.sectors;
+}
+
+// The part of a refinement box that lies in the air's extent [m^3]: only that is meshed.
+double refinedVolume(const Air& air, const GmshRefinement& b) {
+    const double R = air.radius;
+    const Vec lo{air.box ? air.x0 : -R, air.box ? air.y0 : -R, air.z0}, hi{air.box ? air.x1 : R, air.box ? air.y1 : R, air.z1};
+    double v = 1;
+    for (size_t i = 0; i < 3; ++i) v *= std::max(0., std::min(hi[i], b.hi[i]) - std::max(lo[i], b.lo[i]));
+    return v;
+}
+
+// the largest element
+double maxSizeOf(const GmshMachineSpec& spec, const std::vector<GmshSolid>& solids) {
+    if (spec.maxSize > 0) return spec.maxSize;
+    return spec.hasSliding() ? 16 * gapSizeOf(spec, slidingLine(spec, solids), solids) : largestExtent(solids) / 4;
 }
 
 std::string num(double v) {
@@ -131,6 +188,20 @@ std::string header() {
            "Geometry.OCCBooleanPreserveNumbering = 1;\n";
 }
 } // namespace
+
+std::vector<GmshSolid> movedSolids(const GmshMachineSpec& spec, std::vector<GmshSolid> solids) {
+    for (const auto& p : spec.parts)
+        for (auto& s : solids)
+            if (std::find(p.solids.begin(), p.solids.end(), s.tag) != p.solids.end())
+                for (size_t i = 0; i < 3; ++i) {
+                    s.lo[i] += p.offset[i];
+                    s.hi[i] += p.offset[i];
+                    s.centroid[i] += p.offset[i];
+                }
+    return solids;
+}
+
+double partSize(const std::vector<GmshSolid>& solids) { return largestExtent(solids) / 20; }
 
 std::vector<ProfilePoint> slidingLine(const GmshMachineSpec& spec, const std::vector<GmshSolid>& solids) {
     const Air air = airOf(spec, solids);
@@ -245,6 +316,62 @@ std::vector<ProfilePoint> slidingRings(const GmshMachineSpec& spec, const std::v
 
 double expectedTetrahedra(const GmshMachineSpec& spec, const std::vector<GmshSolid>& solids) {
     const Air air = airOf(spec, solids);
+    if (!spec.hasSliding()) {
+        const double most = maxSizeOf(spec, solids), grow = spec.growth - 1;
+        const auto count = [&](double volume, double h) { return volume * 6 * std::sqrt(2.) / std::pow(std::min(h, most), 3); };
+        // the parts and the boxes at their own sizes, the air within a solid's bounding box at that of a place inside it
+        struct Source {
+            Vec lo, hi;
+            double size;
+        };
+        std::vector<Source> sources;
+        double n = 0;
+        for (const auto& p : spec.parts)
+            for (const auto& s : solids)
+                if (std::find(p.solids.begin(), p.solids.end(), s.tag) != p.solids.end()) {
+                    const double h = p.size > 0 ? p.size : partSize(solids);
+                    const Vec e{s.hi[0] - s.lo[0], s.hi[1] - s.lo[1], s.hi[2] - s.lo[2]};
+                    sources.push_back({s.lo, s.hi, h});
+                    n += count(s.volume, h) + count(std::max(0., e[0] * e[1] * e[2] - s.volume), h + grow * std::min({e[0], e[1], e[2]}) / 8);
+                }
+        for (const auto& b : spec.refine) {
+            sources.push_back({b.lo, b.hi, b.size});
+            n += count(refinedVolume(air, b), b.size);
+        }
+        // the rest of the air: the size grows with the distance from them. Cells halved until they are no larger than it
+        struct Cell {
+            Vec lo, d;
+        };
+        const double R = air.radius;
+        std::vector<Cell> cells{air.box ? Cell{{air.x0, air.y0, air.z0}, {air.x1 - air.x0, air.y1 - air.y0, air.z1 - air.z0}} : Cell{{-R, -R, air.z0}, {2 * R, 2 * R, air.z1 - air.z0}}};
+        const double least = std::max({cells[0].d[0], cells[0].d[1], cells[0].d[2]}) / 200;
+        while (!cells.empty()) {
+            const Cell c = cells.back();
+            cells.pop_back();
+            const size_t axis = size_t(std::max_element(c.d.begin(), c.d.end()) - c.d.begin());
+            double h = most;
+            bool inside = false;
+            for (const Source& s : sources) {
+                double d2 = 0;
+                for (size_t i = 0; i < 3; ++i) {
+                    const double x = c.lo[i] + c.d[i] / 2;
+                    d2 += std::pow(std::max({0., s.lo[i] - x, x - s.hi[i]}), 2);
+                }
+                inside = inside || d2 == 0;
+                h = std::min(h, s.size + grow * std::sqrt(d2));
+            }
+            if (c.d[axis] > least && (inside || c.d[axis] > h)) {
+                Cell half = c;
+                half.d[axis] /= 2;
+                cells.push_back(half);
+                half.lo[axis] += half.d[axis];
+                cells.push_back(half);
+                continue;
+            }
+            if (!inside && (air.box || std::hypot(c.lo[0] + c.d[0] / 2, c.lo[1] + c.d[1] / 2) < R)) n += count(c.d[0] * c.d[1] * c.d[2], h);
+        }
+        return n;
+    }
     const std::vector<ProfilePoint> line = slidingLine(spec, solids);
     const std::vector<ProfileSegment> segments = segmentsOf(line);
     const double hg = gapSizeOf(spec, line, solids), hmax = spec.maxSize > 0 ? spec.maxSize : 16 * hg;
@@ -280,15 +407,19 @@ double expectedTetrahedra(const GmshMachineSpec& spec, const std::vector<GmshSol
         if (p.size > 0)
             for (const auto& s : solids)
                 if (std::find(p.solids.begin(), p.solids.end(), s.tag) != p.solids.end()) parts += s.volume * inverseVolume(std::min(p.size, hmax));
+    double refined = 0;
+    for (const auto& b : spec.refine) refined += refinedVolume(air, b) * inverseVolume(std::min(b.size, hmax));
     // the structured sliding surface: two triangles per sector and ring step, a tetrahedron on each side of them
     double length = 0;
     for (const ProfileSegment& s : segments) length += std::hypot(s.b[0] - s.a[0], s.b[1] - s.a[1]);
     const double sliding = 4. * spec.sectors * length / (spec.ringSize > 0 ? spec.ringSize : 2 * hg);
-    return std::max({field, parts, sliding});
+    return std::max({field, parts, refined, sliding});
 }
 
 std::string machineGeo(const GmshMachineSpec& spec, const std::vector<GmshSolid>& solids) {
-    require(spec.sectors >= 8 && spec.sectors % 4 == 0, "The sliding surface's sectors must be a multiple of 4 (at least 8)");
+    const bool sliding = spec.hasSliding();
+    require(!sliding || (spec.sectors >= 8 && spec.sectors % 4 == 0), "The sliding surface's sectors must be a multiple of 4 (at least 8)");
+    require(!sliding || !spec.airBox, "A sliding surface needs an air cylinder about its axis, not a box");
     require(spec.growth >= 1, "The element size growth must be at least 1");
     // every solid in exactly one part
     std::map<int, std::string> owner;
@@ -296,6 +427,7 @@ std::string machineGeo(const GmshMachineSpec& spec, const std::vector<GmshSolid>
     for (const auto& p : spec.parts) {
         require(!p.name.empty() && p.name.find('"') == std::string::npos, "A part needs a name (without quotes)");
         require(p.name != spec.airName && p.name != spec.slidingName, "Part name " + p.name + " is reserved");
+        require(std::isfinite(p.offset[0] + p.offset[1] + p.offset[2]), "Part " + p.name + ": the displacement is not finite");
         require(names.insert(p.name).second, "Part " + p.name + " is listed twice");
         require(!p.solids.empty(), "Part " + p.name + " has no solids");
         for (int s : p.solids) {
@@ -308,10 +440,10 @@ std::string machineGeo(const GmshMachineSpec& spec, const std::vector<GmshSolid>
     for (const auto& s : solids)
         require(owner.count(s.tag), "Solid " + std::to_string(s.tag) + " is in no part (every solid needs one)");
     const Air air = airOf(spec, solids);
-    const std::vector<ProfilePoint> line = slidingLine(spec, solids);
-    const double hg = gapSizeOf(spec, line, solids), hmax = spec.maxSize > 0 ? spec.maxSize : 16 * hg;
+    const std::vector<ProfilePoint> line = sliding ? slidingLine(spec, solids) : std::vector<ProfilePoint>{};
+    const double hg = sliding ? gapSizeOf(spec, line, solids) : 0, hmax = maxSizeOf(spec, solids);
     // the surface's pieces: evenly spaced rings on one straight line
-    const std::vector<ProfilePoint> rings = slidingRings(spec, solids);
+    const std::vector<ProfilePoint> rings = sliding ? slidingRings(spec, solids) : std::vector<ProfilePoint>{{0, 0}};
     std::vector<double> prs{rings[0][0]}, pzs{rings[0][1]};
     std::vector<int> ns;
     for (size_t i = 0; i + 1 < rings.size();) {
@@ -323,11 +455,14 @@ std::string machineGeo(const GmshMachineSpec& spec, const std::vector<GmshSolid>
         ns.push_back(int(j - i));
         i = j;
     }
-    const double tol = 1e-6 * air.radius;
+    const double tol = 1e-6 * air.size();
 
     std::ostringstream g;
-    g << "// A rotating machine for OpenMagFDM's tetrahedral path (generated): the solids in an air cylinder, a structured\n"
-         "// sliding surface with " << spec.sectors << " sectors and " << rings.size() << " rings, the line (pr, pz) turned about z.\n";
+    if (sliding)
+        g << "// A rotating machine for OpenMagFDM's tetrahedral path (generated): the solids in an air cylinder, a structured\n"
+             "// sliding surface with " << spec.sectors << " sectors and " << rings.size() << " rings, the line (pr, pz) turned about z.\n";
+    else
+        g << "// A model for OpenMagFDM's tetrahedral path (generated): the solids in the air.\n";
     g << header();
     g << geometryCommands(spec.geometry);
     g << "If (#v() != " << solids.size() << ")\n  Error(\"OMFDM: the geometry has %g solids, the parts list " << solids.size()
@@ -339,11 +474,20 @@ std::string machineGeo(const GmshMachineSpec& spec, const std::vector<GmshSolid>
     }()) << "};\n";
     // a solid's bounding box moves by its OpenCASCADE tolerance when fragmentation glues it to its neighbours; a cut
     // moves it far more
-    g << "S = " << spec.sectors << ";\ntol = " << num(tol) << ";\ncutTol = " << num(100 * tol) << ";\n";
+    if (sliding) g << "S = " << spec.sectors << ";\n";
+    g << "tol = " << num(tol) << ";\ncutTol = " << num(100 * tol) << ";\n";
+    for (const auto& p : spec.parts)
+        if (p.offset != Vec{0, 0, 0})
+            g << "Translate {" << list(std::vector<double>(p.offset.begin(), p.offset.end())) << "} { Volume{" << list(p.solids) << "}; }\n";
     for (const auto& s : solids) g << "volume" << s.tag << " = Mass Volume{" << s.tag << "};\n";
-    g << "pr() = {" << list(prs) << "};\npz() = {" << list(pzs) << "};\nns() = {" << list(ns) << "};\n";
-    g << "air = newv;\nCylinder(air) = {0, 0, " << num(air.z0) << ", 0, 0, " << num(air.z1 - air.z0) << ", " << num(air.radius) << "};\n";
-    g << "pts() = {};\n"
+    g << "air = newv;\n";
+    if (air.box)
+        g << "Box(air) = {" << list(std::vector<double>{air.x0, air.y0, air.z0, air.x1 - air.x0, air.y1 - air.y0, air.z1 - air.z0}) << "};\n";
+    else
+        g << "Cylinder(air) = {0, 0, " << num(air.z0) << ", 0, 0, " << num(air.z1 - air.z0) << ", " << num(air.radius) << "};\n";
+    if (!sliding) g << "f() = BooleanFragments{ Volume{air}; Delete; }{ Volume{v()}; Delete; };\n";
+    else g << "pr() = {" << list(prs) << "};\npz() = {" << list(pzs) << "};\nns() = {" << list(ns) << "};\n"
+         "pts() = {};\n"
          "For k In {0:#pr()-1}\n"
          "  p = newp;\n"
          "  Point(p) = {pr(k), 0, pz(k)};\n"
@@ -365,35 +509,46 @@ std::string machineGeo(const GmshMachineSpec& spec, const std::vector<GmshSolid>
     // outer piece keeps the tag and the box). OpenCASCADE's volume of a solid with free-form faces changes when neighbours
     // divide its faces (3e-4 seen), so smaller changes count only for a solid with a vertex on the sliding surface or the air's
     // side, where these cut off a thin layer. A solid in the air has no vertex outside it.
+    // how far a point lies inside the air box, by its nearest side
+    const std::string boxDistance = "xyz(0) - (" + num(air.x0) + "), Min(" + num(air.x1) + " - xyz(0), Min(xyz(1) - (" + num(air.y0) + "), Min(" + num(air.y1) +
+                                    " - xyz(1), Min(xyz(2) - (" + num(air.z0) + "), " + num(air.z1) + " - xyz(2)))))";
     g << "av() = Volume{:};\n";
     for (const auto& s : solids) {
         g << "found = 0;\nFor j In {0:#av()-1}\n  If (av(j) == " << s.tag << ")\n    found = 1;\n  EndIf\nEndFor\n";
         g << "If (found == 1)\n  bb() = BoundingBox Volume{" << s.tag << "};\n  d = 0;\n";
         for (int c = 0; c < 3; ++c)
             g << "  d = Max(d, Max(Fabs(bb(" << c << ") - (" << num(s.lo[size_t(c)]) << ")), Fabs(bb(" << c + 3 << ") - (" << num(s.hi[size_t(c)]) << "))));\n";
-        g << "  limit = 1e-3;\n  pp() = PointsOf{ Volume{" << s.tag << "}; };\n  For j In {0:#pp()-1}\n    xyz() = Point{pp(j)};\n"
-             "    rp = Sqrt(xyz(0)^2 + xyz(1)^2);\n    If (Fabs(rp - " << num(air.radius) << ") < tol)\n      limit = 1e-6;\n    EndIf\n"
+        g << "  limit = 1e-3;\n  pp() = PointsOf{ Volume{" << s.tag << "}; };\n  For j In {0:#pp()-1}\n    xyz() = Point{pp(j)};\n";
+        if (air.box)
+            g << "    If (Min(" << boxDistance << ") < tol)\n      limit = 1e-6;\n    EndIf\n";
+        else
+            g << "    rp = Sqrt(xyz(0)^2 + xyz(1)^2);\n    If (Fabs(rp - " << num(air.radius) << ") < tol)\n      limit = 1e-6;\n    EndIf\n";
+        if (sliding) g <<
              "    For k In {0:#ns()-1}\n"
              "      dr = pr(k+1) - pr(k);\n"
              "      dz = pz(k+1) - pz(k);\n"
              "      t = Max(0, Min(1, ((rp - pr(k)) * dr + (xyz(2) - pz(k)) * dz) / (dr^2 + dz^2)));\n"
              "      If (Sqrt((rp - pr(k) - t * dr)^2 + (xyz(2) - pz(k) - t * dz)^2) < tol)\n        limit = 1e-6;\n      EndIf\n"
-             "    EndFor\n  EndFor\n"
+             "    EndFor\n";
+        g << "  EndFor\n"
           << "  m = Mass Volume{" << s.tag << "};\n"
           << "  If (d > cutTol || Fabs(m - volume" << s.tag << ") > limit * Fabs(volume" << s.tag << "))\n    found = 0;\n  EndIf\nEndIf\n";
         g << "If (found == 0)\n  Error(\"OMFDM: solid " << s.tag
-          << " was cut (by the sliding surface, another solid or the end of the air): the sliding surface must lie in air, the "
-             "solids must not overlap and must lie within the air\");\n  Exit;\nEndIf\n";
+          << (sliding ? " was cut (by the sliding surface, another solid or the end of the air): the sliding surface must lie in air, the "
+                        "solids must not overlap and must lie within the air"
+                      : " was cut (by another solid or the end of the air): the solids must not overlap and must lie within the air")
+          << "\");\n  Exit;\nEndIf\n";
         g << "outside = 0;\npp() = PointsOf{ Volume{" << s.tag << "}; };\nFor j In {0:#pp()-1}\n  xyz() = Point{pp(j)};\n"
-          << "  If (Sqrt(xyz(0)^2 + xyz(1)^2) > " << num(air.radius) << " + cutTol)\n    outside = 1;\n  EndIf\nEndFor\n"
+          << "  If (" << (air.box ? "Min(" + boxDistance + ") < -cutTol" : "Sqrt(xyz(0)^2 + xyz(1)^2) > " + num(air.radius) + " + cutTol")
+          << ")\n    outside = 1;\n  EndIf\nEndFor\n"
           << "If (outside == 1)\n  Error(\"OMFDM: solid " << s.tag << " lies outside the air: enlarge the air\");\n  Exit;\nEndIf\n";
     }
     // the sliding faces: the centre of mass of a quarter turn of the line's piece k (radius 2 sqrt(2) / pi times int r^2 ds /
     // int r ds) and every vertex at its ends. Their curves: arcs of S / 4 segments, and the pieces with their ring counts. A
     // face with a vertex on the axis is a fan round it (the first of its three corners). The corners are named, counter-clockwise
     // about z at both ends, so that the diagonals run the same way in all four quarters: a turn by a step keeps the mesh.
-    const double slack = 1e-4 * air.radius;
-    g << "sf() = {};\n"
+    const double slack = 1e-4 * air.size();
+    if (sliding) g << "sf() = {};\n"
          "ss() = Surface{:};\n"
          "For i In {0:#ss()-1}\n"
          "  c() = CenterOfMass Surface{ss(i)};\n"
@@ -476,17 +631,43 @@ std::string machineGeo(const GmshMachineSpec& spec, const std::vector<GmshSolid>
         g << "Field[" << f << "] = MathEval;\nField[" << f << "].F = \"Min(" << num(hmax) << ", " << num(hg) << " + " << num(spec.growth - 1) << " * " << distance
           << ")\";\n";
     }
-    for (const auto& p : spec.parts)
-        if (p.size > 0) {
-            const int f = int(fields.size()) + 1;
-            fields.push_back(f);
-            g << "Field[" << f << "] = Constant;\nField[" << f << "].VolumesList = {" << list(p.solids) << "};\nField[" << f
-              << "].VIn = " << num(p.size) << ";\nField[" << f << "].VOut = 1e22;\n";
+    int number = int(fields.size()); // of the last field
+    for (const auto& p : spec.parts) {
+        const double size = p.size > 0 || sliding ? p.size : partSize(solids);
+        if (!(size > 0)) continue;
+        const int f = ++number;
+        fields.push_back(f);
+        g << "Field[" << f << "] = Constant;\nField[" << f << "].VolumesList = {" << list(p.solids) << "};\nField[" << f
+          << "].VIn = " << num(size) << ";\nField[" << f << "].VOut = 1e22;\n";
+        if (sliding) continue;
+        // the air next to the part: as fine as the part at its faces, coarser with the distance from them. Without this a gap
+        // between a part and the air's side (a symmetry plane) would be meshed at the largest size, as far as from the parts
+        double extent = 0;
+        for (const auto& s : solids)
+            if (std::find(p.solids.begin(), p.solids.end(), s.tag) != p.solids.end()) extent = std::max(extent, std::hypot(s.hi[0] - s.lo[0], s.hi[1] - s.lo[1], s.hi[2] - s.lo[2]));
+        fields.push_back(f + 2);
+        g << "faces() = Abs(Boundary{ Volume{" << list(p.solids) << "}; });\n"
+          << "Field[" << f + 1 << "] = Distance;\nField[" << f + 1 << "].SurfacesList = {faces()};\nField[" << f + 1
+          << "].Sampling = " << int(std::clamp(std::ceil(extent / size), 20., 200.)) << ";\n"
+          << "Field[" << f + 2 << "] = MathEval;\nField[" << f + 2 << "].F = \"Min(" << num(hmax) << ", " << num(size) << " + " << num(spec.growth - 1) << " * F" << f + 1 << ")\";\n";
+        number += 2;
+    }
+    for (const auto& b : spec.refine) {
+        require(b.size > 0 && b.hi[0] > b.lo[0] && b.hi[1] > b.lo[1] && b.hi[2] > b.lo[2], "A refinement box needs x0 < x1, y0 < y1, z0 < z1 and a positive size");
+        const int f = ++number;
+        fields.push_back(f);
+        std::string d; // the distance from the box
+        for (size_t i = 0; i < 3; ++i) {
+            const std::string x(1, "xyz"[i]);
+            d += (i ? " + " : "") + std::string("Max(0, Max(") + num(b.lo[i]) + " - " + x + ", " + x + " - (" + num(b.hi[i]) + ")))^2";
         }
-    const int minField = int(fields.size()) + 1;
+        g << "Field[" << f << "] = MathEval;\nField[" << f << "].F = \"Min(" << num(hmax) << ", " << num(b.size) << " + " << num(spec.growth - 1) << " * Sqrt(" << d << "))\";\n";
+    }
+    const int minField = number + 1;
     g << "Field[" << minField << "] = Min;\nField[" << minField << "].FieldsList = {" << list(fields) << "};\n";
+    // without the sliding surface's field no element of the air is much larger than its neighbours at a part's curved face
     g << "Background Field = " << minField << ";\n"
-         "Mesh.MeshSizeExtendFromBoundary = 0;\n"
+         "Mesh.MeshSizeExtendFromBoundary = " << (sliding ? 0 : 1) << ";\n"
          "Mesh.MeshSizeFromPoints = 0;\n"
          "Mesh.MeshSizeFromCurvature = " << spec.curvaturePoints << ";\n"
          "Mesh.MeshSizeMax = " << num(hmax) << ";\n"
@@ -506,7 +687,16 @@ std::string machineGeo(const GmshMachineSpec& spec, const std::vector<GmshSolid>
          "  EndIf\n"
          "EndFor\n";
     g << "Physical Volume(" << quoted(spec.airName) << ") = air();\n";
-    g << "Physical Surface(" << quoted(spec.slidingName) << ") = sf();\n";
+    if (sliding) g << "Physical Surface(" << quoted(spec.slidingName) << ") = sf();\n";
+    for (const auto& name : spec.sides) {
+        const size_t k = size_t(std::find(std::begin(kSides), std::end(kSides), name) - std::begin(kSides));
+        require(k < 6 && (air.box || k >= 4), "The air has no flat side " + name + (air.box ? " (x0, x1, y0, y1, z0, z1)" : " (a cylinder has z0 and z1)"));
+        double lo[3] = {air.box ? air.x0 : -air.radius, air.box ? air.y0 : -air.radius, air.z0}, hi[3] = {air.box ? air.x1 : air.radius, air.box ? air.y1 : air.radius, air.z1};
+        (k % 2 ? lo : hi)[k / 2] = (k % 2 ? hi : lo)[k / 2];
+        g << "side() = Surface In BoundingBox {" << list(std::vector<double>{lo[0] - 100 * tol, lo[1] - 100 * tol, lo[2] - 100 * tol, hi[0] + 100 * tol, hi[1] + 100 * tol, hi[2] + 100 * tol}) << "};\n"
+          << "If (#side() == 0)\n  Error(\"OMFDM: no face found on the air's side " << name << "\");\n  Exit;\nEndIf\n"
+          << "Physical Surface(" << quoted(name) << ") = side();\n";
+    }
     return g.str();
 }
 
@@ -684,7 +874,7 @@ bool meshMachine(const fs::path& gmsh, GmshMachineSpec spec, const std::vector<G
     const fs::path geo = workDir / "machine.geo";
     {
         std::ofstream out(geo);
-        out << machineGeo(spec, solids);
+        out << machineGeo(spec, movedSolids(spec, solids));
         require(bool(out), "Cannot write " + geo.u8string());
     }
     const fs::path written = workDir / "machine.msh";
@@ -697,5 +887,16 @@ bool meshMachine(const fs::path& gmsh, GmshMachineSpec spec, const std::vector<G
         fs::remove(written, ec);
     }
     return spec.optimizeNetgen;
+}
+
+void checkMachineGeometry(const fs::path& gmsh, GmshMachineSpec spec, const std::vector<GmshSolid>& solids, const fs::path& workDir) {
+    fs::create_directories(workDir);
+    spec.geometry = readable(spec.geometry, workDir);
+    {
+        std::ofstream out(workDir / "check.geo");
+        out << machineGeo(spec, movedSolids(spec, solids));
+        require(bool(out), "Cannot write " + (workDir / "check.geo").u8string());
+    }
+    runGmsh(gmsh, workDir, {"check.geo", "-parse_and_exit"}, "check.log");
 }
 } // namespace omfdm::d3

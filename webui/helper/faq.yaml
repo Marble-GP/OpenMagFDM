@@ -84,6 +84,12 @@
 - section: CONFIGURATION_3D / Sliding surface
   ja: [アキシャルギャップや円錐形のギャップのモータも解析できますか?, 'はい。mesh_3d を使います。sliding_surface に、アキシャルギャップなら z、円錐やその他の形なら profile: [[r, z], ...] を書きます。ラジアルギャップは radius です。回転軸は z 軸です。']
   en: [Can I analyse a motor with an axial or a conical air gap?, 'Yes, with mesh_3d: sliding_surface takes z for an axial gap, profile: [[r, z], ...] for a cone or any other shape, and radius for a radial gap. The rotor turns about the z axis.']
+- section: CONFIGURATION_3D / Models without a rotor
+  ja: [回転しない装置(アクチュエータや電磁石など)を 3D で解析できますか?, 'はい。mesh_3d で rotor と sliding_surface を書かなければ、部品は静止したままです。部品を直線的に動かすには transient.slides に kind: linear、parts、displacement: [x, y, z] を書きます。力は calc_force、結果は Steps/steps.csv と Forces/forces.csv です。']
+  en: ['Can 3D analyse devices that do not turn, such as actuators and electromagnets?', 'Yes: leave rotor and sliding_surface out of mesh_3d and the parts stand still. Parts that move along a line take transient.slides with kind: linear, parts and displacement: [x, y, z]. calc_force gives the force; the results are in Steps/steps.csv and Forces/forces.csv.']
+- section: CONFIGURATION_3D / Models without a rotor
+  ja: [3D の静止モデルや直線運動のモデルで、対称面を使って一部だけを解くには?, 'mesh_3d.air の x0、y0、z0 などを対称面の位置に置きます。面は何も書かなければ磁束が平行、mesh_3d.natural に書いた面は磁束が垂直です。力とエネルギーは解いた部分の値なので、分割の数だけ掛けます。']
+  en: ['How do I use symmetry planes in a 3D model without a rotor?', 'Put the sides of mesh_3d.air (x0, y0, z0, ...) on the planes. The flux is parallel to a side unless mesh_3d.natural lists it: then it is normal to it. Forces and energies are those of the part modelled; multiply them by the number of parts.']
 - section: CONFIGURATION_3D / Air-gap band and section mesh
   ja: [gap_band とは何で、どこに置きますか?, '回転子を回すための、規則正しいメッシュの帯です。r_inner と r_outer を空隙の中に置きます。帯は空気だけを覆えます。']
   en: [What is gap_band and where does it go?, 'A structured band of mesh in which the rotor turns. r_inner and r_outer lie inside the air gap; it may cover only air.']

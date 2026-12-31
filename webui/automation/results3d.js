@@ -23,6 +23,31 @@ async function torqueTable(ws, id) {
     const rows = steps.map(line => line.split(',').map(Number)).filter(row => row.length === columns.length && Number.isFinite(row[torque]));
     return rows.length ? { file, columns, rows } : null;
 }
+// {file, rows}: the steps of Steps/steps.csv, which a model without a rotor has in place of the torque, or null. A row's
+// places: where the parts of every slide are [m], from the columns NAME_x_m, NAME_y_m and NAME_z_m.
+async function stepTable(ws, id) {
+    const file = `${id}/Steps/steps.csv`, [header = '', ...steps] = await lines(ws, file) || [];
+    const columns = header.split(','), at = name => columns.indexOf(name);
+    if (['step', 'coenergy_J', 'converged'].some(name => at(name) < 0)) return null;
+    // the name of a slide may hold a comma: its columns are the last ones, three each
+    const fixed = at('step_splits') + 1, names = [...header.split(',').slice(fixed).join(',').matchAll(/(.+?)_x_m,\1_y_m,\1_z_m(?:,|$)/g)].map(match => match[1]);
+    const rows = steps.map(line => line.split(',').map(Number)).filter(row => row.length === fixed + 3 * names.length && row.every(Number.isFinite)).map(row => ({
+        step: row[at('step')], coenergy: row[at('coenergy_J')], converged: row[at('converged')] !== 0,
+        places: names.map((name, k) => ({ name, at: row.slice(fixed + 3 * k, fixed + 3 * k + 3) }))
+    }));
+    return rows.length ? { file, rows } : null;
+}
+// The steps of a model without a rotor, or null.
+async function stepSummary(ws, id) {
+    const table = await stepTable(ws, id);
+    if (!table) return null;
+    const { file, rows } = table, first = rows[0], last = rows.at(-1);
+    return {
+        file, steps: rows.length, first_coenergy_J: first.coenergy, last_coenergy_J: last.coenergy,
+        slides: last.places.map(({ name, at }, k) => ({ name, first_m: first.places[k].at, last_m: at })),
+        not_converged_steps: rows.filter(row => !row.converged).map(row => row.step).slice(0, 100)
+    };
+}
 // {file, rows}: the force [N] and the torque about the origin [N m] of every body of Forces/forces.csv at every step, or null.
 async function forceTable(ws, id) {
     const file = `${id}/Forces/forces.csv`, [header, ...table] = await lines(ws, file) || [];
@@ -158,4 +183,4 @@ async function fieldSample(ws, input) {
     if (angles) { sample.columns.unshift('theta_deg'); sample.rows.forEach((row, k) => row.unshift(Number(angles[k].toPrecision(8)))); }
     return { id, file: file.id, step: file.step, ...sample };
 }
-module.exports = { isFem3dReport, torqueTable, torqueSummary, forceTable, forceSummary, fem3dWarnings, fieldSteps, materialsOf, stepFile, meshFile, folder, json, fieldSlice, fieldSample };
+module.exports = { isFem3dReport, torqueTable, torqueSummary, stepTable, stepSummary, forceTable, forceSummary, fem3dWarnings, fieldSteps, materialsOf, stepFile, meshFile, folder, json, fieldSlice, fieldSample };

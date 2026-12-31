@@ -151,6 +151,11 @@ int main(int argc, char** argv) {
             sized[1].volume = 1e-6;
             const double part = 1e-6 * 6 * std::sqrt(2.) / 1e-15;
             check(std::abs(expectedTetrahedra(s, sized) / part - 1) < 1e-9, "expected tetrahedra: a part's own size", expectedTetrahedra(s, sized) / part);
+            // a refinement box of which 10 x 10 x 10 mm lie in the air
+            s.parts[1].size = 0;
+            s.refine = {{{.02, -.005, .01}, {1, .005, 1}, .00001}};
+            const double box = 1e-6 * 6 * std::sqrt(2.) / 1e-15;
+            check(std::abs(expectedTetrahedra(s, solids) / box - 1) < 1e-9, "expected tetrahedra: a refinement box, as far as it lies in the air", expectedTetrahedra(s, solids) / box);
         }
         {
             // sliding surfaces of other shapes: the air reaches from -10 to 20 mm along z and to r = sqrt(2) 20 + 10 mm

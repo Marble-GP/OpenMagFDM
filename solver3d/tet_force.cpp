@@ -36,7 +36,7 @@ template <class Work> void overTets(size_t T, std::vector<BodyForce>& rows, cons
         }
 }
 
-// The nodes of the exterior faces, without the lowest and highest z planes that iron or a magnet reaches.
+// The nodes of the exterior faces, without the mesh's flat ends along x, y and z that iron or a magnet reaches.
 std::vector<uint8_t> boundaryNodes(const TetMesh& m, const std::vector<int>& tetBody, const std::vector<uint8_t>& kind) {
     Vec lo = m.nodes[0], hi = m.nodes[0];
     for (const Vec& x : m.nodes)
@@ -45,16 +45,17 @@ std::vector<uint8_t> boundaryNodes(const TetMesh& m, const std::vector<int>& tet
             hi[i] = std::max(hi[i], x[i]);
         }
     const double tol = 1e-7 * std::sqrt(dot(sub(hi, lo), sub(hi, lo)));
-    const auto end = [&](const std::array<int, 3>& f) { // 0 the lowest plane, 1 the highest, -1 none
-        for (int e : {0, 1}) {
+    const auto end = [&](const std::array<int, 3>& f) { // 2 i the lowest plane across axis i, 2 i + 1 the highest, -1 none
+        for (int e = 0; e < 6; ++e) {
+            const size_t i = size_t(e) / 2;
             bool on = true;
-            for (int v : f) on = on && std::abs(m.nodes[size_t(v)][2] - (e ? hi[2] : lo[2])) <= tol;
+            for (int v : f) on = on && std::abs(m.nodes[size_t(v)][i] - (e % 2 ? hi[i] : lo[i])) <= tol;
             if (on) return e;
         }
         return -1;
     };
     std::vector<int8_t> plane(m.boundaryFaces.size());
-    bool cut[2] = {false, false};
+    bool cut[6] = {};
     for (size_t f = 0; f < plane.size(); ++f) {
         const size_t t = size_t(m.boundaryFaceTet[f]);
         plane[f] = int8_t(end(m.boundaryFaces[f]));

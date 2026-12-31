@@ -108,6 +108,8 @@ function cadTemplate() {
 # radial gap, z for an axial gap, profile: [[r, z], ...] for any other. Magnets of an axial gap: pattern axial_array.
 # 3. analysis_check, then analysis_start with meshOnly true. A finished Gmsh mesh takes msh: models/NAME.msh instead of cad and
 # parts (see config_reference, document 3d, section Whole 3D models).
+# Without a rotor (an actuator, a solenoid, parts that stand still) leave out rotor and sliding_surface; parts that move
+# along a line then take transient.slides with kind linear (section Models without a rotor).
 dimension: 3
 ${common}mesh_3d:
   cad: models/motor.step
