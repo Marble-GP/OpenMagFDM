@@ -2,6 +2,27 @@
 
 All notable user-facing changes are summarized here.
 
+## Unreleased
+
+- 2D models with moving magnets, FDM and FEM: the magnetisation now moves and turns with
+  the magnet in every pattern. **Results of v2.0.0 and earlier are wrong from the second
+  step on in these cases; run such models again:**
+  - polar, a turning magnet with `parallel`, `halbach_continuous` or `custom` (also a
+    demagnetisation curve without a `magnetization` block): its direction stayed as in the
+    first step. A pattern about a centre `cx`, `cy` off the axis stayed there;
+  - polar sector with anti-periodic sides and `slides:`, `radial_array`, `parallel_array`
+    or `polar_anisotropy`: a pole that had come round through the seam had the wrong sign.
+    With the old `slide_*` keys it was right, while `radial` and `tangential` were wrong;
+  - polar, `radial_array`, `parallel_array` or `polar_anisotropy` on a part that does not
+    turn: its poles turned with the slide;
+  - Cartesian, a moving magnet whose pattern depends on the position (all but
+    `parallel`): the pattern stayed in place while the magnet moved through it.
+
+  Static analyses, full turns with `radial`, `radial_array` or `parallel_array` about the
+  axis, and the 3D solver are not affected.
+- `polar_domain.theta_offset` also turns the positions of `radial`, `tangential`,
+  `halbach_continuous` and `custom`.
+
 ## 2.0.0 — 2026-12-25
 
 - 3D: the solver `MagFEM3D` for rotating machines is a part of the solver packages

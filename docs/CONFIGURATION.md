@@ -205,6 +205,10 @@ transient:
   `pixels_per_step` and is polar-only.
 - Cartesian supports multiple independent band/rectangle slides. Polar
   currently applies only `slides[0]` and prints a warning for additional ones.
+- A moving magnet keeps its magnetisation: the `magnetization` pattern describes
+  the magnets where they are in the first step, and moves and turns with them.
+  Magnets outside the slides stay as they are. A magnet that comes round through
+  an anti-periodic side is reversed.
 - `wrap_mode`: `auto`, `periodic`, `antiperiodic`, or `vacuum`.
 - `parallel_chunks: 2..4` improves long-sweep throughput but creates one cold
   first step per chunk and multiplies memory use by the chunk count.

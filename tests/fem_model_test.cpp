@@ -556,6 +556,51 @@ static int testPolarSector(const fs::path& root) {
     return 0;
 }
 
+// The same quarter while the rotor turns, its magnet given as one `parallel`
+// one, against the full turn with a parallel_array: in the third step a part
+// of the magnet has come round through the anti-periodic seam.
+static int testPolarSectorTurning(const fs::path& root) {
+    const int nr = 32, nth = 128;
+    auto lattice = [&](int rows) {
+        cv::Mat lat(rows, nr, CV_8UC3, cv::Scalar(255, 255, 255));
+        for (int j = 0; j < rows; ++j)
+            for (int i = 0; i < nr; ++i) {
+                if (i >= 2 && i < 8) lat.at<cv::Vec3b>(j, i) = cv::Vec3b(100, 100, 100);
+                else if (i >= 8 && i < 13 && j % 32 >= 4 && j % 32 < 28) lat.at<cv::Vec3b>(j, i) = cv::Vec3b(0, 0, 255);
+                else if (i >= 16 && (i >= 23 || j % 8 < 2 || j % 8 >= 6)) lat.at<cv::Vec3b>(j, i) = cv::Vec3b(255, 0, 0);
+            }
+        return lat;
+    };
+    auto body = [&](const char* range, const char* value, const char* pattern) {
+        std::ostringstream b;
+        b << "polar_domain: { r_start: 0.01, r_end: 0.042, r_orientation: horizontal, theta_range: " << range << " }\n"
+          << "polar_boundary_conditions:\n  inner: { type: dirichlet, value: 0 }\n  outer: { type: dirichlet, value: 0 }\n"
+          << "  theta_min: { type: periodic, value: " << value << " }\n  theta_max: { type: periodic, value: " << value << " }\n"
+          << "materials:\n"
+          << "  rotor: { rgb: [100, 100, 100], mu_r: 1000 }\n"
+          << "  magnet: { rgb: [255, 0, 0], mu_r: 1.05, magnetization: { Br: 1.2, " << pattern << " } }\n"
+          << "  stator: { rgb: [0, 0, 255], mu_r: 1000 }\n"
+          << "transient:\n  enabled: true\n  enable_sliding: true\n  total_steps: 3\n  slides:\n"
+          << "    - { kind: band, direction: vertical, region_start: 0, region_end: 14, pixels_per_step: 7 }\n";
+        return b.str();
+    };
+    const std::string fixed = "  fem:\n    refinement: { enabled: false }\n    mesh: { min_spacing: 0.000125, max_spacing: 0.0005 }\n";
+    Eigen::MatrixXd first;
+    FemEngineResult info;
+    if (int r = runPolar(root / "polar_turning_full", lattice(nth), body("2*pi", "1", "pattern: parallel_array, p: 4"), first, info, fixed)) return r;
+    if (int r = runPolar(root / "polar_turning_quarter", lattice(nth / 4), body("pi/2", "-1", "pattern: parallel, angle: 45"), first, info, fixed)) return r;
+    for (const char* step : {"step_0001.csv", "step_0002.csv", "step_0003.csv"}) {
+        const Eigen::MatrixXd full = readCsvMatrix(root / "polar_turning_full" / "out" / "Az" / step);
+        const Eigen::MatrixXd quarter = readCsvMatrix(root / "polar_turning_quarter" / "out" / "Az" / step);
+        const Eigen::MatrixXd d = (quarter - full.topRows(nth / 4)).cwiseAbs() / full.cwiseAbs().maxCoeff();
+        if (d.maxCoeff() > 0.01 || d.mean() > 0.001)
+            return fail(std::string("polar sector turning, ") + step + ": quarter differs from the full turn, max " +
+                        std::to_string(d.maxCoeff()) + " mean " + std::to_string(d.mean()));
+        std::cout << "polar sector turning, " << step << ": OK max " << d.maxCoeff() << " mean " << d.mean() << std::endl;
+    }
+    return 0;
+}
+
 static std::vector<std::vector<std::string>> readForceTable(const fs::path& csv);
 
 // Forces of bodies on walls and across sector seams: the polar sector
@@ -963,6 +1008,7 @@ int main() {
         if (int r = testTransientAntiperiodic(root)) return r;
         if (int r = testPolarCoax(root)) return r;
         if (int r = testPolarSector(root)) return r;
+        if (int r = testPolarSectorTurning(root)) return r;
         if (int r = testPolarSectorForces(root)) return r;
         if (int r = testAxisSeamForces(root)) return r;
         if (int r = testForceRows(root)) return r;
