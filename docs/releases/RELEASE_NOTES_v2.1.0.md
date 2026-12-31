@@ -33,7 +33,7 @@ turns with `radial`, `radial_array` or `parallel_array` about the axis were righ
   the model to a half, a quarter or an eighth.
 - **One sector of a machine in 3D:** `mesh_3d.sector` solves one pole, or another equal part,
   of a machine from its whole CAD file. The results are those of the whole machine. One pole of
-  the IEEJ-D motor takes a quarter of the elements, and the torque is within 0.4 % of the
+  the IEEJ-D motor takes a quarter of the elements, and the torque is within 0.7 % of the
   whole motor's.
 - **TEAM benchmark problems:** in problem 13 the flux density is within 2 % (root mean
   square) of the measurements, in problem 20 the force within 2 % of the reference. The

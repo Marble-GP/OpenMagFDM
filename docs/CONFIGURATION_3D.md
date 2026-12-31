@@ -495,8 +495,10 @@ double the value. A mesh needs the same triangles on both sides (in Gmsh
 `Periodic Surface`).
 
 A sector gives the same result as the whole machine on copies of its mesh, to the solver's tolerance
-(torque, linkages, forces, iron loss, fields). On meshes of their own, a quarter of the
-IEEJ-D motor (nonlinear iron) is within 0.4 % of the whole motor's torque.
+(torque, linkages, forces, iron loss, fields). On meshes of their own the meshes' errors
+differ too: two quarters of the IEEJ-D motor (nonlinear iron), cut at different angles, gave
+the whole motor's torque within 0.1 % at one rotor position, and 0.5 % above and 0.7 % below it at
+another.
 
 ### Finished Gmsh meshes (msh)
 
