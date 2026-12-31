@@ -78,6 +78,46 @@ void fixAir(GmshMachineSpec& spec, const std::vector<std::vector<GmshSolid>>& st
     side(spec.airZ1, hi[2] + pad);
 }
 
+// The coils' positive senses, as the first step has them. The automatic sense depends on where a coil lies (its outward
+// radius) and, for one centred on the z axis, on the mesh: found anew on a later step's mesh it could turn round, and the
+// current with it.
+class CoilSenses {
+public:
+    void keep(TetParts& p, const std::vector<Vec>& offset) {
+        const bool first = coils_.empty();
+        if (first) coils_.resize(p.coils.size());
+        for (size_t mi = 0; mi < p.coils.size(); ++mi)
+            for (TetCoil& coil : p.coils[mi]) {
+                Conductor& cd = coil.conductor;
+                Vec at = cd.centroid; // in the part as it was drawn
+                for (size_t i = 0; i < 3; ++i) at[i] -= offset[mi][i];
+                if (first) {
+                    coils_[mi].push_back({at, cd.sense});
+                    continue;
+                }
+                // the same conductor: the nearest one of the material (their order follows the mesh)
+                const Coil* same = nullptr;
+                double nearest = INFINITY;
+                for (const Coil& c : coils_[mi]) {
+                    const double d = std::hypot(at[0] - c.centroid[0], at[1] - c.centroid[1], at[2] - c.centroid[2]);
+                    if (d < nearest) {
+                        nearest = d;
+                        same = &c;
+                    }
+                }
+                if (!same || same->sense[0] * cd.sense[0] + same->sense[1] * cd.sense[1] + same->sense[2] * cd.sense[2] >= 0) continue;
+                for (Vec& d : cd.density) d = {-d[0], -d[1], -d[2]};
+                cd.sense = {-cd.sense[0], -cd.sense[1], -cd.sense[2]};
+            }
+    }
+
+private:
+    struct Coil {
+        Vec centroid, sense;
+    };
+    std::vector<std::vector<Coil>> coils_; // per material
+};
+
 std::string millimetres(const Vec& v) {
     std::ostringstream s;
     s << '(' << v[0] * 1e3 << ", " << v[1] * 1e3 << ", " << v[2] * 1e3 << ") mm";
@@ -230,10 +270,13 @@ int runTetSolids(const MachineCase& c, const fs::path& output, bool meshOnly, Js
     }
 
     // coils, laws and bodies of the mesh
+    CoilSenses senses;
     const auto complete = [&](int step, std::ostream& out) {
         const Json coils = findTetCoils(c, parts, out);
         if (step == 0 && !coils.is_null()) report["coils"] = coils;
-        setTetLaws(c, parts, offsets(placements[size_t(step)]));
+        const std::vector<Vec> moved = offsets(placements[size_t(step)]);
+        senses.keep(parts, moved);
+        setTetLaws(c, parts, moved);
         setTetBodies(c, parts, forces, warn);
     };
     complete(0, log);

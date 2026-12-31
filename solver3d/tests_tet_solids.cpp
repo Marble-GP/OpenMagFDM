@@ -8,6 +8,7 @@
 #include "test_gmsh.h"
 #include "tet_mesh.h"
 #include <cmath>
+#include <cstring>
 #include <fstream>
 #include <iostream>
 #include <map>
@@ -167,6 +168,40 @@ double magnetForce(double M, double a, double h, double gap, double dx) {
     return f * M * 4 * a * a / (n * n);
 }
 
+// The magnetic moment along x of the currents in a field file: 1/2 int (y Jz - z Jy) dV.
+double momentX(const fs::path& path) {
+    std::ifstream f(path, std::ios::binary);
+    const std::string data((std::istreambuf_iterator<char>(f)), {}), start = "<AppendedData encoding=\"raw\">\n_";
+    const size_t raw = data.find(start) + start.size();
+    const auto read = [&](const std::string& name, auto& out) {
+        const size_t tag = data.find("Name=\"" + name + "\""), at = data.find("offset=\"", tag);
+        require(tag != std::string::npos && at != std::string::npos, "No " + name + " in " + path.u8string());
+        const size_t begin = raw + std::stoull(data.substr(at + 8, 24));
+        uint64_t bytes = 0;
+        std::memcpy(&bytes, data.data() + begin, 8);
+        out.resize(bytes / sizeof(out[0]));
+        std::memcpy(out.data(), data.data() + begin + 8, bytes);
+    };
+    std::vector<double> x, J;
+    std::vector<int64_t> nodes;
+    read("Points", x);
+    read("connectivity", nodes);
+    read("J", J);
+    double moment = 0;
+    for (size_t t = 0; 4 * t < nodes.size(); ++t) {
+        const double* p[4];
+        for (size_t k = 0; k < 4; ++k) p[k] = &x[3 * size_t(nodes[4 * t + k])];
+        double e[3][3];
+        for (size_t k = 0; k < 3; ++k)
+            for (size_t i = 0; i < 3; ++i) e[k][i] = p[k + 1][i] - p[0][i];
+        const double volume = std::abs(e[0][0] * (e[1][1] * e[2][2] - e[1][2] * e[2][1]) - e[0][1] * (e[1][0] * e[2][2] - e[1][2] * e[2][0]) +
+                                       e[0][2] * (e[1][0] * e[2][1] - e[1][1] * e[2][0])) / 6;
+        const double y = (p[0][1] + p[1][1] + p[2][1] + p[3][1]) / 4, z = (p[0][2] + p[1][2] + p[2][2] + p[3][2]) / 4;
+        moment += .5 * volume * (y * J[3 * t + 2] - z * J[3 * t + 1]);
+    }
+    return moment;
+}
+
 void moving(const fs::path& dir) {
     // two magnets of 10 x 10 x 5 mm, 3 mm apart; the upper one goes up to 5 mm, then 4 mm aside
     write(dir / "magnets.geo", "Box(1) = {-0.005, -0.005, -0.0065, 0.01, 0.01, 0.005};\nBox(2) = {-0.005, -0.005, 0.0015, 0.01, 0.01, 0.005};\n");
@@ -201,6 +236,17 @@ void moving(const fs::path& dir) {
         const ScopedEnvironment most("OMFDM_MAX_ELEMENTS", "100000");
         refuses("moving: a later step's mesh that is far too large stops the run before the first", [&] { runCase(dir, "grows", yaml(grows, "[0, 0, 0]", 3)); }, "step 2: FEM3D_TOO_LARGE");
         check(!fs::exists(dir / "out-grows" / "Mesh" / "machine.msh"), "moving: before anything is meshed");
+    }
+    {
+        // a ring coil about the x axis that goes through the z axis: its outward radius turns from -x to +x, its current stays
+        write(dir / "ring.geo", "Cylinder(3) = {-0.002, 0, 0, 0.004, 0, 0, 0.012};\nCylinder(4) = {-0.002, 0, 0, 0.004, 0, 0, 0.007};\n"
+                                "BooleanDifference(1) = { Volume{3}; Delete; }{ Volume{4}; Delete; };\n");
+        const Outcome ring = runCase(dir, "ring", "dimension: 3\nmesh_3d: {cad: ring.geo, parts: {coil: {solids: 1, max_size: 0.002}}, air: {x0: -0.05, x1: 0.05, padding: 0.03}, sizes: {max: 0.01}}\n"
+                                                  "materials: {air: {mu_r: 1}, coil: {jz: 1.0e6}}\nexport: {fields: [B, J]}\n"
+                                                  "transient: {enabled: true, total_steps: 3, slides: [{name: coil, kind: linear, parts: coil, displacement: ['0.006*($step - 1)', 0, 0]}]}\n");
+        double moment[3];
+        for (int k = 0; k < 3; ++k) moment[k] = momentX(ring.folder / "Fields" / ("step_000" + std::to_string(k) + ".vtu"));
+        for (int k : {1, 2}) check(std::abs(moment[k] / moment[0] - 1) < .02, "moving: a coil that crosses the z axis keeps its current's sense, step " + std::to_string(k), moment[k] / moment[0] - 1, .02);
     }
     check(checked.report["motion"]["positions_checked"] == 3 && checked.report["status"] == "mesh_only", "moving: a mesh-only run looks at every position");
 }
