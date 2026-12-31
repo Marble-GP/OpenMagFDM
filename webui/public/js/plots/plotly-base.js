@@ -82,6 +82,21 @@ export function setupZoomTracking(containerOrId) {
     container.on('plotly_relayout', handler);
 }
 
+// The drag mode that the tile of a plot shows: a plot drawn anew has to go on in it.
+export function tileDragmode(container) {
+    const mode = container.closest('.plot-tile')?.querySelector('.interaction-mode-btn')?.dataset.mode;
+    return mode === 'zoom' || mode === 'pan' ? mode : false;
+}
+
+// Keeps the view of a plot inside a tile in state.zoomRange when the user zooms or pans.
+export function trackZoomRange(plotDiv, state) {
+    plotDiv.on('plotly_relayout', eventData => {
+        if (!Object.keys(eventData || {}).some(key => /^[xy]axis\.(range|autorange)/.test(key))) return;
+        const { xaxis, yaxis } = plotDiv._fullLayout;
+        state.zoomRange = { xRange: [...xaxis.range], yRange: [...yaxis.range] };
+    });
+}
+
 /**
  * A picture over the axes {x, y} of plots/axes.js, with the traces on it
  * @param {HTMLElement} container - Emptied plot container

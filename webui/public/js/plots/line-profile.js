@@ -3,7 +3,7 @@ import { AppState } from '../core/state.js';
 import { axisRange, cellAt, gridAxes } from './axes.js';
 import { getCoarseningMaskArray } from './coarsening-mask.js';
 import { inputPicture } from './images.js';
-import { getContainerSize } from './plotly-base.js';
+import { getContainerSize, tileDragmode, trackZoomRange } from './plotly-base.js';
 import { loadFieldData } from '../results/field-data.js';
 import { calculateMagneticField, flipVertical } from '../results/field-math.js';
 import { keepForAxes, lineProfileState } from '../results/probe-state.js';
@@ -161,10 +161,11 @@ export async function renderLineProfile(containerId, step, renderContext = null)
             xaxis: { title: axes.x.title, range: xRangeToUse },
             yaxis: { title: axes.y.title, range: yRangeToUse },
             images: pictures,
-            dragmode: false  // Default to move/click mode for point selection
+            dragmode: tileDragmode(container)  // points are picked in the mode Move only
         };
 
         await newPlotForRender(imageDiv, traces, imageLayout, { responsive: true, displayModeBar: false }, renderContext);
+        trackZoomRange(imageDiv, state);
 
         // Store reference in main container for panel header toggle
         container._lineProfileImageDiv = imageDiv;

@@ -2,7 +2,7 @@
 import { AppState } from '../core/state.js';
 import { plotDefinitions } from './dashboard.js';
 import { refreshAllPlots } from './polar-view.js';
-import { fluxLinkageState, lineProfileState } from './probe-state.js';
+import { resetProbe } from './probe-state.js';
 
 export function toggleInteractionMode(plotId, containerId, button) {
     const container = document.getElementById(containerId);
@@ -138,20 +138,7 @@ export function resetPlotZoom(containerId) {
         const plotType = contentElement.dataset.plotType;
         const plotDef = plotDefinitions[plotType];
 
-        // Reset special widget states
-        if (plotType === 'line_profile' && lineProfileState[containerId]) {
-            lineProfileState[containerId].startPoint = null;
-            lineProfileState[containerId].endPoint = null;
-            lineProfileState[containerId].selectingStart = true;
-            lineProfileState[containerId].zoomRange = null;  // Reset zoom
-        }
-        if (plotType === 'flux_linkage_interactive' && fluxLinkageState[containerId]) {
-            fluxLinkageState[containerId].startPoint = null;
-            fluxLinkageState[containerId].endPoint = null;
-            fluxLinkageState[containerId].selectingStart = true;
-            fluxLinkageState[containerId].fluxValue = null;
-            fluxLinkageState[containerId].zoomRange = null;  // Reset zoom
-        }
+        resetProbe(containerId);
 
         if (plotDef && plotDef.render) {
             // Re-render the plot to reset to initial state
@@ -179,6 +166,7 @@ export function resetAllPlots() {
         // Clear saved zoom state
         if (container.id) {
             delete AppState.plotZoomStates[container.id];
+            resetProbe(container.id);
         }
 
         // Reset interaction mode to Move

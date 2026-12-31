@@ -108,6 +108,17 @@ async function browser(exe, label, url, base, root) {
             await until(()=>cdp.evaluate(`document.querySelector('[data-plot-type=line_profile] .js-plotly-plot')?.layout?.title?.text===${JSON.stringify(title)}`),`${label} point at ${x}`);
         }
         await until(()=>cdp.evaluate(`${inTile('line_profile')}===2 && document.querySelectorAll('[data-plot-type=line_profile] .js-plotly-plot')[1].data[0].x.length>2`),`${label} profile along the line`);
+        // drawn anew (another quantity or step) the plot keeps its mode and its zoom, until all plots are reset
+        const profile = "document.querySelector('[data-plot-type=line_profile] .js-plotly-plot')", tile = "document.querySelector('.plot-tile[data-plot-type=line_profile]')";
+        await cdp.evaluate(`${tile}.querySelector('.interaction-mode-btn').click()`);
+        await until(()=>cdp.evaluate(`${profile}.layout.dragmode==='zoom'`),`${label} zoom mode of the line profile`);
+        const zoomed = await cdp.evaluate(`(async p=>{p.dataset.before='1';const [a,b]=p._fullLayout.yaxis.range,y=[a+(b-a)/4,b-(b-a)/4];await Plotly.relayout(p,{'yaxis.range':y});const s=${tile}.querySelector('select');s.value='bn';s.dispatchEvent(new Event('change'));return p._fullLayout.yaxis.range;})(${profile})`);
+        await until(()=>cdp.evaluate(`Boolean(${profile}?._fullLayout) && !${profile}.dataset.before`),`${label} line profile drawn anew`);
+        const kept = await cdp.evaluate(`({mode:${profile}.layout.dragmode,range:${profile}._fullLayout.yaxis.range})`);
+        assert.equal(kept.mode,'zoom',`${label} mode of the line profile`);
+        kept.range.forEach((v,k)=>assert.ok(Math.abs(v-zoomed[k])<1e-6*Math.abs(zoomed[1]-zoomed[0]),`${label} zoom of the line profile: ${kept.range} instead of ${zoomed}`));
+        await cdp.evaluate('resetAllPlots()');
+        await until(()=>cdp.evaluate(`${inTile('line_profile')}===1 && ${profile}.layout.title.text==='Click the start of a line' && ${profile}.layout.dragmode===false && ${profile}._fullLayout.yaxis.range[1]>${zoomed[1]}`),`${label} line profile after the reset of all plots`);
         await cdp.evaluate("document.querySelectorAll('[data-plot-type=line_profile] .remove-plot-btn,[data-plot-type=flux_linkage_interactive] .remove-plot-btn').forEach(b=>b.click())");
         assert.equal(await cdp.evaluate(plotTypes),shownPlots);
         const timings=[];

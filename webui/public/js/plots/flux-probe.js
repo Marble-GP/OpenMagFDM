@@ -2,7 +2,7 @@
 import { AppState } from '../core/state.js';
 import { axisRange, cellAt, gridAxes } from './axes.js';
 import { inputPicture } from './images.js';
-import { getContainerSize } from './plotly-base.js';
+import { getContainerSize, tileDragmode, trackZoomRange } from './plotly-base.js';
 import { loadFieldData } from '../results/field-data.js';
 import { flipVertical } from '../results/field-math.js';
 import { fluxLinkageState, keepForAxes } from '../results/probe-state.js';
@@ -151,10 +151,11 @@ export async function renderFluxLinkageInteractive(containerId, step, renderCont
             yaxis: { title: axes.y.title, range: yRangeToUse },
             showlegend: false,
             images: pictures,
-            dragmode: false  // Default to move/click mode for point selection
+            dragmode: tileDragmode(container)  // points are picked in the mode Move only
         };
 
         await newPlotForRender(plotDiv, traces, layout, { responsive: true, displayModeBar: false }, renderContext);
+        trackZoomRange(plotDiv, state);
 
         // Store reference in main container for panel header toggle
         container._fluxLinkagePlotDiv = plotDiv;
