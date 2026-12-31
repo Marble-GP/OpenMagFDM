@@ -45,16 +45,16 @@
 - section: CONFIGURATION / Windows CPU use
   ja: [2D の計算を速くするには何をすればよいですか?, '長い掃引には parallel_chunks: 2~4 が有効です。スレッド数を物理コア数より増やしても、メモリ帯域で頭打ちになり、ほとんど速くなりません。']
   en: [How can I make 2D runs faster?, 'For long sweeps use parallel_chunks 2 to 4. More threads than physical cores hardly help, because memory bandwidth is the limit.']
-- section: CONFIGURATION / Solver engine (FDM or FEM)
+- section: CONFIGURATION / Limits of the FEM
   ja: [FDM と FEM の結果が少し違うのはなぜですか?, 主に場のメッシュによる離散化誤差の違いです。比べるときは両方を細かくしてください。]
   en: [Why do FDM and FEM results differ a little?, 'By their discretisation error, mostly of the field mesh. Refine both for a comparison.']
-- section: CONFIGURATION / Solver engine (FDM or FEM)
+- section: CONFIGURATION / FEM mesh and element size
   ja: [FEM のメッシュを自動で細かくする機能はありますか?, 'solver.fem.refinement の enabled を true にします。max_rounds で回数、force_tolerance で力の変化による停止を決めます。']
   en: [Can the FEM refine its mesh by itself?, 'Yes: set enabled in solver.fem.refinement; max_rounds limits the rounds and force_tolerance stops when the forces settle.']
 - section: CONFIGURATION / Force, flux and output
   ja: [物体にかかる電磁力やトルクを出力するには?, '力を求めたい材料に calc_force: true を書きます。静解析でも過渡解析でも使えます。']
   en: [How do I get the force or torque on a body?, 'Set calc_force: true on its material, in static and transient analyses.']
-- section: CONFIGURATION / Force, flux and output
+- section: CONFIGURATION / Flux linkage
   ja: [コイルの鎖交磁束を出力するには?, 'flux_linkage に name と、往きの材料 material_a、帰りの材料 material_b を書きます。点や経路で指定する形もあります。']
   en: [How do I output the flux linkage of a coil?, 'Add an entry to flux_linkage with name, material_a (go side) and material_b (return side). There is also a point/path form.']
 - section: CONFIGURATION_3D / Running

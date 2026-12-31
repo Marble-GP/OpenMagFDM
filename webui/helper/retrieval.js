@@ -148,7 +148,7 @@ function notesOf(text = readFileSync(path.join(__dirname, 'faq.yaml'), 'utf8')) 
 // the line with the answer is often not in the passage that was found; the others whole when they are short (whole: the
 // limits by rank), else the passages found with their neighbours. {text, sources: [{document, section}]}; characters limits
 // the text: where it does not suffice, the FAQ entries and the passages found go before the rest of their section.
-function contextOf(retrieval, found, { sections = 4, characters = 14000, whole = [9000, 4000, 2400] } = {}) {
+function contextOf(retrieval, found, { sections = 5, characters = 14000, whole = [9000, 4000, 2400] } = {}) {
     const chosen = new Map();
     for (const item of found) {
         const key = `${item.document}\n${item.path.join('\n')}`;

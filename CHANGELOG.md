@@ -31,6 +31,12 @@ All notable user-facing changes are summarized here.
 - `polar_domain.theta_offset` also turns the positions of `radial`, `tangential`,
   `halbach_continuous` and `custom`. The bands of `domain_decomposition` and the
   magnetisation preview in the WebUI follow it too.
+- Manuals: where the positions in a magnetisation pattern are measured from in 2D and
+  in 3D, and how to reuse a 2D file with such magnets in 3D; what `fem_max_spacing` is
+  for, and that the mesh keys of the 2D FEM need `engine: fem`. Long sections are split
+  under headings of their own.
+- Assistant: it reads up to five sections of the manuals for an answer, one more than
+  before.
 
 ## 2.0.0 — 2026-12-25
 
