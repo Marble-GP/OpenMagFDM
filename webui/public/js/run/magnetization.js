@@ -538,14 +538,19 @@ export function seedMagnetizationFromLibrary(assign, libProps) {
     if (m.cx === 0) m.cx = ctx.cx_phys;
     if (m.cy === 0) m.cy = ctx.cy_phys;
     const lm = libProps && libProps.magnetization;
+    // What the magnet picked before gave does not stay for one that does not name it.
+    const before = m._library || {};
+    m._library = {};
+    for (const [key, values] of [['direction', ['outward', 'inward']], ['field_side', ['inside', 'outside']]]) {
+        if (values.includes(lm?.[key])) m[key] = m._library[key] = lm[key];
+        else if (before[key] && m[key] === before[key]) m[key] = values[0];
+    }
     if (!lm) return;
     if (lm.pattern && m.pattern === 'parallel' && lm.pattern !== 'parallel') {
         m.pattern = lm.pattern;
     }
     if (lm.angle != null && m.angle === 0) m.angle = Number(lm.angle) || 0;
     if (lm.p != null && m.p === 4) m.p = Math.max(1, Math.round(Number(lm.p) || 4));
-    if (lm.field_side === 'outside' || lm.field_side === 'inside') m.field_side = lm.field_side;
-    if (lm.direction === 'outward' || lm.direction === 'inward') m.direction = lm.direction;
     if (lm.cx != null) m.cx = Number(lm.cx) || 0;
     if (lm.cy != null) m.cy = Number(lm.cy) || 0;
     if (lm.orientation_offset != null && m.orientation_offset === 0) {

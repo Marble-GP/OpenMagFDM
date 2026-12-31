@@ -34,4 +34,10 @@ test('a preset gives the side of the field and the direction of the first pole',
     const magnetization = context.defaultMagnetizationState();
     context.seedMagnetizationFromLibrary({magnetization}, {magnetization: {Br: 1.2, pattern: 'halbach_continuous', field_side: 'outside', direction: 'inward'}});
     assert.deepEqual([magnetization.pattern, magnetization.field_side, magnetization.direction], ['halbach_continuous', 'outside', 'inward']);
+    // another magnet that names neither: the defaults again, but not over a choice of the user
+    context.seedMagnetizationFromLibrary({magnetization}, {'B-H': [[-1, 0], [0, 1.2]]});
+    assert.deepEqual([magnetization.field_side, magnetization.direction], ['inside', 'outward']);
+    magnetization.direction = 'inward';
+    context.seedMagnetizationFromLibrary({magnetization}, {magnetization: {Br: 1.2}});
+    assert.equal(magnetization.direction, 'inward');
 });
