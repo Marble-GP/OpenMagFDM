@@ -12,6 +12,8 @@ namespace omfdm::d3 {
 // The exterior faces are the boundary (weight 0 where no body touches), but for the mesh's flat ends along x, y and z that
 // iron or a magnet reaches: a cut through the parts, such as a symmetry plane, left free. What a body pulls on across such
 // a plane is not in its force.
+// A sector of a machine (TetMesh::sector): a body is that of all its copies, and the rows are the sector's share of their
+// forces. The machine's torque about z and force along z are `count` times those; its force across z is zero.
 struct TetForceOptions {
     Vec torqueCentre{0, 0, 0}; // torque reference point [m]
     double weightPower = 4;    // the weight's power of the distance

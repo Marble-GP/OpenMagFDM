@@ -49,6 +49,23 @@ struct UnionFind {
 };
 } // namespace
 
+namespace {
+// In a sector the rotor's nodes on the surface stand for those that they lie on once the rotor has turned by `steps`.
+void placeRotor(const MachineMesh& mm, TetMesh& m, int steps) {
+    const SlidingSurface& s = mm.sliding;
+    const int stride = s.stride();
+    TetSector& sector = m.sector;
+    sector.master.resize(m.nodes.size());
+    sector.turn.resize(m.nodes.size());
+    for (size_t c = 0; c < mm.rotorSurface.size(); ++c) {
+        const int k = int(c) % stride + steps, turn = int(std::floor(double(k) / s.window)), of = s.node[c - c % size_t(stride) + size_t(k - turn * s.window)];
+        const size_t n = size_t(mm.rotorSurface[c]);
+        sector.master[n] = of;
+        sector.turn[n] = sector.axis[n] ? 0 : turn;
+    }
+}
+} // namespace
+
 double SlidingSurface::cylinderRadius() const {
     if (profile.empty()) return 0;
     const double r = profile[0].a[0];
@@ -69,7 +86,15 @@ MachineMesh machineMesh(TetMesh mesh, int slidingGroup, const std::vector<int>& 
     }
     require(!s.faces.empty(), "The mesh has no sliding surface (no triangles in its surface group)");
 
-    // rings: the sliding nodes grouped by (z, distance from the axis)
+    // rings: the sliding nodes grouped by (z, distance from the axis), their angles from the first side of a sector
+    const TetSector& sector = mesh.sector;
+    const bool part = sector.count > 0;
+    const auto angleOf = [&](const Vec& x) {
+        if (!part) return std::atan2(x[1], x[0]);
+        const double middle = sector.start + .5 * sector.angle(); // far from the angles where atan2 jumps
+        const Vec y = turnedAboutZ(x, std::cos(middle), -std::sin(middle));
+        return std::atan2(y[1], y[0]) + .5 * sector.angle();
+    };
     Vec lo = mesh.nodes[0], hi = mesh.nodes[0];
     for (const auto& x : mesh.nodes)
         for (size_t a = 0; a < 3; ++a) { lo[a] = std::min(lo[a], x[a]); hi[a] = std::max(hi[a], x[a]); }
@@ -83,7 +108,7 @@ MachineMesh machineMesh(TetMesh mesh, int slidingGroup, const std::vector<int>& 
     std::vector<P> p;
     for (int v : nodes) {
         const Vec& x = mesh.nodes[size_t(v)];
-        p.push_back({x[2], std::hypot(x[0], x[1]), std::atan2(x[1], x[0]), v});
+        p.push_back({x[2], std::hypot(x[0], x[1]), angleOf(x), v});
     }
     std::sort(p.begin(), p.end(), [](const P& a, const P& b) { return a.z < b.z || (a.z == b.z && a.rho < b.rho); });
     std::vector<std::vector<P>> rings;
@@ -104,29 +129,31 @@ MachineMesh machineMesh(TetMesh mesh, int slidingGroup, const std::vector<int>& 
     s.rings = int(rings.size());
     for (const auto& ring : rings)
         if (!onAxis(ring)) {
-            s.sectors = int(ring.size());
+            s.window = int(ring.size()) - (part ? 1 : 0);
             break;
         }
-    require(s.sectors >= 3, "Sliding surface: a ring has fewer than three nodes");
+    s.sectors = part ? s.window * sector.count : s.window;
+    require(s.window >= (part ? 1 : 3), part ? "Sliding surface: a ring does not reach from side to side of the sector" : "Sliding surface: a ring has fewer than three nodes");
+    const int stride = s.stride();
     const double step = s.step();
-    s.node.assign(size_t(s.rings) * size_t(s.sectors), -1);
+    s.node.assign(size_t(s.rings) * size_t(stride), -1);
     out.slidingIndex.assign(N, -1);
     for (size_t j = 0; j < rings.size(); ++j) {
         auto& ring = rings[j];
         if (onAxis(ring)) {
             require(ring.size() == 1, "Sliding surface: several nodes at one point of the rotation axis");
-            for (int k = 0; k < s.sectors; ++k) s.node[j * size_t(s.sectors) + size_t(k)] = ring[0].node;
-            out.slidingIndex[size_t(ring[0].node)] = int(j) * s.sectors;
+            for (int k = 0; k < stride; ++k) s.node[j * size_t(stride) + size_t(k)] = ring[0].node;
+            out.slidingIndex[size_t(ring[0].node)] = int(j) * stride;
             continue;
         }
-        if (int(ring.size()) != s.sectors) {
+        if (int(ring.size()) != stride) {
             std::ostringstream msg;
             msg << "Sliding surface: ring " << j << " (z " << ring[0].z << ", r " << ring[0].rho << ") has " << ring.size()
-                << " nodes, the first " << s.sectors << " (every ring needs the same number, equally spaced)";
+                << " nodes, the first " << stride << " (every ring needs the same number, equally spaced)";
             throw std::runtime_error(msg.str());
         }
         std::sort(ring.begin(), ring.end(), [](const P& a, const P& b) { return a.theta < b.theta; });
-        const double theta0 = ring[0].theta;
+        const double theta0 = part ? 0 : ring[0].theta; // a sector's rings begin at its first side
         for (size_t k = 0; k < ring.size(); ++k) {
             const double expected = theta0 + double(k) * step;
             if (std::abs(ring[k].theta - expected) > 1e-6 * step) {
@@ -135,18 +162,20 @@ MachineMesh machineMesh(TetMesh mesh, int slidingGroup, const std::vector<int>& 
                     << (ring[k].theta - expected) / step << " steps off)";
                 throw std::runtime_error(msg.str());
             }
-            const int code = int(j) * s.sectors + int(k);
+            const int code = int(j) * stride + int(k);
             s.node[size_t(code)] = ring[k].node;
             out.slidingIndex[size_t(ring[k].node)] = code;
         }
     }
     // the triangulation repeats with every step
-    auto code3 = [&](const std::array<int, 3>& f, int shift) {
+    auto code3 = [&](const std::array<int, 3>& f, int shift, bool* leaves = nullptr) {
         std::array<int, 3> c{};
         for (size_t a = 0; a < 3; ++a) {
             const int i = out.slidingIndex[size_t(f[a])];
-            const int ring = i / s.sectors, sec = (i % s.sectors + shift) % s.sectors;
-            c[a] = ring * s.sectors + (onAxis(rings[size_t(ring)]) ? 0 : sec);
+            const int ring = i / stride, on = i % stride + shift;
+            const bool axis = onAxis(rings[size_t(ring)]);
+            if (leaves && !axis && part && (on < 0 || on > s.window)) *leaves = true;
+            c[a] = ring * stride + (axis ? 0 : part ? on : on % stride);
         }
         return sorted3(c);
     };
@@ -154,14 +183,19 @@ MachineMesh machineMesh(TetMesh mesh, int slidingGroup, const std::vector<int>& 
         std::set<std::array<int, 3>> faces;
         for (int f : s.faces) faces.insert(code3(mesh.faces[size_t(f)], 0));
         for (int f : s.faces)
-            if (!faces.count(code3(mesh.faces[size_t(f)], 1)))
-                throw std::runtime_error("Sliding surface: the triangulation does not repeat with every angular step (triangle " +
-                                         std::to_string(f) + ")");
+            for (int shift : {1, -1}) {
+                if (shift < 0 && !part) continue;
+                bool leaves = false; // the sector
+                const std::array<int, 3> next = code3(mesh.faces[size_t(f)], shift, &leaves);
+                if (!leaves && !faces.count(next))
+                    throw std::runtime_error("Sliding surface: the triangulation does not repeat with every angular step (triangle " +
+                                             std::to_string(f) + ")");
+            }
         require(faces.size() == s.faces.size(), "Sliding surface: a triangle is listed twice");
         std::set<std::array<int, 2>> pairs; // rings a triangle joins
         for (const auto& f : faces)
             for (const auto& [a, b] : {std::pair{f[0], f[1]}, std::pair{f[1], f[2]}, std::pair{f[0], f[2]}})
-                if (a / s.sectors != b / s.sectors) pairs.insert({a / s.sectors, b / s.sectors});
+                if (a / stride != b / stride) pairs.insert({a / stride, b / stride});
         const auto at = [&](int ring) { return ProfilePoint{rings[size_t(ring)][0].rho, rings[size_t(ring)][0].z}; };
         for (const auto& [a, b] : pairs) s.profile.push_back({at(a), at(b)});
     }
@@ -189,6 +223,7 @@ MachineMesh machineMesh(TetMesh mesh, int slidingGroup, const std::vector<int>& 
             uf.join(all[i].second, all[i + 1].second);
         i = j;
     }
+    for (const auto& pair : mesh.joinedFaces) uf.join(pair.tetA, pair.tetB); // across a sector's sides
     require(slideTets.size() == slide.size(), "Sliding surface: a triangle is not a face of the tetrahedra");
     std::set<int> rotorRoots;
     for (size_t t = 0; t < T; ++t) {
@@ -220,12 +255,48 @@ MachineMesh machineMesh(TetMesh mesh, int slidingGroup, const std::vector<int>& 
         out.rotorFace[f] = out.rotorTet[size_t(it->second)];
     }
     out.mesh = std::move(mesh);
+    if (part) {
+        // the rotor's own nodes on the surface
+        TetMesh& m = out.mesh;
+        out.rotorSurface.assign(s.node.size(), -1);
+        for (size_t c = 0; c < s.node.size(); ++c) {
+            const int of = s.node[c], code = out.slidingIndex[size_t(of)];
+            if (code != int(c)) { // the axis, once
+                out.rotorSurface[c] = out.rotorSurface[size_t(code)];
+                continue;
+            }
+            out.rotorSurface[c] = int(m.nodes.size());
+            m.nodes.push_back(Vec(m.nodes[size_t(of)]));
+            m.sector.axis.push_back(m.sector.axis[size_t(of)]);
+            out.slidingIndex.push_back(code);
+            out.rotorNode.push_back(1);
+        }
+        const auto own = [&](int& v) {
+            if (const int c = out.slidingIndex[size_t(v)]; c >= 0) v = out.rotorSurface[size_t(c)];
+        };
+        for (size_t t = 0; t < T; ++t)
+            if (out.rotorTet[t])
+                for (int& v : m.tets[t]) own(v);
+        for (size_t f = 0; f < m.faces.size(); ++f)
+            if (out.rotorFace[f])
+                for (int& v : m.faces[f]) own(v);
+        placeRotor(out, m, 0);
+        m.finish();
+    }
     return out;
 }
 
 TetMesh rotatedMesh(const MachineMesh& mm, int steps) {
     const SlidingSurface& s = mm.sliding;
     TetMesh m = mm.mesh;
+    if (m.sector.count > 0) {
+        const double angle = double(steps) * s.step(), c = std::cos(angle), sn = std::sin(angle);
+        for (size_t i = 0; i < m.nodes.size(); ++i)
+            if (mm.rotorNode[i]) m.nodes[i] = turnedAboutZ(m.nodes[i], c, sn);
+        placeRotor(mm, m, steps);
+        m.finish();
+        return m;
+    }
     const int S = s.sectors;
     const int k = ((steps % S) + S) % S;
     const double angle = double(steps) * s.step(), c = std::cos(angle), sn = std::sin(angle);
@@ -247,6 +318,50 @@ TetMesh rotatedMesh(const MachineMesh& mm, int steps) {
             for (int& v : m.faces[f]) v = ahead(v);
     m.finish();
     return m;
+}
+
+std::vector<double> turnedStart(const MachineMesh& mm, const std::vector<double>& a, int steps, int to) {
+    const TetMesh& m = mm.mesh;
+    const SlidingSurface& s = mm.sliding;
+    require(m.sector.count > 0 && a.size() == m.edges.size(), "turnedStart: the edge values of a sector");
+    std::vector<double> out = a;
+    if (steps == 0) return out;
+    // the potential along the rings of the surface from its first side, over the sectors on
+    const int stride = s.stride(), W = s.window;
+    std::vector<double> along(s.node.size(), 0.0);
+    for (int ring = 0; ring < s.rings; ++ring)
+        for (int k = 0; k < W; ++k) {
+            const int from = s.node[size_t(ring * stride + k)], next = s.node[size_t(ring * stride + k + 1)];
+            double v = 0;
+            if (from != next) { // off the axis
+                const std::array<int, 2> key{std::min(from, next), std::max(from, next)};
+                const auto it = std::lower_bound(m.edges.begin(), m.edges.end(), key);
+                require(it != m.edges.end() && *it == key, "turnedStart: a ring of the sliding surface has no edge");
+                v = (from < next ? 1 : -1) * a[size_t(it - m.edges.begin())];
+            }
+            along[size_t(ring * stride + k + 1)] = along[size_t(ring * stride + k)] + v;
+        }
+    const auto reach = [&](int ring, int k) { // to step k of the turn, a sector's part of the other sign when it is anti-periodic
+        const int q = int(std::floor(double(k) / W)), rest = k - q * W;
+        const double sector = along[size_t(ring * stride + W)];
+        double sum = m.sector.sign(q) * along[size_t(ring * stride + rest)];
+        if (m.sector.anti) sum += q % 2 != 0 ? sector : 0; // whole sectors cancel in pairs
+        else sum += q * sector;
+        return sum;
+    };
+#pragma omp parallel for schedule(static)
+    for (int64_t i = 0; i < int64_t(m.edges.size()); ++i) {
+        const auto& e = m.edges[size_t(i)];
+        double d = 0;
+        for (int end : {0, 1}) {
+            const int v = e[size_t(end)], code = mm.rotorNode[size_t(v)] ? mm.slidingIndex[size_t(v)] : -1;
+            if (code < 0) continue;
+            const int ring = code / stride, k = code % stride + to;
+            d += (end ? 1 : -1) * (reach(ring, k) - reach(ring, k - steps));
+        }
+        out[size_t(i)] += d;
+    }
+    return out;
 }
 
 void tetStress(const TetModel& model, size_t t, const Vec& B, double T[3][3]) {
@@ -330,16 +445,18 @@ std::vector<double> gapWeight(const std::vector<double>& distance, double from, 
 
 TetMesh tetsFromPrisms(const PrismMesh& pm, const std::vector<int>& slideAngle, int sectors, int slidingGroup) {
     const TriMesh2D& sec = pm.section;
-    require(sec.periodic.count == 0, "tetsFromPrisms: sector models are not supported");
     const size_t Nn = pm.sectionNodes(), L = pm.layers();
     require(slideAngle.empty() || slideAngle.size() == Nn, "tetsFromPrisms: one angular index per section node");
     auto sliding = [&](int n) { return !slideAngle.empty() && slideAngle[size_t(n)] >= 0; };
+    std::vector<int> master(Nn);
+    std::iota(master.begin(), master.end(), 0);
+    for (const auto& pair : sec.periodic.pairs) master[size_t(pair[1])] = pair[0];
     // a < b in the orientation of the section's edges: sliding nodes first, round the circle in increasing angle;
     // others by index. Acyclic in every triangle, so each prism is split by its vertex order; shared faces agree.
     auto before = [&](int a, int b) {
         if (sliding(a) && sliding(b)) return (slideAngle[size_t(a)] + 1) % sectors == slideAngle[size_t(b)];
         if (sliding(a) != sliding(b)) return sliding(a);
-        return a < b;
+        return master[size_t(a)] < master[size_t(b)]; // the same on both sides of a sector
     };
     TetMesh m;
     m.nodes.reserve(pm.nodes());
@@ -381,6 +498,27 @@ TetMesh tetsFromPrisms(const PrismMesh& pm, const std::vector<int>& slideAngle, 
             }
         }
         m.surfaceGroups[slidingGroup] = {slidingGroup};
+    }
+    if (sec.periodic.count > 0) {
+        TetSector& s = m.sector;
+        s.count = sec.periodic.count;
+        s.anti = sec.periodic.anti;
+        s.start = INFINITY;
+        const size_t NN = m.nodes.size();
+        s.master.resize(NN);
+        s.turn.assign(NN, 0);
+        s.axis.assign(NN, 0);
+        for (size_t i = 0; i < NN; ++i) s.master[i] = int(i - i % Nn) + master[i % Nn];
+        for (const auto& pair : sec.periodic.pairs) {
+            const auto& x = sec.nodes[size_t(pair[0])];
+            const bool axis = pair[0] == pair[1];
+            for (size_t l = 0; l <= L; ++l) {
+                if (axis) s.axis[l * Nn + size_t(pair[0])] = 1;
+                else s.turn[l * Nn + size_t(pair[1])] = 1;
+            }
+            if (axis) continue;
+            if (!std::isfinite(s.start)) s.start = std::atan2(x[1], x[0]);
+        }
     }
     m.finish();
     return m;

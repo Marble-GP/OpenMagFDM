@@ -1,6 +1,7 @@
 #include "case_loss.h"
 #include <algorithm>
 #include <cmath>
+#include <map>
 #include <ostream>
 
 namespace omfdm::d3 {
@@ -17,8 +18,10 @@ double CaseIronLoss::memoryGB(const MachineCase& c, const std::vector<int>& mate
     return IronLossRecord::bytes(*c.ironLoss, points, 3) / 1073741824.0;
 }
 
-void CaseIronLoss::open(const MachineCase& c, const std::vector<int>& material, const std::function<double(size_t)>& volume, std::ostream& log) {
+void CaseIronLoss::open(const MachineCase& c, const std::vector<int>& material, const std::function<double(size_t)>& volume, std::ostream& log, int sectors,
+                        const Copies& copies) {
     if (!c.ironLoss) return;
+    sectors_ = sectors;
     std::vector<IronLossLaw> laws;
     std::vector<int> lawOf(c.materials.size(), -1);
     for (size_t m = 0; m < c.materials.size(); ++m)
@@ -26,7 +29,27 @@ void CaseIronLoss::open(const MachineCase& c, const std::vector<int>& material, 
             lawOf[m] = int(laws.size());
             laws.push_back(*c.materials[m].loss);
         }
+    materials_ = laws.size();
     elements_ = material.size();
+    std::map<std::vector<int>, int> partOf; // the laws of the copies -> the part's own law in the record
+    // a copy without coefficients (checkCopies warns) counts as the part itself
+    const auto lawAt = [&](size_t e) {
+        const int own = lawOf[size_t(material[e])];
+        const std::vector<int>* list = copies ? copies(e) : nullptr;
+        if (!list) return own;
+        std::vector<int> of{own};
+        for (size_t m = 1; m < list->size(); ++m) {
+            const int copy = (*list)[m] < 0 ? -1 : lawOf[size_t((*list)[m])];
+            of.push_back(copy < 0 ? own : copy);
+        }
+        if (std::all_of(of.begin(), of.end(), [&](int l) { return l == own; })) return own;
+        const auto [it, added] = partOf.emplace(of, int(laws.size()));
+        if (added) {
+            laws.push_back(IronLossLaw(laws[size_t(own)]));
+            parts_.push_back(of);
+        }
+        return it->second;
+    };
     std::vector<int> law;
     std::vector<double> measure;
     for (size_t e = 0; e < material.size(); ++e) {
@@ -34,7 +57,7 @@ void CaseIronLoss::open(const MachineCase& c, const std::vector<int>& material, 
         const double kf = c.materials[size_t(material[e])].stackingFactor;
         element_.push_back(e);
         stacking_.push_back(kf);
-        law.push_back(lawOf[size_t(material[e])]);
+        law.push_back(lawAt(e));
         measure.push_back(kf * volume(e));
     }
     log << "iron loss: " << element_.size() << " elements over " << c.ironLoss->steps << " steps\n";
@@ -55,11 +78,54 @@ void CaseIronLoss::record(int step, const Field& field) {
     }
 }
 
-void CaseIronLoss::finish(const fs::path& output, double copies, Json& report, std::ostream& log,
+void CaseIronLoss::wholeMachine(IronLossResult& result) const {
+    result.multiply(sectors_);
+    if (parts_.empty()) return;
+    const auto valid = [](const IronLossResult::Row& r) { return r.measure - r.leftOutMeasure; };
+    // harmonics' amplitudes: the sums of volume times their squares while the parts are added
+    for (size_t l = 0; l < result.rows.size(); ++l)
+        for (auto& h : result.harmonics[l]) h.amplitude *= h.amplitude * valid(result.rows[l]);
+    for (size_t k = 0; k < parts_.size(); ++k) {
+        const IronLossResult::Row& from = result.rows[materials_ + k];
+        const auto& harmonics = result.harmonics[materials_ + k];
+        const double share = 1. / double(parts_[k].size()); // the row is all copies'
+        for (const int l : parts_[k]) {
+            IronLossResult::Row& to = result.rows[size_t(l)];
+            to.measure += share * from.measure;
+            to.leftOutMeasure += share * from.leftOutMeasure;
+            to.hysteresis += share * from.hysteresis;
+            to.eddy += share * from.eddy;
+            to.maxDensity = std::max(to.maxDensity, from.maxDensity);
+            for (size_t n = 0; n < harmonics.size(); ++n) {
+                auto& h = result.harmonics[size_t(l)][n];
+                h.hysteresis += share * harmonics[n].hysteresis;
+                h.eddy += share * harmonics[n].eddy;
+                h.amplitude += share * harmonics[n].amplitude;
+            }
+        }
+        // the elements are the model's: those of the material they are meshed as
+        IronLossResult::Row& own = result.rows[size_t(parts_[k][0])];
+        own.points += from.points;
+        own.leftOut += from.leftOut;
+    }
+    result.rows.resize(materials_);
+    result.harmonics.resize(materials_);
+    for (size_t l = 0; l < materials_; ++l) {
+        const IronLossResult::Row& row = result.rows[l];
+        for (auto& h : result.harmonics[l]) h.amplitude = valid(row) > 0 ? std::sqrt(h.amplitude / valid(row)) : 0;
+        // a material that the model holds as a copy only, or only in parts with other copies
+        if (row.measure > 0) {
+            const std::string none = "iron loss: the model has no part of the material " + row.material;
+            result.warnings.erase(std::remove(result.warnings.begin(), result.warnings.end(), none), result.warnings.end());
+        }
+    }
+}
+
+void CaseIronLoss::finish(const fs::path& output, Json& report, std::ostream& log,
                           const std::function<void(const fs::path& file, const Densities&)>& writeDensity) {
     if (!record_) return;
     IronLossResult result = omfdm::ironLoss(*record_);
-    result.multiply(copies);
+    wholeMachine(result);
     const fs::path folder = output / "IronLoss";
     writeIronLoss(folder, *record_, result, false);
     std::vector<double> hysteresis(elements_, 0.0), eddy(elements_, 0.0), total(elements_, 0.0);

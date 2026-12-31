@@ -69,9 +69,10 @@ public:
     std::vector<uint8_t> reported;  // per body: its own row
     bool any() const { return std::any_of(reported.begin(), reported.end(), [](uint8_t r) { return r != 0; }); }
     // a material's body on one side of the sliding surface; its index
-    int add(const CaseMaterial& material, bool rotorSide, bool bothSides) {
-        names.push_back(material.name + (bothSides ? (rotorSide ? "@rotor" : "@stator") : ""));
-        reported.push_back(material.calcForce);
+    int add(const CaseMaterial& material, bool rotorSide, bool bothSides) { return add(material.name, material.calcForce, rotorSide, bothSides); }
+    int add(const std::string& name, bool report, bool rotorSide, bool bothSides) {
+        names.push_back(name + (bothSides ? (rotorSide ? "@rotor" : "@stator") : ""));
+        reported.push_back(report);
         return int(names.size()) - 1;
     }
     void open(const fs::path& output);
@@ -144,7 +145,7 @@ struct MachineCase {
     // (estimateBandSectors, gap_band.torque_tolerance)
     bool autoSectors = false;
     double sectorTolerance = 0.002;
-    // section.sector: one of `count` sectors (start in radians); count 0: the full section
+    // section.sector or mesh_3d.sector: one of `count` sectors (start in radians); count 0: the whole machine
     SectorSpec sector;
     SectionMeshOptions mesh;
     // section_mesh.parts: material name (or air: the faces of no material) -> max_size, edge_size [m] (0: none)
@@ -187,6 +188,10 @@ struct MachineCase {
 
     int material(const std::string& name) const; // index into materials, -1 if none
 };
+
+// What keeps material b from being a's copy m sectors on in a sector model, for the part (`what`) of a at the point x:
+// nothing when it is.
+std::vector<std::string> copyIssues(const SectorSpec& sector, const CaseMaterial& a, const CaseMaterial& b, int m, const Vec& x, const std::string& what, bool losses);
 
 // Where a slide has moved its parts at a step [m], and a refinement box then.
 Vec linearOffset(const MachineCase& c, const LinearSlide& slide, int step);

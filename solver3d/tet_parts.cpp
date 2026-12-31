@@ -28,6 +28,11 @@ constexpr double kPoorShape = .1, kPoorFraction = .01;
 
 double radius(const Vec& x) { return std::hypot(x[0], x[1]); }
 double length(const Vec& v) { return std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]); }
+std::string num(double v) {
+    std::ostringstream s;
+    s << std::setprecision(6) << v;
+    return s.str();
+}
 const char* kindName(Conductor::Kind k) {
     return k == Conductor::Kind::Loop ? "loop" : k == Conductor::Kind::Ends ? "open" : "terminals";
 }
@@ -39,7 +44,6 @@ std::ofstream csvFile(const fs::path& path) {
     f.precision(12);
     return f;
 }
-Vec turnedAboutZ(const Vec& v, double c, double s) { return {c * v[0] - s * v[1], s * v[0] + c * v[1], v[2]}; }
 
 // checkMemory comes after the mesher, when the memory and the time are spent. The caller's limits (a server's) also stop a
 // mesh-only run.
@@ -100,6 +104,129 @@ GmshGeometry tetGeometry(const TetCaseSpec& ts) {
     return g;
 }
 
+std::vector<GmshSolid> tetCaseSolids(const MachineCase& c, const fs::path& gmsh, GmshMachineSpec& spec, const fs::path& dir, bool details, SectorCopies& copies,
+                                     std::ostream& log, const Warn& warn) {
+    copies.clear();
+    if (c.sector.count == 0) return probeGmsh(gmsh, spec.geometry, dir, details);
+    const int count = c.sector.count;
+    const std::vector<GmshPart> named = spec.parts; // with the file's solids
+    const SectorGeometry cut = cutSector(gmsh, spec.geometry, count, c.sector.start, dir);
+    spec = sectorSpec(spec, cut);
+    double all = 0, inside = 0, size = 0;
+    for (const GmshSolid& s : cut.whole) {
+        all += s.volume;
+        for (size_t i = 0; i < 3; ++i) size = std::max({size, std::abs(s.lo[i]), std::abs(s.hi[i])});
+    }
+    for (const GmshSolid& s : cut.solids) inside += s.volume;
+    const double times = all / inside;
+    const bool whole = std::abs(times / count - 1) < 1e-3, alone = std::abs(times - 1) < 1e-3;
+    log << "sector: 1 of " << count << (c.sector.anti ? " (anti-periodic)" : " (periodic)") << " from " << c.sector.start * 180 / kPi << " deg, " << cut.solids.size() << " solids of the file's "
+        << cut.whole.size() << '\n';
+    if (!whole && !alone) {
+        std::ostringstream text;
+        text << std::setprecision(4) << "mesh_3d.sector: the CAD file's solids have " << times << " times the volume of those in the sector; a file of the whole machine has " << count
+             << " times as much, one of the sector alone the same: check count and start_deg, and that the parts repeat";
+        warn(text.str());
+    }
+    if (alone || (!whole && times < .5 * (1 + count))) return cut.solids;
+    // a file of the whole machine: a solid's copy m sectors on is the one of its volume whose centroid is turned so far
+    const auto partOf = [&](int tag) -> const std::string& {
+        for (const GmshPart& p : named)
+            if (std::find(p.solids.begin(), p.solids.end(), tag) != p.solids.end()) return p.name;
+        throw std::logic_error("a solid without a part");
+    };
+    std::set<std::string> told;
+    for (const GmshSolid& s : cut.solids) {
+        const GmshSolid& from = *std::find_if(cut.whole.begin(), cut.whole.end(), [&](const GmshSolid& x) { return x.tag == s.source; });
+        std::vector<int>& list = copies[s.tag];
+        list.push_back(c.material(partOf(s.source)));
+        for (int m = 1; m < count; ++m) {
+            const double angle = 2 * kPi * m / count;
+            const Vec at = turnedAboutZ(from.centroid, std::cos(angle), std::sin(angle));
+            const GmshSolid* copy = nullptr;
+            double nearest = 1e-3;
+            for (const GmshSolid& x : cut.whole) {
+                const double d = std::hypot(x.centroid[0] - at[0], x.centroid[1] - at[1], x.centroid[2] - at[2]) / size + std::abs(x.volume / from.volume - 1);
+                if (d < nearest) {
+                    nearest = d;
+                    copy = &x;
+                }
+            }
+            list.push_back(copy ? c.material(partOf(copy->tag)) : list[0]);
+            if (!copy && told.insert(partOf(s.source)).second)
+                warn("mesh_3d.sector: the CAD file does not repeat every " + num(360. / count) + " degrees: solid " + std::to_string(s.source) + " (" + partOf(s.source) +
+                     ") has no equal one " + num(360. * m / count) + " degrees on");
+        }
+    }
+    return cut.solids;
+}
+
+void setCaseSector(const MachineCase& c, TetMesh& mesh) {
+    if (c.sector.count > 0) mesh.setSector(c.sector.count, c.sector.anti, c.sector.start);
+}
+
+void checkCopies(const MachineCase& c, const TetParts& p, const Warn& warn, const std::vector<Vec>& offset) {
+    if (p.copies.empty()) return;
+    // a point in every volume: the centroid of its largest tetrahedron
+    std::map<int, std::pair<double, size_t>> largest;
+    for (size_t t = 0; t < p.mesh().tetrahedra(); ++t) {
+        auto& [volume, at] = largest[p.mesh().tetEntity[t]];
+        if (const double v = p.mesh().volume(t); v > volume) {
+            volume = v;
+            at = t;
+        }
+    }
+    std::set<std::string> issues;
+    for (const auto& [entity, copies] : p.copies) {
+        const auto it = largest.find(entity);
+        if (it == largest.end()) continue;
+        const int a = copies[0];
+        Vec x = p.mesh().centroid(it->second.second);
+        if (a >= 0 && !offset.empty())
+            for (size_t i = 0; i < 3; ++i) x[i] -= offset[size_t(a)][i];
+        for (size_t m = 1; m < copies.size(); ++m) {
+            const int b = copies[m];
+            const std::string pair = "a part of " + (a < 0 ? std::string("no material") : c.materials[size_t(a)].name) + " is " +
+                                     (b < 0 ? std::string("of no material") : c.materials[size_t(b)].name) + " in sector " + std::to_string(m);
+            if ((a < 0) != (b < 0)) issues.insert(pair);
+            if (a < 0 || b < 0) continue;
+            for (const std::string& issue : copyIssues(c.sector, c.materials[size_t(a)], c.materials[size_t(b)], int(m), x, "part", c.ironLoss.has_value())) issues.insert(pair + " (" + issue + ")");
+        }
+    }
+    for (const std::string& issue : issues) warn("mesh_3d.sector: the machine is not " + std::string(c.sector.anti ? "anti-periodic" : "periodic") + " as stated: " + issue);
+}
+
+void checkCopyCurrents(const MachineCase& c, const TetParts& p, int step, const std::vector<double>& jz, std::set<std::string>& told, const Warn& warn) {
+    const auto of = [&](int material) {
+        const auto it = std::find(p.windings.begin(), p.windings.end(), material);
+        return it == p.windings.end() ? 0.0 : jz[size_t(it - p.windings.begin())];
+    };
+    double most = 0;
+    for (double j : jz) most = std::max(most, std::abs(j));
+    for (const CoilGroup& g : p.coilGroups)
+        for (size_t m = 1; m < g.copies.size(); ++m) {
+            const double ja = of(g.material), jb = of(g.copies[m]);
+            if (g.copies[m] < 0 || std::abs(jb - p.mesh().sector.sign(int(m)) * ja) <= 1e-9 * most) continue;
+            const std::string a = c.materials[size_t(g.material)].name, b = c.materials[size_t(g.copies[m])].name;
+            if (!told.insert(a).second) continue;
+            std::ostringstream text;
+            text << "mesh_3d.sector: the currents are not " << (c.sector.anti ? "anti-periodic" : "periodic") << " at step " << step << ": " << a << " carries " << ja << " A/m^2, its copy " << b
+                 << " in sector " << m << ' ' << jb;
+            warn(text.str());
+        }
+}
+
+std::vector<BodyForce> machineForces(const TetParts& p, std::vector<BodyForce> rows) {
+    const int count = p.mesh().sector.count;
+    if (count == 0) return rows;
+    for (BodyForce& r : rows) {
+        r.force = {0, 0, count * r.force[2]};
+        r.torque = {0, 0, count * r.torque[2]};
+        r.scale *= count;
+    }
+    return rows;
+}
+
 MagnetoOptions tetLinearOptions(const MachineCase& c) {
     // every step's solution gauged (as the prisms' steps): no arbitrary gradient part in the edge values (the A field,
     // the next step's start; a large one raises CG's rounding floor)
@@ -138,7 +265,7 @@ TetParts tetParts(const MachineCase& c, MachineMesh machine, const CaseGroups& g
     return p;
 }
 
-Json tetMeshReport(const MachineCase& c, const TetParts& p, const std::string& advice, const std::function<void(const std::string&)>& warn) {
+Json tetMeshReport(const MachineCase& c, const TetParts& p, const std::string& advice, const Warn& warn) {
     const TetMesh& m = p.mesh();
     const size_t T = m.tetrahedra();
     if (p.unnamed > 0) warn("mesh_3d: " + std::to_string(p.unnamed) + " tetrahedra are in no named physical volume (taken as vacuum)");
@@ -168,6 +295,11 @@ Json tetMeshReport(const MachineCase& c, const TetParts& p, const std::string& a
     for (size_t i = 0; i < c.materials.size(); ++i)
         if (count[i] > 0) volumes[c.materials[i].name] = {{"tetrahedra", count[i]}, {"volume_m3", V[i]}};
     out["materials"] = volumes;
+    if (p.mesh().sector.count > 0)
+        out["sector"] = {{"count", p.mesh().sector.count},
+                         {"anti_periodic", p.mesh().sector.anti},
+                         {"start_deg", c.sector.start * 180 / kPi},
+                         {"copies", p.copies.empty() ? "taken to be alike" : "from the CAD file"}};
     out["details"] = "Mesh/mesh_check.json";
     return out;
 }
@@ -176,7 +308,9 @@ Json findTetCoils(const MachineCase& c, TetParts& p, std::ostream& log) {
     const auto t0 = std::chrono::steady_clock::now();
     const TetMesh& m = p.mesh();
     const size_t T = m.tetrahedra();
+    const TetSector& sector = m.sector;
     p.coils.assign(c.materials.size(), {});
+    p.coilGroups.clear();
     p.area.assign(c.materials.size(), 0.0);
     Json out = Json::object();
     for (size_t mi = 0; mi < c.materials.size(); ++mi) {
@@ -188,25 +322,66 @@ Json findTetCoils(const MachineCase& c, TetParts& p, std::ostream& log) {
             inside[t] = p.material[t] == int(mi);
             any = any || inside[t];
         }
+        if (!any && !p.copies.empty()) continue; // in another sector, or nowhere
         require(any, "materials." + cm.name + ": a winding (jz or flux_linkage) with no volume in the mesh");
         Json list = Json::array();
-        for (Conductor& cd : findConductors(m, inside, p.model.naturalSurfaces, c.tet.coils)) {
+        std::vector<Conductor> found;
+        try {
+            found = findConductors(m, inside, p.model.naturalSurfaces, c.tet.coils);
+        } catch (const std::exception& e) {
+            throw std::runtime_error("materials." + cm.name + ": " + e.what());
+        }
+        for (Conductor& cd : found) {
             const bool rotor = p.machine.rotorTet[cd.tets.front()] != 0;
             for (size_t t : cd.tets)
                 if ((p.machine.rotorTet[t] != 0) != rotor) throw std::runtime_error("materials." + cm.name + ": a conductor on both sides of the sliding surface");
-            p.area[mi] += cd.area;
+            // the coils of the other sectors
+            CoilGroup group{int(mi), {}};
+            for (size_t t : cd.tets) {
+                const auto it = p.copies.find(m.tetEntity[t]);
+                if (it == p.copies.end()) continue;
+                if (group.copies.empty()) group.copies = it->second;
+                else if (group.copies != it->second)
+                    throw std::runtime_error("materials." + cm.name + ": solids that touch each other, one conductor, are of different materials in another sector");
+            }
+            // (a ring round the axis is one conductor with them)
+            if (group.copies.empty()) p.area[mi] += (cd.around ? 1 : p.count()) * cd.area;
+            else if (cd.around)
+                for (int copy : std::set<int>(group.copies.begin(), group.copies.end())) {
+                    if (copy >= 0) p.area[size_t(copy)] += cd.area;
+                }
+            else
+                for (int copy : group.copies)
+                    if (copy >= 0) p.area[size_t(copy)] += cd.area;
+            const auto same = std::find_if(p.coilGroups.begin(), p.coilGroups.end(), [&](const CoilGroup& g) { return g.material == group.material && g.copies == group.copies; });
+            const int groupIndex = int(same - p.coilGroups.begin());
+            if (same == p.coilGroups.end()) p.coilGroups.push_back(group);
             if (cd.kind == Conductor::Kind::Ends) {
                 p.divergent = true;
             } else {
                 if (p.conductor.empty()) p.conductor.assign(T, 0);
                 for (size_t t : cd.tets) p.conductor[t] = 1;
             }
-            list.push_back({{"kind", kindName(cd.kind)}, {"tetrahedra", cd.tets.size()}, {"section_m2", cd.area}, {"length_m", cd.length}, {"rotor", rotor}});
+            const double length = (cd.around ? p.count() : 1) * cd.length;
+            list.push_back({{"kind", kindName(cd.kind)}, {"tetrahedra", cd.tets.size()}, {"section_m2", cd.area}, {"length_m", length}, {"rotor", rotor}});
+            if (sector.count > 0) {
+                Json names = Json::array();
+                for (int k = 0; k < sector.count; ++k) {
+                    const int copy = group.copies.empty() ? int(mi) : group.copies[size_t(k)];
+                    names.push_back(copy >= 0 ? c.materials[size_t(copy)].name : "");
+                }
+                list.back()["sectors"] = names;
+            }
             log << "materials." << cm.name << ": " << kindName(cd.kind) << " conductor, " << cd.tets.size() << " tetrahedra, section " << cd.area * 1e6 << " mm^2, length "
-                << cd.length * 1e3 << " mm" << (rotor ? " (rotor)" : "") << '\n';
-            p.coils[mi].push_back({std::move(cd), rotor});
+                << length * 1e3 << " mm" << (rotor ? " (rotor)" : "") << '\n';
+            p.coils[mi].push_back({std::move(cd), rotor, groupIndex});
         }
-        out[cm.name] = {{"conductors", list}, {"section_m2", p.area[mi]}};
+        out[cm.name] = {{"conductors", list}};
+    }
+    for (size_t mi = 0; mi < c.materials.size(); ++mi) {
+        if (!c.materials[mi].winding) continue;
+        require(p.area[mi] > 0, "materials." + c.materials[mi].name + ": a winding (jz or flux_linkage) with no volume in the mesh, nor a copy of one in the sector");
+        out[c.materials[mi].name]["section_m2"] = p.area[mi];
         p.windings.push_back(int(mi));
     }
     if (p.windings.empty()) return nullptr;
@@ -273,27 +448,81 @@ void setTetLaws(const MachineCase& c, TetParts& p, const std::vector<Vec>& offse
     p.nonlinear = some(base.curve) || some(base.curveNormal);
 }
 
-void setTetBodies(const MachineCase& c, TetParts& p, ForceTable& table, const std::function<void(const std::string&)>& warn) {
+void setTetBodies(const MachineCase& c, TetParts& p, ForceTable& table, const Warn& warn) {
     if (std::none_of(c.materials.begin(), c.materials.end(), [](const CaseMaterial& cm) { return cm.calcForce && !cm.air(); })) return;
     const size_t T = p.mesh().tetrahedra();
     const bool named = !table.names.empty();
     std::vector<std::array<uint8_t, 2>> has(c.materials.size(), {0, 0});
     std::vector<std::array<int, 2>> bodyOf(c.materials.size(), {-1, -1});
+    std::map<std::pair<int, int>, int> volumes; // of a sector with copies: volume and side -> material
     for (size_t t = 0; t < T; ++t)
-        if (p.material[t] >= 0) has[size_t(p.material[t])][p.machine.rotorTet[t]] = 1;
-    int bodies = 0;
-    for (size_t mi = 0; mi < c.materials.size(); ++mi) {
-        const CaseMaterial& cm = c.materials[mi];
-        if (cm.air()) continue;
-        if (!named && cm.calcForce && !has[mi][0] && !has[mi][1])
-            warn("materials." + cm.name + ".calc_force: the material has no volume in the mesh (no force reported)");
+        if (p.material[t] >= 0) {
+            has[size_t(p.material[t])][p.machine.rotorTet[t]] = 1;
+            if (!p.copies.empty()) volumes.emplace(std::make_pair(p.mesh().tetEntity[t], int(p.machine.rotorTet[t])), p.material[t]);
+        }
+    std::vector<std::set<int>> members; // the materials of every body
+    std::vector<int> sideOf;
+    for (size_t mi = 0; mi < c.materials.size(); ++mi)
         for (int side : {1, 0})
-            if (has[mi][size_t(side)]) {
-                bodyOf[mi][size_t(side)] = bodies++;
-                if (!named) table.add(cm, side == 1, has[mi][0] && has[mi][1]);
+            if (!c.materials[mi].air() && has[mi][size_t(side)]) {
+                bodyOf[mi][size_t(side)] = int(members.size());
+                members.push_back({int(mi)});
+                sideOf.push_back(side);
             }
+    // A sector's body is the material with its copies in every sector. Bodies whose copies hold each other's materials (a coil
+    // side A+ whose copy is A-, and A-'s A+) are one body of the whole machine
+    if (!p.copies.empty()) {
+        std::vector<size_t> root(members.size());
+        for (size_t b = 0; b < root.size(); ++b) root[b] = b;
+        const std::function<size_t(size_t)> find = [&](size_t b) { return root[b] == b ? b : root[b] = find(root[b]); };
+        for (const auto& [volume, material] : volumes) {
+            const auto it = p.copies.find(volume.first);
+            const int b = bodyOf[size_t(material)][size_t(volume.second)];
+            if (b < 0 || it == p.copies.end()) continue;
+            for (int copy : it->second) {
+                if (copy < 0 || c.materials[size_t(copy)].air()) continue;
+                members[size_t(b)].insert(copy);
+                if (const int other = bodyOf[size_t(copy)][size_t(volume.second)]; other >= 0) root[find(size_t(b))] = find(size_t(other));
+            }
+        }
+        std::vector<int> index(members.size(), -1), mergedSide;
+        std::vector<std::set<int>> merged;
+        for (size_t b = 0; b < members.size(); ++b) {
+            const size_t r = find(b);
+            if (index[r] < 0) {
+                index[r] = int(merged.size());
+                merged.emplace_back();
+                mergedSide.push_back(sideOf[r]);
+            }
+            index[b] = index[r];
+            merged[size_t(index[b])].insert(members[b].begin(), members[b].end());
+        }
+        for (auto& sides : bodyOf)
+            for (int& b : sides)
+                if (b >= 0) b = index[size_t(b)];
+        members = merged;
+        sideOf = mergedSide;
     }
-    require(size_t(bodies) == table.names.size(), "mesh_3d: the parts of two steps are not the same");
+    if (!named) {
+        std::vector<uint8_t> found(c.materials.size(), 0);
+        for (size_t b = 0; b < members.size(); ++b) {
+            std::set<std::string> names;
+            bool report = false, bothSides = false;
+            for (int mi : members[b]) {
+                names.insert(c.materials[size_t(mi)].name);
+                report = report || c.materials[size_t(mi)].calcForce;
+                bothSides = bothSides || (has[size_t(mi)][0] && has[size_t(mi)][1]);
+                found[size_t(mi)] = 1;
+            }
+            std::string name;
+            for (const std::string& n : names) name += (name.empty() ? "" : "+") + n;
+            table.add(name, report, sideOf[b] == 1, bothSides);
+        }
+        for (size_t mi = 0; mi < c.materials.size(); ++mi)
+            if (c.materials[mi].calcForce && !c.materials[mi].air() && !found[mi])
+                warn("materials." + c.materials[mi].name + ".calc_force: the material has no volume in the mesh (no force reported)");
+    }
+    require(members.size() == table.names.size(), "mesh_3d: the parts of two steps are not the same");
     if (!table.any()) return;
     p.body.assign(T, -1);
     p.kind.assign(T, kNonMagnetic);
@@ -311,7 +540,7 @@ void setTetCurrents(const TetParts& p, const std::vector<double>& jz, double ang
     if (p.windings.empty()) return;
     const double ca = std::cos(angle), sa = std::sin(angle);
     model.current.assign(p.mesh().tetrahedra(), Vec{0, 0, 0});
-    model.windings.assign(p.windings.size(), {});
+    model.windings.assign(p.coilGroups.size(), {});
     for (size_t k = 0; k < p.windings.size(); ++k)
         for (const TetCoil& coil : p.coils[size_t(p.windings[k])]) {
             const Conductor& cd = coil.conductor;
@@ -319,8 +548,8 @@ void setTetCurrents(const TetParts& p, const std::vector<double>& jz, double ang
                 const size_t t = cd.tets[i];
                 const Vec d = coil.rotor ? turnedAboutZ(cd.density[i], ca, sa) : cd.density[i];
                 for (size_t x = 0; x < 3; ++x) model.current[t][x] += jz[k] * cd.area * d[x];
-                model.windings[k].tets.push_back(t);
-                model.windings[k].current.push_back({cd.area * d[0], cd.area * d[1], cd.area * d[2]});
+                model.windings[size_t(coil.group)].tets.push_back(t);
+                model.windings[size_t(coil.group)].current.push_back({cd.area * d[0], cd.area * d[1], cd.area * d[2]});
             }
         }
     model.divergentWindings = p.divergent;
@@ -358,7 +587,12 @@ void TetLinkages::open(const MachineCase& c, const TetParts& p, const fs::path& 
 void TetLinkages::write(const MachineCase& c, const TetParts& p, int step, const std::vector<double>& jz, const std::vector<double>& linkage) {
     if (!flux_.is_open() && !windings_.is_open()) return;
     std::vector<double> psiSum(c.materials.size(), 0.0);
-    for (size_t k = 0; k < p.windings.size(); ++k) psiSum[size_t(p.windings[k])] = linkage[k];
+    for (size_t k = 0; k < p.coilGroups.size(); ++k) {
+        const CoilGroup& g = p.coilGroups[k];
+        if (g.copies.empty()) psiSum[size_t(g.material)] += p.count() * linkage[k];
+        for (size_t m = 0; m < g.copies.size(); ++m)
+            if (g.copies[m] >= 0) psiSum[size_t(g.copies[m])] += p.mesh().sector.sign(int(m)) * linkage[k];
+    }
     // the mean of int A . J dV per unit current density over a material's section (as the prisms' mean int A_z dz)
     const auto mean = [&](const std::string& name) {
         if (name.empty()) return 0.0;
@@ -378,15 +612,25 @@ void TetLinkages::write(const MachineCase& c, const TetParts& p, int step, const
     }
 }
 
-void writeTetFields(const MachineCase& c, const TetParts& p, const fs::path& output, int step, const TetMesh& mesh, const TetModel& mk, const TetResult& r) {
+std::vector<int> drawnMaterials(const TetParts& p, int back) {
+    std::vector<int> material = p.material;
+    if (back == 0 || p.copies.empty()) return material;
+    const int count = p.count(), copy = ((-back) % count + count) % count;
+    for (size_t t = 0; t < material.size(); ++t) {
+        if (!p.machine.rotorTet[t]) continue;
+        if (const auto it = p.copies.find(p.mesh().tetEntity[t]); it != p.copies.end()) material[t] = it->second[size_t(copy)];
+    }
+    return material;
+}
+
+void writeTetFields(const MachineCase& c, const TetParts& p, const fs::path& output, int step, const TetMesh& mesh, const TetModel& mk, const TetResult& r,
+                    const TetMesh* drawn, int back) {
     const size_t T = mesh.tetrahedra();
     const auto wants = [&](const char* a) { return c.fieldArrays.count(a) != 0; };
-    std::vector<double> bmag(T), hmag, mur, energy, material(T);
+    const std::vector<int> drawnAs = drawnMaterials(p, back);
+    std::vector<double> bmag(T), hmag, mur, energy, material(drawnAs.begin(), drawnAs.end());
     std::vector<Vec> H, A;
-    for (size_t t = 0; t < T; ++t) {
-        bmag[t] = length(r.B[t]);
-        material[t] = p.material[t];
-    }
+    for (size_t t = 0; t < T; ++t) bmag[t] = length(r.B[t]);
     if (wants("H") || wants("mu_r")) {
         H.resize(T);
         hmag.resize(T);
@@ -426,8 +670,20 @@ void writeTetFields(const MachineCase& c, const TetParts& p, const fs::path& out
     if (wants("M")) vectors.push_back({"M", mk.magnetization.empty() ? &none : &mk.magnetization});
     if (wants("mu_r")) scalars.push_back({"mu_r", &mur});
     if (wants("energy_density")) scalars.push_back({"energy_density", &energy});
+    std::vector<std::vector<Vec>> turned(back != 0 ? vectors.size() : 0);
+    for (size_t k = 0; k < turned.size(); ++k) {
+        const int sign = mesh.sector.sign(back);
+        const double angle = back * mesh.sector.angle(), ca = sign * std::cos(angle), sa = -sign * std::sin(angle);
+        turned[k] = *vectors[k].second;
+        for (size_t t = 0; t < T; ++t)
+            if (p.machine.rotorTet[t]) {
+                turned[k][t] = turnedAboutZ(turned[k][t], ca, sa);
+                turned[k][t][2] *= sign;
+            }
+        vectors[k].second = &turned[k];
+    }
     char name[32];
     std::snprintf(name, sizeof name, "step_%04d.vtu", step);
-    writeTetVtu(output / "Fields" / name, mesh, vectors, scalars);
+    writeTetVtu(output / "Fields" / name, drawn ? *drawn : mesh, vectors, scalars);
 }
 } // namespace omfdm::d3

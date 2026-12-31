@@ -36,6 +36,9 @@ template <class Work> void overTets(size_t T, std::vector<BodyForce>& rows, cons
         }
 }
 
+// The node that stands for node i: in a sector its master (one node of the whole machine), else i.
+size_t representative(const TetMesh& m, size_t i) { return m.sector.count > 0 ? size_t(m.sector.master[i]) : i; }
+
 // The nodes of the exterior faces, without the mesh's flat ends along x, y and z that iron or a magnet reaches.
 std::vector<uint8_t> boundaryNodes(const TetMesh& m, const std::vector<int>& tetBody, const std::vector<uint8_t>& kind) {
     Vec lo = m.nodes[0], hi = m.nodes[0];
@@ -64,14 +67,15 @@ std::vector<uint8_t> boundaryNodes(const TetMesh& m, const std::vector<int>& tet
     std::vector<uint8_t> out(m.nodes.size(), 0);
     for (size_t f = 0; f < plane.size(); ++f)
         if (plane[f] < 0 || !cut[plane[f]])
-            for (int v : m.boundaryFaces[f]) out[size_t(v)] = 1;
+            for (int v : m.boundaryFaces[f]) out[representative(m, size_t(v))] = 1;
     return out;
 }
 
-// The triangles between two different bodies: their tetrahedra t1 < t2.
+// The triangles between two different bodies: their tetrahedra t1 < t2. In a sector also those on its sides, where t2 comes
+// to lie next to t1 once it is turned by `turn` sectors.
 struct ContactFace {
-    std::array<int, 3> nodes;
-    int t1, t2;
+    std::array<int, 3> nodes; // of t1
+    int t1, t2, turn = 0;
 };
 std::vector<ContactFace> contactFaces(const TetMesh& m, const std::vector<int>& tetBody) {
     const size_t T = m.tets.size();
@@ -99,7 +103,31 @@ std::vector<ContactFace> contactFaces(const TetMesh& m, const std::vector<int>& 
     for (size_t i = 0; i + 1 < faces.size(); ++i)
         if (faces[i].first == faces[i + 1].first && tetBody[size_t(faces[i].second)] != tetBody[size_t(faces[i + 1].second)])
             out.push_back({faces[i].first, faces[i].second, faces[i + 1].second});
+    for (const TetMesh::JoinedFace& f : m.joinedFaces) {
+        const int a = tetBody[size_t(f.tetA)], b = tetBody[size_t(f.tetB)];
+        if (a >= 0 && b >= 0 && a != b) out.push_back({f.a, f.tetA, f.tetB, f.turn});
+    }
     return out;
+}
+
+// A contact's side as its copy some sectors on: turned about z by `angle`, its field times `sign`.
+void turnSide(detail::ContactSide& s, double angle, int sign) {
+    const double ca = std::cos(angle), sa = std::sin(angle), R[3][3] = {{ca, -sa, 0}, {sa, ca, 0}, {0, 0, 1}};
+    s.B = turnedAboutZ(s.B, sign * ca, sign * sa);
+    s.H = turnedAboutZ(s.H, sign * ca, sign * sa);
+    s.B[2] *= sign;
+    s.H[2] *= sign;
+    double T[3][3] = {};
+    Vec mu{0, 0, 0};
+    for (size_t i = 0; i < 3; ++i)
+        for (size_t j = 0; j < 3; ++j) {
+            mu[i] += R[i][j] * R[i][j] * s.mu[j];
+            for (size_t k = 0; k < 3; ++k)
+                for (size_t l = 0; l < 3; ++l) T[i][j] += R[i][k] * s.T[k][l] * R[j][l];
+        }
+    s.mu = mu;
+    for (size_t i = 0; i < 3; ++i)
+        for (size_t j = 0; j < 3; ++j) s.T[i][j] = T[i][j];
 }
 } // namespace
 
@@ -115,13 +143,14 @@ std::vector<BodyForce> tetBodyForces(const TetModel& model, const std::vector<Ve
     const Vec& o = options.torqueCentre;
     const std::vector<uint8_t> boundary = boundaryNodes(m, tetBody, kind);
     const detail::NodeOwners own = detail::contactOwners(
-        N, 4, [&](size_t t, size_t k) { return size_t(m.tets[t][k]); }, tetBody, kind, bodies, options.owners, false,
+        N, 4, [&](size_t t, size_t k) { return representative(m, size_t(m.tets[t][k])); }, tetBody, kind, bodies, options.owners, false,
         [&](size_t i) { return boundary[i] != 0; });
 
-    // the weights, by the distance along the edges
+    // the weights, by the distance along the edges. In a sector they go on across its sides: a node is its master, and a
+    // seed stands for its copies in every sector (its row is the sector's share of the force on all of them)
     std::vector<size_t> start(N + 1, 0);
     for (const auto& e : m.edges)
-        for (int v : e) ++start[size_t(v) + 1];
+        for (int v : e) ++start[representative(m, size_t(v)) + 1];
     for (size_t i = 0; i < N; ++i) start[i + 1] += start[i];
     std::vector<std::pair<int, double>> next(start[N]);
     {
@@ -129,8 +158,9 @@ std::vector<BodyForce> tetBodyForces(const TetModel& model, const std::vector<Ve
         for (const auto& e : m.edges) {
             const Vec d = sub(m.nodes[size_t(e[1])], m.nodes[size_t(e[0])]);
             const double len = std::sqrt(dot(d, d));
-            next[at[size_t(e[0])]++] = {e[1], len};
-            next[at[size_t(e[1])]++] = {e[0], len};
+            const size_t a = representative(m, size_t(e[0])), b = representative(m, size_t(e[1]));
+            next[at[a]++] = {int(b), len};
+            next[at[b]++] = {int(a), len};
         }
     }
     const detail::SeedWeights weight(
@@ -138,7 +168,7 @@ std::vector<BodyForce> tetBodyForces(const TetModel& model, const std::vector<Ve
         [&](size_t u, const auto& relax) {
             for (size_t k = start[u]; k < start[u + 1]; ++k) relax(size_t(next[k].first), next[k].second);
         },
-        [](size_t) { return true; });
+        [&](size_t i) { return representative(m, i) == i; });
 
     // every tetrahedron where a weight varies, with its material's stress
     std::vector<BodyForce> out(static_cast<size_t>(seeds));
@@ -151,7 +181,7 @@ std::vector<BodyForce> tetBodyForces(const TetModel& model, const std::vector<Ve
             double S[3][3];
             for (int s = 0; s < seeds; ++s) {
                 double g[4];
-                for (size_t k = 0; k < 4; ++k) g[k] = weight(s, size_t(v[k]));
+                for (size_t k = 0; k < 4; ++k) g[k] = weight(s, representative(m, size_t(v[k])));
                 if (g[1] == g[0] && g[2] == g[0] && g[3] == g[0]) continue;
                 if (!ready) {
                     ready = true;
@@ -196,10 +226,11 @@ std::vector<BodyForce> tetBodyForces(const TetModel& model, const std::vector<Ve
             sides[k].H = tetH(model, t[k], B[t[k]], &nu);
             for (size_t i = 0; i < 3; ++i) sides[k].mu[i] = 1 / nu[i];
             tetStress(model, t[k], B[t[k]], sides[k].T);
+            if (k == 1 && face.turn != 0) turnSide(sides[k], face.turn * m.sector.angle(), m.sector.sign(face.turn));
         }
         for (size_t a = 0; a < 3; ++a) {
             const size_t b = (a + 1) % 3;
-            const auto share = [&](int body) { return .5 * (own.share(body, size_t(face.nodes[a])) + own.share(body, size_t(face.nodes[b]))); };
+            const auto share = [&](int body) { return .5 * (own.share(body, representative(m, size_t(face.nodes[a]))) + own.share(body, representative(m, size_t(face.nodes[b])))); };
             sides[0].share = share(X);
             sides[1].share = share(Y);
             if (!(sides[0].share + sides[1].share > 0)) continue;

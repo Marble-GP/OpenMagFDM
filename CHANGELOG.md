@@ -16,6 +16,11 @@ All notable user-facing changes are summarized here.
   `transient.slides` with `kind: linear`; Gmsh meshes every position. A model may end at
   planes of symmetry (`mesh_3d.natural`), and `mesh_3d.sizes.refine` makes elements smaller
   in boxes. `Steps/steps.csv` has the energies of the steps.
+- 3D: a whole model (`mesh_3d`) can be solved as one of its equal sectors, with
+  `mesh_3d.sector: { count, anti_periodic, start_deg }`. The run cuts the sector out of the CAD
+  file of the whole machine and gives the whole machine's torque, energies, linkages,
+  forces and iron loss. It warns when the machine does not repeat as stated. A pole of the
+  IEEJ-D motor takes a quarter of the elements.
 - 3D: the TEAM benchmark problems 13 (nonlinear steel plates round a coil) and 20 (force on
   a plunger) in `benchmarks/team`, with the comparison with the published values. The
   tests solve both.

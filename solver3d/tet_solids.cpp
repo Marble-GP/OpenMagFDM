@@ -57,14 +57,17 @@ GmshMachineSpec specOf(const MachineCase& c, const GmshMachineSpec& common, cons
 // The air of every step: round the solids wherever they go.
 void fixAir(GmshMachineSpec& spec, const std::vector<std::vector<GmshSolid>>& steps) {
     Vec lo{INFINITY, INFINITY, INFINITY}, hi{-INFINITY, -INFINITY, -INFINITY};
-    double extent = 0;
+    double extent = 0, radius = 0;
     for (const auto& solids : steps)
-        for (const GmshSolid& s : solids)
+        for (const GmshSolid& s : solids) {
             for (size_t i = 0; i < 3; ++i) {
                 lo[i] = std::min(lo[i], s.lo[i]);
                 hi[i] = std::max(hi[i], s.hi[i]);
             }
+            radius = std::max({radius, s.vertexR1, std::abs(s.lo[0]), std::abs(s.hi[0]), std::abs(s.lo[1]), std::abs(s.hi[1])});
+        }
     for (size_t i = 0; i < 3; ++i) extent = std::max(extent, hi[i] - lo[i]);
+    if (spec.sector > 0) extent = std::max(extent, 2 * radius); // the whole machine's
     const auto side = [](double& at, double otherwise) {
         if (std::isnan(at)) at = otherwise;
     };
@@ -75,6 +78,7 @@ void fixAir(GmshMachineSpec& spec, const std::vector<std::vector<GmshSolid>>& st
         side(spec.airY0, lo[1] - pad);
         side(spec.airY1, hi[1] + pad);
     }
+    if (spec.sector > 0 && !(spec.airRadius > 0)) spec.airRadius = radius + pad;
     side(spec.airZ0, lo[2] - pad);
     side(spec.airZ1, hi[2] + pad);
 }
@@ -140,20 +144,26 @@ int runTetSolids(const MachineCase& c, const fs::path& output, bool meshOnly, Js
     // where the parts are at every step, and the geometry they come from
     std::vector<Placement> placements;
     for (int step = 0; step < c.totalSteps; ++step) placements.push_back(placementOf(c, step));
+    if (c.sector.count > 0)
+        for (size_t step = 0; step < placements.size(); ++step)
+            for (size_t k = 0; k < ts.slides.size(); ++k)
+                require(placements[step].slides[k][0] == 0 && placements[step].slides[k][1] == 0,
+                        "transient.slides (" + ts.slides[k].name + "): in a sector model parts move along z only (step " + std::to_string(step) + ")");
     fs::path gmsh;
     GmshMachineSpec common = ts.mesher;
     std::vector<GmshSolid> solids;
+    SectorCopies copies;
     if (cad) {
         gmsh = tetGmsh(ts);
         common.geometry = tetGeometry(ts);
-        solids = probeGmsh(gmsh, common.geometry, meshDir, true);
+        solids = tetCaseSolids(c, gmsh, common, meshDir, true, copies, log, warn);
         // without positions of its own the air is the same at every step; so is the size of parts that give none
         std::vector<std::vector<GmshSolid>> places;
         for (const Placement& p : placements) places.push_back(movedSolids(specOf(c, common, p), solids));
         fixAir(common, places);
-        if (!(common.maxSize > 0)) common.maxSize = 5 * partSize(solids);
+        if (!(common.maxSize > 0)) common.maxSize = 5 * partSize(common, solids);
         for (GmshPart& p : common.parts)
-            if (!(p.size > 0)) p.size = partSize(solids);
+            if (!(p.size > 0)) p.size = partSize(common, solids);
         const double expected = expectedTetrahedra(specOf(c, common, placements[0]), places[0]);
         log << "gmsh " << gmsh.u8string() << ": " << solids.size() << " solids; the element sizes ask for about " << std::setprecision(3) << expected
             << std::setprecision(6) << " tetrahedra\n";
@@ -198,8 +208,10 @@ int runTetSolids(const MachineCase& c, const fs::path& output, bool meshOnly, Js
         } else {
             mesh = readGmsh(ts.msh);
         }
+        setCaseSector(c, mesh);
         const CaseGroups groups = caseGroups(c, mesh);
         parts = tetParts(c, still(std::move(mesh)), groups);
+        parts.copies = copies;
         const TetMesh& m = parts.mesh();
         const double seconds = since(t0);
         meshSeconds += seconds;
@@ -229,6 +241,7 @@ int runTetSolids(const MachineCase& c, const fs::path& output, bool meshOnly, Js
     const size_t warnings = report["warnings"].size();
     checkTetMemory(c, parts, coarsen, meshOnly, report, log);
     bool memoryWarned = report["warnings"].size() > warnings;
+    checkCopies(c, parts, warn, offsets(placements[0]));
     size_t mostEdges = parts.mesh().edges.size();
     // a later mesh larger than those before it: the report keeps the largest one's estimate and the first warning
     const auto checkLarger = [&](int step) {
@@ -300,7 +313,10 @@ int runTetSolids(const MachineCase& c, const fs::path& output, bool meshOnly, Js
     bool remeshed = false;
     for (const Placement& p : placements) remeshed = remeshed || !same(p, placements[0]);
     if (c.ironLoss) {
-        ironLoss.open(c, parts.material, [&](size_t t) { return parts.mesh().volume(t); }, log);
+        ironLoss.open(c, parts.material, [&](size_t t) { return parts.mesh().volume(t); }, log, parts.count(), [&](size_t t) {
+            const auto it = parts.copies.find(parts.mesh().tetEntity[t]);
+            return it == parts.copies.end() ? nullptr : &it->second;
+        });
         firstMesh = parts.mesh();
         firstMaterial = parts.material;
         sheets = parts.model.laminationNormal;
@@ -308,6 +324,8 @@ int runTetSolids(const MachineCase& c, const fs::path& output, bool meshOnly, Js
 
     const MagnetoOptions linear = tetLinearOptions(c);
     const NewtonOptions newton = tetNewtonOptions(c);
+    const int count = parts.count(); // a sector model's results are the whole machine's
+    std::set<std::string> copyCurrents; // the materials checkCopyCurrents has named
     int converged = 0, splitSteps = 0, maxNewton = 0, maxCg = 0;
     double maxResidual = 0;
     std::vector<double> previous; // the last converged solution on this mesh, and its currents
@@ -337,6 +355,7 @@ int runTetSolids(const MachineCase& c, const fs::path& output, bool meshOnly, Js
             complete(step, quiet);
         }
         const MachineState state{0, tetCurrents(c, parts, step, 0)};
+        checkCopyCurrents(c, parts, step, state.phaseCurrentDensity, copyCurrents, warn);
         solveState(state);
         int splits = 0;
         if (!r.converged && c.warmStart && parts.nonlinear && !previous.empty()) {
@@ -359,11 +378,11 @@ int runTetSolids(const MachineCase& c, const fs::path& output, bool meshOnly, Js
         const double residual = parts.nonlinear ? r.nonlinearResidual : r.relativeResidual;
         maxResidual = std::max(maxResidual, residual);
         const double seconds = since(stepStart);
-        steps << step << ',' << r.coenergy << ',' << r.energy << ',' << (r.converged ? 1 : 0) << ',' << r.newtonIterations << ',' << r.iterations << ',' << residual << ','
+        steps << step << ',' << count * r.coenergy << ',' << count * r.energy << ',' << (r.converged ? 1 : 0) << ',' << r.newtonIterations << ',' << r.iterations << ',' << residual << ','
               << r.preconditionerBuilds << ',' << seconds << ',' << splits;
         for (const Vec& d : placements[size_t(step)].slides) steps << ',' << d[0] << ',' << d[1] << ',' << d[2];
         steps << '\n' << std::flush;
-        if (!parts.body.empty()) forces.write(step, 0, tetBodyForces(mk, r.B, parts.body, parts.kind, int(forces.names.size())));
+        if (!parts.body.empty()) forces.write(step, 0, machineForces(parts, tetBodyForces(mk, r.B, parts.body, parts.kind, int(forces.names.size()))));
         linkages.write(c, parts, step, state.phaseCurrentDensity, r.linkage);
         if (ironLoss.records(step)) {
             if (!remeshed) {
@@ -389,10 +408,10 @@ int runTetSolids(const MachineCase& c, const fs::path& output, bool meshOnly, Js
         if (c.fields && step % c.fieldEvery == 0) writeTetFields(c, parts, output, step, parts.mesh(), mk, r);
         log << "step " << step + 1 << "/" << c.totalSteps << ": ";
         for (size_t k = 0; k < ts.slides.size(); ++k) log << ts.slides[k].name << " at " << millimetres(placements[size_t(step)].slides[k]) << ", ";
-        log << "co-energy " << r.coenergy << " J" << (r.converged ? "" : " NOT converged") << (splits ? ", step halved " + std::to_string(splits) + "x" : "") << ", "
+        log << "co-energy " << count * r.coenergy << " J" << (r.converged ? "" : " NOT converged") << (splits ? ", step halved " + std::to_string(splits) + "x" : "") << ", "
             << (parts.nonlinear ? "Newton " + std::to_string(r.newtonIterations) + ", " : "") << "CG " << r.iterations << ", " << seconds << " s\n";
     }
-    ironLoss.finish(output, 1, report, log, [&](const fs::path& file, const CaseIronLoss::Densities& densities) {
+    ironLoss.finish(output, report, log, [&](const fs::path& file, const CaseIronLoss::Densities& densities) {
         writeTetLosses(firstMaterial, firstMesh, file, densities);
     });
     std::error_code ec;

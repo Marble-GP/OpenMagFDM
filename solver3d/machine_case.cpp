@@ -579,6 +579,36 @@ void setBandSectors(MachineCase& c, int sectors) {
     c.initialBandSteps = bandSteps(c.initialAngle, "the rotor angle at step 0");
 }
 
+std::vector<std::string> copyIssues(const SectorSpec& sector, const CaseMaterial& a, const CaseMaterial& b, int m, const Vec& x, const std::string& what, bool losses) {
+    std::vector<std::string> out;
+    const double angle = 2 * kPi * m / sector.count, ca = std::cos(angle), sa = std::sin(angle);
+    const bool sameCurve = a.bh == b.bh || (a.bh && b.bh && a.bh->tableH() == b.bh->tableH() && a.bh->tableB() == b.bh->tableB() &&
+                                            a.bh->interpolation() == b.bh->interpolation());
+    bool sameSheets = a.stackingFactor == b.stackingFactor;
+    if (sameSheets && a.stackingFactor < 1) {
+        sameSheets = a.laminateInPlane == b.laminateInPlane && a.sheets == b.sheets;
+        if (sameSheets && a.sheets == CaseMaterial::Sheets::Flat) { // the same planes, whichever way the normals point
+            const Vec n = turnedAboutZ(a.sheetNormal, ca, sa);
+            sameSheets = std::abs(std::abs(n[0] * b.sheetNormal[0] + n[1] * b.sheetNormal[1] + n[2] * b.sheetNormal[2]) - 1) < 1e-9;
+        }
+    }
+    if (a.mur != b.mur || !sameCurve || !sameSheets || a.winding != b.winding || bool(a.magnetization) != bool(b.magnetization))
+        out.push_back("a different material law or source");
+    const bool sameLoss = bool(a.loss) == bool(b.loss) && (!a.loss || (a.loss->c1 == b.loss->c1 && a.loss->c2 == b.loss->c2 && a.loss->k == b.loss->k));
+    if (losses && !sameLoss) out.push_back("other iron_loss coefficients: the loss is that of the " + what + "'s");
+    if (a.magnetization && b.magnetization) {
+        const double sign = sector.anti && m % 2 != 0 ? -1 : 1;
+        const Vec Ma = a.magnetization(x), Mb = b.magnetization(turnedAboutZ(x, ca, sa)), want = turnedAboutZ(Ma, ca, sa);
+        double off = 0, scale = 1e-300;
+        for (size_t i = 0; i < 3; ++i) {
+            off += std::pow(Mb[i] - sign * want[i], 2);
+            scale += std::max(Ma[i] * Ma[i], Mb[i] * Mb[i]);
+        }
+        if (off > 1e-12 * scale) out.push_back("its magnetisation is not the " + what + "'s turned" + (sector.anti ? " and reversed" : ""));
+    }
+    return out;
+}
+
 int bandSectorMultiple(const MachineCase& c) {
     // the fewest sectors n of the turn with angle a whole number of steps 2 pi / n, 0 if none up to 10^5 (to 1e-9 of a step:
     // rounding only; any angle is within 1e-6 of a step for some n up to 10^6)
@@ -737,6 +767,18 @@ MachineCase readMachineCase(const fs::path& yamlPath) {
         return v;
     };
 
+    // the machine as one of its equal sectors
+    auto readSector = [&](const YAML::Node& n, const std::string& where) {
+        if (!n) return;
+        require(n.IsMap(), where + ": a map of count, anti_periodic and start_deg");
+        checkKeys(n, where, {"count", "anti_periodic", "start_deg"}, {}, w);
+        c.sector.count = integer(n["count"], 0, where + ".count");
+        c.sector.anti = flag(n["anti_periodic"], false, where + ".anti_periodic");
+        c.sector.start = numOr(n["start_deg"], 0, where + ".start_deg") * kPi / 180;
+        require(c.sector.count >= 2, where + ".count must be 2 or more");
+        require(!c.sector.anti || c.sector.count % 2 == 0, where + ": an anti-periodic sector needs an even count");
+    };
+
     if (const YAML::Node o = y["omp"]) {
         checkKeys(o, "omp", {"threads"}, {}, w);
         c.threads = integer(o["threads"], 0, "omp.threads");
@@ -750,7 +792,7 @@ MachineCase readMachineCase(const fs::path& yamlPath) {
             require(!y[k], std::string("mesh_3d (a whole 3D model) replaces ") + k);
         const YAML::Node t = y["mesh_3d"];
         require(t.IsMap(), "mesh_3d must be a map: cad or msh, parts, rotor, sliding_surface, ...");
-        checkKeys(t, "mesh_3d", {"cad", "msh", "gmsh", "parts", "rotor", "sliding_surface", "sizes", "air", "natural", "coils", "torque_radii"}, {}, w);
+        checkKeys(t, "mesh_3d", {"cad", "msh", "gmsh", "parts", "rotor", "sliding_surface", "sector", "sizes", "air", "natural", "coils", "torque_radii"}, {}, w);
         // with a rotor the model turns on a sliding surface; without one it stands still, or its parts move along lines
         const bool rotor = bool(t["rotor"]);
         require((t["cad"] ? 1 : 0) + (t["msh"] ? 1 : 0) == 1, "mesh_3d needs exactly one of cad (a CAD file Gmsh meshes) and msh (a Gmsh mesh)");
@@ -801,6 +843,10 @@ MachineCase readMachineCase(const fs::path& yamlPath) {
             require(t["rotor"].IsSequence() && t["rotor"].size() > 0, "mesh_3d.rotor: the list of the parts that turn (left out: a model without a rotor)");
             for (const auto& r : t["rotor"]) ts.rotor.push_back(str(r, "mesh_3d.rotor[]"));
         }
+        readSector(t["sector"], "mesh_3d.sector");
+        const bool sector = c.sector.count > 0;
+        gs.sector = c.sector.count;
+        gs.sectorStart = c.sector.start;
         const YAML::Node ss = t["sliding_surface"];
         require(rotor || !ss, "mesh_3d.sliding_surface: only for a rotor (mesh_3d.rotor: the list of the parts that turn)");
         require(rotor || !t["torque_radii"], "mesh_3d.torque_radii: only for a rotor (the forces on the parts come from calc_force)");
@@ -831,8 +877,9 @@ MachineCase readMachineCase(const fs::path& yamlPath) {
                 // axial_size: the name while the surface was always a cylinder
                 require(!ss["ring_size"] || !ss["axial_size"], "mesh_3d.sliding_surface: ring_size and axial_size are the same, give one");
                 gs.ringSize = numOr(ss["ring_size"] ? ss["ring_size"] : ss["axial_size"], 0, "mesh_3d.sliding_surface.ring_size");
-                require(gs.sectors >= 8 && gs.sectors % 4 == 0 && gs.ringSize >= 0,
-                        "mesh_3d.sliding_surface: sectors a multiple of 4 (at least 8), ring_size >= 0");
+                require(gs.sectors >= 8 && gs.sectors % sectorMultiple(gs) == 0 && gs.ringSize >= 0,
+                        "mesh_3d.sliding_surface: sectors a multiple of " + std::to_string(sectorMultiple(gs)) + (sector ? " with this mesh_3d.sector" : "") +
+                            " (at least 8), ring_size >= 0");
             } else {
                 for (const char* k : {"radius", "z", "profile", "sectors", "ring_size", "axial_size"})
                     require(!ss[k], "mesh_3d.sliding_surface: a mesh brings its own (only its name is read)");
@@ -874,13 +921,14 @@ MachineCase readMachineCase(const fs::path& yamlPath) {
             gs.airY1 = numOr(a["y1"], NAN, "mesh_3d.air.y1");
             gs.padding = numOr(a["padding"], 0, "mesh_3d.air.padding");
             const bool sides = a["x0"] || a["x1"] || a["y0"] || a["y1"];
-            require(!sides || !rotor, "mesh_3d.air: the air of a model with a rotor is a cylinder about the z axis (radius, z0, z1)");
+            require(!sides || !(rotor || sector), std::string("mesh_3d.air: the air of a ") + (rotor ? "model with a rotor" : "sector") +
+                                                      " is a cylinder about the z axis (radius, z0, z1)");
             require(!sides || !a["radius"], "mesh_3d.air: radius makes a cylinder, x0, x1, y0 and y1 a box: give one of them");
             require(gs.airRadius >= 0 && gs.padding >= 0, "mesh_3d.air: radius >= 0, padding >= 0");
             require(!(gs.airX1 <= gs.airX0) && !(gs.airY1 <= gs.airY0) && !(gs.airZ1 <= gs.airZ0), "mesh_3d.air: x0 < x1, y0 < y1, z0 < z1");
             require(!rotor || std::isnan(gs.airZ0) == std::isnan(gs.airZ1), "mesh_3d.air: z0 and z1, both or neither");
         }
-        gs.airBox = cad && !rotor && gs.airRadius == 0;
+        gs.airBox = cad && !rotor && !sector && gs.airRadius == 0;
         if (const YAML::Node n = t["natural"]) {
             require(n.IsSequence(), "mesh_3d.natural: a list of the air's sides (z0, z1, of a box also x0, x1, y0, y1), or of a mesh's physical surfaces (msh)");
             for (const auto& v : n) {
@@ -901,6 +949,8 @@ MachineCase readMachineCase(const fs::path& yamlPath) {
                 const auto v = list(co["axis"], 3, "mesh_3d.coils.axis");
                 ts.coils.reference = {v[0], v[1], v[2]};
                 require(std::hypot(v[0], v[1], v[2]) > 0, "mesh_3d.coils.axis must not be zero");
+                require(!sector || std::hypot(v[0], v[1]) <= 1e-9 * std::abs(v[2]),
+                        "mesh_3d.coils.axis: along z in a sector model (another direction is not the same in every sector)");
             }
         }
         if (t["torque_radii"]) {
@@ -992,14 +1042,7 @@ MachineCase readMachineCase(const fs::path& yamlPath) {
             }
         }
 
-        if (const YAML::Node sc = s["sector"]) {
-            checkKeys(sc, "section.sector", {"count", "anti_periodic", "start_deg"}, {}, w);
-            c.sector.count = integer(sc["count"], 0, "section.sector.count");
-            c.sector.anti = flag(sc["anti_periodic"], false, "section.sector.anti_periodic");
-            c.sector.start = numOr(sc["start_deg"], 0, "section.sector.start_deg") * kPi / 180;
-            require(c.sector.count >= 2, "section.sector.count must be 2 or more");
-            require(!c.sector.anti || c.sector.count % 2 == 0, "section.sector: an anti-periodic sector needs an even count");
-        }
+        readSector(s["sector"], "section.sector");
 
         // the air-gap band and the section mesh
         const YAML::Node g = y["gap_band"];
@@ -1899,6 +1942,18 @@ int runMachineCase(const fs::path& yaml, const fs::path& output, const CaseHooks
         const int copies = sector ? c.sector.count : 1;
         std::vector<std::vector<int>> copyMaterial{faceMaterial};
         auto copySign = [&](int m) { return c.sector.anti && m % 2 ? -1.0 : 1.0; };
+        // The face's material as drawn with the rotor turned by `steps`: past whole sectors the rotor's faces stand for the
+        // copies that have turned into the model's window.
+        std::vector<uint8_t> rotorFace(arr.faces.size(), 0);
+        for (size_t t = 0; t < sm.cdtTriangles; ++t) {
+            const auto& v = sm.mesh.triangles[t];
+            if (sm.rotorSide[size_t(v[0])] && sm.rotorSide[size_t(v[1])] && sm.rotorSide[size_t(v[2])]) rotorFace[size_t(sm.mesh.region[t])] = 1;
+        }
+        const auto drawnMaterial = [&](int face, int steps) {
+            if (copies == 1 || !rotorFace[size_t(face)]) return faceMaterial[size_t(face)];
+            const int back = int(std::floor(double(steps) / sm.steps));
+            return copyMaterial[size_t(((-back) % copies + copies) % copies)][size_t(face)];
+        };
         std::set<std::string> periodicIssues;
         if (sector) {
             const auto materialAt = [&](const P2& x) {
@@ -1958,22 +2013,9 @@ int runMachineCase(const fs::path& yaml, const fs::path& output, const CaseHooks
                         continue;
                     }
                     if (a < 0) continue;
-                    const CaseMaterial &ma = c.materials[size_t(a)], &mb = c.materials[size_t(b)];
-                    const bool sameCurve = ma.bh == mb.bh || (ma.bh && mb.bh && ma.bh->tableH() == mb.bh->tableH() && ma.bh->tableB() == mb.bh->tableB() &&
-                                                              ma.bh->interpolation() == mb.bh->interpolation());
-                    if (ma.mur != mb.mur || !sameCurve || ma.stackingFactor != mb.stackingFactor ||
-                        (ma.stackingFactor < 1 && ma.laminateInPlane != mb.laminateInPlane) || ma.winding != mb.winding ||
-                        bool(ma.magnetization) != bool(mb.magnetization))
-                        periodicIssues.insert(pair + " (a different material law or source)");
-                    if (ma.magnetization && mb.magnetization) {
-                        const double ang = 2 * kPi * m / copies, ca = std::cos(ang), sa = std::sin(ang), sg = copySign(m);
-                        const P2 x = inside[f], xr{ca * x[0] - sa * x[1], sa * x[0] + ca * x[1]};
-                        const Vec Ma = ma.magnetization({x[0], x[1], 0}), Mb = mb.magnetization({xr[0], xr[1], 0});
-                        const P2 want{sg * (ca * Ma[0] - sa * Ma[1]), sg * (sa * Ma[0] + ca * Ma[1])};
-                        const double scale = std::max({std::hypot(Ma[0], Ma[1]), std::hypot(Mb[0], Mb[1]), 1e-300});
-                        if (std::hypot(Mb[0] - want[0], Mb[1] - want[1]) > 1e-6 * scale)
-                            periodicIssues.insert(pair + " (its magnetisation is not the face's turned" + (c.sector.anti ? " and reversed)" : ")"));
-                    }
+                    const P2 x = inside[f];
+                    for (const std::string& issue : copyIssues(c.sector, c.materials[size_t(a)], c.materials[size_t(b)], m, {x[0], x[1], 0}, "face", c.ironLoss.has_value()))
+                        periodicIssues.insert(pair + " (" + issue + ")");
                 }
             }
             for (size_t t = 0; t < sm.cdtTriangles; ++t) {
@@ -2070,7 +2112,7 @@ int runMachineCase(const fs::path& yaml, const fs::path& output, const CaseHooks
         if (meshOnly || !c.fields) { // else the field files hold the mesh
             const PrismMesh mesh(rotatedSection(sm, c.initialBandSteps), levels);
             std::vector<double> material(mesh.prisms());
-            for (size_t p = 0; p < material.size(); ++p) material[p] = prismMaterial(mesh, p) ? faceMaterial[size_t(mesh.section.region[p % mesh.sectionTriangles()])] : -1;
+            for (size_t p = 0; p < material.size(); ++p) material[p] = prismMaterial(mesh, p) ? drawnMaterial(mesh.section.region[p % mesh.sectionTriangles()], c.initialBandSteps) : -1;
             writePrismVtu(output / "Mesh" / "mesh.vtu", mesh, {}, {{"material", &material}});
         }
         if (meshOnly) return finish("mesh_only", 0, "");
@@ -2217,11 +2259,14 @@ int runMachineCase(const fs::path& yaml, const fs::path& output, const CaseHooks
             for (size_t p = 0; p < material.size(); ++p) material[p] = prismMaterial(mesh, p) ? faceMaterial[size_t(mesh.section.region[p % T])] : -1;
             for (const auto& v : sm.mesh.triangles)
                 rotorTriangle.push_back(sm.rotorSide[size_t(v[0])] && sm.rotorSide[size_t(v[1])] && sm.rotorSide[size_t(v[2])]);
+            std::vector<std::vector<int>> faceCopies(arr.faces.size());
+            for (size_t f = 0; f < faceCopies.size(); ++f)
+                for (const auto& m : copyMaterial) faceCopies[f].push_back(m[f]);
             ironLoss.open(c, material, [&](size_t p) {
                 const auto& v = mesh.section.triangles[p % T];
                 const P2 &a = mesh.section.nodes[size_t(v[0])], &b = mesh.section.nodes[size_t(v[1])], &d = mesh.section.nodes[size_t(v[2])];
                 return .5 * std::abs((b[0] - a[0]) * (d[1] - a[1]) - (d[0] - a[0]) * (b[1] - a[1])) * (mesh.z[p / T + 1] - mesh.z[p / T]);
-            }, log);
+            }, log, copies, [&](size_t p) { return &faceCopies[size_t(mesh.section.region[p % T])]; });
         }
         // side linkage -> mean of int A_z dz over a material's coil sides
         const std::vector<int>& coilFaces = machine.coilFaces();
@@ -2333,7 +2378,7 @@ int runMachineCase(const fs::path& yaml, const fs::path& output, const CaseHooks
                 std::vector<double> mur(wants("mu_r") ? P : 0), hmag, material(P);
                 for (size_t p = 0; p < P; ++p) {
                     const MachineMaterial* mm = prismMaterial(mesh, p);
-                    material[p] = mm ? faceMaterial[size_t(mesh.section.region[p % T])] : -1;
+                    material[p] = mm ? drawnMaterial(mesh.section.region[p % T], state.steps) : -1;
                     if (!mur.empty()) mur[p] = !fld.nu.empty() ? 1 / (kMu0 * fld.nu[p]) : mm ? mm->mur : 1.0;
                 }
                 const bool more = wants("H") || wants("A") || wants("J") || wants("M") || wants("energy_density");
@@ -2360,10 +2405,10 @@ int runMachineCase(const fs::path& yaml, const fs::path& output, const CaseHooks
                 << (nonlinear ? "Newton " + std::to_string(r.newtonIterations) + ", " : "")
                 << "CG " << r.iterations << ", " << r.seconds << " s\n";
         }
-        ironLoss.finish(output, copies, report, log, [&](const fs::path& file, const CaseIronLoss::Densities& densities) {
+        ironLoss.finish(output, report, log, [&](const fs::path& file, const CaseIronLoss::Densities& densities) {
             const PrismMesh mesh(rotatedSection(sm, c.initialBandSteps), levels);
             std::vector<double> material(mesh.prisms());
-            for (size_t p = 0; p < material.size(); ++p) material[p] = prismMaterial(mesh, p) ? faceMaterial[size_t(mesh.section.region[p % mesh.sectionTriangles()])] : -1;
+            for (size_t p = 0; p < material.size(); ++p) material[p] = prismMaterial(mesh, p) ? drawnMaterial(mesh.section.region[p % mesh.sectionTriangles()], c.initialBandSteps) : -1;
             auto scalars = densities;
             scalars.push_back({"material", &material});
             writePrismVtu(file, mesh, {}, scalars);

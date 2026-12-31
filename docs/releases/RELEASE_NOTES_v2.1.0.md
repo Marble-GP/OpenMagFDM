@@ -1,8 +1,9 @@
 # OpenMagFDM v2.1.0
 
-OpenMagFDM v2.1.0 corrects permanent magnets in 2D models that move, and the
-Halbach pattern in 2D and 3D. **Some results of v2.0.0 and earlier are wrong. The
-next section says which models to run again.**
+OpenMagFDM v2.1.0 calculates iron loss in 2D and 3D, and solves whole 3D models without a
+rotor or of one sector of a machine. It also corrects permanent magnets in 2D models that
+move, and the Halbach pattern in 2D and 3D. **Some results of v2.0.0 and earlier are
+wrong. The next section says which models to run again.**
 
 ## Run these models again
 
@@ -22,6 +23,22 @@ turns with `radial`, `radial_array` or `parallel_array` about the axis were righ
 
 ## Highlights
 
+- **Iron loss:** give a material the coefficients `c1`, `c2` and `k`, and the period of the
+  field in `iron_loss`. The run splits the flux density of every pixel or element into its
+  harmonics and adds up `c1 f B^k + c2 (f B)^2`. The FDM, the FEM and the 3D solver do this,
+  also in parts that turn or move. The result has the hysteresis and eddy-current loss by
+  material and by harmonic, and a map of the loss density.
+- **Actuators and other devices in 3D:** a CAD model no longer needs a rotor. Its parts
+  stand still or move along lines, and Gmsh meshes every position. Planes of symmetry cut
+  the model to a half, a quarter or an eighth.
+- **One sector of a machine in 3D:** `mesh_3d.sector` solves one pole, or another equal part,
+  of a machine from its whole CAD file. The results are those of the whole machine. One pole of
+  the IEEJ-D motor takes a quarter of the elements, and the torque is within 0.4 % of the
+  whole motor's.
+- **TEAM benchmark problems:** in problem 13 the flux density is within 2 % (root mean
+  square) of the measurements, in problem 20 the force within 2 % of the reference. The
+  configurations are in
+  [benchmarks/team](https://github.com/Marble-GP/OpenMagFDM/tree/v2.1.0/benchmarks/team).
 - **Moving magnets in 2D:** the magnetisation moves and turns with the magnet in every
   pattern, in the FDM and the FEM.
 - **Halbach rings:** `halbach_continuous` gives a field of `p` poles. The new key
@@ -53,9 +70,12 @@ but note these changes:
 
 ## Known limits
 
-- 3D is for machines that turn about the z axis. Air gaps of other shapes than the
-  radial one (axial, conical) need a whole 3D model (`mesh_3d`). It has no eddy
-  currents.
+- Rotors in 3D turn about the z axis. Air gaps of other shapes than the radial one (axial,
+  conical), devices without a rotor and moving parts need a whole 3D model (`mesh_3d`) and
+  Gmsh.
+- The field has no eddy currents. The iron loss is calculated from it afterwards and does
+  not act back on it.
+- In a sector of a whole 3D model the sides must not cut an end winding.
 - The macOS solvers use one processor thread.
 - The macOS WebUI package targets Intel x64 and requires Rosetta 2 on Apple
   Silicon.

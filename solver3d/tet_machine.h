@@ -12,9 +12,15 @@ namespace omfdm::d3 {
 // carries `sectors` equally spaced nodes and the triangulation repeats with every angular step. Where the surface meets
 // the axis its ring is the one node there. The rotor side's tetrahedra take the surface's nodes `steps` sectors ahead
 // after a turn by `steps` steps; nothing else of the mesh changes.
+//
+// In a machine's sector (TetMesh::sector) the surface is the part of it between the sides. The rotor's tetrahedra have
+// nodes of their own on it (MachineMesh::rotorSurface), which turn with the rotor and stand for the surface's nodes where
+// they come to lie, some sectors on. So the sector's rotor is always the same piece of the machine, wherever it has turned.
 struct SlidingSurface {
-    int sectors = 0, rings = 0;
-    std::vector<int> node;  // ring * sectors + sector -> mesh node (sector index counter-clockwise; a ring on the axis repeats its node)
+    int sectors = 0, rings = 0; // the angular steps of the full turn
+    int window = 0;             // the steps between the sides of a sector (a whole machine: all of them)
+    int stride() const { return window < sectors ? window + 1 : sectors; } // the nodes of a ring
+    std::vector<int> node;  // ring * stride + sector -> mesh node (sector index counter-clockwise; a ring on the axis repeats its node)
     std::vector<int> faces; // its triangles, indices into TetMesh::faces
     std::vector<ProfileSegment> profile; // its section: the lines between neighbouring rings
     // The radius of a cylinder about the axis; 0 when the surface is none.
@@ -25,9 +31,10 @@ struct SlidingSurface {
 struct MachineMesh {
     TetMesh mesh;                   // rotor at its initial position
     SlidingSurface sliding;
-    std::vector<int> slidingIndex;  // per node: ring * sectors + sector on the sliding surface (axis: sector 0), or -1
+    std::vector<int> rotorSurface;  // of a sector: the rotor's own nodes on the surface, as sliding.node
+    std::vector<int> slidingIndex;  // per node: ring * stride + sector on the sliding surface (axis: sector 0), or -1
     std::vector<uint8_t> rotorTet;  // per tetrahedron: on the rotor side
-    std::vector<uint8_t> rotorNode; // per node: turns with the rotor (the sliding surface's nodes do not)
+    std::vector<uint8_t> rotorNode; // per node: turns with the rotor (the sliding surface's nodes do not, but rotorSurface's)
     std::vector<uint8_t> rotorFace; // per file face: a face of rotor tetrahedra off the sliding surface
 };
 
@@ -35,12 +42,19 @@ struct MachineMesh {
 // faces between the two sides): the rotor side is every tetrahedron connected (through faces off the sliding surface) to
 // a tetrahedron of the volume groups `rotorGroups`. Checks the structure: rings of equally spaced nodes, the same count
 // on every ring, a triangulation that repeats with every step, one rotor and one stator tetrahedron at every sliding
-// triangle, and no node shared by the two sides off the surface.
+// triangle, and no node shared by the two sides off the surface. A sector (TetMesh::setSector) may be one sector of such a
+// surface: its rings run from side to side.
 MachineMesh machineMesh(TetMesh mesh, int slidingGroup, const std::vector<int>& rotorGroups);
 
 // The mesh with the rotor turned counter-clockwise about +z by `steps` sectors (any integer). Node numbering is kept
-// (rotor nodes move, the sliding surface's nodes stay); tetrahedra keep their order.
+// (rotor nodes move, the sliding surface's nodes stay); tetrahedra keep their order. In a sector the edges keep their
+// numbers too.
 TetMesh rotatedMesh(const MachineMesh& machine, int steps);
+
+// Of a sector: how the edge values of a solution start the next one when the rotor turns `steps` steps further, to the
+// position `to`. The rotor's edges keep theirs, but for those that end on the sliding surface: these meet other edges of
+// it, whose values are the stator's, and take the difference of the potential along the surface between the two places.
+std::vector<double> turnedStart(const MachineMesh& machine, const std::vector<double>& a, int steps, int to);
 
 // Stress of tetrahedron t at flux density B for the virtual work of a deformation (prismStress's formula): with its law's
 // H = dw/dB (B-H curve, lamination) T_ij = H_i B_j - M0_i B_j - B_i M0_j - (H . B - w - M0 . B) delta_ij (M0 = 0 without
@@ -64,6 +78,6 @@ std::vector<double> gapWeight(const std::vector<double>& distance, double from, 
 // The prisms of a prism mesh split into three tetrahedra each, conforming. With slideAngle (per section node its angular
 // index on a sliding circle of `sectors` steps, -1 elsewhere) the split repeats with every step round that circle, so
 // the extruded circle is a sliding surface: its triangles are added as file faces of entity and group `slidingGroup`.
-// The entity (and volume group) of a tetrahedron is its section triangle's region + 1.
+// The entity (and volume group) of a tetrahedron is its section triangle's region + 1. A periodic section gives a sector.
 TetMesh tetsFromPrisms(const PrismMesh& prisms, const std::vector<int>& slideAngle, int sectors, int slidingGroup);
 } // namespace omfdm::d3

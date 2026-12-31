@@ -112,6 +112,7 @@ function cadTemplate() {
 # parts (see config_reference, document 3d, section Whole 3D models).
 # Without a rotor (an actuator, a solenoid, parts that stand still) leave out rotor and sliding_surface; parts that move
 # along a line then take transient.slides with kind linear (section Models without a rotor).
+# A machine that repeats round the axis is solved faster as one sector: mesh_3d.sector (section Sectors of whole models).
 dimension: 3
 ${common}mesh_3d:
   cad: models/motor.step

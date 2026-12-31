@@ -129,7 +129,9 @@ gmsh.info have the Netgen optimiser (`netgen`), which the packages of Debian and
 Guide values for the IEEJ-D benchmark motor as a whole CAD model, nonlinear, on a desktop
 computer with 24 processor threads: about 4 minutes for a mesh of 2 million tetrahedra,
 6 minutes for the first rotor step, and 2 to 2.5 minutes for each further step, which
-starts from the one before.
+starts from the one before. As [one pole of four](#sectors-of-whole-models) with the same
+element sizes it has 0.5 million tetrahedra: about 1.5 minutes for the mesh, 2 minutes for
+the first step and 40 seconds for each further one.
 
 ## Compatibility with the 2D YAML
 
@@ -146,8 +148,8 @@ the 3D-only blocks.
   `boundary_conditions`, `polar_boundary_conditions`, `nonlinear_solver`,
   `domain_decomposition`, `solver`) and 2D-only material keys
   (`fem_max_spacing`, `coarsen`, `coarsen_ratio`) give a warning and are
-  ignored (the periodic seams of a 2D sector model are `section.sector` in
-  3D). Any other unknown key is an error.
+  ignored (the periodic seams of a 2D sector model are `section.sector` or
+  `mesh_3d.sector` in 3D). Any other unknown key is an error.
 - Lengths are metres. Angles carry `_deg` in their name, except the 2D names
   that are radians (`theta_range`, `theta_offset`).
 - Numbers may be expressions (tinyexpr, as in 2D). `$name` stands for a user
@@ -306,6 +308,8 @@ give the result as `section.polygons`.
 
 ### Sector models
 
+(Of a whole 3D model: [Sectors of whole models](#sectors-of-whole-models).)
+
 ```yaml
 section:
   polygons: motor.json         # the whole machine's section
@@ -375,7 +379,7 @@ mesh_3d:
   rotor: [rotor_core, magnet]    # the parts that turn
   sliding_surface:
     radius: 0.04025        # [m], in a radial air gap; or z: (axial gap), or profile: (any other), see below
-    sectors: 720           # steps per turn, a multiple of 4
+    sectors: 720           # steps per turn, a multiple of 4 (in a sector model see there)
     ring_size: 0           # spacing of its rings along the gap [m]; 0: twice sizes.gap
   sizes:
     gap: 0                 # element size at the sliding surface [m]; 0: its angular step
@@ -384,6 +388,7 @@ mesh_3d:
     curvature_points: 12   # elements per full circle on curved faces; 0: off
     netgen: true           # Gmsh's Netgen optimiser after meshing (left out with a warning when gmsh was built without it, as in
                            # the packages of Debian and Ubuntu)
+  sector: { count: 4, anti_periodic: true, start_deg: 0 }   # optional: one sector of the machine, see below
   natural: [z0]            # optional: ends of the air that are symmetry planes with the flux normal to them (z0, z1)
   air:                     # the air cylinder about z round the model
     radius: 0              # [m]; 0: the solids' extent plus padding
@@ -437,6 +442,62 @@ For the magnets of such machines see `axial_array` and `elevation` under
 [Magnets](#magnets), for the sheets `normal` under
 [Laminated iron](#laminated-iron).
 
+### Sectors of whole models
+
+```yaml
+mesh_3d:
+  cad: motor.step              # the whole machine, or the sector alone
+  parts: { ... }               # as for the whole machine
+  sector: { count: 4, anti_periodic: true, start_deg: 7.5 }
+```
+
+A machine that repeats `count` times round the z axis can be solved on one
+sector, with and without a rotor: the space between the half planes at `start_deg`
+(default 0) and `start_deg + 360 / count`. With `anti_periodic: true` the field is
+reversed from one sector to the next: a pole pitch, `count` the number of poles (an
+even number). Without it the field repeats: `count` the number of pole pairs, or
+another divisor of the machine's symmetry.
+
+- Give the CAD file of the whole machine, with all its solids in `parts`. The run cuts
+  the sector out of it with Gmsh, and gives its two sides the same mesh. From the
+  other solids it reads what each part is in the other sectors: the opposite magnet,
+  the winding's return side.
+- The sides may cut iron, magnets, air and coil sides lengthwise. They must not cut
+  a coil where its current would go through the side, as in an end winding:
+  choose `start_deg` so that the sides pass between the coils. A winding whose end
+  turns overlap all round the machine needs the whole model. A ring coil about the axis
+  is the exception: it closes through the sides (with a periodic sector only).
+- `sliding_surface.sectors` is still counted over the full turn. It must be a multiple of
+  `count`, and with 2 or 3 sectors of `2 * count`. The rotor may turn as far as you like.
+- Without a rotor, parts can move along z only. The air is a cylinder about z, and
+  `coils.axis` can only be along z.
+- `sizes.refine` boxes count where they lie in the sector. They are not repeated.
+
+The results are the whole machine's: torque, energies, linkages, iron loss, and in `jz` the area
+`$A`. A force body is a part with its copies in all sectors, named by their materials
+(for example `magnet_north+magnet_south`): its force along z and its torque about z are the whole
+machine's, its forces across the axis zero. `Mesh/` and `Fields/` show the sector. Once the
+rotor has turned out of it, the field files show the copy of the rotor that has
+turned in.
+
+The run checks the statement, `--mesh-only` too: a warning tells when the solids do not
+repeat, when a part's copy has another law (or `iron_loss`) or its magnetisation is not turned with it
+(and reversed when anti-periodic), or when the currents of a step do not fit. The
+results are then not the machine's. When the two sides do not have the same outlines, the
+run stops.
+
+A CAD file with the sector alone, drawn to its sides, and a [Gmsh mesh](#finished-gmsh-meshes-msh)
+of one work too. The copies are then taken to be alike (with reversed magnets and
+currents when anti-periodic) and nothing can be checked. `parts` has
+the sector's coil sides only, and `$A` is their area times `count`. In `flux_linkage` name a coil side that is in
+the sector as `material_a`. If the winding's return side is in the next pole, it is not there to be `material_b`:
+double the value. A mesh needs the same triangles on both sides (in Gmsh
+`Periodic Surface`).
+
+A sector gives the same result as the whole machine on copies of its mesh, to the solver's tolerance
+(torque, linkages, forces, iron loss, fields). On meshes of their own, a quarter of the
+IEEJ-D motor (nonlinear iron) is within 0.4 % of the whole motor's torque.
+
 ### Finished Gmsh meshes (msh)
 
 A mesh that you have made in Gmsh yourself is given as `msh: machine.msh`
@@ -449,7 +510,7 @@ The mesh needs a physical surface `sliding` (or the name in
 surface: rings about the z axis with the same number of equally spaced nodes,
 and a triangulation that repeats with every step. The rotor side is
 everything connected to the `rotor` volumes through faces off that surface.
-With `msh`, the Gmsh keys (`gmsh`, `parts`, `sizes`, `air`, and the sliding
+With a [sector](#sectors-of-whole-models) the rings run from side to side. With `msh`, the Gmsh keys (`gmsh`, `parts`, `sizes`, `air`, and the sliding
 surface's shape, sectors and ring size) are errors; `natural: [names]`
 lists physical surfaces that are symmetry planes (flux normal to them), where
 `cad` takes the names of the air's sides. Where
@@ -967,9 +1028,9 @@ long the period of a stator and of a rotor is, and how many steps it takes is in
   the coefficients of the sheet. Flux across the sheets counts with the same
   coefficients, although its eddy currents are wider in reality: there the loss is
   too low.
-- Losses are watts of the whole machine; a sector model of a section counts its
-  sectors. With `mesh_3d` they are those of the model: of a half or a quarter between
-  planes of symmetry, multiply them.
+- Losses are watts of the whole machine: a sector model counts all its
+  sectors. Of a half or a quarter between planes of symmetry (`mesh_3d`, `natural`
+  and `air`) they are those of the model: multiply them.
 - The flux density of the period takes 12 bytes per step and element of lossy
   material; the memory estimate has it.
 - The loss is calculated from the finished fields and does not act back on them.
@@ -1051,8 +1112,10 @@ With `mesh_3d` the folder differs as follows:
   and volume) and `mesh.vtu` (each tetrahedron's material and side); with `cad`
   also Gmsh's `machine.msh`, `machine.geo` and `gmsh.log`. With moving parts it is
   the mesh of the first step; every field file holds the mesh of its own step.
+  Of a sector cut from a CAD file also its solids, `sector.brep`.
 - `Fields/step_NNNN.vtu`: tetrahedra in the step's position, the same arrays.
-- `fem_report.json`: `mesh` (as `mesh_check.json`), `coils`, `torque` (the
+- `fem_report.json`: `mesh` (as `mesh_check.json`; of a sector also `sector`), `coils` (in a
+  sector each conductor's `sectors`: its materials from sector to sector), `torque` (the
   weight's ramp as distances from the sliding surface, positive on the rotor's
   side; with a cylinder also its radii and `outer_rotor`; `largest_gap_spread_Nm`,
   `relative_gap_spread`), `steps` (`sliding_steps_per_step`,

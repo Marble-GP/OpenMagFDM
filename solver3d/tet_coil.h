@@ -21,6 +21,9 @@
 //   Loop: one hole and no terminals, a coil with its end windings: the current circulates. Its field is the harmonic
 //     field of the conductor: a closed edge cochain that is not a gradient (one unit around the hole), made
 //     divergence-free in the conductor.
+// In a sector of a machine (TetMesh::sector) a conductor from side to side that meets itself there is a Loop round the axis
+// (its area and densities those of the whole ring, its length the sector's part). Another one may touch the sides, or be a
+// bar cut lengthwise by them; one whose current would go through a side is refused.
 // More holes, terminals together with a hole, other terminal counts, ends on a natural boundary and open conductors
 // without two flat ends are refused.
 //
@@ -45,6 +48,7 @@ struct CoilOptions {
 struct Conductor {
     enum class Kind { Terminals, Ends, Loop };
     Kind kind = Kind::Ends;
+    bool around = false;       // of a sector mesh: it goes round the axis from side to side, one conductor with its copies
     std::vector<size_t> tets;  // ascending
     std::vector<Vec> density;  // J per tetrahedron for a net current of 1 A [A/m^2 per A]
     double volume = 0;         // [m^3]

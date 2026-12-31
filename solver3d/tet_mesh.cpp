@@ -6,8 +6,10 @@
 #include <cstring>
 #include <fstream>
 #include <limits>
+#include <numeric>
 #include <set>
 #include <sstream>
+#include <tuple>
 #include <unordered_map>
 
 namespace omfdm::d3 {
@@ -373,6 +375,199 @@ int TetMesh::surfaceGroup(const std::string& name) const {
     return -1;
 }
 
+Vec turnedAboutZ(const Vec& v, double c, double s) { return {c * v[0] - s * v[1], s * v[0] + c * v[1], v[2]}; }
+
+namespace {
+// What the nodes' masters make one (TetMesh::edgeMaster, edgeSign, joinedFaces); the joined faces leave the exterior ones.
+void joinSector(TetMesh& m) {
+    const TetSector& s = m.sector;
+    const size_t N = m.nodes.size(), E = m.edges.size();
+    require(s.master.size() == N && s.turn.size() == N && s.axis.size() == N, "A sector needs a master and a turn per node");
+    std::vector<uint8_t> paired(N, 0); // nodes that others stand for, or that stand for others
+    for (size_t n = 0; n < N; ++n) {
+        const int to = s.master[n];
+        require(to >= 0 && size_t(to) < N && s.master[size_t(to)] == to && s.turn[size_t(to)] == 0, "A sector's node stands for a node that stands for another one");
+        if (size_t(to) != n) paired[n] = paired[size_t(to)] = 1;
+        if (s.axis[n]) paired[n] = 1;
+    }
+    // Corners of an edge or a face by their masters, and how many sectors each is ahead of the first one off the axis: the
+    // same for all copies of it. base: the turn of that first one.
+    struct Corner {
+        int master, turn, at; // at: its place in the edge or face
+        bool axis;
+    };
+    const auto normalise = [&](Corner* c, int n) {
+        std::sort(c, c + n, [](const Corner& x, const Corner& y) { return std::tie(x.master, x.turn) < std::tie(y.master, y.turn); });
+        int base = 0;
+        for (int k = 0; k < n; ++k)
+            if (!c[k].axis) {
+                base = c[k].turn;
+                break;
+            }
+        for (int k = 0; k < n; ++k) c[k].turn = c[k].axis ? 0 : c[k].turn - base;
+        return base;
+    };
+    const auto corner = [&](int v, int at) { return Corner{s.master[size_t(v)], s.axis[size_t(v)] ? 0 : s.turn[size_t(v)], at, s.axis[size_t(v)] != 0}; };
+
+    m.edgeMaster.resize(E);
+    std::iota(m.edgeMaster.begin(), m.edgeMaster.end(), 0);
+    m.edgeSign.assign(E, 1);
+    struct EdgeKey {
+        std::array<int, 3> key; // the masters, and the second's turn against the first's
+        int edge, base;
+        bool reversed;
+        bool operator<(const EdgeKey& o) const { return key != o.key ? key < o.key : edge < o.edge; }
+    };
+    std::vector<EdgeKey> edgeKeys;
+    for (size_t e = 0; e < E; ++e) {
+        const auto& v = m.edges[e];
+        if (!paired[size_t(v[0])] || !paired[size_t(v[1])]) continue;
+        Corner c[2] = {corner(v[0], 0), corner(v[1], 1)};
+        const int base = normalise(c, 2);
+        edgeKeys.push_back({{c[0].master, c[1].master, c[1].turn}, int(e), base, c[0].at == 1});
+    }
+    std::sort(edgeKeys.begin(), edgeKeys.end());
+    for (size_t i = 0, first = 0; i < edgeKeys.size(); ++i) {
+        if (edgeKeys[i].key != edgeKeys[first].key) first = i;
+        const EdgeKey &a = edgeKeys[first], &b = edgeKeys[i];
+        m.edgeMaster[size_t(b.edge)] = a.edge;
+        m.edgeSign[size_t(b.edge)] = int8_t(s.sign(b.base - a.base) * (a.reversed != b.reversed ? -1 : 1));
+    }
+
+    m.joinedFaces.clear();
+    struct FaceKey {
+        std::array<int, 5> key;
+        size_t face;
+        int base;
+        std::array<int, 3> nodes; // in the key's order
+        bool operator<(const FaceKey& o) const { return key != o.key ? key < o.key : face < o.face; }
+    };
+    std::vector<FaceKey> faceKeys;
+    for (size_t f = 0; f < m.boundaryFaces.size(); ++f) {
+        const auto& v = m.boundaryFaces[f];
+        if (!paired[size_t(v[0])] || !paired[size_t(v[1])] || !paired[size_t(v[2])]) continue;
+        Corner c[3] = {corner(v[0], 0), corner(v[1], 1), corner(v[2], 2)};
+        const int base = normalise(c, 3);
+        faceKeys.push_back({{c[0].master, c[1].master, c[2].master, c[1].turn, c[2].turn}, f, base, {v[size_t(c[0].at)], v[size_t(c[1].at)], v[size_t(c[2].at)]}});
+    }
+    std::sort(faceKeys.begin(), faceKeys.end());
+    std::vector<uint8_t> joined(m.boundaryFaces.size(), 0);
+    for (size_t i = 0; i + 1 < faceKeys.size(); ++i) {
+        const FaceKey &a = faceKeys[i], &b = faceKeys[i + 1];
+        if (a.key != b.key) continue;
+        require(i + 2 >= faceKeys.size() || faceKeys[i + 2].key != a.key, "A sector: a triangle has more than one copy");
+        joined[a.face] = joined[b.face] = 1;
+        m.joinedFaces.push_back({a.nodes, b.nodes, m.boundaryFaceTet[a.face], m.boundaryFaceTet[b.face], a.base - b.base});
+        ++i;
+    }
+    size_t kept = 0;
+    for (size_t f = 0; f < joined.size(); ++f) {
+        if (joined[f]) continue;
+        m.boundaryFaces[kept] = m.boundaryFaces[f];
+        m.boundaryFaceTet[kept] = m.boundaryFaceTet[f];
+        m.boundaryFaceFile[kept++] = m.boundaryFaceFile[f];
+    }
+    m.boundaryFaces.resize(kept);
+    m.boundaryFaceTet.resize(kept);
+    m.boundaryFaceFile.resize(kept);
+}
+} // namespace
+
+void TetMesh::setSector(int count, bool anti, double start) {
+    require(count >= 2, "A sector: count must be 2 or more");
+    require(!anti || count % 2 == 0, "An anti-periodic sector needs an even count (the sign must return after the full turn)");
+    require(!edges.empty() && sector.count == 0, "setSector: a finished mesh that is no sector yet");
+    const size_t N = nodes.size();
+    TetSector s;
+    s.count = count;
+    s.anti = anti;
+    s.start = start;
+    s.master.resize(N);
+    std::iota(s.master.begin(), s.master.end(), 0);
+    s.turn.assign(N, 0);
+    s.axis.assign(N, 0);
+    Vec lo = nodes[0], hi = nodes[0];
+    for (const auto& x : nodes)
+        for (size_t a = 0; a < 3; ++a) { lo[a] = std::min(lo[a], x[a]); hi[a] = std::max(hi[a], x[a]); }
+    const double tol = 1e-6 * length(sub(hi, lo)), degrees = 180 / 3.14159265358979323846;
+    // the sides: the distances of a point from their planes, positive inside the sector, and along them from the axis
+    const double angle = s.angle();
+    const double c[2] = {std::cos(start), std::cos(start + angle)}, sn[2] = {std::sin(start), std::sin(start + angle)};
+    const auto inside = [&](const Vec& x, int k) { return (k ? -1 : 1) * (c[k] * x[1] - sn[k] * x[0]); };
+    const auto along = [&](const Vec& x, int k) { return c[k] * x[0] + sn[k] * x[1]; };
+    const auto name = [&] {
+        std::ostringstream o;
+        o << "the sector from " << start * degrees << " to " << (start + angle) * degrees << " deg";
+        return o.str();
+    };
+    for (size_t n = 0; n < N; ++n) {
+        s.axis[n] = std::hypot(nodes[n][0], nodes[n][1]) <= tol;
+        require(inside(nodes[n], 0) > -tol && inside(nodes[n], 1) > -tol, "The mesh reaches beyond " + name() + ": give the angle where it starts, and the number of such sectors in the turn");
+    }
+    std::vector<int> side[2]; // their nodes off the axis
+    std::array<size_t, 2> triangles{0, 0};
+    const auto sideOf = [&](const std::array<int, 3>& f) {
+        for (int k : {0, 1}) {
+            bool on = true;
+            double most = 0, least = 0;
+            for (int v : f) {
+                const Vec& x = nodes[size_t(v)];
+                on = on && std::abs(inside(x, k)) <= tol;
+                most = std::max(most, along(x, k));
+                least = std::min(least, along(x, k));
+            }
+            if (!on) continue;
+            require(most <= tol || least >= -tol, "A triangle on the sides of " + name() + " crosses the axis: the mesh needs edges along it");
+            if (most > tol) return k;
+        }
+        return -1;
+    };
+    for (const auto& f : boundaryFaces)
+        if (const int k = sideOf(f); k >= 0) {
+            ++triangles[size_t(k)];
+            for (int v : f)
+                if (!s.axis[size_t(v)]) side[k].push_back(v);
+        }
+    require(triangles[0] > 0 && triangles[1] > 0, "The mesh has no flat sides at the ends of " + name());
+    for (auto& v : side) {
+        std::sort(v.begin(), v.end());
+        v.erase(std::unique(v.begin(), v.end()), v.end());
+    }
+    const auto notAlike = [&](const std::string& what) {
+        throw std::runtime_error("The two sides of " + name() + " are not meshed alike (" + what + "): each must be the other one turned about the z axis, "
+                                 "with the same nodes and triangles (Periodic Surface in Gmsh)");
+    };
+    if (side[0].size() != side[1].size()) notAlike(std::to_string(side[0].size()) + " and " + std::to_string(side[1].size()) + " nodes");
+    // the partner of a node of the first side, by its place in the plane
+    struct Place {
+        double r, z;
+        int node;
+    };
+    std::vector<Place> places;
+    for (int v : side[1]) places.push_back({along(nodes[size_t(v)], 1), nodes[size_t(v)][2], v});
+    std::sort(places.begin(), places.end(), [](const Place& a, const Place& b) { return a.r < b.r; });
+    const double ca = std::cos(angle), sa = std::sin(angle);
+    for (int v : side[0]) {
+        const Vec& x = nodes[size_t(v)];
+        const double r = along(x, 0);
+        int found = -1;
+        for (auto it = std::lower_bound(places.begin(), places.end(), r - 2 * tol, [](const Place& p, double value) { return p.r < value; }); it != places.end() && it->r <= r + 2 * tol; ++it)
+            if (std::abs(it->z - x[2]) <= 2 * tol) found = it->node;
+        if (found < 0 || s.master[size_t(found)] != found) {
+            std::ostringstream o;
+            o << "no node of its own for the one at r " << r << ", z " << x[2] << " m";
+            notAlike(o.str());
+        }
+        s.master[size_t(found)] = v;
+        s.turn[size_t(found)] = 1;
+        nodes[size_t(found)] = turnedAboutZ(x, ca, sa); // exactly
+    }
+    sector = std::move(s);
+    finish();
+    for (const auto& f : boundaryFaces)
+        if (sideOf(f) >= 0) notAlike("the same nodes, but other triangles");
+}
+
 void TetMesh::finish() {
     require(!tets.empty(), "The mesh has no tetrahedra");
     if (tetEntity.size() != tets.size()) tetEntity.resize(tets.size(), 0);
@@ -389,6 +584,7 @@ void TetMesh::finish() {
     for (size_t i = 0; i < N; ++i)
         if (map[i] == 0) map[i] = used++;
     if (size_t(used) != N) {
+        require(sector.count == 0, "A sector's mesh has a node that no tetrahedron uses");
         std::vector<Vec> kept(static_cast<size_t>(used));
         for (size_t i = 0; i < N; ++i)
             if (map[i] >= 0) kept[size_t(map[i])] = nodes[i];
@@ -463,6 +659,7 @@ void TetMesh::finish() {
             i = j;
         }
     }
+    if (sector.count > 0) joinSector(*this);
     // Volumes meshed separately (not fragmented) touch through duplicated nodes: their common faces would look exterior
     // and silently become Dirichlet walls. Two distinct exterior nodes at the same place are refused.
     {
@@ -491,7 +688,8 @@ void TetMesh::finish() {
                     for (long long dz = -1; dz <= 1; ++dz) {
                         const auto range = grid.equal_range(key({c[0] + dx, c[1] + dy, c[2] + dz}));
                         for (auto it = range.first; it != range.second; ++it)
-                            if (size_t(it->second) > i && length(sub(nodes[size_t(it->second)], nodes[i])) <= tol)
+                            if (size_t(it->second) > i && length(sub(nodes[size_t(it->second)], nodes[i])) <= tol &&
+                                (sector.count == 0 || sector.master[i] != sector.master[size_t(it->second)]))
                                 throw std::runtime_error("Exterior nodes " + std::to_string(i) + " and " + std::to_string(it->second) +
                                                          " coincide: the volumes are meshed without a common interface (fragment the "
                                                          "geometry, e.g. BooleanFragments / Coherence in Gmsh)");

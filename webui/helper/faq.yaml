@@ -96,6 +96,9 @@
 - section: CONFIGURATION_3D / Sliding surface
   ja: [アキシャルギャップや円錐形のギャップのモータも解析できますか?, 'はい。mesh_3d を使います。sliding_surface に、アキシャルギャップなら z、円錐やその他の形なら profile: [[r, z], ...] を書きます。ラジアルギャップは radius です。回転軸は z 軸です。']
   en: [Can I analyse a motor with an axial or a conical air gap?, 'Yes, with mesh_3d: sliding_surface takes z for an axial gap, profile: [[r, z], ...] for a cone or any other shape, and radius for a radial gap. The rotor turns about the z axis.']
+- section: CONFIGURATION_3D / Sectors of whole models
+  ja: [CAD から作る 3D モデルを、1 極分や 1/4 だけにして計算を軽くできますか?, 'はい。mesh_3d.sector に count(1 周の扇形の数)と start_deg を書きます。隣の扇形で磁界が反転する 1 極分なら anti_periodic: true です。CAD と parts は機械全体のままでよく、トルクなどの結果も機械全体の値です。端面が端巻線を横切らない start_deg を選びます。']
+  en: ['Can a 3D model from a CAD file be cut to one pole or a quarter to save time?', 'Yes: mesh_3d.sector with count (sectors per turn) and start_deg; anti_periodic: true for one pole. CAD file and parts stay those of the whole machine, and so do the results. Choose start_deg so that the sides cut no end winding.']
 - section: CONFIGURATION_3D / Models without a rotor
   ja: [回転しない装置(アクチュエータや電磁石など)を 3D で解析できますか?, 'はい。mesh_3d で rotor と sliding_surface を書かなければ、部品は静止したままです。部品を直線的に動かすには transient.slides に kind: linear、parts、displacement: [x, y, z] を書きます。力は calc_force、結果は Steps/steps.csv と Forces/forces.csv です。']
   en: ['Can 3D analyse devices that do not turn, such as actuators and electromagnets?', 'Yes: leave rotor and sliding_surface out of mesh_3d and the parts stand still. Parts that move along a line take transient.slides with kind: linear, parts and displacement: [x, y, z]. calc_force gives the force; the results are in Steps/steps.csv and Forces/forces.csv.']

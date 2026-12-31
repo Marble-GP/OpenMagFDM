@@ -68,34 +68,50 @@ double massEntry(const Geometry& G, size_t a, size_t b) {
 const double kQa = 0.5854101966249685, kQb = 0.1381966011250105;
 const std::array<std::array<double, 4>, 4> kQuad = {{{kQa, kQb, kQb, kQb}, {kQb, kQa, kQb, kQb}, {kQb, kQb, kQa, kQb}, {kQb, kQb, kQb, kQa}}};
 
-// Rows of an incidence: per edge (node) the (tetrahedron, local index) pairs that touch it, in tetrahedron order.
+// Free edges and nodes, numbered in global order; -1: Dirichlet. In a sector (TetMesh::sector) the edges and nodes that
+// stand for another one have its unknown times a factor; rowEdge and rowNode are the ones that stand for themselves.
+struct Numbering {
+    std::vector<int> edge, node, rowEdge, rowNode; // rowEdge / rowNode: the inverse maps of the unknowns
+    std::vector<int8_t> edgeSign, nodeSign;        // the factors (empty: 1)
+    int ne = 0, nn = 0;
+    size_t dirichletEdges = 0;
+    double es(int e) const { return edgeSign.empty() ? 1.0 : double(edgeSign[size_t(e)]); }
+    double ns(int i) const { return nodeSign.empty() ? 1.0 : double(nodeSign[size_t(i)]); }
+    // the values of all edges from the unknowns x (the Dirichlet ones stay), and back
+    void toEdges(const Vector& x, std::vector<double>& a) const {
+#pragma omp parallel for schedule(static)
+        for (int64_t e = 0; e < int64_t(a.size()); ++e)
+            if (edge[size_t(e)] >= 0) a[size_t(e)] = es(int(e)) * x[edge[size_t(e)]];
+    }
+    Vector fromEdges(const std::vector<double>& a) const {
+        Vector x(ne);
+        for (int r = 0; r < ne; ++r) x[r] = a[size_t(rowEdge[size_t(r)])];
+        return x;
+    }
+};
+
+// Rows of an incidence: per free edge (node) the (tetrahedron, local index) pairs that touch it, in tetrahedron order.
 struct Incidence {
     std::vector<int64_t> start;
     std::vector<uint64_t> item; // tetrahedron * width + local index
 };
-Incidence incidence(const TetMesh& m, bool edges) {
-    const size_t rows = edges ? m.edges.size() : m.nodes.size(), width = edges ? 6 : 4, T = m.tets.size();
+Incidence incidence(const TetMesh& m, const Numbering& num, bool edges) {
+    const size_t rows = size_t(edges ? num.ne : num.nn), width = edges ? 6 : 4, T = m.tets.size();
+    const auto rowOf = [&](size_t t, size_t k) { return edges ? num.edge[size_t(m.tetEdges[t][k])] : num.node[size_t(m.tets[t][k])]; };
     Incidence inc;
     inc.start.assign(rows + 1, 0);
     for (size_t t = 0; t < T; ++t)
-        for (size_t k = 0; k < width; ++k) ++inc.start[size_t(edges ? m.tetEdges[t][k] : m.tets[t][k]) + 1];
+        for (size_t k = 0; k < width; ++k)
+            if (const int r = rowOf(t, k); r >= 0) ++inc.start[size_t(r) + 1];
     for (size_t r = 0; r < rows; ++r) inc.start[r + 1] += inc.start[r];
     inc.item.resize(size_t(inc.start[rows]));
     std::vector<int64_t> cursor(inc.start.begin(), inc.start.end() - 1);
     for (size_t t = 0; t < T; ++t)
-        for (size_t k = 0; k < width; ++k) {
-            const size_t r = size_t(edges ? m.tetEdges[t][k] : m.tets[t][k]);
-            inc.item[size_t(cursor[r]++)] = uint64_t(t) * width + k;
-        }
+        for (size_t k = 0; k < width; ++k)
+            if (const int r = rowOf(t, k); r >= 0) inc.item[size_t(cursor[size_t(r)]++)] = uint64_t(t) * width + k;
     return inc;
 }
 
-// Free edges and nodes, numbered in global order; -1: Dirichlet.
-struct Numbering {
-    std::vector<int> edge, node, rowEdge, rowNode; // rowEdge / rowNode: the inverse maps of the unknowns
-    int ne = 0, nn = 0;
-    size_t dirichletEdges = 0;
-};
 Numbering numbering(const TetModel& model) {
     const TetMesh& m = *model.mesh;
     std::vector<uint8_t> fixedEdge(m.edges.size(), 0), fixedNode(m.nodes.size(), 0);
@@ -118,19 +134,49 @@ Numbering numbering(const TetModel& model) {
         }
     }
     require(dirichletFaces > 0, "The tetrahedral model needs a Dirichlet boundary (every exterior face is natural)");
+    const TetSector& s = m.sector;
+    const bool sector = s.count > 0;
+    const auto edgeOwner = [&](size_t e) { return sector ? size_t(m.edgeMaster[e]) : e; };
+    const auto nodeOwner = [&](size_t i) { return sector ? size_t(s.master[i]) : i; };
+    if (sector) {
+        // on the axis the field of an anti-periodic sector is its own opposite: zero along it
+        if (s.anti) {
+            for (size_t i = 0; i < m.nodes.size(); ++i) fixedNode[i] = fixedNode[i] || s.axis[i];
+            for (size_t e = 0; e < m.edges.size(); ++e) fixedEdge[e] = fixedEdge[e] || (s.axis[size_t(m.edges[e][0])] && s.axis[size_t(m.edges[e][1])]);
+        }
+        for (size_t i = 0; i < m.nodes.size(); ++i)
+            if (fixedNode[i]) fixedNode[nodeOwner(i)] = 1;
+        for (size_t e = 0; e < m.edges.size(); ++e)
+            if (fixedEdge[e]) fixedEdge[edgeOwner(e)] = 1;
+    }
     Numbering n;
     n.edge.assign(m.edges.size(), -1);
     n.node.assign(m.nodes.size(), -1);
     for (size_t e = 0; e < m.edges.size(); ++e) {
+        if (edgeOwner(e) != e) continue;
         if (fixedEdge[e]) { ++n.dirichletEdges; continue; }
         n.edge[e] = n.ne++;
         n.rowEdge.push_back(int(e));
     }
     for (size_t i = 0; i < m.nodes.size(); ++i)
-        if (!fixedNode[i]) {
+        if (!fixedNode[i] && nodeOwner(i) == i) {
             n.node[i] = n.nn++;
             n.rowNode.push_back(int(i));
         }
+    if (sector) {
+        n.edgeSign.assign(m.edges.size(), 1);
+        n.nodeSign.assign(m.nodes.size(), 1);
+        for (size_t e = 0; e < m.edges.size(); ++e)
+            if (const size_t o = edgeOwner(e); o != e && n.edge[o] >= 0) {
+                n.edge[e] = n.edge[o];
+                n.edgeSign[e] = m.edgeSign[e];
+            }
+        for (size_t i = 0; i < m.nodes.size(); ++i)
+            if (const size_t o = nodeOwner(i); o != i && n.node[o] >= 0) {
+                n.node[i] = n.node[o];
+                n.nodeSign[i] = s.axis[i] ? int8_t(1) : int8_t(s.sign(s.turn[i]));
+            }
+    }
     require(n.ne > 0, "No interior edges");
     return n;
 }
@@ -142,17 +188,15 @@ inline void addTo(Sparse& A, int r, int c, double v) {
     A.valuePtr()[p - inner] += v;
 }
 
-// CSR pattern of rows `rows` (unknown r: mesh entity rowEntity[r]) whose columns are the free entities of the
-// tetrahedra touching them: entity (edge or node) id -> unknown via `unknown`.
+// CSR pattern of `rows` unknowns whose columns are the free entities (edges or nodes) of the tetrahedra touching them.
 template <class Columns>
-Sparse pattern(int rows, const Incidence& inc, const std::vector<int>& rowEntity, Columns columns) {
+Sparse pattern(int rows, const Incidence& inc, Columns columns) {
     std::vector<int64_t> outer(size_t(rows) + 1, 0);
     std::vector<std::vector<int>> cols(static_cast<size_t>(rows));
 #pragma omp parallel for schedule(dynamic, 1024)
     for (int r = 0; r < rows; ++r) {
         auto& c = cols[size_t(r)];
-        const size_t e = size_t(rowEntity[size_t(r)]);
-        for (int64_t k = inc.start[e]; k < inc.start[e + 1]; ++k) columns(inc.item[size_t(k)], c);
+        for (int64_t k = inc.start[size_t(r)]; k < inc.start[size_t(r) + 1]; ++k) columns(inc.item[size_t(k)], c);
         std::sort(c.begin(), c.end());
         c.erase(std::unique(c.begin(), c.end()), c.end());
         outer[size_t(r) + 1] = int64_t(c.size());
@@ -175,10 +219,12 @@ struct Context {
     const TetMesh& m;
     const Numbering& num;
     Incidence edgeInc, nodeInc;
-    Context(const TetModel& md, const Numbering& n) : model(md), m(*md.mesh), num(n), edgeInc(incidence(*md.mesh, true)), nodeInc(incidence(*md.mesh, false)) {}
+    Context(const TetModel& md, const Numbering& n) : model(md), m(*md.mesh), num(n), edgeInc(incidence(*md.mesh, n, true)), nodeInc(incidence(*md.mesh, n, false)) {}
+    // the local edge's direction against its unknown's
+    double sign(const Geometry& G, size_t t, size_t k) const { return G.sign[k] * num.es(m.tetEdges[t][k]); }
 
     Sparse edgePattern() const {
-        return pattern(num.ne, edgeInc, num.rowEdge, [&](uint64_t item, std::vector<int>& c) {
+        return pattern(num.ne, edgeInc, [&](uint64_t item, std::vector<int>& c) {
             const size_t t = size_t(item / 6);
             for (size_t b = 0; b < 6; ++b) {
                 const int col = num.edge[size_t(m.tetEdges[t][b])];
@@ -187,7 +233,7 @@ struct Context {
         });
     }
     Sparse nodePattern() const {
-        return pattern(num.nn, nodeInc, num.rowNode, [&](uint64_t item, std::vector<int>& c) {
+        return pattern(num.nn, nodeInc, [&](uint64_t item, std::vector<int>& c) {
             const size_t t = size_t(item / 4);
             for (size_t b = 0; b < 4; ++b) {
                 const int col = num.node[size_t(m.tets[t][b])];
@@ -203,13 +249,12 @@ struct Context {
         std::fill(A.valuePtr(), A.valuePtr() + A.nonZeros(), 0.0);
 #pragma omp parallel for schedule(dynamic, 1024)
         for (int r = 0; r < num.ne; ++r) {
-            const size_t e = size_t(num.rowEdge[size_t(r)]);
-            for (int64_t k = edgeInc.start[e]; k < edgeInc.start[e + 1]; ++k) {
+            for (int64_t k = edgeInc.start[size_t(r)]; k < edgeInc.start[size_t(r) + 1]; ++k) {
                 const size_t t = size_t(edgeInc.item[size_t(k)] / 6), a = size_t(edgeInc.item[size_t(k)] % 6);
                 const Geometry G = geometry(m, t);
                 for (size_t b = 0; b < 6; ++b) {
                     const size_t eb = size_t(m.tetEdges[t][b]);
-                    const double v = G.sign[a] * G.sign[b] * entry(G, t, a, b);
+                    const double v = sign(G, t, a) * sign(G, t, b) * entry(G, t, a, b);
                     const int col = num.edge[eb];
                     if (col >= 0) addTo(A, r, col, v);
                     else if (lift && aFixed && (*aFixed)[eb] != 0) (*lift)[r] -= v * (*aFixed)[eb];
@@ -222,14 +267,13 @@ struct Context {
         Sparse L = nodePattern();
 #pragma omp parallel for schedule(dynamic, 1024)
         for (int r = 0; r < num.nn; ++r) {
-            const size_t i = size_t(num.rowNode[size_t(r)]);
-            for (int64_t k = nodeInc.start[i]; k < nodeInc.start[i + 1]; ++k) {
+            for (int64_t k = nodeInc.start[size_t(r)]; k < nodeInc.start[size_t(r) + 1]; ++k) {
                 const size_t t = size_t(nodeInc.item[size_t(k)] / 4), a = size_t(nodeInc.item[size_t(k)] % 4);
                 const Geometry G = geometry(m, t);
                 const double w = weight ? (*weight)[t] : 1.0;
                 for (size_t b = 0; b < 4; ++b) {
                     const int col = num.node[size_t(m.tets[t][b])];
-                    if (col >= 0) addTo(L, r, col, w * G.volume * dot(G.g[a], G.g[b]));
+                    if (col >= 0) addTo(L, r, col, num.ns(m.tets[t][a]) * num.ns(m.tets[t][b]) * w * G.volume * dot(G.g[a], G.g[b]));
                 }
             }
         }
@@ -252,9 +296,8 @@ struct Context {
         };
 #pragma omp parallel for schedule(dynamic, 1024)
         for (int r = 0; r < num.ne; ++r) {
-            const size_t e = size_t(num.rowEdge[size_t(r)]);
             double s = 0;
-            for (int64_t k = edgeInc.start[e]; k < edgeInc.start[e + 1]; ++k) {
+            for (int64_t k = edgeInc.start[size_t(r)]; k < edgeInc.start[size_t(r) + 1]; ++k) {
                 const size_t t = size_t(edgeInc.item[size_t(k)] / 6), a = size_t(edgeInc.item[size_t(k)] % 6);
                 const Geometry G = geometry(m, t);
                 double v = 0;
@@ -270,15 +313,18 @@ struct Context {
                             for (int c = 0; c < 3; ++c) x[size_t(c)] += l[p] * G.x[p][size_t(c)];
                         v += G.volume / 4 * dot(field(x), basis(G, a, l));
                     }
-                s += G.sign[a] * v;
+                s += sign(G, t, a) * v;
             }
             f[r] = s;
         }
         if (error) std::rethrow_exception(error);
         return f;
     }
-    // G (edges x nodes) and Pi (edges x 3 nodes): the nodal vector interpolation, half the edge vector at each end.
+    // G (edges x nodes) and Pi (edges x 3 nodes): the nodal vector interpolation, half the edge vector at each end. In a
+    // sector the vector at a node that stands for another one is that one's turned, so Pi takes the edge turned back; on
+    // the axis only the axial part repeats from sector to sector.
     void auxiliary(Sparse& Gm, Sparse& Pi) const {
+        const TetSector& sector = m.sector;
         std::vector<Eigen::Triplet<double>> g, pi;
         g.reserve(2 * size_t(num.ne));
         pi.reserve(6 * size_t(num.ne));
@@ -289,14 +335,22 @@ struct Context {
             for (size_t k = 0; k < 2; ++k) {
                 const int i = num.node[size_t(ed[k])];
                 if (i < 0) continue;
-                g.emplace_back(r, i, k ? 1.0 : -1.0);
-                for (int a = 0; a < 3; ++a) pi.emplace_back(r, a * num.nn + i, half[size_t(a)]);
+                const double f = num.ns(ed[k]);
+                g.emplace_back(r, i, (k ? 1.0 : -1.0) * f);
+                Vec at = half;
+                const bool axis = sector.count > 0 && sector.axis[size_t(ed[k])];
+                if (sector.count > 0 && !axis && sector.turn[size_t(ed[k])] != 0) {
+                    const double back = -sector.angle() * sector.turn[size_t(ed[k])];
+                    at = turnedAboutZ(half, std::cos(back), std::sin(back));
+                }
+                for (int a = axis ? 2 : 0; a < 3; ++a) pi.emplace_back(r, a * num.nn + i, f * at[size_t(a)]);
             }
         }
         Gm = Sparse(num.ne, num.nn);
         Pi = Sparse(num.ne, 3 * num.nn);
         Gm.setFromTriplets(g.begin(), g.end());
         Pi.setFromTriplets(pi.begin(), pi.end());
+        if (sector.count > 0) Gm.prune(0.0); // an edge from a node to its own copy has no gradient
         Gm.makeCompressed();
         Pi.makeCompressed();
     }
@@ -551,7 +605,7 @@ void windingLinkages(const TetModel& model, const Numbering& num, GradientPart& 
         Vector y = x;
         gp.gauge(y);
         gauged = a;
-        for (int r = 0; r < num.ne; ++r) gauged[size_t(num.rowEdge[size_t(r)])] = y[r];
+        num.toEdges(y, gauged);
         field = &gauged;
     }
     for (const TetWinding& w : model.windings) result.linkage.push_back(tetWindingLinkage(*model.mesh, *field, w));
@@ -593,10 +647,7 @@ TetResult solveLinear(const TetModel& model, const MagnetoOptions& options) {
     result.setupSeconds = seconds(setupStart);
 
     Vector x;
-    if (model.initial) {
-        x = Vector::Zero(num.ne);
-        for (int r = 0; r < num.ne; ++r) x[r] = (*model.initial)[size_t(num.rowEdge[size_t(r)])];
-    }
+    if (model.initial) x = num.fromEdges(*model.initial);
     const auto pcStart = Clock::now();
     const bool hx = options.preconditioner == Preconditioner::HiptmairXu;
     std::vector<double> weight;
@@ -616,7 +667,7 @@ TetResult solveLinear(const TetModel& model, const MagnetoOptions& options) {
     if (options.gaugeSolution && num.nn > 0) gp.gauge(x);
     result.solveSeconds = seconds(solveStart);
 
-    for (int r = 0; r < num.ne; ++r) aFull[size_t(num.rowEdge[size_t(r)])] = x[r];
+    num.toEdges(x, aFull);
     windingLinkages(model, num, gp, options.projectSource && !options.gaugeSolution, x, aFull, result);
     result.B.resize(T);
     std::vector<double> e(T);
@@ -653,12 +704,11 @@ double lawPass(const Context& ctx, const std::vector<double>& a, Sparse* K, Vect
         const Numbering& num = ctx.num;
 #pragma omp parallel for schedule(dynamic, 1024)
         for (int r = 0; r < num.ne; ++r) {
-            const size_t edge = size_t(num.rowEdge[size_t(r)]);
             double s = 0;
-            for (int64_t k = ctx.edgeInc.start[edge]; k < ctx.edgeInc.start[edge + 1]; ++k) {
+            for (int64_t k = ctx.edgeInc.start[size_t(r)]; k < ctx.edgeInc.start[size_t(r) + 1]; ++k) {
                 const size_t t = size_t(ctx.edgeInc.item[size_t(k)] / 6), loc = size_t(ctx.edgeInc.item[size_t(k)] % 6);
                 const Geometry G = geometry(m, t);
-                s += G.sign[loc] * G.volume * dot(laws[t].H, G.curl[loc]);
+                s += ctx.sign(G, t, loc) * G.volume * dot(laws[t].H, G.curl[loc]);
             }
             (*F)[r] = s;
         }
@@ -695,11 +745,8 @@ TetResult solveNewton(const TetModel& model, const MagnetoOptions& options, cons
     double pcSetup = 0;
 
     Vector x = Vector::Zero(num.ne);
-    if (model.initial)
-        for (int r = 0; r < num.ne; ++r) x[r] = (*model.initial)[size_t(num.rowEdge[size_t(r)])];
-    auto setFree = [&](const Vector& v) {
-        for (int r = 0; r < num.ne; ++r) a[size_t(num.rowEdge[size_t(r)])] = v[r];
-    };
+    if (model.initial) x = num.fromEdges(*model.initial);
+    auto setFree = [&](const Vector& v) { num.toEdges(v, a); };
     // Convergence scale: the source; a problem driven only by Dirichlet values uses their load instead.
     Vector F(num.ne);
     double scale = f.norm();

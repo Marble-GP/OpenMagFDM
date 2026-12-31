@@ -89,10 +89,17 @@ struct FaceRecord {
 
 std::string kindName(Conductor::Kind k) { return k == Conductor::Kind::Loop ? "loop" : k == Conductor::Kind::Ends ? "open bar" : "conductor with terminals"; }
 
+// a sector's face on one of its sides: its sorted nodes and the tetrahedron at the face it is joined with
+struct SideFace {
+    NodeTriple key;
+    size_t other;
+    bool operator<(const SideFace& o) const { return key < o.key; }
+};
+
 // One connected conductor: its sorted tetrahedra and their face records (sorted).
 Conductor analyse(const TetMesh& m, std::vector<size_t> tets, const std::vector<FaceRecord>& records,
-                  const std::vector<std::pair<NodeTriple, uint8_t>>& exterior, const CoilOptions& options, std::vector<int>& nodeScratch,
-                  std::vector<int>& edgeScratch) {
+                  const std::vector<std::pair<NodeTriple, uint8_t>>& exterior, const std::vector<SideFace>& sides, const CoilOptions& options,
+                  std::vector<int>& nodeScratch, std::vector<int>& edgeScratch) {
     Conductor c;
     c.tets = std::move(tets);
     const size_t nt = c.tets.size();
@@ -142,8 +149,11 @@ Conductor analyse(const TetMesh& m, std::vector<size_t> tets, const std::vector<
         Vec normal{0, 0, 0};       // outward unit normal (boundary faces)
         double area = 0;
         int exterior = 0;          // 0 inside the model, 1 Dirichlet exterior, 2 natural exterior
+        size_t tet = 0;            // a tetrahedron of it
+        bool side = false;         // on a side of the sector
     };
     std::vector<LocalFace> faces;
+    size_t sideFaces = 0, ringFaces = 0; // on the sector's sides; those joined with the conductor itself
     for (size_t i = 0; i < records.size();) {
         size_t j = i + 1;
         while (j < records.size() && records[j].key == records[i].key) ++j;
@@ -151,6 +161,7 @@ Conductor analyse(const TetMesh& m, std::vector<size_t> tets, const std::vector<
         f.key = records[i].key;
         f.boundary = j - i == 1;
         const size_t t = records[i].tet;
+        f.tet = t;
         const auto pairEdge = [&](int a, int b) {
             for (size_t k = 0; k < 6; ++k) {
                 const int p = m.tets[t][size_t(kTetEdge[k][0])], q = m.tets[t][size_t(kTetEdge[k][1])];
@@ -167,6 +178,12 @@ Conductor analyse(const TetMesh& m, std::vector<size_t> tets, const std::vector<
             f.normal = scaled(n, 1 / norm(n));
             const auto it = std::lower_bound(exterior.begin(), exterior.end(), std::make_pair(f.key, uint8_t(0)));
             if (it != exterior.end() && it->first == f.key) f.exterior = it->second ? 2 : 1;
+            const auto side = std::lower_bound(sides.begin(), sides.end(), SideFace{f.key, 0});
+            if (side != sides.end() && side->key == f.key) {
+                f.side = true;
+                ++sideFaces;
+                ringFaces += std::binary_search(c.tets.begin(), c.tets.end(), side->other) ? 1 : 0;
+            }
         }
         faces.push_back(f);
         i = j;
@@ -200,6 +217,17 @@ Conductor analyse(const TetMesh& m, std::vector<size_t> tets, const std::vector<
     const long long chi = (long long)V - (long long)E + (long long)F - (long long)nt;
     const long long holes = components - chi;
 
+    // A ring round the axis, from side to side of the sector: its copies make one closed conductor
+    const bool ring = ringFaces > 0;
+    c.around = ring;
+    const std::string crossing = "it goes through the sector's side, where its current would leave the model: turn the sector (start_deg) so "
+                                 "that its sides run between the coils, or lengthwise through coil sides drawn without end windings";
+    if (ring) {
+        if (ringFaces != sideFaces || holes != 0) fail(crossing);
+        if (std::any_of(nodes.begin(), nodes.end(), [&](int v) { return m.sector.axis[size_t(v)] != 0; })) fail("it goes round the axis without a hole there");
+        if (m.sector.anti) fail("it goes round the axis with the same current in every sector: that needs a periodic sector, not an anti-periodic one");
+    }
+
     // terminal patches: Dirichlet exterior faces joined through their nodes
     UnionFind byNode(V);
     std::vector<int> terminalFaces;
@@ -215,9 +243,12 @@ Conductor analyse(const TetMesh& m, std::vector<size_t> tets, const std::vector<
         if (std::find(patchRoots.begin(), patchRoots.end(), r) == patchRoots.end()) patchRoots.push_back(r);
     }
     if (!patchRoots.empty()) {
+        if (ring) fail("it goes round the axis and reaches the Dirichlet boundary");
         if (holes != 0) fail("it reaches the Dirichlet boundary and has a hole (a loop with terminals): give it no hole or no terminals");
         if (patchRoots.size() != 2) fail("it reaches the Dirichlet boundary in " + std::to_string(patchRoots.size()) + " patches; terminals need exactly two");
         c.kind = Conductor::Kind::Terminals;
+    } else if (ring) {
+        c.kind = Conductor::Kind::Loop;
     } else if (holes == 0) {
         c.kind = Conductor::Kind::Ends;
     } else if (holes == 1) {
@@ -265,7 +296,35 @@ Conductor analyse(const TetMesh& m, std::vector<size_t> tets, const std::vector<
     std::vector<Vec> field(nt, Vec{0, 0, 0}); // E per tetrahedron for a unit potential difference or period
     bool hairpin = false;                     // an open conductor with both ends in one plane
     std::vector<std::array<double, 4>> level(nt); // the potential at the tetrahedron's nodes (continued across a loop's cut)
-    if (c.kind != Conductor::Kind::Loop) {
+    if (ring) {
+        // the potential of a node on the second side is its master's on the first and one more: a node that stands for another
+        // takes that one's place in the equations
+        std::vector<int> place(V);
+        std::vector<double> ahead(V, 0.0), rhs(V, 0.0), fixedValue(V, NAN);
+        for (size_t i = 0; i < V; ++i) {
+            const int master = nodeScratch[size_t(m.sector.master[size_t(nodes[i])])];
+            place[i] = int(i);
+            if (master < 0 || master == int(i)) continue;
+            place[i] = master;
+            ahead[i] = m.sector.turn[size_t(nodes[i])];
+            fixedValue[i] = 0; // no equation of its own
+        }
+        for (auto& e : kt) {
+            rhs[size_t(place[size_t(e.row())])] -= e.value() * ahead[size_t(e.col())];
+            e = {place[size_t(e.row())], place[size_t(e.col())], e.value()};
+        }
+        for (size_t i = 0; i < V; ++i)
+            if (place[i] == int(i)) {
+                fixedValue[i] = 0;
+                break;
+            }
+        const std::vector<double> phi = solve(rhs, fixedValue);
+        for (size_t i = 0; i < nt; ++i)
+            for (size_t a = 0; a < 4; ++a) {
+                level[i][a] = phi[size_t(place[size_t(local[i][a])])] + ahead[size_t(local[i][a])];
+                for (size_t d = 0; d < 3; ++d) field[i][d] += level[i][a] * grad[i].g[a][d];
+            }
+    } else if (c.kind != Conductor::Kind::Loop) {
         std::vector<int> inFaces, outFaces; // potential 1 and 0
         if (c.kind == Conductor::Kind::Terminals) {
             for (int f : terminalFaces)
@@ -344,6 +403,8 @@ Conductor analyse(const TetMesh& m, std::vector<size_t> tets, const std::vector<
                 return roots;
             };
             const std::vector<int> topPlane = plane(top, true), bottomPlane = plane(bottom, false);
+            const bool ends = !topPlane.empty() || !bottomPlane.empty();
+            if (sideFaces > 0 && !ends) fail(crossing);
             const auto pair = [&](const std::vector<int>& r) {
                 return r.size() == 2 && patch[size_t(r[0])].area >= minArea && patch[size_t(r[1])].area >= minArea;
             };
@@ -370,6 +431,7 @@ Conductor analyse(const TetMesh& m, std::vector<size_t> tets, const std::vector<
                 if (!faces[f].boundary) continue;
                 const int root = planar.find(int(f));
                 if (root != in && root != out) continue;
+                if (faces[f].side) fail(crossing);
                 if (faces[f].exterior == 2) fail("an end face lies on a natural boundary (the current would cross a flux-normal plane)");
                 (root == in ? inFaces : outFaces).push_back(int(f));
             }
@@ -609,6 +671,13 @@ Conductor analyse(const TetMesh& m, std::vector<size_t> tets, const std::vector<
             c.density[i] = scaled(field[i], inverse / e);
         }
     }
+    // a bar cut lengthwise by the sector's side has the current of its cross-section there; one that goes through it does not
+    if (sideFaces > 0 && c.kind != Conductor::Kind::Loop && !hairpin)
+        for (const LocalFace& f : faces) {
+            if (!f.side) continue;
+            const size_t i = size_t(std::lower_bound(c.tets.begin(), c.tets.end(), f.tet) - c.tets.begin());
+            if (std::abs(c.area * norm(c.density[i]) - 1) > .2) fail(crossing);
+        }
     // sense
     for (size_t i = 0; i < nt; ++i) {
         const Vec s = c.kind == Conductor::Kind::Loop ? scaled(cross(centre[i], c.density[i]), .5) : c.density[i];
@@ -616,6 +685,7 @@ Conductor analyse(const TetMesh& m, std::vector<size_t> tets, const std::vector<
     }
     // a hairpin's net current lies across its axis: its sense is always automatic
     Vec reference = hairpin ? Vec{0, 0, 0} : options.reference;
+    if (norm(reference) == 0 && ring) reference = {0, 0, 1};
     if (norm(reference) == 0) {
         std::vector<Vec> candidates{{0, 0, 1}};
         const double r = std::hypot(c.centroid[0], c.centroid[1]);
@@ -661,6 +731,15 @@ std::vector<Conductor> findConductors(const TetMesh& m, const std::vector<uint8_
         exterior.emplace_back(key, uint8_t(natural ? 1 : 0));
     }
     std::sort(exterior.begin(), exterior.end());
+    std::vector<SideFace> sides;
+    for (const TetMesh::JoinedFace& f : m.joinedFaces) {
+        NodeTriple a = f.a, b = f.b;
+        std::sort(a.begin(), a.end());
+        std::sort(b.begin(), b.end());
+        sides.push_back({a, size_t(f.tetB)});
+        sides.push_back({b, size_t(f.tetA)});
+    }
+    std::sort(sides.begin(), sides.end());
     // faces of the marked tetrahedra; components through shared faces
     std::vector<FaceRecord> records;
     std::vector<int> index(T, -1);
@@ -695,7 +774,7 @@ std::vector<Conductor> findConductors(const TetMesh& m, const std::vector<uint8_
     for (const FaceRecord& r : records) faceOf[size_t(component[size_t(joined.find(index[r.tet]))])].push_back(r);
     std::vector<int> nodeScratch(m.nodes.size(), -1), edgeScratch(m.edges.size(), -1);
     std::vector<Conductor> out;
-    for (size_t k = 0; k < tets.size(); ++k) out.push_back(analyse(m, std::move(tets[k]), faceOf[k], exterior, options, nodeScratch, edgeScratch));
+    for (size_t k = 0; k < tets.size(); ++k) out.push_back(analyse(m, std::move(tets[k]), faceOf[k], exterior, sides, options, nodeScratch, edgeScratch));
     return out;
 }
 

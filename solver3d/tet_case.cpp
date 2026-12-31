@@ -36,11 +36,16 @@ CaseGroups caseGroups(const MachineCase& c, const TetMesh& mesh) {
         groups.sliding = mesh.surfaceGroup(ts.sliding);
         require(groups.sliding >= 0, "mesh_3d: the mesh has no physical surface " + ts.sliding + " (the sliding surface)");
     }
+    // a sector cut out of a CAD file may lack some of the rotor's parts
+    const auto drawn = [&](const std::string& name) {
+        return c.sector.count > 0 && std::any_of(ts.mesher.parts.begin(), ts.mesher.parts.end(), [&](const GmshPart& p) { return p.name == name; });
+    };
     for (const auto& name : ts.rotor) {
         const int g = mesh.volumeGroup(name);
-        require(g >= 0, "mesh_3d.rotor: the mesh has no physical volume " + name);
-        groups.rotor.push_back(g);
+        require(g >= 0 || drawn(name), "mesh_3d.rotor: the mesh has no physical volume " + name);
+        if (g >= 0) groups.rotor.push_back(g);
     }
+    require(ts.rotor.empty() || !groups.rotor.empty(), "mesh_3d.rotor: none of these parts lies in the sector");
     for (const auto& name : ts.natural) {
         const int g = mesh.surfaceGroup(name);
         require(g >= 0, "mesh_3d.natural: the mesh has no physical surface " + name);
@@ -62,9 +67,14 @@ int runTetCase(const MachineCase& c, const fs::path& output, bool meshOnly, Json
     const fs::path meshDir = output / "Mesh";
     fs::create_directories(meshDir);
     Json meshReport;
+    const auto warn = [&](const std::string& text) {
+        log << "warning: " << text << '\n';
+        report["warnings"].push_back(text);
+    };
 
     // the mesh: Gmsh's from the CAD file, or the given one
     TetMesh mesh;
+    SectorCopies copies;
     const std::string coarsen = ts.cad.empty() ? "coarsen the mesh" : "coarsen the mesh (mesh_3d.sizes, mesh_3d.sliding_surface, the parts' max_size)";
     bool netgenMissing = false;
     auto t0 = Clock::now();
@@ -75,7 +85,7 @@ int runTetCase(const MachineCase& c, const fs::path& output, bool meshOnly, Json
         for (size_t k = 0; k < ts.refine.size(); ++k) spec.refine.push_back(refineBox(c, k, 0));
         const bool sized = std::any_of(spec.parts.begin(), spec.parts.end(), [](const GmshPart& p) { return p.size > 0; });
         // with details for sized parts (their volumes) and for rings along r (the vertices' radii)
-        const std::vector<GmshSolid> solids = probeGmsh(gmsh, spec.geometry, meshDir, sized || spec.slidingRadius == 0);
+        const std::vector<GmshSolid> solids = tetCaseSolids(c, gmsh, spec, meshDir, sized || spec.slidingRadius == 0, copies, log, warn);
         const double expected = expectedTetrahedra(spec, solids);
         log << "the element sizes ask for about " << std::setprecision(3) << expected << std::setprecision(6) << " tetrahedra\n";
         checkBeforeMeshing(c, expected, coarsen, meshOnly);
@@ -97,17 +107,15 @@ int runTetCase(const MachineCase& c, const fs::path& output, bool meshOnly, Json
         meshReport["file"] = ".inputs/" + ts.msh.filename().u8string(); // the snapshot's copy
     }
 
+    setCaseSector(c, mesh);
     const CaseGroups groupsOf = caseGroups(c, mesh);
     t0 = Clock::now();
     TetParts parts = tetParts(c, machineMesh(std::move(mesh), groupsOf.sliding, groupsOf.rotor), groupsOf);
+    parts.copies = std::move(copies);
     const MachineMesh& machine = parts.machine;
     const TetMesh& m = machine.mesh;
     const std::vector<int>& tetMaterial = parts.material;
     const size_t T = m.tetrahedra(), N = m.nodes.size();
-    const auto warn = [&](const std::string& text) {
-        log << "warning: " << text << '\n';
-        report["warnings"].push_back(text);
-    };
     const auto rounded = [](double v) { std::ostringstream s; s << std::setprecision(2) << v; return s.str(); };
     const auto percent = [&](double v) { return rounded(100 * v) + " %"; };
     if (netgenMissing)
@@ -117,6 +125,10 @@ int runTetCase(const MachineCase& c, const fs::path& output, bool meshOnly, Json
     for (auto x : machine.rotorTet) rotorTets += x;
     const int S = machine.sliding.sectors;
     const double dphi = 2 * kPi / S;
+    // a sector model: its results are the whole machine's, `count` times its own; its rotor is the same piece of the machine
+    // wherever it has turned (drawn turned back by `back` whole sectors: the copy that is next to the stator then)
+    const int count = parts.count(), window = machine.sliding.window;
+    const auto back = [&](int steps) { return count == 1 ? 0 : int(std::floor(double(steps) / window)); };
     log << "mesh: " << N << " nodes, " << T << " tetrahedra, " << m.edges.size() << " edges; sliding surface " << S << " sectors, " << machine.sliding.rings
         << " rings, rotor side " << rotorTets << " tetrahedra (" << since(t0) << " s)\n";
     {
@@ -159,7 +171,7 @@ int runTetCase(const MachineCase& c, const fs::path& output, bool meshOnly, Json
                     const double r = radius(m.nodes[n]);
                     double best = INFINITY;
                     for (int j = 0; j < machine.sliding.rings; ++j) {
-                        const Vec& x = m.nodes[size_t(machine.sliding.node[size_t(j) * size_t(S)])];
+                        const Vec& x = m.nodes[size_t(machine.sliding.node[size_t(j) * size_t(machine.sliding.stride())])];
                         const double d = std::hypot(radius(x) - r, x[2] - m.nodes[n][2]);
                         if (d < best) {
                             best = d;
@@ -184,13 +196,15 @@ int runTetCase(const MachineCase& c, const fs::path& output, bool meshOnly, Json
         if (!worst) worst = &overall;
         const double gap = worst->gap(), gapRadius = worst->radius(), element = gapRadius * dphi / gap;
         meshReport["air_gap"] = {{"gap_m", gap}, {"rotor_clearance_m", worst->d[1]}, {"stator_clearance_m", worst->d[0]}, {"radius_m", gapRadius}, {"element_per_gap", element}};
+        const int multiple = sectorMultiple(ts.mesher);
         if (element > kGapElement)
             warn("mesh_3d: the sliding surface's step is " + rounded(element) + " times the air gap; the torque may be off by 5 % or more: use at least " +
-                 std::to_string(int(std::ceil(2 * kPi * gapRadius / (kGapElement * gap) / 4)) * 4) + " sectors");
+                 std::to_string(int(std::ceil(2 * kPi * gapRadius / (kGapElement * gap) / multiple)) * multiple) + " sectors");
     }
     writeJson(meshDir / "mesh_check.json", meshReport);
     report["mesh"] = meshReport;
     checkTetMemory(c, parts, coarsen, meshOnly, report, log);
+    checkCopies(c, parts, warn);
     if (meshOnly) return 0;
 
     // the rotor's steps: whole steps of the sliding surface
@@ -267,7 +281,10 @@ int runTetCase(const MachineCase& c, const fs::path& output, bool meshOnly, Json
     linkages.open(c, parts, output);
     if (c.fields) fs::create_directories(output / "Fields");
     CaseIronLoss ironLoss;
-    ironLoss.open(c, tetMaterial, [&](size_t t) { return m.volume(t); }, log);
+    ironLoss.open(c, tetMaterial, [&](size_t t) { return m.volume(t); }, log, count, [&](size_t t) {
+        const auto it = parts.copies.find(parts.mesh().tetEntity[t]);
+        return it == parts.copies.end() ? nullptr : &it->second;
+    });
 
     bool allConverged = true;
     int solved = 0, convergedSteps = 0, splitSteps = 0, maxNewton = 0, maxCg = 0;
@@ -275,6 +292,7 @@ int runTetCase(const MachineCase& c, const fs::path& output, bool meshOnly, Json
     std::vector<double> previous; // the last converged solution, on previousEdges and at previousState
     std::vector<std::array<int, 2>> previousEdges;
     MachineState previousState;
+    std::set<std::string> copyCurrents; // the materials checkCopyCurrents has named
     // the mesh and the model of a state (phaseCurrentDensity: of the winding groups) and its solution
     TetMesh turned;
     TetModel mk;
@@ -301,7 +319,10 @@ int runTetCase(const MachineCase& c, const fs::path& output, bool meshOnly, Json
         // the surface the turn swept. The stator side's and the surface's own edges keep their values. (Edges r -> j'
         // alone leave the gauge's part on the surface unmatched: hundreds of tesla in the rotor's gap tetrahedra.)
         std::vector<double> initial;
-        if (c.warmStart && !previous.empty()) {
+        if (c.warmStart && !previous.empty() && count > 1) {
+            initial = turnedStart(machine, previous, s - previousState.steps, s); // the same of a sector
+            mk.initial = &initial;
+        } else if (c.warmStart && !previous.empty()) {
             const int ds = s - previousState.steps;
             std::unordered_map<uint64_t, double> old;
             old.reserve(previousEdges.size());
@@ -342,6 +363,7 @@ int runTetCase(const MachineCase& c, const fs::path& output, bool meshOnly, Json
         MachineState state{first + step * perStep, {}};
         const double angle = state.steps * dphi;
         state.phaseCurrentDensity = tetCurrents(c, parts, step, angle);
+        checkCopyCurrents(c, parts, step, state.phaseCurrentDensity, copyCurrents, warn);
         solveState(state);
         int splits = 0;
         if (!r.converged && c.warmStart && nonlinear && !previous.empty()) {
@@ -358,9 +380,9 @@ int runTetCase(const MachineCase& c, const fs::path& output, bool meshOnly, Json
             r.preconditionerBuilds = builds;
             splitSteps += splits > 0 ? 1 : 0;
         }
-        const double tq = virtualWorkTorque(mk, r.B, psi);
+        const double tq = count * virtualWorkTorque(mk, r.B, psi);
         const bool spread = !psiRotor.empty();
-        const double rotorSide = spread ? virtualWorkTorque(mk, r.B, psiRotor) : tq, statorSide = spread ? virtualWorkTorque(mk, r.B, psiStator) : tq;
+        const double rotorSide = spread ? count * virtualWorkTorque(mk, r.B, psiRotor) : tq, statorSide = spread ? count * virtualWorkTorque(mk, r.B, psiStator) : tq;
         maxTorque = std::max(maxTorque, std::abs(tq));
         maxSpread = std::max(maxSpread, std::abs(rotorSide - statorSide));
         {
@@ -369,7 +391,7 @@ int runTetCase(const MachineCase& c, const fs::path& output, bool meshOnly, Json
             for (size_t t = 0; t < T; ++t)
                 if (gapArm[t] > 0)
                     w += gapArm[t] * m.volume(t) * (r.B[t][0] * r.B[t][0] + r.B[t][1] * r.B[t][1] + r.B[t][2] * r.B[t][2]);
-            maxPressure = std::max(maxPressure, w / (2 * kMu0) / (to - from));
+            maxPressure = std::max(maxPressure, count * w / (2 * kMu0) / (to - from));
         }
         ++solved;
         convergedSteps += r.converged ? 1 : 0;
@@ -379,10 +401,10 @@ int runTetCase(const MachineCase& c, const fs::path& output, bool meshOnly, Json
         const double residual = nonlinear ? r.nonlinearResidual : r.relativeResidual;
         maxResidual = std::max(maxResidual, residual);
         const double stepSeconds = since(stepStart);
-        torque << step << ',' << angle * 180 / kPi << ',' << tq << ',' << r.coenergy << ',' << r.energy << ',' << (r.converged ? 1 : 0) << ','
+        torque << step << ',' << angle * 180 / kPi << ',' << tq << ',' << count * r.coenergy << ',' << count * r.energy << ',' << (r.converged ? 1 : 0) << ','
                << r.newtonIterations << ',' << r.iterations << ',' << residual << ',' << r.preconditionerBuilds << ',' << stepSeconds << ',' << rotorSide << ',' << statorSide << ',' << splits << '\n'
                << std::flush;
-        if (!parts.body.empty()) forces.write(step, angle, tetBodyForces(mk, r.B, parts.body, parts.kind, int(forces.names.size())));
+        if (!parts.body.empty()) forces.write(step, angle, machineForces(parts, tetBodyForces(mk, r.B, parts.body, parts.kind, int(forces.names.size()))));
         linkages.write(c, parts, step, state.phaseCurrentDensity, r.linkage);
         if (ironLoss.records(step)) {
             // the tetrahedra keep their numbers; the rotor's flux density and sheets turned back with it
@@ -394,13 +416,17 @@ int runTetCase(const MachineCase& c, const fs::path& output, bool meshOnly, Json
                 return true;
             });
         }
-        if (c.fields && step % c.fieldEvery == 0) writeTetFields(c, parts, output, step, turned, mk, r);
+        if (c.fields && step % c.fieldEvery == 0) {
+            const int sectors = back(state.steps);
+            const TetMesh drawn = sectors != 0 ? rotatedMesh(machine, state.steps - sectors * window) : TetMesh();
+            writeTetFields(c, parts, output, step, turned, mk, r, sectors != 0 ? &drawn : nullptr, sectors);
+        }
         log << "step " << step + 1 << "/" << c.totalSteps << ": rotor " << angle * 180 / kPi << " deg, torque " << tq << " N*m"
             << (r.converged ? "" : " NOT converged") << (splits ? ", step halved " + std::to_string(splits) + "x" : "") << ", " << (nonlinear ? "Newton " + std::to_string(r.newtonIterations) + ", " : "") << "CG " << r.iterations
             << ", " << stepSeconds << " s\n";
     }
-    ironLoss.finish(output, 1, report, log, [&](const fs::path& file, const CaseIronLoss::Densities& densities) {
-        writeTetLosses(tetMaterial, rotatedMesh(machine, first), file, densities);
+    ironLoss.finish(output, report, log, [&](const fs::path& file, const CaseIronLoss::Densities& densities) {
+        writeTetLosses(drawnMaterials(parts, back(first)), rotatedMesh(machine, first - back(first) * window), file, densities);
     });
     // the spread against the largest torque, or 1 % of the pressure's when the steps hold no torque to speak of
     const double scale = std::max(maxTorque, kIdleTorque * maxPressure);
