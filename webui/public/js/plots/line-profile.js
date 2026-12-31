@@ -1,15 +1,24 @@
 // Field along a line.
 import { AppState } from '../core/state.js';
+import { axisRange, cellAt, gridAxes } from './axes.js';
 import { getCoarseningMaskArray } from './coarsening-mask.js';
-import { loadImageDataUrl } from './image-tools.js';
+import { inputPicture } from './images.js';
 import { getContainerSize } from './plotly-base.js';
 import { loadFieldData } from '../results/field-data.js';
 import { calculateMagneticField, flipVertical } from '../results/field-math.js';
-import { lineProfileState } from '../results/probe-state.js';
+import { keepForAxes, lineProfileState } from '../results/probe-state.js';
 import {
     discardStaleRender, ensureDashboardRenderContext, isRenderContextCurrent, newPlotForRender,
     preparePlotlyContainer, showPlotMessage,
 } from '../results/render-context.js';
+
+// What the plot can show along the line. In a polar grid a line is no straight one: there the parts of B and H are
+// those along r and θ, otherwise those across the line and along it.
+const quantities = polar => ({
+    az: ['Az [Wb/m]', '#1f77b4'], mu: ['μ [H/m]', '#ff7f0e'],
+    bn: [polar ? 'Br [T]' : 'Bn [T]', '#2ca02c'], bt: [polar ? 'Bθ [T]' : 'Bt [T]', '#d62728'],
+    hn: [polar ? 'Hr [A/m]' : 'Hn [A/m]', '#9467bd'], ht: [polar ? 'Hθ [A/m]' : 'Ht [A/m]', '#8c564b']
+});
 
 export async function renderLineProfile(containerId, step, renderContext = null) {
     const container = document.getElementById(containerId);
@@ -21,7 +30,7 @@ export async function renderLineProfile(containerId, step, renderContext = null)
         showPlotMessage(container, '<p class="plot-message" data-state="error">No result selected</p>', renderContext);
         return;
     }
-    const analysisConditions = AppState.analysisConditions;
+    const { analysisConditions } = renderContext, polar = analysisConditions?.coordinate_system === 'polar', shown = quantities(polar);
 
     // Initialize state for this container
     if (!lineProfileState[containerId]) {
@@ -73,8 +82,8 @@ export async function renderLineProfile(containerId, step, renderContext = null)
             azFlipped, muFlipped, dx, dy, activeMask, renderContext.analysisConditions
         );
 
-        const rows = azFlipped.length;
-        const cols = azFlipped[0].length;
+        const axes = gridAxes(analysisConditions, azFlipped.length, azFlipped[0].length);
+        keepForAxes(state, axes);
 
         preparePlotlyContainer(container, renderContext);
         const size = getContainerSize(container);
@@ -84,12 +93,7 @@ export async function renderLineProfile(containerId, step, renderContext = null)
         controlBar.className = 'plot-bar';
         controlBar.innerHTML = `
             <select id="${containerId}-field-select" aria-label="Quantity along the line" onchange="setLineProfileField('${containerId}', this.value)">
-                <option value="az" ${state.displayField === 'az' ? 'selected' : ''}>Az [Wb/m]</option>
-                <option value="mu" ${state.displayField === 'mu' ? 'selected' : ''}>μ [H/m]</option>
-                <option value="bn" ${state.displayField === 'bn' ? 'selected' : ''}>Bn [T]</option>
-                <option value="bt" ${state.displayField === 'bt' ? 'selected' : ''}>Bt [T]</option>
-                <option value="hn" ${state.displayField === 'hn' ? 'selected' : ''}>Hn [A/m]</option>
-                <option value="ht" ${state.displayField === 'ht' ? 'selected' : ''}>Ht [A/m]</option>
+                ${Object.entries(shown).map(([key, [label]]) => `<option value="${key}" ${state.displayField === key ? 'selected' : ''}>${label}</option>`).join('')}
             </select>
         `;
         container.appendChild(controlBar);
@@ -111,15 +115,7 @@ export async function renderLineProfile(containerId, step, renderContext = null)
         contentArea.appendChild(profileDiv);
         container.appendChild(contentArea);
 
-        // Get input image URL
-        const imgUrl = await loadImageDataUrl(
-            `/api/get-step-input-image?result=${encodeURIComponent(resultPath)}&step=${step}&t=${Date.now()}`,
-            renderContext.controller.signal
-        );
-
-        // Create X and Y coordinate arrays
-        const xCoords = Array.from({ length: cols }, (_, i) => i * dx * 1000); // mm
-        const yCoords = Array.from({ length: rows }, (_, j) => j * dy * 1000); // mm
+        const pictures = await inputPicture(resultPath, step, axes, renderContext);
 
         // Build traces for input image with line overlay
         const traces = [];
@@ -150,33 +146,21 @@ export async function renderLineProfile(containerId, step, renderContext = null)
             });
         }
 
-        const xMax = (cols - 1) * dx * 1000;
-        const yMax = (rows - 1) * dy * 1000;
-
-        // Status text for point selection (use Move mode in panel header to click)
-        const statusText = state.selectingStart ? 'Move mode: click START' : 'Move mode: click END';
+        const statusText = state.selectingStart ? 'Click the start of a line' : 'Click its end';
         const statusColor = state.selectingStart ? 'green' : 'red';
 
         // Use saved zoom range if available, otherwise use full range
-        const xRangeToUse = state.zoomRange?.xRange || [0, xMax];
-        const yRangeToUse = state.zoomRange?.yRange || [0, yMax];
+        const xRangeToUse = state.zoomRange?.xRange || axisRange(axes.x);
+        const yRangeToUse = state.zoomRange?.yRange || axisRange(axes.y);
 
         const imageLayout = {
             width: (size.width / 2) - 5,
             height: size.height - 30,
             margin: { l: 50, r: 10, t: 25, b: 40 },
             title: { text: statusText, font: { size: 12, color: statusColor } },
-            xaxis: { title: 'X [mm]', range: xRangeToUse },
-            yaxis: { title: 'Y [mm]', range: yRangeToUse },
-            images: [{
-                source: imgUrl,
-                xref: 'x', yref: 'y',
-                x: 0, y: yMax,
-                sizex: xMax, sizey: yMax,
-                sizing: 'stretch',
-                opacity: 1.0,
-                layer: 'below'
-            }],
+            xaxis: { title: axes.x.title, range: xRangeToUse },
+            yaxis: { title: axes.y.title, range: yRangeToUse },
+            images: pictures,
             dragmode: false  // Default to move/click mode for point selection
         };
 
@@ -244,61 +228,8 @@ export async function renderLineProfile(containerId, step, renderContext = null)
 
         // Profile plot
         if (state.startPoint && state.endPoint) {
-            // Calculate line direction for normal/tangent decomposition
-            const lineVecX = state.endPoint.x - state.startPoint.x;
-            const lineVecY = state.endPoint.y - state.startPoint.y;
-            const lineLen = Math.sqrt(lineVecX * lineVecX + lineVecY * lineVecY);
-            const tangentX = lineVecX / lineLen;  // Tangent unit vector
-            const tangentY = lineVecY / lineLen;
-            const normalX = -tangentY;  // Normal unit vector (perpendicular)
-            const normalY = tangentX;
-
-            // Extract profile data with vector decomposition
-            const profileData = extractLineProfileEnhanced(
-                state.startPoint, state.endPoint,
-                azFlipped, muFlipped, Bx, By, Hx, Hy,
-                normalX, normalY, tangentX, tangentY,
-                dx, dy
-            );
-
-            // Select which data to display based on dropdown
-            let yData, yLabel, yColor;
-            switch (state.displayField) {
-                case 'az':
-                    yData = profileData.az;
-                    yLabel = 'Az [Wb/m]';
-                    yColor = '#1f77b4';
-                    break;
-                case 'mu':
-                    yData = profileData.mu;
-                    yLabel = 'μ [H/m]';
-                    yColor = '#ff7f0e';
-                    break;
-                case 'bn':
-                    yData = profileData.bn;
-                    yLabel = 'Bn (normal) [T]';
-                    yColor = '#2ca02c';
-                    break;
-                case 'bt':
-                    yData = profileData.bt;
-                    yLabel = 'Bt (tangent) [T]';
-                    yColor = '#d62728';
-                    break;
-                case 'hn':
-                    yData = profileData.hn;
-                    yLabel = 'Hn (normal) [A/m]';
-                    yColor = '#9467bd';
-                    break;
-                case 'ht':
-                    yData = profileData.ht;
-                    yLabel = 'Ht (tangent) [A/m]';
-                    yColor = '#8c564b';
-                    break;
-                default:
-                    yData = profileData.az;
-                    yLabel = 'Az [Wb/m]';
-                    yColor = '#1f77b4';
-            }
+            const profileData = lineProfile(analysisConditions, axes, state.startPoint, state.endPoint, { az: azFlipped, mu: muFlipped, Bx, By, Hx, Hy });
+            const [yLabel, yColor] = shown[state.displayField], yData = profileData[state.displayField];
 
             const profileTraces = [{
                 x: profileData.distance,
@@ -313,7 +244,7 @@ export async function renderLineProfile(containerId, step, renderContext = null)
                 width: (size.width / 2) - 5,
                 height: size.height - 40,
                 margin: { l: 60, r: 20, t: 30, b: 40 },
-                title: { text: 'Line Profile', font: { size: 12 } },
+                title: { text: 'Along the line', font: { size: 12 } },
                 xaxis: { title: 'Distance [mm]' },
                 yaxis: { title: yLabel },
                 showlegend: false
@@ -324,8 +255,8 @@ export async function renderLineProfile(containerId, step, renderContext = null)
             // Show instructions
             profileDiv.innerHTML = `
                 <div class="plot-message">
-                    <p>Switch the first button of this plot to “Select”, then click the start (green) and the end (red) of the line in the image.</p>
-                    <p>n is the part across the line, t the part along it.</p>
+                    <p>Click the start (green) and the end (red) of the line in the image. While the plot is in the mode Pan or Zoom, clicks do not set them.</p>
+                    <p>${polar ? 'A line at one r goes round the axis; its distance is the length of the arc.' : 'n is the part across the line, to its left, t the part along it.'}</p>
                 </div>
             `;
         }
@@ -349,76 +280,53 @@ export function setLineProfileField(containerId, field) {
     }
 }
 
-// Helper: Extract field values along a line with vector decomposition
-function extractLineProfileEnhanced(start, end, azData, muData, Bx, By, Hx, Hy, normalX, normalY, tangentX, tangentY, dx, dy) {
-    const result = { distance: [], az: [], mu: [], bn: [], bt: [], hn: [], ht: [] };
+/**
+ * The values in the cells on the line between two points of the axes
+ * @param {object} conditions - Analysis conditions
+ * @param {{x: object, y: object}} axes - From gridAxes()
+ * @param {{x: number, y: number}} start - In the units of the axes, as end
+ * @param {object} fields - az, mu, Bx, By, Hx, Hy, the first row at the start of the y axis
+ * @returns {object} - distance [mm] and az, mu, bn, bt, hn, ht; in a polar grid bn and hn are along r, bt and ht along θ
+ */
+export function lineProfile(conditions, axes, start, end, { az, mu, Bx, By, Hx, Hy }) {
+    const result = { distance: [], az: [], mu: [], bn: [], bt: [], hn: [], ht: [] }, rows = az.length, cols = az[0].length;
+    const polar = conditions?.coordinate_system === 'polar' ? conditions.polar : null, vertical = polar?.r_orientation === 'vertical';
+    const [rAxis, thetaAxis] = vertical ? [axes.y, axes.x] : [axes.x, axes.y];
+    // r [mm] and θ [rad] of a cell
+    const place = ({ x, y }) => ({ r: polar.r_start * 1000 + (vertical ? y : x) * rAxis.step, theta: (vertical ? x : y) * thetaAxis.step });
+    const between = polar ? (a, b) => {
+        const [p, q] = [place(a), place(b)];
+        return Math.hypot(q.r - p.r, (q.r + p.r) / 2 * (q.theta - p.theta));
+    } : (a, b) => Math.hypot((b.x - a.x) * axes.x.step, (b.y - a.y) * axes.y.step);
+    const length = Math.hypot(end.x - start.x, end.y - start.y) || 1, along = [(end.x - start.x) / length, (end.y - start.y) / length];
+    // the two directions of the parts, in x and y
+    const directions = polar ? cell => {
+        const { theta } = place(cell);
+        return [[Math.cos(theta), Math.sin(theta)], [-Math.sin(theta), Math.cos(theta)]];
+    } : () => [[-along[1], along[0]], along];
 
-    const rows = azData.length;
-    const cols = azData[0].length;
-
-    // Convert mm to pixel indices
-    const x0 = Math.round(start.x / (dx * 1000));
-    const y0 = Math.round(start.y / (dy * 1000));
-    const x1 = Math.round(end.x / (dx * 1000));
-    const y1 = Math.round(end.y / (dy * 1000));
-
-    // Bresenham's line algorithm
-    const points = [];
-    let x = x0, y = y0;
-    const dx_line = Math.abs(x1 - x0);
-    const dy_line = Math.abs(y1 - y0);
-    const sx = x0 < x1 ? 1 : -1;
-    const sy = y0 < y1 ? 1 : -1;
-    let err = dx_line - dy_line;
-
-    while (true) {
-        if (x >= 0 && x < cols && y >= 0 && y < rows) {
-            points.push({ x, y });
-        }
-
-        if (x === x1 && y === y1) break;
-
-        const e2 = 2 * err;
-        if (e2 > -dy_line) {
-            err -= dy_line;
-            x += sx;
-        }
-        if (e2 < dx_line) {
-            err += dx_line;
-            y += sy;
-        }
+    let before = null, distance = 0;
+    for (const cell of cellsBetween({ x: cellAt(axes.x, start.x), y: cellAt(axes.y, start.y) }, { x: cellAt(axes.x, end.x), y: cellAt(axes.y, end.y) })) {
+        const { x, y } = cell;
+        if (x < 0 || x >= cols || y < 0 || y >= rows) continue;
+        if (before) distance += between(before, cell);
+        before = cell;
+        const [n, t] = directions(cell), part = (X, Y, [a, b]) => (X[y]?.[x] || 0) * a + (Y[y]?.[x] || 0) * b;
+        const values = { distance, az: az[y][x], mu: mu[y][x], bn: part(Bx, By, n), bt: part(Bx, By, t), hn: part(Hx, Hy, n), ht: part(Hx, Hy, t) };
+        for (const key of Object.keys(result)) result[key].push(values[key]);
     }
-
-    // Extract values at each point
-    let cumDist = 0;
-    for (let i = 0; i < points.length; i++) {
-        const pt = points[i];
-
-        if (i > 0) {
-            const prev = points[i - 1];
-            const ddx = (pt.x - prev.x) * dx * 1000;
-            const ddy = (pt.y - prev.y) * dy * 1000;
-            cumDist += Math.sqrt(ddx * ddx + ddy * ddy);
-        }
-
-        result.distance.push(cumDist);
-        result.az.push(azData[pt.y][pt.x]);
-        result.mu.push(muData[pt.y][pt.x]);
-
-        // Get B and H components at this point
-        const bx = Bx[pt.y] ? Bx[pt.y][pt.x] || 0 : 0;
-        const by = By[pt.y] ? By[pt.y][pt.x] || 0 : 0;
-        const hx = Hx[pt.y] ? Hx[pt.y][pt.x] || 0 : 0;
-        const hy = Hy[pt.y] ? Hy[pt.y][pt.x] || 0 : 0;
-
-        // Decompose into normal and tangent components
-        // Normal: projection onto normal vector
-        // Tangent: projection onto tangent vector
-        result.bn.push(bx * normalX + by * normalY);
-        result.bt.push(bx * tangentX + by * tangentY);
-        result.hn.push(hx * normalX + hy * normalY);
-        result.ht.push(hx * tangentX + hy * tangentY);
-    }
-
     return result;
+}
+
+// The cells on a line, by Bresenham's algorithm.
+function cellsBetween(from, to) {
+    const cells = [], wide = Math.abs(to.x - from.x), high = Math.abs(to.y - from.y), sx = from.x < to.x ? 1 : -1, sy = from.y < to.y ? 1 : -1;
+    let { x, y } = from, error = wide - high;
+    for (;;) {
+        cells.push({ x, y });
+        if (x === to.x && y === to.y) return cells;
+        const twice = 2 * error;
+        if (twice > -high) { error -= high; x += sx; }
+        if (twice < wide) { error += wide; y += sy; }
+    }
 }

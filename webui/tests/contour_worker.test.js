@@ -15,6 +15,8 @@ test('worker contours match the legacy threshold-cell definition for finite valu
 });
 test('constant fields, missing cells, and resource guards are deterministic',()=>{
     assert.equal(contourPixels([[1,1],[1,1]],10).pixels[0],255);
+    // the levels of the copies of an anti-periodic sector: -4, 0 and 4 instead of 1, 2.5 and 4
+    assert.deepEqual([false,true].map(symmetric=>contourPixels([[1,2],[2,3],[4,4]],3,symmetric).pixels.filter((v,k)=>k%4===0&&v).length),[2,1]);
     assert.equal(contourPixels([[1,null],[2,3]],10).pixels[0],0);
     assert.throws(()=>contourPixels([[1]],10),/limit/);
     assert.throws(()=>contourPixels([[1,2],[3,4]],501),/limit/);

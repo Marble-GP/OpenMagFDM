@@ -1,10 +1,11 @@
 // Flux linkage between two picked points.
 import { AppState } from '../core/state.js';
-import { loadImageDataUrl } from './image-tools.js';
+import { axisRange, cellAt, gridAxes } from './axes.js';
+import { inputPicture } from './images.js';
 import { getContainerSize } from './plotly-base.js';
 import { loadFieldData } from '../results/field-data.js';
 import { flipVertical } from '../results/field-math.js';
-import { fluxLinkageState } from '../results/probe-state.js';
+import { fluxLinkageState, keepForAxes } from '../results/probe-state.js';
 import {
     discardStaleRender, ensureDashboardRenderContext, isRenderContextCurrent, newPlotForRender,
     preparePlotlyContainer, showPlotMessage,
@@ -46,13 +47,12 @@ export async function renderFluxLinkageInteractive(containerId, step, renderCont
             return;
         }
 
-        const dx = analysisConditions?.dx || 0.001;
-        const dy = analysisConditions?.dy || 0.001;
-
         // Flip data for display
         const azFlipped = flipVertical(azData);
         const rows = azFlipped.length;
         const cols = azFlipped[0].length;
+        const axes = gridAxes(analysisConditions, rows, cols);
+        keepForAxes(state, axes);
 
         preparePlotlyContainer(container, renderContext);
         const size = getContainerSize(container);
@@ -71,18 +71,7 @@ export async function renderFluxLinkageInteractive(containerId, step, renderCont
         plotDiv.style.cssText = 'width: 100%; height: calc(100% - 32px);';
         container.appendChild(plotDiv);
 
-        // Get input image URL
-        const imgUrl = await loadImageDataUrl(
-            `/api/get-step-input-image?result=${encodeURIComponent(resultPath)}&step=${step}&t=${Date.now()}`,
-            renderContext.controller.signal
-        );
-
-        // Create X and Y coordinate arrays
-        const xCoords = Array.from({ length: cols }, (_, i) => i * dx * 1000); // mm
-        const yCoords = Array.from({ length: rows }, (_, j) => j * dy * 1000); // mm
-
-        const xMax = (cols - 1) * dx * 1000;
-        const yMax = (rows - 1) * dy * 1000;
+        const pictures = await inputPicture(resultPath, step, axes, renderContext);
 
         // Build traces for input image with point overlay
         const traces = [];
@@ -115,11 +104,11 @@ export async function renderFluxLinkageInteractive(containerId, step, renderCont
         // Calculate flux linkage if both points are set
         let fluxText = '';
         if (state.startPoint && state.endPoint) {
-            // Convert mm to pixel indices
-            const i0 = Math.round(state.startPoint.x / (dx * 1000));
-            const j0 = Math.round(state.startPoint.y / (dy * 1000));
-            const i1 = Math.round(state.endPoint.x / (dx * 1000));
-            const j1 = Math.round(state.endPoint.y / (dy * 1000));
+            // The cells of the points
+            const i0 = cellAt(axes.x, state.startPoint.x);
+            const j0 = cellAt(axes.y, state.startPoint.y);
+            const i1 = cellAt(axes.x, state.endPoint.x);
+            const j1 = cellAt(axes.y, state.endPoint.y);
 
             // Clamp to valid range
             const i0c = Math.max(0, Math.min(cols - 1, i0));
@@ -136,20 +125,19 @@ export async function renderFluxLinkageInteractive(containerId, step, renderCont
             fluxText = `Φ = ${fluxLinkage.toExponential(4)} Wb/m`;
         }
 
-        // Status text (use Move mode in panel header to click)
         let statusText = '';
         let statusColor = '#666';
         if (state.startPoint && state.endPoint) {
             statusText = fluxText;
             statusColor = '#333';
         } else {
-            statusText = state.selectingStart ? 'Move mode: click START' : 'Move mode: click END';
+            statusText = state.selectingStart ? 'Click the first point' : 'Click the second point';
             statusColor = state.selectingStart ? 'green' : 'red';
         }
 
         // Use saved zoom range if available, otherwise use full range
-        const xRangeToUse = state.zoomRange?.xRange || [0, xMax];
-        const yRangeToUse = state.zoomRange?.yRange || [0, yMax];
+        const xRangeToUse = state.zoomRange?.xRange || axisRange(axes.x);
+        const yRangeToUse = state.zoomRange?.yRange || axisRange(axes.y);
 
         const layout = {
             width: size.width,
@@ -159,30 +147,11 @@ export async function renderFluxLinkageInteractive(containerId, step, renderCont
                 text: statusText,
                 font: { size: 12, color: statusColor }
             },
-            xaxis: { title: 'X [mm]', range: xRangeToUse },
-            yaxis: { title: 'Y [mm]', range: yRangeToUse },
+            xaxis: { title: axes.x.title, range: xRangeToUse },
+            yaxis: { title: axes.y.title, range: yRangeToUse },
             showlegend: false,
-            images: [{
-                source: imgUrl,
-                xref: 'x', yref: 'y',
-                x: 0, y: yMax,
-                sizex: xMax, sizey: yMax,
-                sizing: 'stretch',
-                opacity: 1.0,
-                layer: 'below'
-            }],
-            dragmode: false,  // Default to move/click mode for point selection
-            annotations: state.startPoint && state.endPoint ? [
-                {
-                    x: (state.startPoint.x + state.endPoint.x) / 2,
-                    y: (state.startPoint.y + state.endPoint.y) / 2 + (yMax * 0.03),
-                    text: fluxText,
-                    showarrow: false,
-                    font: { size: 14, color: 'white' },
-                    bgcolor: 'rgba(0,0,0,0.7)',
-                    borderpad: 4
-                }
-            ] : []
+            images: pictures,
+            dragmode: false  // Default to move/click mode for point selection
         };
 
         await newPlotForRender(plotDiv, traces, layout, { responsive: true, displayModeBar: false }, renderContext);

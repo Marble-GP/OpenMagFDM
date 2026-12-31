@@ -230,6 +230,20 @@ test('real Plotly commit publishes provenance only after completion and cannot p
     assert.match(c.content.label.textContent, /Step 2/);
 });
 
+test('a tile may hold several graphs: one inside its container is drawn, one elsewhere is not', async () => {
+    const f = fixture(), c = f.plot('line_profile'), drawn = [];
+    vm.runInContext(declarations('createDashboardRenderContext', 'isRenderContextCurrent', 'assertRenderContextCurrent', 'purgeOwnedStaleRender', 'newPlotForRender', 'commitPlotForRender'), f.context);
+    f.state.resultsData.currentResult = 'A'; f.state.currentStep = 1;
+    f.context.Plotly.newPlot = async graph => { drawn.push(graph); return {}; };
+    const context = f.context.createDashboardRenderContext(c.containerId, 'A', 1), inside = c.container.appendChild(new Element()), outside = new Element();
+    await f.context.newPlotForRender(inside, [], {}, {}, context);
+    assert.equal(c.content.label.dataset.state, 'ready');
+    await assert.rejects(f.context.newPlotForRender(outside, [], {}, {}, context), { name: 'AbortError' });
+    f.state.currentStep = 2;
+    await assert.rejects(f.context.newPlotForRender(inside, [], {}, {}, context), { name: 'AbortError' });
+    assert.deepEqual(drawn, [inside]);
+});
+
 test('list refresh preserves a mid-fetch choice and ignores stale responses; failures preserve options', async () => {
     const f = fixture();
     f.context.AbortSignal=AbortSignal;

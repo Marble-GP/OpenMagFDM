@@ -1,52 +1,13 @@
 // Image loading and filters for plot backgrounds.
 import { createAbortError } from '../core/abort.js';
-import { AppState } from '../core/state.js';
+import { polarLookup } from '../results/polar-transform.js';
 
-// Helper: Convert black pixels in image to transparent
-export async function makeBlackTransparent(url, threshold = 30, signal = null) {
-    const sourceUrl = signal ? await loadImageDataUrl(url, signal) : url;
-    return new Promise((resolve, reject) => {
-        const img = new Image();
-        img.crossOrigin = 'Anonymous';
-
-        img.onload = function() {
-            const canvas = document.createElement('canvas');
-            canvas.width = img.width;
-            canvas.height = img.height;
-            const ctx = canvas.getContext('2d');
-
-            // Draw image
-            ctx.drawImage(img, 0, 0);
-
-            // Get pixel data
-            const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
-            const pixels = imageData.data;
-
-            // Convert black pixels (RGB values below threshold) to transparent
-            for (let i = 0; i < pixels.length; i += 4) {
-                const r = pixels[i];
-                const g = pixels[i + 1];
-                const b = pixels[i + 2];
-
-                // If RGB sum is below threshold, make transparent
-                if (r + g + b <= threshold * 3) {
-                    pixels[i + 3] = 0;  // Set alpha channel to 0 (transparent)
-                }
-            }
-
-            // Put modified pixel data back
-            ctx.putImageData(imageData, 0, 0);
-
-            // Return as Data URL
-            resolve(canvas.toDataURL('image/png'));
-        };
-
-        img.onerror = function() {
-            reject(new Error('Failed to load boundary image for transparency conversion'));
-        };
-
-        img.src = sourceUrl;
-    });
+// Makes the dark pixels of a canvas transparent: field lines are drawn black.
+export function clearDark(canvas) {
+    const ctx = canvas.getContext('2d'), image = ctx.getImageData(0, 0, canvas.width, canvas.height), pixels = image.data;
+    for (let i = 0; i < pixels.length; i += 4) if (pixels[i] + pixels[i + 1] + pixels[i + 2] <= 90) pixels[i + 3] = 0;
+    ctx.putImageData(image, 0, 0);
+    return canvas;
 }
 
 /**
@@ -180,164 +141,29 @@ export function calculateContourLineCount(width, height) {
 }
 
 /**
- * Transform polar coordinate image to cartesian
- * @param {HTMLCanvasElement} polarCanvas - Canvas with polar image (image coordinate: y-down)
+ * The picture of a polar grid as it lies in the plane, transparent outside the model
+ * @param {HTMLCanvasElement} polarCanvas - A pixel per cell, the last row at θ (r_orientation horizontal) or r (vertical) of the start
  * @param {object} conditions - Analysis conditions
- * @param {boolean} fullModel - If true, expand to full model
- * @param {boolean} preserveColors - If true, preserve original colors (for boundary images); if false, convert black to transparent (for contour lines)
- * @returns {HTMLCanvasElement} - Canvas with cartesian image (image coordinate: y-down, black→transparent)
+ * @param {number} repeats - Copies of the sector in the full machine
+ * @returns {HTMLCanvasElement} - From -r_end to r_end on both sides, y upwards
  */
-export function transformPolarImageToCartesian(polarCanvas, conditions, fullModel = false, preserveColors = false) {
-    const r_i = conditions.polar?.r_start || conditions.r_i || 0;
-    const r_o = conditions.polar?.r_end || conditions.r_o || 1;
-    const thetaRange = conditions.polar?.theta_range || conditions.theta_range || 0;
-    const r_orientation = conditions.polar?.r_orientation || 'horizontal';
-
-    const polarWidth = polarCanvas.width;
-    const polarHeight = polarCanvas.height;
-
-    // Determine nr and ntheta based on r_orientation
-    // r_orientation: 'horizontal' means r is horizontal (cols), theta is vertical (rows)
-    // r_orientation: 'vertical' means r is vertical (rows), theta is horizontal (cols)
-    let nr, ntheta;
-    if (r_orientation === 'horizontal') {
-        nr = polarWidth;
-        ntheta = polarHeight;
-    } else {
-        nr = polarHeight;
-        ntheta = polarWidth;
-    }
-
-    // Determine repetitions for full model
-    const N = fullModel ? AppState.polarFullModelMultiplier : 1;
-
-    // Create output canvas
-    const resolution = Math.max(polarWidth, polarHeight) * 2;
-    const outputCanvas = document.createElement('canvas');
-    outputCanvas.width = resolution;
-    outputCanvas.height = resolution;
-    const ctx = outputCanvas.getContext('2d');
-
-    // Fill black background (will be converted to transparent)
-    ctx.fillStyle = 'black';
-    ctx.fillRect(0, 0, resolution, resolution);
-
-    // Get polar image data
-    const polarCtx = polarCanvas.getContext('2d');
-    const polarImageData = polarCtx.getImageData(0, 0, polarWidth, polarHeight);
-    const polarPixels = polarImageData.data;
-
-    // Create output image data
-    const outputImageData = ctx.createImageData(resolution, resolution);
-    const outputPixels = outputImageData.data;
-
-    // Initialize with black (transparent background)
-    for (let i = 0; i < outputPixels.length; i += 4) {
-        outputPixels[i] = 0;
-        outputPixels[i + 1] = 0;
-        outputPixels[i + 2] = 0;
-        outputPixels[i + 3] = 255;
-    }
-
-    // Transform: for each output pixel, find corresponding polar pixel
-    const centerX = resolution / 2;
-    const centerY = resolution / 2;
-    const scale = resolution / (2 * r_o);
-
+export function transformPolarImageToCartesian(polarCanvas, conditions, repeats = 1) {
+    const { width, height } = polarCanvas, vertical = conditions.polar?.r_orientation === 'vertical';
+    const nr = vertical ? height : width, ntheta = vertical ? width : height, at = polarLookup(conditions, nr, ntheta, repeats);
+    const resolution = Math.min(Math.max(width, height) * 2, 4096), step = 2 * at.radius / resolution; // browsers draw no larger canvas than 16384 x 16384
+    const canvas = document.createElement('canvas');
+    canvas.width = canvas.height = resolution;
+    const ctx = canvas.getContext('2d'), output = ctx.createImageData(resolution, resolution);
+    const from = new Uint32Array(polarCanvas.getContext('2d').getImageData(0, 0, width, height).data.buffer), to = new Uint32Array(output.data.buffer);
     for (let y = 0; y < resolution; y++) {
         for (let x = 0; x < resolution; x++) {
-            // Convert image coordinate (y-down) to physical coordinate (y-up)
-            // Image: y=0 is top, y=resolution is bottom
-            // Physical: py>0 is up, py<0 is down
-            const px = (x - centerX) / scale;
-            const py = (centerY - y) / scale;  // Y-axis flip: image y-down → physical y-up
-
-            // Convert to polar
-            const r = Math.sqrt(px * px + py * py);
-            let theta = Math.atan2(py, px);
-            if (theta < 0) theta += 2 * Math.PI;
-
-            // Check if within valid range
-            if (r < r_i || r > r_o) {
-                // Outside domain - keep black (transparent)
-                continue;
-            }
-
-            // Map theta to sector for full model
-            if (fullModel) {
-                const sectorAngle = 2 * Math.PI / N;
-                theta = theta % sectorAngle;
-            } else {
-                if (theta > thetaRange) {
-                    // Outside sector - keep black (transparent)
-                    continue;
-                }
-            }
-
-            // Calculate fractional indices for r and theta
-            const r_frac = (r - r_i) / (r_o - r_i) * (nr - 1);
-            const theta_frac = theta / thetaRange * (ntheta - 1);
-
-            // Map to polar image coordinates based on r_orientation
-            let polarX, polarY;
-            if (r_orientation === 'horizontal') {
-                // r is horizontal (x), theta is vertical (y)
-                polarX = Math.floor(r_frac);
-                polarY = Math.floor(theta_frac);
-            } else {
-                // r is vertical (y), theta is horizontal (x)
-                polarX = Math.floor(theta_frac);
-                polarY = Math.floor(r_frac);
-            }
-
-            if (polarX >= 0 && polarX < polarWidth && polarY >= 0 && polarY < polarHeight) {
-                const polarIdx = (polarY * polarWidth + polarX) * 4;
-                const outIdx = (y * resolution + x) * 4;
-
-                outputPixels[outIdx] = polarPixels[polarIdx];
-                outputPixels[outIdx + 1] = polarPixels[polarIdx + 1];
-                outputPixels[outIdx + 2] = polarPixels[polarIdx + 2];
-                outputPixels[outIdx + 3] = polarPixels[polarIdx + 3];
-            }
+            if (!at.find(-at.radius + (x + 0.5) * step, at.radius - (y + 0.5) * step)) continue;
+            const i = Math.round(at.r), nearest = Math.round(at.theta), j = nearest < ntheta ? nearest : at.periodic ? 0 : ntheta - 1;
+            to[y * resolution + x] = vertical ? from[(height - 1 - i) * width + j] : from[(height - 1 - j) * width + i];
         }
     }
-
-    ctx.putImageData(outputImageData, 0, 0);
-
-    // Convert black pixels to transparent (preserve colors if requested)
-    const finalImageData = ctx.getImageData(0, 0, resolution, resolution);
-    const finalPixels = finalImageData.data;
-    const threshold = 30;  // Black threshold
-
-    if (preserveColors) {
-        // For boundary images: preserve original colors, only make black transparent
-        for (let i = 0; i < finalPixels.length; i += 4) {
-            const r = finalPixels[i];
-            const g = finalPixels[i + 1];
-            const b = finalPixels[i + 2];
-
-            // If RGB sum is below threshold (black background), make transparent
-            if (r + g + b <= threshold * 3) {
-                finalPixels[i + 3] = 0;  // Set alpha to transparent
-            }
-            // Otherwise keep original color and alpha
-        }
-    } else {
-        // For contour lines: convert all black to transparent
-        for (let i = 0; i < finalPixels.length; i += 4) {
-            const r = finalPixels[i];
-            const g = finalPixels[i + 1];
-            const b = finalPixels[i + 2];
-
-            // If RGB sum is below threshold, make transparent
-            if (r + g + b <= threshold * 3) {
-                finalPixels[i + 3] = 0;  // Set alpha to transparent
-            }
-        }
-    }
-
-    ctx.putImageData(finalImageData, 0, 0);
-    return outputCanvas;
+    ctx.putImageData(output, 0, 0);
+    return canvas;
 }
 
 /**

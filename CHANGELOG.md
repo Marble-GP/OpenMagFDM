@@ -34,6 +34,17 @@ All notable user-facing changes are summarized here.
 - WebUI: the page 3D View shows the forces and torques on the `calc_force` parts for the
   step shown, and each of them over the steps. The assistant and MCP get their mean and
   peak-to-peak values with `result_summary`. The magnet of the 3D starter has `calc_force`.
+- WebUI, plots of polar results:
+  - in the arc view the field lines and the material edges were mirrored: in the angle, or
+    in the radius with `r_orientation: vertical`. They now lie on the field maps;
+  - the full machine of an anti-periodic sector shows `Az` and `Jz` with the other sign in
+    every second copy. Before, all copies had the sign of the first;
+  - the input image and the coarsening mask have the right axes with
+    `r_orientation: vertical`, and the input image follows the arc view.
+- WebUI: "Line profile" and "Flux between two points" work again. They had stayed empty
+  since v1.7.1. In polar results the profile is drawn over the length in the machine and
+  gives the radial and the circumferential components.
+- WebUI: field lines and the two plots above no longer need a saved input image.
 - Manuals: where the positions in a magnetisation pattern are measured from in 2D and
   in 3D, and how to reuse a 2D file with such magnets in 3D; what `fem_max_spacing` is
   for, and that the mesh keys of the 2D FEM need `engine: fem`. Long sections are split

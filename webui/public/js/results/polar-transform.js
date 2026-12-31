@@ -26,289 +26,68 @@ export function calculateFullModelMultiplier(thetaRange) {
 }
 
 /**
- * Transform polar coordinate data to cartesian (arc or full donut)
- * @param {Array<Array<number>>} polarData - 2D array in polar coordinates
- * @param {object} conditions - Analysis conditions containing r_i, r_o, theta_range, r_orientation, boundary_conditions
- * @param {boolean} fullModel - If true, replicate to full 360 degrees
- * @returns {object} - {x: Array, y: Array, z: Array} for Plotly heatmap
+ * Where a point of the plane lies in a polar grid. find(x, y) [m] says whether it lies in the grid and sets r and theta,
+ * counted in cells (a value of the grid lies at a whole number), and odd: the point is in a copy of a sector that has the
+ * opposite sign with anti-periodic sides.
+ * @param {object} conditions - Analysis conditions with polar, theta_range and boundary_conditions
+ * @param {number} repeats - Copies of the sector in the full machine; 1 draws the sector only
  */
-export function transformPolarToCartesian(
-    polarData,
-    conditions,
-    fullModel = false,
-    useHarmonicMean = false,
-    fullModelMultiplier = 1
-) {
-    // Extract polar parameters (check both nested and top-level locations)
-    const r_i = conditions.polar?.r_start || conditions.r_i || 0;
-    const r_o = conditions.polar?.r_end || conditions.r_o || 1;
-    const thetaRange = conditions.polar?.theta_range || conditions.theta_range || 0;
-    const r_orientation = conditions.polar?.r_orientation || 'horizontal';
-
-    // Determine theta boundary conditions
-    const bcTheta = conditions.boundary_conditions || {};
-    const thetaMinBC = bcTheta.theta_min || {};
-    const thetaMaxBC = bcTheta.theta_max || {};
-    const thetaPeriodic = (thetaMinBC.type === 'periodic' && thetaMaxBC.type === 'periodic');
-    const thetaAntiperiodic = thetaPeriodic &&
-        ((thetaMinBC.value !== undefined && thetaMinBC.value < 0) ||
-         (thetaMaxBC.value !== undefined && thetaMaxBC.value < 0));
-
-    // Determine nr and ntheta based on r_orientation
-    let ntheta, nr;
-    if (r_orientation === 'horizontal') {
-        // polarData[theta_idx][r_idx]: rows = ntheta, cols = nr
-        ntheta = polarData.length;
-        nr = polarData[0].length;
-    } else {
-        // polarData[r_idx][theta_idx]: rows = nr, cols = ntheta
-        nr = polarData.length;
-        ntheta = polarData[0].length;
-    }
-
-    // Determine number of repetitions
-    const N = fullModel ? Math.max(1, fullModelMultiplier) : 1;
-
-    // Create output grid
-    const resolution = Math.max(nr, ntheta) * 2; // Higher resolution for interpolation
-    const gridSize = 2 * r_o;
-    const dx = gridSize / resolution;
-    const dy = gridSize / resolution;
-
-    // Create 1D arrays for x and y coordinates (in mm)
-    const x = Array.from({ length: resolution }, (_, j) => (-r_o + j * dx) * 1000);
-    const y = Array.from({ length: resolution }, (_, i) => (-r_o + i * dy) * 1000);
-    const z = [];
-
-    for (let i = 0; i < resolution; i++) {
-        const row_z = [];
-        const py = -r_o + i * dy; // in meters
-
-        for (let j = 0; j < resolution; j++) {
-            const px = -r_o + j * dx; // in meters
-
-            // Convert to polar
-            const r = Math.sqrt(px * px + py * py);
-            let theta = Math.atan2(py, px);
+export function polarLookup(conditions, nr, ntheta, repeats = 1) {
+    const { r_start = conditions.r_i ?? 0, r_end = conditions.r_o ?? 1, theta_range = conditions.theta_range || 0 } = conditions.polar || {};
+    const { theta_min, theta_max } = conditions.boundary_conditions || {};
+    const periodic = theta_min?.type === 'periodic' && theta_max?.type === 'periodic';
+    const range = repeats > 1 ? 2 * Math.PI / repeats : theta_range;
+    return {
+        r: 0, theta: 0, odd: false, radius: r_end, periodic,
+        antiperiodic: periodic && (theta_min.value < 0 || theta_max.value < 0),
+        find(x, y) {
+            const r = Math.sqrt(x * x + y * y);
+            if (r < r_start || r > r_end) return false;
+            let theta = Math.atan2(y, x);
             if (theta < 0) theta += 2 * Math.PI;
+            const sector = Math.floor(theta / range);
+            if (sector >= repeats && theta > range * repeats) return false;
+            this.odd = this.antiperiodic && Math.min(sector, repeats - 1) % 2 === 1;
+            this.r = (r - r_start) / (r_end - r_start) * (nr - 1);
+            this.theta = (theta - Math.min(sector, repeats - 1) * range) / range * ntheta;
+            return true;
+        },
+    };
+}
 
-            // Check if within valid range
-            if (r < r_i || r > r_o) {
-                row_z.push(null); // Outside domain
-                continue;
-            }
+const arithmetic = (a, b, t) => a * (1 - t) + b * t;
+// permeability in series: 1/μ = (1-t)/μ_A + t/μ_B
+const harmonic = (a, b, t) => a === b ? a : a > 0 && b > 0 ? 1 / ((1 - t) / a + t / b) : arithmetic(a, b, t);
 
-            // Map theta to sector
-            if (fullModel) {
-                // Map theta to original sector [0, thetaRange]
-                const sectorAngle = 2 * Math.PI / N;
-                theta = theta % sectorAngle;
-            } else {
-                // Single arc
-                if (theta > thetaRange) {
-                    row_z.push(null);
-                    continue;
-                }
-            }
-
-            // Interpolate from polar data
-            const r_idx = (r - r_i) / (r_o - r_i) * (nr - 1);
-            const theta_idx = theta / thetaRange * (ntheta - 1);
-
-            // Bilinear interpolation with periodic/anti-periodic BC support
-            // Use harmonic mean for permeability (series magnetic circuit), arithmetic mean otherwise
-            const value = useHarmonicMean
-                ? bilinearInterpolateHarmonic(polarData, theta_idx, r_idx, thetaPeriodic, thetaAntiperiodic, r_orientation)
-                : bilinearInterpolate(polarData, theta_idx, r_idx, thetaPeriodic, thetaAntiperiodic, r_orientation);
-            row_z.push(value);
+/**
+ * Polar coordinate data on a square grid of the plane (arc or full donut)
+ * @param {Array<Array<number>>} polarData - rows along θ with r_orientation horizontal, along r with vertical, the first at θ or r of the start
+ * @param {object} conditions - Analysis conditions
+ * @param {{repeats?: number, harmonicMean?: boolean, signed?: boolean}} options - repeats: copies of the sector in the full
+ *     machine; harmonicMean: for the permeability; signed: the data change their sign at anti-periodic sides (Az, Jz)
+ * @returns {object} - {x: Array, y: Array, z: Array} for Plotly heatmap, x and y in mm, null outside the model
+ */
+export function transformPolarToCartesian(polarData, conditions, { repeats = 1, harmonicMean = false, signed = false } = {}) {
+    const vertical = conditions.polar?.r_orientation === 'vertical', rows = polarData.length, cols = polarData[0].length;
+    const nr = vertical ? rows : cols, ntheta = vertical ? cols : rows;
+    const at = polarLookup(conditions, nr, ntheta, repeats), mean = harmonicMean ? harmonic : arithmetic;
+    const value = vertical ? (j, i) => polarData[i][j] : (j, i) => polarData[j][i];
+    const sample = () => {
+        const i0 = Math.min(Math.floor(at.r), nr - 1), i1 = Math.min(i0 + 1, nr - 1), dr = at.r - i0;
+        let j0 = Math.min(Math.floor(at.theta), ntheta - 1), j1 = j0 + 1, dt = at.theta - j0, across = 1;
+        if (j1 === ntheta) {
+            // between the last cell and the side
+            if (at.periodic) { j1 = 0; across = signed && at.antiperiodic ? -1 : 1; } else { j1 = j0; dt = 0; }
         }
+        const v00 = value(j0, i0), v01 = value(j0, i1), v10 = value(j1, i0), v11 = value(j1, i1);
+        if (v00 == null || v01 == null || v10 == null || v11 == null) return null;
+        const z = mean(mean(v00, v01, dr), across * mean(v10, v11, dr), dt);
+        return signed && at.odd ? -z : z;
+    };
 
-        z.push(row_z);
-    }
-
-    return { x, y, z };
-}
-
-/**
- * Bilinear interpolation for 2D array with periodic/anti-periodic BC support
- * @param {Array<Array<number>>} data - 2D array [ntheta][nr] or [nr][ntheta] depending on r_orientation
- * @param {number} theta_idx - Theta index (fractional)
- * @param {number} r_idx - R index (fractional)
- * @param {boolean} thetaPeriodic - If true, wrap theta index periodically
- * @param {boolean} thetaAntiperiodic - If true, apply sign flip when crossing theta boundary
- * @param {string} r_orientation - 'horizontal' (data[theta][r]) or 'vertical' (data[r][theta])
- * @returns {number} - Interpolated value
- */
-function bilinearInterpolate(data, theta_idx, r_idx, thetaPeriodic = false, thetaAntiperiodic = false, r_orientation = 'horizontal') {
-    // Safety checks
-    if (!data || data.length === 0 || !data[0] || data[0].length === 0) {
-        return 0;
-    }
-
-    let ntheta, nr;
-    if (r_orientation === 'horizontal') {
-        // data[theta_idx][r_idx]: rows = ntheta, cols = nr
-        ntheta = data.length;
-        nr = data[0].length;
-    } else {
-        // data[r_idx][theta_idx]: rows = nr, cols = ntheta
-        nr = data.length;
-        ntheta = data[0].length;
-    }
-
-    // Clamp r index to valid range
-    r_idx = Math.max(0, Math.min(nr - 1.001, r_idx));
-
-    // Handle theta index based on periodicity
-    let crossesBoundary = false;
-    let i0, i1, dt;
-
-    if (thetaPeriodic) {
-        // Wrap theta index periodically
-        theta_idx = ((theta_idx % ntheta) + ntheta) % ntheta;
-        i0 = Math.floor(theta_idx);
-        i1 = (i0 + 1) % ntheta;
-        dt = theta_idx - i0;
-        // Check if interpolation crosses the theta boundary
-        crossesBoundary = (i1 < i0);
-    } else {
-        // Clamp theta index
-        theta_idx = Math.max(0, Math.min(ntheta - 1.001, theta_idx));
-        i0 = Math.floor(theta_idx);
-        i1 = Math.min(i0 + 1, ntheta - 1);
-        dt = theta_idx - i0;
-    }
-
-    const j0 = Math.floor(r_idx);
-    const j1 = Math.min(j0 + 1, nr - 1);
-    const dr = r_idx - j0;
-
-    // Get corner values with safety checks (handle r_orientation)
-    let v00, v01, v10, v11;
-    if (r_orientation === 'horizontal') {
-        // data[theta_idx][r_idx]
-        v00 = (data[i0] && data[i0][j0] !== undefined) ? data[i0][j0] : 0;
-        v01 = (data[i0] && data[i0][j1] !== undefined) ? data[i0][j1] : 0;
-        v10 = (data[i1] && data[i1][j0] !== undefined) ? data[i1][j0] : 0;
-        v11 = (data[i1] && data[i1][j1] !== undefined) ? data[i1][j1] : 0;
-    } else {
-        // data[r_idx][theta_idx]
-        v00 = (data[j0] && data[j0][i0] !== undefined) ? data[j0][i0] : 0;
-        v01 = (data[j1] && data[j1][i0] !== undefined) ? data[j1][i0] : 0;
-        v10 = (data[j0] && data[j0][i1] !== undefined) ? data[j0][i1] : 0;
-        v11 = (data[j1] && data[j1][i1] !== undefined) ? data[j1][i1] : 0;
-    }
-
-    // Apply sign flip for anti-periodic BC when crossing boundary
-    if (thetaAntiperiodic && crossesBoundary) {
-        v10 = -v10;
-        v11 = -v11;
-    }
-
-    // Bilinear interpolation
-    const v0 = v00 * (1 - dr) + v01 * dr;  // at theta=i0
-    const v1 = v10 * (1 - dr) + v11 * dr;  // at theta=i1
-
-    return v0 * (1 - dt) + v1 * dt;
-}
-
-/**
- * Bilinear interpolation using harmonic mean (for permeability in series magnetic circuits)
- * Formula: 1/μ_eff = (1-t)/μ_A + t/μ_B  =>  μ_eff = 1 / ((1-t)/μ_A + t/μ_B)
- * @param {Array<Array<number>>} data - 2D array [ntheta][nr] or [nr][ntheta] depending on r_orientation
- * @param {number} theta_idx - Theta index (fractional)
- * @param {number} r_idx - R index (fractional)
- * @param {boolean} thetaPeriodic - If true, wrap theta index periodically
- * @param {boolean} thetaAntiperiodic - If true, apply sign flip when crossing theta boundary
- * @param {string} r_orientation - 'horizontal' (data[theta][r]) or 'vertical' (data[r][theta])
- * @returns {number} - Interpolated value using harmonic mean
- */
-function bilinearInterpolateHarmonic(data, theta_idx, r_idx, thetaPeriodic = false, thetaAntiperiodic = false, r_orientation = 'horizontal') {
-    // Safety checks
-    if (!data || data.length === 0 || !data[0] || data[0].length === 0) {
-        return 1.0; // Default to mu_r = 1 (air) if no data
-    }
-
-    let ntheta, nr;
-    if (r_orientation === 'horizontal') {
-        // data[theta_idx][r_idx]: rows = ntheta, cols = nr
-        ntheta = data.length;
-        nr = data[0].length;
-    } else {
-        // data[r_idx][theta_idx]: rows = nr, cols = ntheta
-        nr = data.length;
-        ntheta = data[0].length;
-    }
-
-    // Clamp r index to valid range
-    r_idx = Math.max(0, Math.min(nr - 1.001, r_idx));
-
-    // Handle theta index based on periodicity
-    let crossesBoundary = false;
-    let i0, i1, dt;
-
-    if (thetaPeriodic) {
-        // Wrap theta index periodically
-        theta_idx = ((theta_idx % ntheta) + ntheta) % ntheta;
-        i0 = Math.floor(theta_idx);
-        i1 = (i0 + 1) % ntheta;
-        dt = theta_idx - i0;
-        // Check if interpolation crosses the theta boundary
-        crossesBoundary = (i1 < i0);
-    } else {
-        // Clamp theta index
-        theta_idx = Math.max(0, Math.min(ntheta - 1.001, theta_idx));
-        i0 = Math.floor(theta_idx);
-        i1 = Math.min(i0 + 1, ntheta - 1);
-        dt = theta_idx - i0;
-    }
-
-    const j0 = Math.floor(r_idx);
-    const j1 = Math.min(j0 + 1, nr - 1);
-    const dr = r_idx - j0;
-
-    // Get corner values with safety checks (handle r_orientation)
-    let v00, v01, v10, v11;
-    if (r_orientation === 'horizontal') {
-        // data[theta_idx][r_idx]
-        v00 = (data[i0] && data[i0][j0] !== undefined) ? data[i0][j0] : 1.0;
-        v01 = (data[i0] && data[i0][j1] !== undefined) ? data[i0][j1] : 1.0;
-        v10 = (data[i1] && data[i1][j0] !== undefined) ? data[i1][j0] : 1.0;
-        v11 = (data[i1] && data[i1][j1] !== undefined) ? data[i1][j1] : 1.0;
-    } else {
-        // data[r_idx][theta_idx]
-        v00 = (data[j0] && data[j0][i0] !== undefined) ? data[j0][i0] : 1.0;
-        v01 = (data[j1] && data[j1][i0] !== undefined) ? data[j1][i0] : 1.0;
-        v10 = (data[j0] && data[j0][i1] !== undefined) ? data[j0][i1] : 1.0;
-        v11 = (data[j1] && data[j1][i1] !== undefined) ? data[j1][i1] : 1.0;
-    }
-
-    // Apply sign flip for anti-periodic BC when crossing boundary
-    // Note: Harmonic mean doesn't work with negative values, so we take absolute values
-    // and restore sign at the end (though this is unusual for permeability)
-    let signFlip = 1.0;
-    if (thetaAntiperiodic && crossesBoundary) {
-        signFlip = -1.0;
-        v10 = Math.abs(v10);
-        v11 = Math.abs(v11);
-    }
-
-    // Ensure no zero or negative values (permeability must be positive)
-    const epsilon = 1e-10;
-    v00 = Math.max(epsilon, Math.abs(v00));
-    v01 = Math.max(epsilon, Math.abs(v01));
-    v10 = Math.max(epsilon, Math.abs(v10));
-    v11 = Math.max(epsilon, Math.abs(v11));
-
-    // Harmonic mean interpolation in r direction
-    // 1/v0 = (1-dr)/v00 + dr/v01
-    const v0 = 1.0 / ((1.0 - dr) / v00 + dr / v01);  // at theta=i0
-    // 1/v1 = (1-dr)/v10 + dr/v11
-    const v1 = 1.0 / ((1.0 - dr) / v10 + dr / v11);  // at theta=i1
-
-    // Harmonic mean interpolation in theta direction
-    // 1/result = (1-dt)/v0 + dt/v1
-    const result = 1.0 / ((1.0 - dt) / v0 + dt / v1);
-
-    return result * signFlip;
+    // Higher resolution for interpolation, as far as the browser's memory allows
+    const resolution = Math.min(Math.max(nr, ntheta) * 2, 4096), step = 2 * at.radius / resolution;
+    const place = Array.from({ length: resolution }, (_, k) => -at.radius + k * step);
+    const z = place.map(y => place.map(x => at.find(x, y) ? sample() : null));
+    return { x: place.map(v => v * 1000), y: place.map(v => v * 1000), z };
 }

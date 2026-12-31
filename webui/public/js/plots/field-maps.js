@@ -15,7 +15,7 @@ export async function renderAzHeatmap(containerId, step, renderContext = null) {
     const flipped = flipVertical(data);
     // C++ solver already outputs fully-interpolated Az grid (bilinear at inactive cells).
     // No JS re-interpolation needed — Gauss-Seidel would create visible dots at active cells.
-    await plotHeatmap(containerId, flipped, 'Az [Wb/m]', true, false, renderContext);
+    await plotHeatmap(containerId, flipped, 'Az [Wb/m]', true, false, renderContext, true);
 }
 
 export async function renderJzDistribution(containerId, step, renderContext = null) {
@@ -25,7 +25,7 @@ export async function renderJzDistribution(containerId, step, renderContext = nu
     );
     // Flip data from analysis coordinate system (y-up) to image coordinate system (y-down)
     const flipped = flipVertical(data);
-    await plotHeatmap(containerId, flipped, 'Jz [A/m²]', true, false, renderContext);
+    await plotHeatmap(containerId, flipped, 'Jz [A/m²]', true, false, renderContext, true);
 }
 
 export async function renderBMagnitude(containerId, step, renderContext = null) {

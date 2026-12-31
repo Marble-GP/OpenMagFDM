@@ -98,6 +98,18 @@ async function browser(exe, label, url, base, root) {
         const shownPlots = await cdp.evaluate(plotTypes); assert.match(shownPlots,/,az_heatmap$/);
         const visiblePlots = "[...document.querySelectorAll('.js-plotly-plot')].filter(p=>p.offsetWidth>100 && p.offsetHeight>100).length>=4";
         await until(()=>cdp.evaluate(visiblePlots),`${label} visible scalar and field-line plots`);
+        // Tiles with graphs of their own inside: a line of two clicks and its profile. They go again.
+        await cdp.evaluate("['line_profile','flux_linkage_interactive'].forEach(t=>addPlotWidget(t))");
+        const inTile = type => `document.querySelectorAll('[data-plot-type=${type}] .js-plotly-plot').length`;
+        await until(()=>cdp.evaluate(`${inTile('line_profile')}===1 && ${inTile('flux_linkage_interactive')}===1`),`${label} line profile and flux probe`);
+        for(const [x,y,title] of [[.3,.4,'Click its end'],[.7,.6,'Click the start of a line']]){
+            const [left,top] = await cdp.evaluate(`(e=>{e.scrollIntoView({block:'center'});const b=e.getBoundingClientRect();return [b.left+${x}*b.width,b.top+${y}*b.height];})(document.querySelector('[data-plot-type=line_profile] .nsewdrag'))`);
+            for(const type of ['mousePressed','mouseReleased'])await cdp.send('Input.dispatchMouseEvent',{type,x:left,y:top,button:'left',clickCount:1});
+            await until(()=>cdp.evaluate(`document.querySelector('[data-plot-type=line_profile] .js-plotly-plot')?.layout?.title?.text===${JSON.stringify(title)}`),`${label} point at ${x}`);
+        }
+        await until(()=>cdp.evaluate(`${inTile('line_profile')}===2 && document.querySelectorAll('[data-plot-type=line_profile] .js-plotly-plot')[1].data[0].x.length>2`),`${label} profile along the line`);
+        await cdp.evaluate("document.querySelectorAll('[data-plot-type=line_profile] .remove-plot-btn,[data-plot-type=flux_linkage_interactive] .remove-plot-btn').forEach(b=>b.click())");
+        assert.equal(await cdp.evaluate(plotTypes),shownPlots);
         const timings=[];
         for(let i=0;i<16;++i){const started=Date.now();await cdp.evaluate(`setStep(${i%4+1})`);await delay(120);assert.ok(await cdp.evaluate(visiblePlots));timings.push(Date.now()-started);}
         await cdp.evaluate("document.getElementById('polarAspectLocked').click()");
