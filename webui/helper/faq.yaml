@@ -94,8 +94,8 @@
   ja: [3D で三相の電流を回転に合わせて変えるには?, 'jz に式を書きます。例(2 極対): "$Je*cos(2*$rotor_angle + $te0)"。係数は極対数、Je と te0 は variables で定義します。$rotor_angle はそのステップの回転角 [rad] です。']
   en: [How do the phase currents follow the rotor in 3D?, 'Write jz as an expression such as "$Je*cos(2*$rotor_angle + $te0)" for 2 pole pairs, with Je and te0 defined in variables; $rotor_angle is the rotor angle of the step [rad].']
 - section: CONFIGURATION_3D / Forces
-  ja: [3D の力の結果にある _other とは何ですか?, 'calc_force のない材料、端部リング、境界にかかる力の合計です。1 ステップのすべての行を足すと 0 になります。']
-  en: [What is _other in the 3D forces?, 'The sum over the materials without calc_force, the end rings and the boundary. All rows of a step add up to zero.']
+  ja: [3D の力の結果にある _other とは何ですか?, 'calc_force のない材料、端部リング、境界にかかる力の合計です。1 ステップのすべての行を足すと 0 になります。WebUI の 3D View では Everything else と表示されます。']
+  en: [What is _other in the 3D forces?, 'The sum over the materials without calc_force, the end rings and the boundary. All rows of a step add up to zero. The 3D View of the WebUI calls it Everything else.']
 - section: CONFIGURATION_3D / Rotor steps
   ja: [3D で回転子を回す角度に制限はありますか?, '1 ステップの角度と初期角度は、空隙の帯の 1 目盛り(360 / sectors 度)の整数倍にします。']
   en: [Is the rotor's step angle in 3D restricted?, 'The turn per step and the initial angle must be whole band steps (360 / sectors degrees).']

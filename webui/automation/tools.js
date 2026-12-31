@@ -8,7 +8,7 @@ const core = require('../public/workspace-core');
 const schema = require('../public/yaml-schema.json');
 const {MODEL_ID, parseModelJSON} = require('./models');
 const {FIELDS, COMPONENTS} = require('./fields3d');
-const {isFem3dReport, torqueSummary, fem3dWarnings, fieldSteps, fieldSlice, fieldSample} = require('./results3d');
+const {isFem3dReport, torqueSummary, forceSummary, fem3dWarnings, fieldSteps, fieldSlice, fieldSample} = require('./results3d');
 const {configReference, machineTemplate, cadTemplate} = require('./reference');
 // The release version (package.json; a copy of the server without it still runs).
 const PACKAGE_VERSION = (() => { try { return require('../package.json').version; } catch { return 'unknown'; } })();
@@ -52,7 +52,7 @@ const definitions = [
     ['analysis_get','read','Get owned job progress, convergence/warnings and bounded log tail.',{jobId:z.uuid()}],
     ['analysis_cancel','cancel','Request cancellation of a job in this workspace.',{jobId:z.uuid()}],
     ['analysis_resume','run','Resume held queued jobs in this workspace after a server restart. Interrupted computations are not resumed.',{}],
-    ['result_summary','read','Get conditions, recorded convergence/warnings and available Az steps; for FEM results also the run report (fem_report.json) and mesh checks (Mesh/mesh.json: quality, size_control, per-material element edges and angles). 3D results: the run report, the torque over the steps and the steps with fields. Unknown convergence is never reported as success.',{id,...page}],
+    ['result_summary','read','Get conditions, recorded convergence/warnings and available Az steps; for FEM results also the run report (fem_report.json) and mesh checks (Mesh/mesh.json: quality, size_control, per-material element edges and angles). 3D results: the run report, the torque over the steps, the forces on the parts with calc_force (Forces/forces.csv: mean and peak-to-peak [x, y, z]) and the steps with fields. Unknown convergence is never reported as success.',{id,...page}],
     ['result_field3d_slice','read','Draw a plane through a 3D result as a PNG picture with its numbers (range, peak, minimum/mean/maximum per material). Without step: the last step with fields, or the mesh of a mesh-only run (field material). position [m] along axis, default the middle of the mesh; bounds [m]: the window [low, high, low, high] of the two other axes; component r/t: radial/tangential about the z axis.',{id,step,field:field3d.default('B'),component:z.enum(COMPONENTS).default('magnitude'),axis:z.enum(['x','y','z']).default('z'),position:number.optional(),bounds:z.array(number).length(4).optional(),range:z.array(number).length(2).optional(),width:z.number().int().min(200).max(1200).default(640)}],
     ['result_field3d_sample','read','Field values of a 3D result at points [x, y, z] in metres, or on a circle about the z axis (the air gap, say): count points from start_deg over span_deg. Vectors come with radial and tangential parts (Br, Bt).',{id,step,fields:z.array(field3d).min(1).max(8).default(['B']),points:z.array(z.array(number).length(3)).min(1).max(200).optional(),circle:z.object({radius:number.positive(),z:number,count:z.number().int().min(1).max(720).default(72),start_deg:number.default(0),span_deg:number.default(360)}).strict().optional()}],
     ['results_table','read','Read a bounded row/column window of a CSV field or waveform; no full-matrix buffering.',{id,row:page.offset,rows:z.number().int().min(1).max(200).default(50),column:page.offset,columns:z.number().int().min(1).max(200).default(20)}],
@@ -84,7 +84,7 @@ const outputs={
     backup_import:z.object({applied:z.array(id)}),
     analysis_start:job,analysis_get:job.extend({logTail:z.array(z.string())}),analysis_cancel:job.extend({logTail:z.array(z.string())}),analysis_list:z.object({jobs:z.array(job)}),analysis_resume:z.object({jobs:z.array(job)}),
     result_summary:z.object({id,status:z.string(),converged:z.boolean().nullable(),conditions:z.unknown(),steps:z.array(z.number()),totalSteps:z.number(),nextOffset:z.number().nullable(),warnings:z.array(z.string()),
-        fem:z.object({report:z.unknown(),mesh:z.unknown().nullable(),problems:z.array(z.string()).optional()}).nullable(),torque:z.object({}).passthrough().nullable().optional()}),
+        fem:z.object({report:z.unknown(),mesh:z.unknown().nullable(),problems:z.array(z.string()).optional()}).nullable(),torque:z.object({}).passthrough().nullable().optional(),forces:z.object({}).passthrough().nullable().optional()}),
     result_field3d_slice:z.object({id,file:id,step:z.number().nullable(),field:z.string()}).passthrough(),
     result_field3d_sample:z.object({id,file:id,step:z.number(),columns:strings,units:z.record(z.string(),z.string()),rows:z.array(z.array(z.union([z.number(),z.string(),z.null()]))),outside:z.number()}),
     results_table:z.object({row:z.number(),column:z.number(),rows:z.array(z.array(z.string())),nextRow:z.number().nullable()})
@@ -222,7 +222,7 @@ async function summary3d(ws,input,state,fem) {
     return {id:input.id,status:state?.status||'unknown',converged,conditions:null,
         steps:steps.slice(input.offset,input.offset+input.limit),totalSteps:steps.length,nextOffset:input.offset+input.limit<steps.length?input.offset+input.limit:null,
         warnings:[...(report?fem3dWarnings(report):['fem_report.json is not available: the run has not ended, or it was stopped. Do not infer convergence from output files.']),...(fem?.problems||[]).map(p=>`3D: ${p}`)],
-        fem,torque:await torqueSummary(ws,input.id)};
+        fem,torque:await torqueSummary(ws,input.id),forces:await forceSummary(ws,input.id)};
 }
 // FEM run report and mesh checks of a result, or null for FDM results. A file
 // that is too large or not JSON is listed in problems (and the warnings): the

@@ -101,7 +101,7 @@ retrieved revision. Use a fresh idempotency key per new analysis, reuse on retry
 | `GET /api/fem3d/template` | query `userId,kind` (`machine`, `cad`) | A starter configuration: `content`, and `model:{id,content}` when it needs one |
 | `POST /api/fem3d/check` | JSON `userId,configFile`, optional `materialLibraryFile` | `{success,check}`: the solver's reading of a 3D configuration, without a run |
 | `GET /api/view3d` | query `userId` | What the 3D view can show: `maxElements` (the server's limit), `results:[{name,modified,steps,status,config}]`, `models:[{name,modified}]` |
-| `GET /api/view3d/results/:name` | query `userId` | `{success,result}` of a 3D result: `steps` with fields, `hasMesh`, `report`, `torque` |
+| `GET /api/view3d/results/:name` | query `userId` | `{success,result}` of a 3D result: `steps` with fields, `hasMesh`, `report`, `torque`, `forces:[{step,angle,body,force,torque}]` (x, y, z in N and N m) |
 | `GET /api/view3d/results/:name/mesh` | query `userId`, `step` of the field files (without it the mesh of a run without fields) | Binary mesh, see below |
 | `GET /api/view3d/results/:name/field` | query `userId,step,field` (`B,H,A,J,M,mu_r,energy_density,B_magnitude`) | float32 values, element by element |
 | `GET /api/view3d/models/:filename` | query `userId` | Binary mesh of a `.json`, `.msh` or CAD model by its parts (CAD runs Gmsh, which ends when the client disconnects; the surfaces are kept, see [Operations](OPERATIONS.md)) |

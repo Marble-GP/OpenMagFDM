@@ -286,6 +286,7 @@ test('results and model files go to the browser as meshes and fields', async t =
     const field = vtu(mesh, [['material', 'Int32', 1, Int32Array.from(mesh.group, k => k - 1)], ['B', 'Float64', 3, B], ['secret', 'Float64', 1, new Float64Array(n)]]);
     const report = { engine: 'fem3d', status: 'ok', materials: ['iron'], warnings: ['careful'], estimate: { unknowns: 7 }, peak_memory_gb: 1 };
     await run('full', { 'fem_report.json': JSON.stringify(report), 'Fields/step_0000.vtu': field, 'Fields/step_0002.vtu': field, 'Torque/torque.csv': 'step,rotor_angle_deg,torque_Nm,converged\n0,0,1.5,1\n1,5,2.5,0\n',
+        'Forces/forces.csv': 'step,rotor_angle_deg,body,force_x_N,force_y_N,force_z_N,torque_x_Nm,torque_y_Nm,torque_z_Nm\n0,0,iron, long,1,2,3,4,5,6\n0,0,_other,-1,-2,-3,-4,-5,-6\n1,5,iron, long,nan,2,3,4,5,6\n1,5,_other\n',
         '.inputs/config.yaml': 'materials:\n  iron: {rgb: [1, 2, 3], mu_r: 1000}\n', 'run-inputs.json': JSON.stringify({ files: [{ id: 'configs/m.yaml' }] }) });
     const triangles = { points: mesh.points, cells: 2, connectivity: Uint32Array.of(0, 1, 2, 1, 2, 3) };
     await run('section', { 'fem_report.json': JSON.stringify({ ...report, status: 'mesh_only' }), 'Mesh/section.vtu': vtu(triangles, [['region', 'Int32', 1, Int32Array.of(4, 9)]]), 'Mesh/mesh_check.json': JSON.stringify({ faces: [{ face: 4, material: null }, { face: 9, material: 'iron' }] }) });
@@ -317,6 +318,8 @@ test('results and model files go to the browser as meshes and fields', async t =
 
     const { result } = await (await get('/results/full')).json();
     assert.deepEqual([result.steps, result.hasMesh, result.sectionOnly, result.report.warnings, result.torque], [[0, 2], true, false, ['careful'], [{ step: 0, angle: 0, torque: 1.5, converged: true }, { step: 1, angle: 5, torque: 2.5, converged: false }]]);
+    // a value that is no number and a row cut off by the end of a run are left out
+    assert.deepEqual(result.forces, [{ step: 0, angle: 0, body: 'iron, long', force: [1, 2, 3], torque: [4, 5, 6] }, { step: 0, angle: 0, body: '_other', force: [-1, -2, -3], torque: [-4, -5, -6] }]);
     // the length is known beforehand, for the progress in the browser
     const answered = await get('/results/full/mesh?step=2'), whole = await answered.arrayBuffer(), read = readMesh(whole);
     assert.equal(answered.headers.get('Content-Length'), String(whole.byteLength));

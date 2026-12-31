@@ -77,7 +77,7 @@ variables: {Je: 5.0e6, te0: 0.4}   # current density amplitude [A/m^2], current 
 const materials = `materials:
   air: {rgb: [255, 255, 255], mu_r: 1}
   iron: {rgb: [128, 128, 128], mu_r: 1000}   # or preset / B-H for saturation
-  magnet: {rgb: [200, 0, 200], mu_r: 1.05, magnetization: {Br: 1.0, pattern: parallel, angle: 0}}
+  magnet: {rgb: [200, 0, 200], mu_r: 1.05, magnetization: {Br: 1.0, pattern: parallel, angle: 0}, calc_force: true}
 ${coils}${linkage}`;
 function machineTemplate() {
     return {

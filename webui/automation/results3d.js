@@ -1,5 +1,5 @@
 'use strict';
-// What the result folder of a 3D analysis says: the torque over its steps, its warnings, pictures and values of its fields.
+// What the result folder of a 3D analysis says: the torque and forces over its steps, its warnings, pictures and values of its fields.
 const fs = require('node:fs/promises');
 const yaml = require('js-yaml');
 const { fail } = require('./workspace');
@@ -7,20 +7,44 @@ const { sliceField, sampleFields } = require('./fields3d');
 const isFem3dReport = report => report?.engine === 'fem3d';
 const missing = e => { if (e.code !== 'ENOENT') throw e; return null; };
 
-const TORQUE_LIMIT = 16 * 1024 * 1024;
-// {file, columns, rows}: the steps of Torque/torque.csv, or null.
-async function torqueTable(ws, id) {
-    const file = `${id}/Torque/torque.csv`;
-    let text;
+const TABLE_LIMIT = 16 * 1024 * 1024;
+// The lines of a CSV file, the header first, or null.
+async function lines(ws, file) {
     try {
         const filename = await ws.resolve(file);
-        if ((await fs.stat(filename)).size > TORQUE_LIMIT) return null;
-        text = await fs.readFile(filename, 'utf8');
+        if ((await fs.stat(filename)).size > TABLE_LIMIT) return null;
+        return (await fs.readFile(filename, 'utf8')).split('\n').map(line => line.trim()).filter(Boolean);
     } catch (e) { return missing(e); }
-    const [header = '', ...lines] = text.split('\n').map(line => line.trim()).filter(Boolean);
+}
+// {file, columns, rows}: the steps of Torque/torque.csv, or null.
+async function torqueTable(ws, id) {
+    const file = `${id}/Torque/torque.csv`, [header = '', ...steps] = await lines(ws, file) || [];
     const columns = header.split(','), torque = columns.indexOf('torque_Nm');
-    const rows = lines.map(line => line.split(',').map(Number)).filter(row => row.length === columns.length && Number.isFinite(row[torque]));
+    const rows = steps.map(line => line.split(',').map(Number)).filter(row => row.length === columns.length && Number.isFinite(row[torque]));
     return rows.length ? { file, columns, rows } : null;
+}
+// {file, rows}: the force [N] and the torque about the origin [N m] of every body of Forces/forces.csv at every step, or null.
+async function forceTable(ws, id) {
+    const file = `${id}/Forces/forces.csv`, [header, ...table] = await lines(ws, file) || [];
+    if (header !== 'step,rotor_angle_deg,body,force_x_N,force_y_N,force_z_N,torque_x_Nm,torque_y_Nm,torque_z_Nm') return null;
+    // the name of a material may hold a comma
+    const rows = table.map(line => /^([^,]+),([^,]+),(.+)((?:,[^,]+){6})$/.exec(line)).filter(Boolean).map(([, step, angle, body, values]) => {
+        const v = values.slice(1).split(',').map(Number);
+        return { step: Number(step), angle: Number(angle), body, force: v.slice(0, 3), torque: v.slice(3) };
+    }).filter(row => [row.step, row.angle, ...row.force, ...row.torque].every(Number.isFinite));
+    return rows.length ? { file, rows } : null;
+}
+// Mean and peak-to-peak of the rows of every body, or null.
+async function forceSummary(ws, id) {
+    const table = await forceTable(ws, id);
+    if (!table) return null;
+    const bodies = new Map();
+    for (const row of table.rows) if (!bodies.get(row.body)?.push(row)) bodies.set(row.body, [row]);
+    const each = (rows, key, of) => [0, 1, 2].map(k => of(rows.map(row => row[key][k])));
+    const mean = v => v.reduce((a, b) => a + b, 0) / v.length, swing = v => v.reduce((a, b) => Math.max(a, b)) - v.reduce((a, b) => Math.min(a, b));
+    return { file: table.file, bodies: [...bodies].map(([body, rows]) => ({ body, steps: rows.length,
+        mean_force_N: each(rows, 'force', mean), peak_to_peak_force_N: each(rows, 'force', swing),
+        mean_torque_Nm: each(rows, 'torque', mean), peak_to_peak_torque_Nm: each(rows, 'torque', swing) })) };
 }
 // The torque over the steps, or null.
 async function torqueSummary(ws, id) {
@@ -134,4 +158,4 @@ async function fieldSample(ws, input) {
     if (angles) { sample.columns.unshift('theta_deg'); sample.rows.forEach((row, k) => row.unshift(Number(angles[k].toPrecision(8)))); }
     return { id, file: file.id, step: file.step, ...sample };
 }
-module.exports = { isFem3dReport, torqueTable, torqueSummary, fem3dWarnings, fieldSteps, materialsOf, stepFile, meshFile, folder, json, fieldSlice, fieldSample };
+module.exports = { isFem3dReport, torqueTable, torqueSummary, forceTable, forceSummary, fem3dWarnings, fieldSteps, materialsOf, stepFile, meshFile, folder, json, fieldSlice, fieldSample };

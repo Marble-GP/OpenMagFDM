@@ -118,7 +118,14 @@ async function viewer({ evaluate, wait, picture, click, text, cdp }, mesh, field
     await wait("/flux density B.* T/.test(document.getElementById('view3dElementData').textContent)", 'the element under the pointer');
     await until(async () => (await seen())[1] > 5, 'field colours');
     assert.equal(await evaluate("document.querySelectorAll('#view3dTorque path').length"), 1);
+    // the forces of the step shown, and one of them over the steps
+    assert.deepEqual(await evaluate("[document.getElementById('view3dForces').hidden, document.querySelectorAll('#view3dForceTable tbody tr').length > 1, document.querySelectorAll('#view3dForceChart path').length]"), [false, true, 1]);
+    assert.match(await text('view3dForceNote'), /^Step 1, rotor at 5°/);
+    await set('ForceValue', '0');
+    assert.match(await text('view3dForceChart'), /^Force x on .+ \[N\] over the rotor angle/);
     await picture('field');
+    await evaluate("document.getElementById('view3dForces').scrollIntoView({ block: 'center' })");
+    await picture('forces');
 
     // a model file, from Files; the address leads back to it
     await evaluate("switchTab('files')");

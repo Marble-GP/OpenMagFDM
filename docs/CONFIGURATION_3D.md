@@ -817,7 +817,9 @@ model's [N, N m], torques about the origin (the rotation axis is z).
   curve and no magnet) is the Lorentz force on its current, ring ends excluded;
   the iron it lies on gets the rest of their joint force.
 - `_other` is the sum of the materials without `calc_force`, the end rings
-  and the boundary: all rows of a step add up to zero.
+  and the boundary: all rows of a step add up to zero. The page *3D View* of the
+  WebUI, which shows the rows of a step and each value over the steps under
+  "Forces on the parts", calls it "Everything else".
 - In half a machine, cut by a symmetry plane across the axis (`mesh_3d`), the
   rows are the forces on the half. Twice `force_x_N`, `force_y_N` and
   `torque_z_Nm` is the whole part's; the other three hold the pull across the

@@ -10,7 +10,7 @@ const { MODEL_ID } = require('./models');
 const { ModelCache } = require('./model-cache');
 const limits = require('./view3d-settings');
 const { Vtu } = require('./vtu');
-const { materialsOf, stepFile, fieldSteps, meshFile, torqueTable, folder, json } = require('./results3d');
+const { materialsOf, stepFile, fieldSteps, meshFile, torqueTable, forceTable, folder, json } = require('./results3d');
 const PIECE = 262144;
 const CAD = /\.(step|stp|iges|igs|brep)$/i;
 // what a browser can show of the arrays per cell
@@ -79,6 +79,7 @@ async function resultInfo(ws, name) {
     return {
         name, steps, sectionOnly: Boolean(mesh?.regions), hasMesh: Boolean(steps.length || mesh),
         report: report && { status: report.status, error: report.error, warnings: report.warnings || [], mesh: report.mesh || null, estimate: report.estimate || null, seconds: report.seconds, peakMemoryGb: report.peak_memory_gb },
+        forces: (await forceTable(ws, id))?.rows || [],
         torque: torque && at('torque_Nm') >= 0 ? torque.rows.map(row => ({ step: row[at('step')], angle: row[at('rotor_angle_deg')] ?? null, torque: row[at('torque_Nm')], converged: row[at('converged')] !== 0 })) : []
     };
 }
