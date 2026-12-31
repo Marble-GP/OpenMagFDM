@@ -255,6 +255,15 @@ void reader(const fs::path& dir) {
               near(magnetAt("pattern: radial_array, p: 2, elevation: -45", {0, -.01, 0}), {0, h, h}),
           "elevation: out of the section, the reverse of it for a reversed pole");
     check(near(magnetAt("pattern: custom, Mx: 0, My: 0, Mz: 'Hc*z/0.002*cos(2*theta)'", {0, .01, .001}), {0, 0, -500}), "custom: Mz, with z");
+    // the first pole from 0 to 90 deg: outward at its middle, there along the field; round the ring M turns forwards
+    // against the radius for a field inside, backwards for one outside
+    check(near(magnetAt("pattern: halbach_continuous, p: 4", {.01, .01, 0}), {h, h, 0}) &&
+              near(magnetAt("pattern: halbach_continuous, p: 4", {0, .01, 0}), {-1000, 0, 0}) &&
+              near(magnetAt("pattern: halbach_continuous, p: 4, field_side: outside", {.01, .01, 0}), {h, h, 0}) &&
+              near(magnetAt("pattern: halbach_continuous, p: 4, field_side: outside", {0, .01, 0}), {1000, 0, 0}) &&
+              near(magnetAt("pattern: halbach_continuous, p: 4, orientation_offset: -45, direction: inward", {.01, 0, 0}), {-1000, 0, 0}),
+          "halbach_continuous: p poles, the field inside or outside");
+    refuses("an unknown field side", yaml(plane, "pattern: halbach_continuous, p: 4, field_side: outward"), "field_side: inside or outside");
     refuses("elevation on a Halbach array", yaml(plane, "pattern: halbach_continuous, p: 4, elevation: 45"), "elevation: with parallel");
     refuses("Mz without the custom pattern", yaml(plane, "pattern: radial, Mz: 1"), "with the custom pattern only");
     refuses("an axial pattern pointing outward", yaml(plane, "pattern: axial, direction: outward"), "+z or -z");

@@ -84,7 +84,7 @@ std::string str(const YAML::Node& n, const std::string& what) {
 // remanence: the magnet's demagnetisation curve's [T] (CaseMaterial::curveBr), NaN for none; used without Br and Hc
 std::function<Vec(const Vec&)> magnetizationPattern(const YAML::Node& n, double mur, const Expressions& ex, const std::string& where,
                                                     std::vector<std::string>& warnings, double remanence, bool whole) {
-    checkKeys(n, where, {"Br", "Hc", "pattern", "angle", "p", "cx", "cy", "direction", "orientation_offset", "R_pc", "Mx", "My", "Mz", "elevation"}, {}, warnings);
+    checkKeys(n, where, {"Br", "Hc", "pattern", "angle", "p", "cx", "cy", "direction", "orientation_offset", "R_pc", "Mx", "My", "Mz", "elevation", "field_side"}, {}, warnings);
     auto num = [&](const char* key, double fallback) { return n[key] ? ex.value(n[key], {}, where + "." + key) : fallback; };
     double m0 = 0;
     if (n["Br"]) {
@@ -131,10 +131,17 @@ std::function<Vec(const Vec&)> magnetizationPattern(const YAML::Node& n, double 
     require(pv >= 1 && pv == std::floor(pv), where + ".p: the number of poles");
     const int p = int(pv);
     if (pattern == "halbach_continuous") {
-        const double pairs = p / 2.0;
+        const std::string side = n["field_side"] ? str(n["field_side"], where + ".field_side") : "inside";
+        require(side == "inside" || side == "outside", where + ".field_side: inside or outside");
+        if (!n["field_side"])
+            warnings.push_back(where + ".field_side is not given, so the field is inside the ring (outside for an inner rotor); "
+                                       "since version 2.1.0 the field has p poles (before: p - 2)");
+        // M turns by p/2 rounds against the radius over a full turn, forwards for a field inside the ring, backwards for
+        // one outside; it is radial at the middle of the first pole, which begins at orientation_offset
+        const double turn = (side == "inside" ? 1 : -1) * p / 2.0, middle = off + kPi / p;
         return [=](const Vec& x) {
-            const double t = pairs * (std::atan2(x[1] - cy, x[0] - cx) - off);
-            return Vec{m0 * std::cos(t), m0 * std::sin(t), 0};
+            const double t = std::atan2(x[1] - cy, x[0] - cx), a = t + turn * (t - middle);
+            return Vec{dir * m0 * std::cos(a), dir * m0 * std::sin(a), 0};
         };
     }
     if (pattern == "radial_array" || pattern == "parallel_array" || pattern == "axial_array") {

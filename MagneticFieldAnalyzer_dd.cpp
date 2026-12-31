@@ -122,10 +122,10 @@ void MagneticFieldAnalyzer::solveDomainDecomposition() {
         cfg["polar_domain"]["r_end"]        = RS + (b.er1 - 1) * DR;
         if (b.ft) {
             cfg["polar_domain"]["theta_range"]  = "2*pi";
-            cfg["polar_domain"]["theta_offset"] = 0.0;
+            cfg["polar_domain"]["theta_offset"] = theta_offset;
         } else {
             cfg["polar_domain"]["theta_range"]  = (b.et1 - b.et0) * DTH;
-            cfg["polar_domain"]["theta_offset"] = b.et0 * DTH;
+            cfg["polar_domain"]["theta_offset"] = theta_offset + b.et0 * DTH;
         }
         if (cfg["transient"])           cfg["transient"]["enabled"] = false;
         if (cfg["nonlinear_solver"])    cfg["nonlinear_solver"]["verbose"] = false;

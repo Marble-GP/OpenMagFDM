@@ -698,7 +698,9 @@ materials:
 - `preset`: merges a `material_presets` entry under the material's own keys.
 - `magnetization`: `Br` (M0 = Br / (mu0 mu_r)) or `Hc`, and the 2D patterns
   `parallel` (`angle` [deg]), `radial`, `tangential` (`direction`:
-  outward | inward, centre `cx`, `cy`), `halbach_continuous`, `radial_array`,
+  outward | inward, centre `cx`, `cy`), `halbach_continuous` (`p` poles,
+  `field_side`: inside | outside, where the field is; an inner rotor needs
+  outside), `radial_array`,
   `parallel_array` (`p` poles, `orientation_offset` [deg], `angle`),
   `polar_anisotropy` (`p`, `R_pc`) and `custom` (`Mx`, `My` of `x`, `y`, `r`,
   `theta`). With `mesh_3d` magnets may also point along z: `axial`

@@ -762,6 +762,13 @@ private:
     // `image` (cv::Mat, rows × cols, BGR Y-down).
     cv::Mat slide_sign_map;
 
+    // Pixels (columns, image rows) by which the slides have moved the content
+    // of each image pixel since the first step. Moves with the image, like
+    // slide_sign_map; not reduced to the image, so that a wrap can be seen.
+    // computeMagnetizationGrids reads it: a magnet carries its magnetisation
+    // along. CV_32SC2; empty before the first slide and without magnets.
+    cv::Mat slide_shift_map;
+
     // Last transient nonlinear state accepted by the warm-start quality gate.
     // A mildly tolerance-limited but stable best iterate remains useful; a
     // divergent state is exported only for diagnostics and cannot contaminate
@@ -1083,16 +1090,16 @@ private:
         // machine uses p=4. Should be even for a closed NS alternation
         // (odd values are accepted but the M field doesn't close at
         // θ=2π and the user typically wants p even). The halbach
-        // formula uses p/2 internally; the array / polar_anisotropy
-        // patterns use p sectors / p OJ centres directly.
+        // pattern turns by p/2 rounds against the radius; the array /
+        // polar_anisotropy patterns use p sectors / p OJ centres directly.
         int p = 4;
         double cx = 0.0, cy = 0.0; // Rotation center [m]
         double R_pc = 0.0;         // Pitch circle radius [m] (polar_anisotropy)
         // Phase E.4: per-pattern direction sign. +1 = outward / first
         // pole positive (default, backward compat); -1 = inward / first
         // pole negative. Applies to radial / tangential (uniform flip)
-        // and radial_array / parallel_array (sets pole 0's sign before
-        // alternation).
+        // and halbach_continuous / radial_array / parallel_array (sets
+        // pole 0's sign before alternation).
         double direction_sign = 1.0;
         // Phase D.7: orientation offset for halbach_continuous and
         // polar_anisotropy. Rotates the first pole's orientation centre
@@ -1290,7 +1297,7 @@ private:
     void updateMuDistribution();  // Update mu_map based on current H_map
 
     // Permanent magnet magnetization model
-    void computeMagnetizationGrids(int step = 0);  // Build Mx_map, My_map. Phase AA: step lets transient sliding rotate the magnetisation pattern with the rotor.
+    void computeMagnetizationGrids();  // Build Mx_map, My_map of the current image; slid magnets keep their magnetisation (slide_shift_map).
     void computeMagnetizationCurl();         // Cartesian: Jz_mag = ∂My/∂x - ∂Mx/∂y
     void computeMagnetizationCurlPolar();    // Polar: Jz_mag = (1/r)∂(r·Mθ)/∂r - (1/r)∂Mr/∂θ
 

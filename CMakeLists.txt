@@ -178,6 +178,10 @@ if(BUILD_TESTING)
     target_link_libraries(solver_numerics_test PRIVATE omfdm_core)
     add_test(NAME solver_numerics COMMAND solver_numerics_test
         ${CMAKE_CURRENT_BINARY_DIR}/solver_numerics_fixture)
+    add_executable(magnet_motion_test tests/magnet_motion_test.cpp)
+    target_link_libraries(magnet_motion_test PRIVATE omfdm_core)
+    add_test(NAME magnet_motion COMMAND magnet_motion_test
+        ${CMAKE_CURRENT_BINARY_DIR}/magnet_motion_fixture)
     add_executable(nonlinear_prediction_sweep_test tests/nonlinear_prediction_sweep_test.cpp)
     target_link_libraries(nonlinear_prediction_sweep_test PRIVATE omfdm_core)
     add_test(NAME nonlinear_prediction_sweep COMMAND nonlinear_prediction_sweep_test

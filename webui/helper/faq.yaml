@@ -19,6 +19,9 @@
   ja: [磁石の着磁パターンには何がありますか?, 'parallel、parallel_array、halbach_continuous、polar_anisotropy、custom などです。magnetization の pattern に書きます。']
   en: [Which magnetisation patterns are there?, 'parallel, parallel_array, halbach_continuous, polar_anisotropy, custom and others, given as pattern in magnetization.']
 - section: CONFIGURATION / Materials, presets and magnetisation
+  ja: [halbach_continuous の p と field_side の意味は?, 'p は磁界の極数、field_side は磁界が出る側です。内側ロータには field_side: outside、外側ロータや内径側の磁界には inside(既定)を使います。反対側にはほとんど磁界が出ません。']
+  en: [What do p and field_side mean for halbach_continuous?, 'p is the number of poles of the field and field_side the side of the ring it is on: outside for an inner rotor, inside (default) for an outer rotor or a bore. The other side has next to no field.']
+- section: CONFIGURATION / Materials, presets and magnetisation
   ja: [飽和する鉄心(B-H カーブ)はどう定義しますか?, 材料かプリセットに B-H の表または式を書くか、H に依存する mu_r を書き、nonlinear_solver を有効にします。]
   en: [How do I define saturating iron with a B-H curve?, 'Give the material or its preset a B-H table or formula, or an H-dependent mu_r, and enable nonlinear_solver.']
 - section: CONFIGURATION / Materials, presets and magnetisation
@@ -33,6 +36,9 @@
 - section: CONFIGURATION / Transient motion
   ja: [回転子を回す過渡解析はどう設定しますか?, 'transient の enabled と enable_sliding を true、total_steps にステップ数を書き、slides に kind: band の帯と 1 ステップの移動量(極座標では angle_deg)を書きます。']
   en: [How do I set up a transient run with a turning rotor?, 'Set enabled and enable_sliding of transient to true, give total_steps, and describe a slide of kind band with its movement per step (angle_deg in polar coordinates).']
+- section: CONFIGURATION / Transient motion
+  ja: [回転子を回すと、磁石の磁化の向きも一緒に回りますか?, 'はい。pattern は最初のステップの磁石を表し、磁石と一緒に動いて回ります。滑りの帯の外にある磁石はそのままです。']
+  en: [Does the magnetisation turn with the rotor?, 'Yes. The pattern describes the magnets in the first step, and moves and turns with them. Magnets outside the slides stay as they are.']
 - section: CONFIGURATION / Transient motion
   ja: [スライドした端からはみ出した部分はどうなりますか?, 'wrap_mode で決まります。auto、periodic、antiperiodic、vacuum(真空で埋める)から選びます。']
   en: [What happens to content that slides out at the edge?, 'wrap_mode decides: auto, periodic, antiperiodic or vacuum.']
