@@ -220,7 +220,7 @@ void rotor(const fs::path& dir) {
                              "BooleanDifference(3) = { Volume{14}; Delete; }{ Volume{15}; Delete; };\n"
                              "BooleanDifference(4) = { Volume{16}; Delete; }{ Volume{17}; Delete; };\n");
     const Losses r = runCase(dir, "rotor", "dimension: 3\nmesh_3d:\n  cad: rings.geo\n  parts: {core: 1, turning: 2, standing: 3, halbach: 4}\n  rotor: [core, turning]\n"
-                                           "  sliding_surface: {radius: 0.00975, sectors: 120}\n  sizes: {max: 0.004, growth: 1.3}\n  air: {radius: 0.06, z0: 0, z1: 0.004}\n" +
+                                           "  sliding_surface: {radius: 0.00975, sectors: 120}\n  sizes: {max: 0.004, growth: 1.3, netgen: false}\n  air: {radius: 0.06, z0: 0, z1: 0.004}\n" +
                                                machineMaterials("stacking_factor: 0.9, normal: radial", 12, "kind: band, angle_deg: 30"));
     compare(r, turningRing(.9, true), .02, "rotor");
 }
@@ -229,7 +229,7 @@ void still(const fs::path& dir) {
     write(dir / "core.geo", "Cylinder(1) = {0, 0, -0.01, 0, 0, 0.02, 0.005};\nCylinder(3) = {0, 0, -0.006, 0, 0, 0.012, 0.012};\nCylinder(4) = {0, 0, -0.006, 0, 0, 0.012, 0.007};\n"
                             "BooleanDifference(2) = { Volume{3}; Delete; }{ Volume{4}; Delete; };\n");
     // 1 + cos + 0.4 cos 3: at the first of the period's steps the field is 2.4 of each unit
-    const Losses r = runCase(dir, "still", "dimension: 3\nmesh_3d: {cad: core.geo, parts: {core: 1, coil: 2}}\nmaterials:\n  air: {mu_r: 1}\n  core: {mu_r: 500, " + kLoss +
+    const Losses r = runCase(dir, "still", "dimension: 3\nmesh_3d: {cad: core.geo, parts: {core: 1, coil: 2}, sizes: {netgen: false}}\nmaterials:\n  air: {mu_r: 1}\n  core: {mu_r: 500, " + kLoss +
                                                "}\n  coil: {jz: '1.0e6*(1 + cos(2*pi*$step/16) + 0.4*cos(6*pi*$step/16))'}\ntransient: {enabled: true, total_steps: 16}\n"
                                                "iron_loss: {period: 0.02}\nsolver_3d: {linear: {tolerance: 1.0e-9}}\n");
     const fs::path first = r.folder / "Fields" / "step_0000.vtu";
@@ -269,7 +269,7 @@ void moving(const fs::path& dir) {
     write(dir / "swing.geo", "Box(1) = {-0.005, -0.005, -0.005, 0.01, 0.01, 0.005};\nBox(2) = {-0.003, -0.003, 0.0015, 0.006, 0.006, 0.003};\n");
     const int steps = 12;
     const auto yaml = [&](const std::string& part, const std::string& displacement) {
-        return "dimension: 3\nmesh_3d:\n  cad: swing.geo\n  parts: {magnet: {solids: 1, max_size: 0.0013}, block: {solids: 2, max_size: 0.0007}}\n  sizes: {max: 0.01}\n  air: {padding: 0.03}\n"
+        return "dimension: 3\nmesh_3d:\n  cad: swing.geo\n  parts: {magnet: {solids: 1, max_size: 0.0013}, block: {solids: 2, max_size: 0.0007}}\n  sizes: {max: 0.01, netgen: false}\n  air: {padding: 0.03}\n"
                "materials:\n  air: {mu_r: 1}\n  magnet: {mu_r: 1, magnetization: {pattern: axial, Br: 1.2}}\n  block: {mu_r: 1.0000001, " + kLoss +
                "}\ntransient: {enabled: true, total_steps: 12, slides: [{kind: linear, parts: " + part + ", displacement: ['" + displacement + "', 0, 0]}]}\n"
                "iron_loss: {period: 0.02}\nexport: {fields: [B]}\n";
