@@ -443,7 +443,7 @@ int main() {
     try {
         const BHCurve steel({0, 100, 300, 1000, 5000, 30000, 300000}, {0, .7, 1.2, 1.5, 1.75, 2.05, 2.6});
         NewtonOptions newton;
-        newton.tolerance = 1e-9;
+        newton.tolerance = 1e-11; // the saturated fields are compared to 1e-6: two runs stopped at 1e-9 may differ by as much
         const std::vector<Case> cases = {
             {"4 anti-periodic, annular", 4, 10, true, .006, false, false, false},
             {"4 anti-periodic, about the axis", 4, 10, true, 0, false, true, true},
