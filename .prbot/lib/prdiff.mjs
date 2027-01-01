@@ -2,7 +2,8 @@
 //
 // - 通常は gh pr diff（GitHub が作る差分）を使う。
 // - GitHub は大きな PR の差分を返さない（300 ファイル超、2 万行超などで HTTP 406 too_large）。
-//   その場合だけ、マージベースと head の 2 コミットを使い捨ての bare リポジトリに取得し、git diff で作る。
+//   gh は、端末のエスケープ文字を含む差分（minified のライブラリなど）も出力しない。
+//   これらの場合だけ、マージベースと head の 2 コミットを使い捨ての bare リポジトリに取得し、git diff で作る。
 //   作業ツリーには展開しないため、PR のコードがチェックアウト・実行されることはない。
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -17,6 +18,11 @@ const SHA = /^[0-9a-f]{40,64}$/i;
 /** gh pr diff の失敗が「差分が大きすぎる」ためか */
 export function isDiffTooLarge(stderr) {
   return /too_large|diff exceeded the maximum/i.test(String(stderr ?? ""));
+}
+
+/** gh pr diff の失敗が、差分に端末のエスケープ文字が含まれるためか（差分はファイルにだけ渡り、端末には出さない） */
+export function hasEscapeSequences(stderr) {
+  return /contains terminal escape sequences/i.test(String(stderr ?? ""));
 }
 
 /** マージベースと head の差分をローカルで作る */
@@ -43,11 +49,11 @@ export function localDiff({ repo, baseRefName, headSha, env, must = defaultMust,
   }
 }
 
-/** PR の差分を返す。戻り値: { text, local }（local は GitHub が断り、ローカルで作ったとき true） */
+/** PR の差分を返す。戻り値: { text, local }（local は gh から受け取れず、ローカルで作ったとき true） */
 export function fetchPrDiff({ repo, pr, baseRefName, headSha, env, sh = defaultSh, must = defaultMust, tmpRoot }) {
   const r = sh("gh", ["pr", "diff", String(pr), "--repo", repo], { env });
   if (r.status === 0 && !r.error) return { text: r.stdout, local: false };
-  if (!isDiffTooLarge(r.stderr)) {
+  if (!isDiffTooLarge(r.stderr) && !hasEscapeSequences(r.stderr)) {
     throw new Error(`gh pr diff が失敗しました (${r.error?.message ?? `exit ${r.status}`}): ${String(r.stderr).trim().slice(-2000)}`);
   }
   return { text: localDiff({ repo, baseRefName, headSha, env, must, tmpRoot }), local: true };
