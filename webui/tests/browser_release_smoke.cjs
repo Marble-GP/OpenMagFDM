@@ -46,6 +46,8 @@ async function browser(exe, label, url, base, root) {
         const fixture = await require('../tools/create-mcp-benchmark.cjs').fixture();
         fixture.model.transient = {enabled:true,enable_sliding:false,total_steps:4,parallel_chunks:1,export_fields:['Az','Mu','Forces']};
         fixture.model.materials.body.calc_force = true;
+        fixture.model.materials.coil.jz = '1e6*(1.5+cos(pi/2*$step))'; // one period in the four steps
+        Object.assign(fixture.model.materials.body,{iron_loss:{c1:180,c2:1.2,k:1.8}});fixture.model.iron_loss={period:'1/50'};
         for (const directory of ['configs','uploads']) await fs.mkdir(path.join(base,directory,user),{recursive:true});
         await fs.writeFile(path.join(base,'configs',user,'browser.yaml'),require('js-yaml').dump(fixture.model));
         await fs.writeFile(path.join(base,'uploads',user,'browser.png'),fixture.png);
@@ -98,6 +100,40 @@ async function browser(exe, label, url, base, root) {
         const shownPlots = await cdp.evaluate(plotTypes); assert.match(shownPlots,/,az_heatmap$/);
         const visiblePlots = "[...document.querySelectorAll('.js-plotly-plot')].filter(p=>p.offsetWidth>100 && p.offsetHeight>100).length>=4";
         await until(()=>cdp.evaluate(visiblePlots),`${label} visible scalar and field-line plots`);
+        // The iron loss of the period: per material, per harmonic (1 and 2 of four steps) and its map.
+        const losses = ['iron_loss','iron_loss_harmonics','iron_loss_density'], lossPlot = type => `document.querySelector('[data-plot-type=${type}] .js-plotly-plot')`;
+        await cdp.evaluate(`${JSON.stringify(losses)}.forEach(t=>addPlotWidget(t))`);
+        await until(()=>cdp.evaluate(losses.map(type=>`Boolean(${lossPlot(type)}?._fullLayout)`).join('&&')),`${label} iron loss plots`);
+        const drawnLoss = await cdp.evaluate(`(([m,h,d])=>({title:m.layout.title.text,names:m.data.map(t=>t.name),materials:[...m.data[0].x],sum:m.data[0].y[0]+m.data[1].y[0],harmonics:[...h.data[0].x],byHarmonic:h.data.reduce((s,t)=>s+[...t.y].reduce((a,b)=>a+b,0),0),largest:Math.max(...d.data[0].z.flat())}))([${losses.map(lossPlot).join()}])`);
+        assert.match(drawnLoss.title,/^Iron loss [\d.e+-]+ W\/m, 50 Hz$/);
+        assert.deepEqual([drawnLoss.names,drawnLoss.materials,drawnLoss.harmonics],[['Hysteresis','Eddy currents'],['body'],[1,2]]);
+        assert.ok(drawnLoss.sum>0 && drawnLoss.largest>0 && Math.abs(drawnLoss.byHarmonic/drawnLoss.sum-1)<1e-4,`${label} iron loss: ${JSON.stringify(drawnLoss)}`);
+        await cdp.evaluate(`${lossPlot('iron_loss')}.scrollIntoView({block:'start'})`);await delay(300);
+        await fs.writeFile(path.join(root,`${label}-iron-loss.png`),Buffer.from((await cdp.send('Page.captureScreenshot',{format:'png'})).data,'base64'));
+        await cdp.evaluate(`${JSON.stringify(losses)}.forEach(t=>document.querySelector('[data-plot-type='+t+'] .remove-plot-btn').click())`);
+        // Tiles with graphs of their own inside: a line of two clicks and its profile. They go again.
+        await cdp.evaluate("['line_profile','flux_linkage_interactive'].forEach(t=>addPlotWidget(t))");
+        const inTile = type => `document.querySelectorAll('[data-plot-type=${type}] .js-plotly-plot').length`;
+        await until(()=>cdp.evaluate(`${inTile('line_profile')}===1 && ${inTile('flux_linkage_interactive')}===1`),`${label} line profile and flux probe`);
+        for(const [x,y,title] of [[.3,.4,'Click its end'],[.7,.6,'Click the start of a line']]){
+            const [left,top] = await cdp.evaluate(`(e=>{e.scrollIntoView({block:'center'});const b=e.getBoundingClientRect();return [b.left+${x}*b.width,b.top+${y}*b.height];})(document.querySelector('[data-plot-type=line_profile] .nsewdrag'))`);
+            for(const type of ['mousePressed','mouseReleased'])await cdp.send('Input.dispatchMouseEvent',{type,x:left,y:top,button:'left',clickCount:1});
+            await until(()=>cdp.evaluate(`document.querySelector('[data-plot-type=line_profile] .js-plotly-plot')?.layout?.title?.text===${JSON.stringify(title)}`),`${label} point at ${x}`);
+        }
+        await until(()=>cdp.evaluate(`${inTile('line_profile')}===2 && document.querySelectorAll('[data-plot-type=line_profile] .js-plotly-plot')[1].data[0].x.length>2`),`${label} profile along the line`);
+        // drawn anew (another quantity or step) the plot keeps its mode and its zoom, until all plots are reset
+        const profile = "document.querySelector('[data-plot-type=line_profile] .js-plotly-plot')", tile = "document.querySelector('.plot-tile[data-plot-type=line_profile]')";
+        await cdp.evaluate(`${tile}.querySelector('.interaction-mode-btn').click()`);
+        await until(()=>cdp.evaluate(`${profile}.layout.dragmode==='zoom'`),`${label} zoom mode of the line profile`);
+        const zoomed = await cdp.evaluate(`(async p=>{p.dataset.before='1';const [a,b]=p._fullLayout.yaxis.range,y=[a+(b-a)/4,b-(b-a)/4];await Plotly.relayout(p,{'yaxis.range':y});const s=${tile}.querySelector('select');s.value='bn';s.dispatchEvent(new Event('change'));return p._fullLayout.yaxis.range;})(${profile})`);
+        await until(()=>cdp.evaluate(`Boolean(${profile}?._fullLayout) && !${profile}.dataset.before`),`${label} line profile drawn anew`);
+        const kept = await cdp.evaluate(`({mode:${profile}.layout.dragmode,range:${profile}._fullLayout.yaxis.range})`);
+        assert.equal(kept.mode,'zoom',`${label} mode of the line profile`);
+        kept.range.forEach((v,k)=>assert.ok(Math.abs(v-zoomed[k])<1e-6*Math.abs(zoomed[1]-zoomed[0]),`${label} zoom of the line profile: ${kept.range} instead of ${zoomed}`));
+        await cdp.evaluate('resetAllPlots()');
+        await until(()=>cdp.evaluate(`${inTile('line_profile')}===1 && ${profile}.layout.title.text==='Click the start of a line' && ${profile}.layout.dragmode===false && ${profile}._fullLayout.yaxis.range[1]>${zoomed[1]}`),`${label} line profile after the reset of all plots`);
+        await cdp.evaluate("document.querySelectorAll('[data-plot-type=line_profile] .remove-plot-btn,[data-plot-type=flux_linkage_interactive] .remove-plot-btn').forEach(b=>b.click())");
+        assert.equal(await cdp.evaluate(plotTypes),shownPlots);
         const timings=[];
         for(let i=0;i<16;++i){const started=Date.now();await cdp.evaluate(`setStep(${i%4+1})`);await delay(120);assert.ok(await cdp.evaluate(visiblePlots));timings.push(Date.now()-started);}
         await cdp.evaluate("document.getElementById('polarAspectLocked').click()");

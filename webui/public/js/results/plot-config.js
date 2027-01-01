@@ -59,7 +59,7 @@ export function openPlotConfigModal() {
         }
 
         const config = AppState.plotConfigs[plotId] || {};
-        const isHeatmap = ['az_heatmap', 'b_magnitude', 'h_magnitude', 'mu_distribution', 'energy_density', 'jz_distribution'].includes(plotType);
+        const isHeatmap = ['az_heatmap', 'b_magnitude', 'h_magnitude', 'mu_distribution', 'energy_density', 'jz_distribution', 'iron_loss_density'].includes(plotType);
         const isTimeSeries = ['force_x_time', 'force_y_time', 'torque_time', 'energy_time', 'virtual_work'].includes(plotType);
 
         html += `
@@ -214,7 +214,7 @@ export function applyPlotConfigs() {
         }
 
         // Z-axis range (heatmaps only)
-        const isHeatmap = ['az_heatmap', 'b_magnitude', 'h_magnitude', 'mu_distribution', 'energy_density', 'jz_distribution'].includes(plotType);
+        const isHeatmap = ['az_heatmap', 'b_magnitude', 'h_magnitude', 'mu_distribution', 'energy_density', 'jz_distribution', 'iron_loss_density'].includes(plotType);
         if (isHeatmap) {
             const zRangeMode = document.querySelector(`input[name="zRange_${plotId}"]:checked`)?.value;
             if (zRangeMode === 'fixed') {

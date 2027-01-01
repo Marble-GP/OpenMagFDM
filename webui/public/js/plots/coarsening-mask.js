@@ -1,12 +1,11 @@
 // Coarsening mask of the FDM grid.
 import { awaitWithAbortSignal, createAbortError } from '../core/abort.js';
-import { AppState, FIELD_CACHE_ARRAY_OVERHEAD_BYTES } from '../core/state.js';
-import { loadImage, loadImageDataUrl } from './image-tools.js';
-import { getContainerSize, restoreZoomState, setupZoomTracking } from './plotly-base.js';
+import { FIELD_CACHE_ARRAY_OVERHEAD_BYTES } from '../core/state.js';
+import { loadImage } from './image-tools.js';
+import { plotGridCanvas } from './images.js';
 import { formatFieldCacheBytes } from '../results/field-cache.js';
 import {
-    discardStaleRender, ensureDashboardRenderContext, isRenderContextCurrent, newPlotForRender,
-    preparePlotlyContainer, showPlotMessage,
+    discardStaleRender, ensureDashboardRenderContext, isRenderContextCurrent, preparePlotlyContainer, showPlotMessage,
 } from '../results/render-context.js';
 
 // Shared utility: fetch a coarsening mask PNG and retain compact Uint8Array
@@ -219,7 +218,6 @@ async function _fetchCoarseningMask(resultPath, step, signal = null) {
 export async function renderCoarseningMask(containerId, step, renderContext = null) {
     renderContext = ensureDashboardRenderContext(containerId, step, renderContext);
     const resultPath = renderContext.resultPath;
-    const analysisConditions = AppState.analysisConditions;
     if (!resultPath) throw new Error('No result selected');
 
     const container = document.getElementById(containerId);
@@ -241,123 +239,27 @@ export async function renderCoarseningMask(containerId, step, renderContext = nu
         const rows = maskResult.height;
         const cols = maskResult.width;
 
-        preparePlotlyContainer(container, renderContext);
-        const size = getContainerSize(container);
-
-        // Load input image for overlay
+        // The input image, black where the mesh is coarsened
         const inputUrl = `/api/get-step-input-image?result=${encodeURIComponent(resultPath)}&step=${step}&t=${Date.now()}`;
         const inputImg = await loadImage(inputUrl, renderContext.controller.signal).catch(error => {
             if (error && error.name === 'AbortError') throw error;
             return null;
         });
+        const canvas = document.createElement('canvas'), ctx = canvas.getContext('2d');
+        canvas.width = cols;
+        canvas.height = rows;
+        const overInput = inputImg && inputImg.width === cols && inputImg.height === rows;
+        if (overInput) ctx.drawImage(inputImg, 0, 0);
+        const picture = ctx.getImageData(0, 0, cols, rows), pixels = picture.data;
+        maskResult.imageMask.forEach((active, k) => {
+            if (active <= 200) pixels[4 * k] = pixels[4 * k + 1] = pixels[4 * k + 2] = 0;
+            else if (!overInput) pixels[4 * k] = pixels[4 * k + 1] = pixels[4 * k + 2] = 255;
+            pixels[4 * k + 3] = 255;
+        });
+        ctx.putImageData(picture, 0, 0);
 
-        // Compute product of input image and mask
-        let resultImgUrl;
-        if (inputImg && inputImg.width === cols && inputImg.height === rows) {
-            const canvas = document.createElement('canvas');
-            canvas.width = cols;
-            canvas.height = rows;
-            const ctx = canvas.getContext('2d');
-
-            ctx.drawImage(inputImg, 0, 0);
-            const inputData = ctx.getImageData(0, 0, cols, rows);
-
-            const outputData = ctx.createImageData(cols, rows);
-            const maskPixels = maskResult.imageMask; // image coords (not flipped)
-            for (let pi = 0; pi < inputData.data.length; pi += 4) {
-                if (maskPixels[pi / 4] > 200) {
-                    outputData.data[pi] = inputData.data[pi];         // R
-                    outputData.data[pi + 1] = inputData.data[pi + 1]; // G
-                    outputData.data[pi + 2] = inputData.data[pi + 2]; // B
-                    outputData.data[pi + 3] = 255;                     // A
-                } else {
-                    outputData.data[pi] = 0;
-                    outputData.data[pi + 1] = 0;
-                    outputData.data[pi + 2] = 0;
-                    outputData.data[pi + 3] = 255;
-                }
-            }
-            ctx.putImageData(outputData, 0, 0);
-            resultImgUrl = canvas.toDataURL('image/png');
-        } else {
-            const maskUrl = `/api/get-coarsening-mask?result=${encodeURIComponent(resultPath)}&step=${step}&t=${Date.now()}`;
-            resultImgUrl = await loadImageDataUrl(maskUrl, renderContext.controller.signal);
-        }
-
-        // Generate physical coordinates if available
-        let xTitle, yTitle, xMin, xMax, yMin, yMax;
-        if (analysisConditions) {
-            const coordSys = analysisConditions.coordinate_system || 'cartesian';
-            if (coordSys === 'polar') {
-                const theta_start = analysisConditions.theta_start || 0;
-                const dr = analysisConditions.dr || 0.001;
-                const dtheta = analysisConditions.dtheta || 0.001;
-                xTitle = 'r - r_start [mm]';
-                yTitle = 'θ [rad]';
-                xMin = 0;
-                xMax = (cols - 1) * dr * 1000;
-                yMin = theta_start;
-                yMax = theta_start + (rows - 1) * dtheta;
-            } else {
-                const dx = analysisConditions.dx || 0.001;
-                const dy = analysisConditions.dy || 0.001;
-                xTitle = 'X [mm]';
-                yTitle = 'Y [mm]';
-                xMin = 0;
-                xMax = (cols - 1) * dx * 1000;
-                yMin = 0;
-                yMax = (rows - 1) * dy * 1000;
-            }
-        } else {
-            xTitle = 'X [pixels]';
-            yTitle = 'Y [pixels]';
-            xMin = 0;
-            xMax = cols - 1;
-            yMin = 0;
-            yMax = rows - 1;
-        }
-
-        // Display image using Plotly
-        let layout = {
-            width: size.width,
-            height: size.height,
-            margin: { l: 35, r: 10, t: 25, b: 35 },
-            title: {
-                text: 'Coarsening Mask (black = coarsened)',
-                font: { size: 12 }
-            },
-            xaxis: {
-                title: xTitle,
-                range: [xMin, xMax],
-                showgrid: false
-            },
-            yaxis: {
-                title: yTitle,
-                range: [yMin, yMax],
-                showgrid: false
-            },
-            images: [
-                {
-                    source: resultImgUrl,
-                    xref: 'x',
-                    yref: 'y',
-                    x: xMin,
-                    y: yMax,
-                    sizex: xMax - xMin,
-                    sizey: yMax - yMin,
-                    sizing: 'stretch',
-                    opacity: 1.0,
-                    layer: 'below'
-                }
-            ],
-            dragmode: false
-        };
-
-        // Restore saved zoom state if exists
-        layout = restoreZoomState(containerId, layout);
-
-        await newPlotForRender(container, [], layout, { responsive: true, displayModeBar: AppState.showPlotlyModeBar }, renderContext);
-        setupZoomTracking(containerId);
+        preparePlotlyContainer(container, renderContext);
+        await plotGridCanvas(container, canvas, renderContext, { title: 'Coarsening mask (black = coarsened)' });
     } catch (error) {
         if ((error && error.name === 'AbortError') || !isRenderContextCurrent(renderContext, container)) {
             discardStaleRender(container, renderContext);

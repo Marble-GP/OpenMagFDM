@@ -10,11 +10,12 @@ const { MODEL_ID } = require('./models');
 const { ModelCache } = require('./model-cache');
 const limits = require('./view3d-settings');
 const { Vtu } = require('./vtu');
-const { materialsOf, stepFile, fieldSteps, meshFile, torqueTable, folder, json } = require('./results3d');
+const { materialsOf, stepFile, fieldSteps, meshFile, torqueTable, stepTable, forceTable, folder, json } = require('./results3d');
+const { ironLoss, DENSITY } = require('./iron-loss');
 const PIECE = 262144;
 const CAD = /\.(step|stp|iges|igs|brep)$/i;
 // what a browser can show of the arrays per cell
-const FIELDS = new Set(['B', 'H', 'A', 'J', 'M', 'mu_r', 'energy_density', 'B_magnitude']);
+const FIELDS = new Set(['B', 'H', 'A', 'J', 'M', 'mu_r', 'energy_density', 'B_magnitude', 'loss_density']);
 
 const bytes = array => Buffer.from(array.buffer, array.byteOffset, array.byteLength);
 async function* pieces(vtu, name, count, width, convert) {
@@ -27,8 +28,8 @@ async function open(ws, filename) {
     return fail('LIMIT_EXCEEDED', `The mesh has ${vtu.cells} elements; this server shows up to ${maxElements} (view3d set-max-elements in its console). ParaView opens the .vtu file.`);
 }
 // {length in bytes, stream}. groupOf: (value of the array) => group number; without an array every cell is of group -1
-function meshStream(vtu, { array, groups, groupOf = value => value }) {
-    const arrays = [...vtu.arrays].filter(([name]) => FIELDS.has(name)).map(([name, { components }]) => ({ name, components }));
+function meshStream(vtu, { array, groups, groupOf = value => value, more = [] }) {
+    const arrays = [...vtu.arrays, ...more].filter(([name]) => FIELDS.has(name)).map(([name, { components }]) => ({ name, components }));
     let header = JSON.stringify({ points: vtu.points, cells: vtu.cells, corners: vtu.corners, arrays, groups });
     header += ' '.repeat((4 - Buffer.byteLength(header) % 4) % 4);
     const start = Buffer.alloc(4);
@@ -79,15 +80,30 @@ async function resultInfo(ws, name) {
     return {
         name, steps, sectionOnly: Boolean(mesh?.regions), hasMesh: Boolean(steps.length || mesh),
         report: report && { status: report.status, error: report.error, warnings: report.warnings || [], mesh: report.mesh || null, estimate: report.estimate || null, seconds: report.seconds, peakMemoryGb: report.peak_memory_gb },
+        forces: (await forceTable(ws, id))?.rows || [],
+        moves: (await stepTable(ws, id))?.rows || [], // of a model without a rotor
+        ironLoss: await ironLoss(ws, id),
         torque: torque && at('torque_Nm') >= 0 ? torque.rows.map(row => ({ step: row[at('step')], angle: row[at('rotor_angle_deg')] ?? null, torque: row[at('torque_Nm')], converged: row[at('converged')] !== 0 })) : []
     };
+}
+// The iron loss belongs to the run, not to a step, and lies on the mesh of the first one: here the file when the mesh of
+// this step has the same elements (parts that move along a line are meshed anew), else null.
+async function lossFile(ws, id, vtu) {
+    let loss;
+    try { loss = await Vtu.open(await ws.resolve(`${id}/${DENSITY}`), { maxPoints: Infinity }); }
+    // a file that is not complete (the run writes it, or was stopped) must not hide the fields of the steps
+    catch (e) { if (['ENOENT', 'INVALID_FIELD', 'NOT_READY'].includes(e.code)) return null; await vtu.close(); throw e; }
+    if (loss.cells === vtu.cells && loss.points === vtu.points && loss.arrays.has('loss_density')) return loss;
+    await loss.close();
+    return null;
 }
 // step: a step with fields; undefined: the mesh of a run without fields
 async function resultMesh(ws, name, step) {
     const id = folder(`results/${name}`);
     if (step !== undefined) {
-        const vtu = await open(ws, await ws.resolve((await stepFile(ws, id, step)).id));
-        return { vtu, groups: await materialGroups(ws, id, (await materialsOf(ws, id)).materials), array: 'material' };
+        const vtu = await open(ws, await ws.resolve((await stepFile(ws, id, step)).id)), loss = await lossFile(ws, id, vtu);
+        await loss?.close();
+        return { vtu, groups: await materialGroups(ws, id, (await materialsOf(ws, id)).materials), array: 'material', more: loss ? [['loss_density', { components: 1 }]] : [] };
     }
     const mesh = await meshFile(ws, id);
     if (!mesh) fail('NOT_FOUND', 'This result has no mesh', 404);
@@ -97,7 +113,11 @@ async function resultMesh(ws, name, step) {
 async function resultField(ws, name, step, field) {
     const id = folder(`results/${name}`);
     if (!FIELDS.has(field)) fail('INVALID_INPUT', `field: one of ${[...FIELDS].join(', ')}`);
-    const vtu = await open(ws, await ws.resolve((await stepFile(ws, id, step)).id));
+    let vtu = await open(ws, await ws.resolve((await stepFile(ws, id, step)).id));
+    if (field === 'loss_density') {
+        const loss = await lossFile(ws, id, vtu);
+        if (loss) { await vtu.close(); vtu = loss; }
+    }
     if (vtu.arrays.has(field)) {
         const { components } = vtu.arrays.get(field);
         return { vtu, length: 4 * components * vtu.cells, stream: pieces(vtu, field, vtu.cells, components, values => Float32Array.from(values)) };

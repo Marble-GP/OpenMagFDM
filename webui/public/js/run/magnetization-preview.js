@@ -23,6 +23,7 @@ AppState.magPreview = {
     rStart: 0,               // polar: annulus inner radius [m]
     rEnd: 0.1,               // polar: annulus outer radius [m]
     thetaRange: 2 * Math.PI, // polar: angular extent [rad]
+    thetaOffset: 0,          // polar: angle of the first grid line [rad]
     rOrientation: 'horizontal',
 };
 
@@ -110,6 +111,7 @@ export async function openMagnetizationPreviewModal() {
     AppState.magPreview.rStart = evalYamlNumber(pd.r_start, 0);
     AppState.magPreview.rEnd = evalYamlNumber(pd.r_end, 0.1);
     AppState.magPreview.thetaRange = evalYamlNumber(pd.theta_range, 2 * Math.PI);
+    AppState.magPreview.thetaOffset = evalYamlNumber(pd.theta_offset, 0);
     AppState.magPreview.rOrientation = (pd.r_orientation === 'vertical') ? 'vertical' : 'horizontal';
     // Populate sidebar list
     const matList = document.getElementById('magPreviewMaterialList');
@@ -234,7 +236,7 @@ export function renderMagnetizationFieldOverlay() {
                     r_idx = i; th_idx = H - 1 - j; nR = W; nTh = H;
                 }
                 const r_phys = mp.rStart + (mp.rEnd - mp.rStart) * (r_idx / Math.max(1, nR - 1));
-                thetaAtPixel = mp.thetaRange * (th_idx / Math.max(1, nTh));
+                thetaAtPixel = mp.thetaOffset + mp.thetaRange * (th_idx / Math.max(1, nTh));
                 x_phys = r_phys * Math.cos(thetaAtPixel);
                 y_phys = r_phys * Math.sin(thetaAtPixel);
             } else {
@@ -246,12 +248,10 @@ export function renderMagnetizationFieldOverlay() {
             const cy = Number(m.cy) || 0;
             const r_local = Math.hypot(x_phys - cx, y_phys - cy);
             const theta_local = Math.atan2(y_phys - cy, x_phys - cx);
-            // Use unit-circle-normalised r for polar_anisotropy so its
-            // Kn-based Biot-Savart computation works regardless of
-            // physical scale.
-            const Rm_estimate = Math.max(r_local, 1e-9);
-            const res = evalMagnetizationDirection(m, theta_local,
-                r_local / (Number(m.R_pc) || Rm_estimate));
+            // polar_anisotropy counts r in units of R_pc here (0.05 m, the
+            // solver's default), so its centres lie at Kn = 1.
+            const res = evalMagnetizationDirection({ ...m, Kn: 1 }, theta_local,
+                r_local / (Number(m.R_pc) || 0.05));
             if (!res) continue;
             let angle = res.angle_rad + (res.sign < 0 ? Math.PI : 0);
             if (isPolar) {

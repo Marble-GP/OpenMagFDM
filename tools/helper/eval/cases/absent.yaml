@@ -6,9 +6,9 @@
 - {id: price, split: test, lang: ja, question: 有償サポート契約の年間料金はいくらですか?, source: {doc: OPERATIONS.md, section: Installation and startup}}
 - {id: phone-app, split: test, lang: en, question: Where can I download the iPhone app of OpenMagFDM?, source: {doc: OPERATIONS.md, section: Installation and startup}}
 - {id: email-alert, split: test, lang: ja, question: 解析が終わったらメールで通知する設定はどこにありますか?, source: {doc: OPERATIONS.md, section: Jobs and shutdown}}
-- {id: hysteresis, split: test, lang: ja, question: ヒステリシス損失を計算する material のキー名は何ですか?, source: {doc: CONFIGURATION.md, section: 'Materials, presets and magnetisation'}}
+- {id: copper-loss, split: test, lang: ja, question: '表皮効果を含むコイルの交流銅損を出力するキーは何ですか?', source: {doc: CONFIGURATION.md, section: 'Materials, presets and magnetisation'}}
 - {id: cloud, split: test, lang: en, question: Which AWS instance type does the project recommend for the 3D solver?, source: {doc: OPERATIONS.md, section: Parallel analyses}}
-- {id: iron-loss, split: test, lang: ja, question: '鉄損をスタインメッツの式で計算する設定を教えてください。', source: {doc: CONFIGURATION.md, section: 'Force, flux and output'}}
+- {id: efficiency-map, split: test, lang: en, question: 'Which setting draws the efficiency map of a motor over speed and torque?', source: {doc: CONFIGURATION.md, section: 'Force, flux and output'}}
 - {id: voltage-source, split: test, lang: ja, question: 'コイルを電圧源につないで、外部回路と連成させるキーは何ですか?', source: {doc: CONFIGURATION.md, section: 'Top-level structure'}}
 - {id: optimiser, split: test, lang: en, question: 'Which YAML key starts the automatic shape optimisation?', source: {doc: CONFIGURATION.md, section: 'Top-level structure'}}
 - {id: docker, split: test, lang: en, question: 'What is the name of the official Docker image?', source: {doc: OPERATIONS.md, section: 'Installation and startup'}}

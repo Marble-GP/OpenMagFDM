@@ -76,6 +76,17 @@ export function addContextSnippets(completions, parentContext, grandparentContex
         }
     }
 
+    // The period of the iron loss (the block at the top of the file; that of a material holds coefficients)
+    if (parentContext === 'iron_loss' && !grandparentContext && snippets.iron_loss_template) {
+        completions.push({
+            caption: '[Snippet] Iron Loss Template',
+            value: snippets.iron_loss_template.snippet,
+            meta: 'snippet',
+            score: 1100,
+            docHTML: '<b>Snippet: Iron Loss</b><br>The period of the field and its steps. The materials need iron_loss with c1, c2 and k too.'
+        });
+    }
+
     // Add domain decomposition template snippet (when parent is domain_decomposition)
     if (parentContext === 'domain_decomposition') {
         if (snippets.domain_decomposition_template) {
@@ -125,11 +136,13 @@ export function createLibraryCompleter() {
             } else if (parentContext === 'magnetization') {
                 const magInfo = keywords['magnetization'];
                 availableKeywords = magInfo && magInfo.children ? magInfo.children : [];
+            } else if (parentContext === 'iron_loss') {
+                availableKeywords = OpenMagYaml.children(contextPath, AppState.yamlSchema, false) || [];
             }
             // parentContext === 'material_presets': user defines preset names → no key suggestions
 
             for (const kw of availableKeywords) {
-                const info = keywords[kw];
+                const info = parentContext === 'iron_loss' || kw === 'iron_loss' ? OpenMagYaml.info([...contextPath, kw], AppState.yamlSchema) : keywords[kw];
                 if (!info) continue;
 
                 if (!isValuePosition) {

@@ -455,7 +455,14 @@ test('result_summary reports FEM run reports and mesh checks without claiming co
     assert.ok(failed.warnings.includes('FEM run status mesh_failed: FEM_MESH_FAILED: min angle below configured gate'));
     await f.wa.write('results/fdm/conditions.json',Buffer.from('{}'),null);
     const fdm=await execute('result_summary',{id:'results/fdm',offset:0,limit:10},f.actor,f.runtime);
-    assert.equal(fdm.fem,null);assert.equal(fdm.converged,null);
+    assert.equal(fdm.fem,null);assert.equal(fdm.converged,null);assert.equal(fdm.iron_loss,null);
+    // The iron loss of a 2D result, with its own warnings; a broken file counts as none.
+    const loss={period_s:.02,unit:'W/m',materials:[{material:'core',hysteresis:1,eddy:2,total:3}],total:{total:3},warnings:['iron loss: the field does not repeat after the period']};
+    await f.wa.write('results/fdm/IronLoss/iron_loss.json',Buffer.from(JSON.stringify(loss)),null);
+    const lossy=await execute('result_summary',{id:'results/fdm',offset:0,limit:10},f.actor,f.runtime);
+    assert.deepEqual(lossy.iron_loss,{file:'results/fdm/IronLoss/iron_loss.json',...loss});assert.ok(lossy.warnings.includes(loss.warnings[0]));
+    await f.wa.write('results/fdm/IronLoss/iron_loss.json',Buffer.from('{"materials":'),(await f.wa.describe('results/fdm/IronLoss/iron_loss.json')).revision);
+    assert.equal((await execute('result_summary',{id:'results/fdm',offset:0,limit:10},f.actor,f.runtime)).iron_loss,null);
     const {outputs}=require('../automation/tools');
     for(const value of [r,failed,fdm])assert.equal(outputs.result_summary.safeParse(value).success,true);
     const template=require('../automation/tools').template('fem');

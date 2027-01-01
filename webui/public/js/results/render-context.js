@@ -289,7 +289,9 @@ export async function newPlotForRender(graphDiv, traces, layout, config, renderC
     graphDiv._plotlyPending=pending;
     try {
         if(previous)await previous;
-        assertRenderContextCurrent(renderContext,graphDiv);
+        // the graph is the container of the render or, where a tile has several, inside it
+        if(renderContext&&!renderContext.container.contains(graphDiv))throw createAbortError('Plot container detached before Plotly commit');
+        assertRenderContextCurrent(renderContext);
         return await commitPlotForRender(graphDiv,traces,layout,config,renderContext);
     } finally {
         release();

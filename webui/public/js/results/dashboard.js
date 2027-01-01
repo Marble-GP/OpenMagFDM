@@ -13,6 +13,7 @@ import { renderBackEMFTime, renderFluxLinkageTime } from '../plots/flux-linkage.
 import { renderFluxLinkageInteractive } from '../plots/flux-probe.js';
 import { loadForceData, renderForceXTime, renderForceYTime, renderTorqueTime } from '../plots/forces.js';
 import { renderStepInputImage } from '../plots/images.js';
+import { renderIronLoss, renderIronLossDensity, renderIronLossHarmonics } from '../plots/iron-loss.js';
 import { renderLineProfile } from '../plots/line-profile.js';
 import { getContainerSize } from '../plots/plotly-base.js';
 import { getCurrentResultPath } from './field-data.js';
@@ -44,7 +45,10 @@ export const plotDefinitions = {
     energy_time: { name: 'Magnetic energy', render: renderEnergyTime },
     virtual_work: { name: 'Virtual work (dW/dx)', render: renderVirtualWork },
     flux_linkage_time: { name: 'Flux linkage', render: renderFluxLinkageTime },
-    back_emf_time: { name: 'Back-EMF', render: renderBackEMFTime }
+    back_emf_time: { name: 'Back-EMF', render: renderBackEMFTime },
+    iron_loss: { name: 'Iron loss', render: renderIronLoss },
+    iron_loss_harmonics: { name: 'Iron loss by harmonic', render: renderIronLossHarmonics },
+    iron_loss_density: { name: 'Iron loss density', render: renderIronLossDensity }
 };
 
 let plotIdCounter = 0;

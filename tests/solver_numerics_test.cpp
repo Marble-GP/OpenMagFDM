@@ -984,6 +984,71 @@ struct SolverNumericsTest {
         }
         std::cout << "review round 3 checks passed\n";
     }
+
+    // A Halbach ring in air has a field of p poles on one side only. With mu_r = 1, P = p/2 and the
+    // radii a < b its amplitude is Br*P/(P-1)*(1-(a/b)^(P-1))*(r/a)^(P-1) inside (Br*ln(b/a) for P = 1)
+    // and Br*P/(P+1)*(1-(a/b)^(P+1))*(b/r)^(P+1) outside, where the side at R with Az = 0 takes the part
+    // (r/R)^(2P) off; M and B point outward at the first pole's middle.
+    static void halbachRingTests(const std::filesystem::path& dir) {
+        const int nr = 241, nth = 180;
+        const double r0 = 0.001, dr = 0.0005, a = 0.02025, b = 0.03025, Br = 1.2;  // the ring's nodes: 0.0205 to 0.03 m
+        cv::Mat img(nth, nr, CV_8UC3, cv::Scalar(255, 255, 255));
+        for (int i = 0; i < nr; ++i) if (const double r = r0 + i * dr; r > a && r < b) img.col(i).setTo(cv::Scalar(0, 0, 255));
+        const auto ring = [&](const std::string& keys, const std::string& more = "", const std::string& domain = "") {
+            auto m = analyzerFor(dir, "halbach", "omp: {threads: 2}\ncoordinate_system: polar\nexport: {async: false}\n"
+                "polar_domain: {r_start: 0.001, r_end: 0.121, r_orientation: horizontal, theta_range: 2*pi" + domain + "}\n"
+                "polar_boundary_conditions:\n  inner: {type: dirichlet, value: 0}\n  outer: {type: dirichlet, value: 0}\n"
+                "  theta_min: {type: periodic, value: 1}\n  theta_max: {type: periodic, value: 1}\n"
+                "materials:\n  air: {rgb: [255,255,255], mu_r: 1}\n  ring: {rgb: [255,0,0], mu_r: 1, magnetization: "
+                "{Br: 1.2, pattern: halbach_continuous, " + keys + "}}\n" + more, img);
+            m->solve();
+            return m;
+        };
+        for (const int p : {2, 4, 6}) for (const bool inside : {true, false}) for (const double offset : {0.0, 25.0}) {
+            const std::string name = "p = " + std::to_string(p) + (inside ? ", inside" : ", outside");
+            const auto m = ring("p: " + std::to_string(p) + ", orientation_offset: " + std::to_string(offset) +
+                                (offset > 0 ? ", direction: inward" : "") + (inside ? "" : ", field_side: outside"));
+            const double P = p / 2.0, middle = offset * M_PI / 180.0 + M_PI / p;
+            // Br of the harmonic n at the radius of node i, positive where it points outward at the first pole's middle
+            const auto radial = [&](int i, int n) {
+                double s = 0;
+                for (int j = 0; j < nth; ++j) s += m->Az(j, i) * std::sin(n * (j * 2 * M_PI / nth - middle));
+                return 2.0 / nth * s * n / (r0 + i * dr) * (offset > 0 ? -1 : 1);
+            };
+            const auto amplitude = [&](int i) {
+                double s = 0;
+                for (int j = 0; j < nth; ++j) s = std::max(s, std::fabs(m->Az(j, i)));
+                return s;
+            };
+            const int in = 28, out = 78;  // r = 0.015 and 0.04 m
+            const double ri = r0 + in * dr, ro = r0 + out * dr, mirror = std::pow(ro / (r0 + (nr - 1) * dr), 2 * P);
+            const double want = inside ? Br * (p == 2 ? std::log(b / a) : P / (P - 1) * (1 - std::pow(a / b, P - 1)) * std::pow(ri / a, P - 1))
+                                       : Br * P / (P + 1) * (1 - std::pow(a / b, P + 1)) * std::pow(b / ro, P + 1) * (1 - mirror);
+            const double got = radial(inside ? in : out, p / 2);
+            require(std::fabs(got - want) < 0.01 * want, ("Halbach ring, " + name + ": B = " + std::to_string(got) + " T instead of " + std::to_string(want)).c_str());
+            // Nothing but this harmonic, and next to nothing on the other side.
+            const double all = amplitude(inside ? in : out) * P / (inside ? ri : ro);
+            require(std::fabs(all - want) < 0.01 * want, ("Halbach ring, " + name + ": other harmonics").c_str());
+            require(amplitude(inside ? out : in) * P / (inside ? ro : ri) < (0.01 + (inside ? 0.0 : 2 * mirror)) * want, ("Halbach ring, " + name + ": a field on the other side").c_str());
+        }
+        // The bands of a domain decomposition see the magnets at the model's theta_offset.
+        {
+            const std::string keys = "p: 4, field_side: outside", offset = ", theta_offset: 0.6";
+            const auto whole = ring(keys, "", offset);
+            const auto bands = ring(keys, "domain_decomposition: {enabled: true, bands: [[0, 100, 1, 1], [100, 241, 1, 1]], max_outer: 40, tol: 1.0e-5}\n", offset);
+            const double error = (bands->Az - whole->Az).cwiseAbs().maxCoeff() / whole->Az.cwiseAbs().maxCoeff();
+            require(error < 0.02, ("domain decomposition with theta_offset differs by " + std::to_string(error)).c_str());
+        }
+        const auto config = [](const std::string& keys) {
+            return "coordinate_system: cartesian\nmesh: {dx: 0.001, dy: 0.001}\nexport: {async: false}\nmaterials:\n"
+                   "  ring: {rgb: [255,255,255], mu_r: 1, magnetization: {Br: 1, pattern: halbach_continuous, " + keys + "}}\n";
+        };
+        const cv::Mat white(12, 8, CV_8UC3, cv::Scalar(255, 255, 255));
+        requireThrows([&]{ analyzerFor(dir, "halbach_p", config("p: 0"), white); }, "the number of poles, 1 or more", "Halbach array of no poles accepted");
+        requireThrows([&]{ analyzerFor(dir, "halbach_side", config("p: 4, field_side: outward"), white); }, "field_side: inside or outside",
+                      "unknown field_side accepted");
+        std::cout << "Halbach ring checks passed\n";
+    }
 };
 
 int main(int argc, char** argv) {
@@ -1013,6 +1078,7 @@ int main(int argc, char** argv) {
         SolverNumericsTest::initializationTests(a);
         SolverNumericsTest::predictionTests(a);
         SolverNumericsTest::reviewRound3Tests(a, dir);
+        SolverNumericsTest::halbachRingTests(dir);
         return 0;
     } catch (const std::exception& e) {
         std::cerr << e.what() << '\n'; return 1;

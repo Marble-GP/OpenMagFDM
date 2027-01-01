@@ -13,6 +13,7 @@
 #include <Eigen/Sparse>
 #include <opencv2/opencv.hpp>
 #include <yaml-cpp/yaml.h>
+#include <functional>
 #include <memory>
 #include <string>
 #include <map>
@@ -46,6 +47,7 @@ namespace openmagfdm { namespace detail { struct AmperianGrid; } }
 #define SOLVER_MAX_ITERATIONS (5000)
 namespace omfdm { struct TangentKrylovWorkspace; }
 namespace omfdm { namespace fem { class FemEngine; } }
+namespace omfdm { struct IronLossGrid; }
 
 /**
  * @brief 2D Magnetic Field Analyzer using Finite Difference Method
@@ -165,6 +167,25 @@ public:
     const std::vector<TransientSolverStatus>& getTransientSolverStatuses() const {
         return transient_solver_status_results;
     }
+    // Iron loss (IronLoss.h; block iron_loss and materials.<name>.iron_loss).
+    // beginIronLoss reads the configuration (an error throws) and prepares the
+    // record for the pixels of the current image, that of the first step: call
+    // it before the first slide. It does nothing without the block. Every step
+    // is recorded, in any order; the chunks of a sweep share one record.
+    void beginIronLoss();
+    std::shared_ptr<omfdm::IronLossGrid> ironLossGrid() const { return iron_loss_grid_; }
+    void setIronLossGrid(std::shared_ptr<omfdm::IronLossGrid> grid) { iron_loss_grid_ = std::move(grid); }
+    // The flux density of the FDM solution of this step.
+    void recordIronLoss(int step);
+    // The flux density at grid point (row j, column i) from another solver:
+    // (Bx, By), polar (Br, Btheta); false when it has none. Called from threads.
+    // material: that of the grid point, an index of ironLossMaterials().
+    using IronLossField = std::function<bool(int j, int i, int material, double* b)>;
+    void recordIronLoss(int step, const IronLossField& field);
+    std::vector<std::string> ironLossMaterials() const;
+    // The loss from the record, written to output_dir/IronLoss.
+    void finishIronLoss(const std::string& output_dir);
+    std::shared_ptr<omfdm::IronLossGrid> iron_loss_grid_;
     int transient_step_begin_ = 0;    // global step range [begin, end) run by this instance
     int transient_step_end_   = -1;   // -1 = full range (dispatcher may split into chunks)
     bool transient_chunk_worker_ = false;
@@ -762,6 +783,48 @@ private:
     // `image` (cv::Mat, rows × cols, BGR Y-down).
     cv::Mat slide_sign_map;
 
+    // Pixels (columns, image rows) by which the slides have moved the content
+    // of each image pixel since the first step. Moves with the image, like
+    // slide_sign_map; not reduced to the image, so that a wrap can be seen.
+    // computeMagnetizationGrids reads it: a magnet carries its magnetisation
+    // along; so does the iron loss, whose record belongs to the material.
+    // CV_32SC2; empty before the first slide and without either.
+    cv::Mat slide_shift_map;
+
+    // Where the content of a grid point was in the first step, from the two maps.
+    struct SlideOrigins {
+        const cv::Mat &shift, &sign;
+        int rows, cols;
+        bool anti_rows = false, anti_cols = false; // the wrap along the rows' (columns') axis reverses
+        bool moved = false, has_signs = false;     // the maps exist
+        // Grid point (row j counted upwards, column i) -> (j0, i0); true when
+        // the content came round through an anti-periodic side and is the
+        // neighbouring, reversed copy.
+        bool find(int j, int i, int& j0, int& i0) const {
+            j0 = j;
+            i0 = i;
+            bool reversed = has_signs && sign.at<schar>(rows - 1 - j, i) < 0;
+            if (moved) {
+                // The number of whole axis lengths in k, rounded down.
+                auto turns = [](int k, int n) { return k >= 0 ? k / n : -((n - 1 - k) / n); };
+                const cv::Vec2i by = shift.at<cv::Vec2i>(rows - 1 - j, i);
+                i0 -= by[0];
+                j0 += by[1];  // image rows count downwards
+                const int round_j = turns(j0, rows), round_i = turns(i0, cols);
+                j0 -= round_j * rows;
+                i0 -= round_i * cols;
+                // Also with wrap_mode: periodic (the old slide_* keys),
+                // which leaves slide_sign_map alone.
+                if ((anti_rows && round_j % 2 != 0) != (anti_cols && round_i % 2 != 0)) reversed = true;
+            }
+            return reversed;
+        }
+    };
+    SlideOrigins slideOrigins() const;
+
+    // A material's keys over those of its preset (nested maps are merged).
+    YAML::Node withMaterialPreset(const YAML::Node& material) const;
+
     // Last transient nonlinear state accepted by the warm-start quality gate.
     // A mildly tolerance-limited but stable best iterate remains useful; a
     // divergent state is exported only for diagnostics and cannot contaminate
@@ -1083,16 +1146,16 @@ private:
         // machine uses p=4. Should be even for a closed NS alternation
         // (odd values are accepted but the M field doesn't close at
         // θ=2π and the user typically wants p even). The halbach
-        // formula uses p/2 internally; the array / polar_anisotropy
-        // patterns use p sectors / p OJ centres directly.
+        // pattern turns by p/2 rounds against the radius; the array /
+        // polar_anisotropy patterns use p sectors / p OJ centres directly.
         int p = 4;
         double cx = 0.0, cy = 0.0; // Rotation center [m]
         double R_pc = 0.0;         // Pitch circle radius [m] (polar_anisotropy)
         // Phase E.4: per-pattern direction sign. +1 = outward / first
         // pole positive (default, backward compat); -1 = inward / first
         // pole negative. Applies to radial / tangential (uniform flip)
-        // and radial_array / parallel_array (sets pole 0's sign before
-        // alternation).
+        // and halbach_continuous / radial_array / parallel_array (sets
+        // pole 0's sign before alternation).
         double direction_sign = 1.0;
         // Phase D.7: orientation offset for halbach_continuous and
         // polar_anisotropy. Rotates the first pole's orientation centre
@@ -1290,7 +1353,7 @@ private:
     void updateMuDistribution();  // Update mu_map based on current H_map
 
     // Permanent magnet magnetization model
-    void computeMagnetizationGrids(int step = 0);  // Build Mx_map, My_map. Phase AA: step lets transient sliding rotate the magnetisation pattern with the rotor.
+    void computeMagnetizationGrids();  // Build Mx_map, My_map of the current image; slid magnets keep their magnetisation (slide_shift_map).
     void computeMagnetizationCurl();         // Cartesian: Jz_mag = ∂My/∂x - ∂Mx/∂y
     void computeMagnetizationCurlPolar();    // Polar: Jz_mag = (1/r)∂(r·Mθ)/∂r - (1/r)∂Mr/∂θ
 

@@ -37,9 +37,9 @@ permissions:
 
 env:
   BUILD_TYPE: Release
-  # The tests of the CAD route run Gmsh as an external program. Where a job
-  # installs it, OMFDM_REQUIRE_GMSH makes a missing gmsh a failure (without
-  # it those parts are skipped, as on Windows here).
+  # The tests of the CAD route run Gmsh as an external program. Every job
+  # installs it, and OMFDM_REQUIRE_GMSH makes a missing gmsh a failure
+  # (without it those parts are skipped).
 
 jobs:
   linux:
@@ -146,6 +146,15 @@ jobs:
         # names), so run the classic-mode install from a directory outside the tree.
         Set-Location $env:RUNNER_TEMP
         & "$env:VCPKG_INSTALLATION_ROOT\vcpkg.exe" install eigen3:x64-windows yaml-cpp:x64-windows opencascade:x64-windows "opencv4[core,jpeg,png]:x64-windows" --clean-after-build
+
+    - name: Install Gmsh
+      shell: bash
+      run: |
+        curl -fsSL --retry 5 -o "$RUNNER_TEMP/gmsh.zip" https://gmsh.info/bin/Windows/gmsh-4.15.2-Windows64.zip
+        echo "a8208b56aedee3434907a893e303422acacd9003140766e09f2abbc664ba7157  $(cygpath -u "$RUNNER_TEMP")/gmsh.zip" | sha256sum -c
+        7z x -y -bso0 -bsp0 -o"$RUNNER_TEMP/gmsh" "$RUNNER_TEMP/gmsh.zip"
+        echo "OMFDM_GMSH=$(cygpath -w "$(ls "$(cygpath -u "$RUNNER_TEMP")"/gmsh/*/gmsh.exe)")" >> "$GITHUB_ENV"
+        echo "OMFDM_REQUIRE_GMSH=1" >> "$GITHUB_ENV"
 
     - name: Build and test solver3d
       shell: pwsh

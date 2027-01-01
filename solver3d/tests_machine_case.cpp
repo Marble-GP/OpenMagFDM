@@ -1027,6 +1027,58 @@ int main(int argc, char** argv) {
             size_t issues = 0;
             for (const auto& w : rw["warnings"]) issues += w.get<std::string>().find("not periodic") != std::string::npos ? 1 : 0;
             check(issues >= 2, "a periodic half of an anti-periodic machine: warnings (coils, magnets)", double(issues));
+            // the two magnets as two materials of one magnetisation, the rotor at -20, 170, 360 and 550 degrees: a magnet of
+            // the field files has the material and the magnetisation of the one that stands there
+            {
+                Json two = machineJson();
+                two["parts"][8]["role"] = "magnet_n";
+                two["parts"][9]["role"] = "magnet_s";
+                writeJson(dir / "machine-two.json", two);
+                std::string y = sector("{count: 2, anti_periodic: true, start_deg: 0}");
+                const auto swap = [&](const std::string& from, const std::string& to) { y.replace(y.find(from), from.size(), to); };
+                swap("machine.json", "machine-two.json");
+                swap("    - {match: {role: magnet}, material: magnet}\n",
+                     "    - {match: {role: magnet_n}, material: magnet_n}\n    - {match: {role: magnet_s}, material: magnet_s}\n");
+                const size_t at = y.find("  magnet: {"), end = y.find('\n', at) + 1;
+                const std::string law = y.substr(at + 9, end - at - 9);
+                y.replace(at, end - at, "  magnet_n:" + law + "  magnet_s:" + law);
+                swap("total_steps: 30", "total_steps: 4");
+                swap("angle_deg: 7}", "angle_deg: 190, initial_angle_deg: -20}");
+                write(dir / "sector-two.yaml", y);
+                check(quietRun(dir / "sector-two.yaml", dir / "out-sector-two") == 0 && quietRun(dir / "sector-two.yaml", dir / "out-sector-two-mesh", {}, true) == 0,
+                      "two materials of magnets: the case and its mesh");
+                const Json report = readJson(dir / "out-sector-two" / "fem_report.json");
+                check(report["warnings"].empty(), "no warnings: the magnets are alike but for their names");
+                const auto wrongMagnets = [&](const fs::path& file, double degrees, size_t& magnets) {
+                    const std::string vtu = read(file);
+                    const auto points = vtuArrayOf<double>(vtu, "Points"), material = vtuArrayOf<double>(vtu, "material");
+                    const auto nodes = vtuArrayOf<int64_t>(vtu, "connectivity");
+                    const bool fields = vtu.find("Name=\"M\"") != std::string::npos;
+                    const auto M = fields ? vtuArrayOf<double>(vtu, "M") : std::vector<double>{};
+                    const double cs = std::cos(degrees * kPi / 180), sn = std::sin(degrees * kPi / 180), size = 1 / (4e-7 * kPi * 1.05);
+                    size_t wrong = 0;
+                    magnets = 0;
+                    for (size_t p = 0; p < material.size(); ++p) {
+                        const std::string name = material[p] < 0 ? "" : report["materials"][size_t(material[p])].get<std::string>();
+                        if (name.rfind("magnet_", 0) != 0) continue;
+                        ++magnets;
+                        double x = 0, yy = 0;
+                        for (size_t k = 0; k < 6; ++k) x += points[3 * size_t(nodes[6 * p + k])] / 6, yy += points[3 * size_t(nodes[6 * p + k]) + 1] / 6;
+                        const bool named = name == (x * cs + yy * sn > 0 ? "magnet_n" : "magnet_s");
+                        const bool magnetised = !fields || std::hypot(M[3 * p] - size * cs, M[3 * p + 1] - size * sn) < 1e-6 * size;
+                        wrong += named && magnetised ? 0 : 1;
+                    }
+                    return wrong;
+                };
+                for (int step = 0; step < 4; ++step) {
+                    size_t magnets = 0;
+                    const size_t wrong = wrongMagnets(dir / "out-sector-two" / "Fields" / ("step_000" + std::to_string(step) + ".vtu"), -20 + 190 * step, magnets);
+                    check(magnets > 0 && wrong == 0, "rotor at " + std::to_string(-20 + 190 * step) + " degrees: magnets of a wrong name or magnetisation", double(wrong), 0);
+                }
+                size_t magnets = 0;
+                const size_t wrong = wrongMagnets(dir / "out-sector-two-mesh" / "Mesh" / "mesh.vtu", -20, magnets);
+                check(magnets > 0 && wrong == 0, "--mesh-only, rotor at -20 degrees: magnets of a wrong name", double(wrong), 0);
+            }
             rejects([&] { write(dir / "sector-bad1.yaml", sector("{count: 7}")); readMachineCase(dir / "sector-bad1.yaml"); }, "sector count and band sectors",
                     "multiple of section.sector.count");
             rejects([&] { write(dir / "sector-bad2.yaml", sector("{count: 3, anti_periodic: true}")); readMachineCase(dir / "sector-bad2.yaml"); },

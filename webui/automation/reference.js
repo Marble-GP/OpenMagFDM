@@ -77,7 +77,7 @@ variables: {Je: 5.0e6, te0: 0.4}   # current density amplitude [A/m^2], current 
 const materials = `materials:
   air: {rgb: [255, 255, 255], mu_r: 1}
   iron: {rgb: [128, 128, 128], mu_r: 1000}   # or preset / B-H for saturation
-  magnet: {rgb: [200, 0, 200], mu_r: 1.05, magnetization: {Br: 1.0, pattern: parallel, angle: 0}}
+  magnet: {rgb: [200, 0, 200], mu_r: 1.05, magnetization: {Br: 1.0, pattern: parallel, angle: 0}, calc_force: true}
 ${coils}${linkage}`;
 function machineTemplate() {
     return {
@@ -95,6 +95,8 @@ ${PHASES.flatMap(phase => [`    - {match: {winding: ${phase}+}, material: coil_$
 section_mesh: {max_size: 0.002}
 stack: {z0: 0, z1: 0.010, layers: 2}      # axial length [m]; add air layers and coil_ends for end effects
 ${materials}transient: {enabled: true, total_steps: 3, slides: [{kind: band, angle_deg: 5}]}   # rotor turn per step
+# Iron loss: turn the rotor by exactly one period, add iron_loss: {period: SECONDS} here and to the iron
+# iron_loss: {c1: ..., c2: ..., k: ...}, the coefficients of c1 f B^k + c2 (f B)^2 (config_reference, section Iron loss).
 export: {fields: [B], field_every: 1}
 `,
         model: { id: MODEL, content: exampleSection() }
@@ -108,6 +110,9 @@ function cadTemplate() {
 # radial gap, z for an axial gap, profile: [[r, z], ...] for any other. Magnets of an axial gap: pattern axial_array.
 # 3. analysis_check, then analysis_start with meshOnly true. A finished Gmsh mesh takes msh: models/NAME.msh instead of cad and
 # parts (see config_reference, document 3d, section Whole 3D models).
+# Without a rotor (an actuator, a solenoid, parts that stand still) leave out rotor and sliding_surface; parts that move
+# along a line then take transient.slides with kind linear (section Models without a rotor).
+# A machine that repeats round the axis is solved faster as one sector: mesh_3d.sector (section Sectors of whole models).
 dimension: 3
 ${common}mesh_3d:
   cad: models/motor.step

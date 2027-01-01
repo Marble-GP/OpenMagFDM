@@ -130,6 +130,12 @@ static YAML::Node mergeMaterialPreset(const YAML::Node& preset_props,
     return merged;
 }
 
+YAML::Node MagneticFieldAnalyzer::withMaterialPreset(const YAML::Node& material) const {
+    if (!material.IsMap() || !material["preset"]) return material;
+    const auto it = material_presets.find(material["preset"].as<std::string>());
+    return it == material_presets.end() ? material : mergeMaterialPreset(it->second, material);
+}
+
 MagneticFieldAnalyzer::MagneticFieldAnalyzer(const std::string& config_path,
                                              const std::string& image_path) {
     loadConfig(config_path);
@@ -1134,7 +1140,7 @@ void MagneticFieldAnalyzer::finalizeSlideRotationForResolution() {
     // theta-pixel shift now that the polar mesh (dtheta, ntheta) is known.
     // Doing the conversion once here (after setupPolarSystem) means every
     // downstream consumer keeps reading pixels_per_step and stays mutually
-    // consistent (image slide, computeMagnetizationGrids rotor_angle, warm-start
+    // consistent (image slide, slide_shift_map of the magnets, warm-start
     // permutation), while the PHYSICAL rotation per step is resolution-independent:
     // the same angle maps to proportionally more theta-cells on a finer mesh, so
     // downsampled / multi-fidelity transient runs represent the same rotation.
@@ -1893,19 +1899,34 @@ void MagneticFieldAnalyzer::setupMaterialProperties() {
                 mc.cx = requireScalarAsDouble(mag["cx"], 0.0, "materials." + name + ".magnetization.cx");
                 mc.cy = requireScalarAsDouble(mag["cy"], 0.0, "materials." + name + ".magnetization.cy");
                 mc.orientation_offset_deg = requireScalarAsDouble(mag["orientation_offset"], 0.0, "materials." + name + ".magnetization.orientation_offset");
-                double orient_rad = mc.orientation_offset_deg * M_PI / 180.0;
-                // Phase J: p = number of poles. Halbach formula needs the
-                // pole-pair count (p/2), so we divide here. p=4 → cos(2θ)
-                // → M completes 2 rotations as θ sweeps 2π → 4 poles.
-                const double p_pair = mc.p / 2.0;
-                std::ostringstream sx, sy;
-                sx << std::setprecision(17) << mc.Hc << "*cos(" << p_pair << "*(atan2(y-(" << mc.cy << "),x-(" << mc.cx << "))-(" << orient_rad << ")))";
-                sy << std::setprecision(17) << mc.Hc << "*sin(" << p_pair << "*(atan2(y-(" << mc.cy << "),x-(" << mc.cx << "))-(" << orient_rad << ")))";
+                if (mc.p < 1) throw std::runtime_error("materials." + name + ".magnetization.p: the number of poles, 1 or more");
+                std::string dir = mag["direction"].as<std::string>("outward");
+                mc.direction_sign = (dir == "inward") ? -1.0 : 1.0;
+                const std::string side = mag["field_side"].as<std::string>("inside");
+                if (side != "inside" && side != "outside")
+                    throw std::runtime_error("materials." + name + ".magnetization.field_side: inside or outside");
+                // M turns by p/2 rounds against the radius over a full turn,
+                // forwards for a field inside the ring, backwards for one
+                // outside. The first pole spans [0, 360/p] deg from
+                // orientation_offset, as in the array patterns: M is radial
+                // at its middle.
+                const double turn = (side == "inside" ? 1.0 : -1.0) * mc.p / 2.0;
+                const double middle = mc.orientation_offset_deg * M_PI / 180.0 + M_PI / mc.p;
+                const double Hc_signed = mc.direction_sign * mc.Hc;
+                std::ostringstream angle, sx, sy;
+                angle << std::setprecision(17) << "((" << 1.0 + turn << ")*atan2(y-(" << mc.cy << "),x-(" << mc.cx << "))-(" << turn * middle << "))";
+                sx << std::setprecision(17) << Hc_signed << "*cos" << angle.str();
+                sy << std::setprecision(17) << Hc_signed << "*sin" << angle.str();
                 mc.Mx_expr = sx.str();
                 mc.My_expr = sy.str();
                 std::cout << "  [" << name << "] magnetization: halbach_continuous p=" << mc.p
-                          << " (poles), orientation_offset=" << mc.orientation_offset_deg
+                          << " (poles), field " << side << " the ring, dir=" << dir
+                          << ", orientation_offset=" << mc.orientation_offset_deg
                           << " deg, Hc=" << mc.Hc << " A/m" << std::endl;
+                if (!mag["field_side"])
+                    std::cout << "  [" << name << "] NOTE: field_side is not given, so the field is inside the ring; "
+                                 "give field_side: outside for an inner rotor. Since version 2.1.0 the field has "
+                                 "p poles (before: p - 2)." << std::endl;
             } else if (mc.pattern == "radial") {
                 // Radial magnetization: M points outward (direction=outward,
                 // default) or inward (direction=inward) along r̂ from
@@ -2077,69 +2098,27 @@ void MagneticFieldAnalyzer::setupMaterialProperties() {
 // Permanent magnet magnetization model
 // ============================================================================
 
-void MagneticFieldAnalyzer::computeMagnetizationGrids(int step) {
+void MagneticFieldAnalyzer::computeMagnetizationGrids() {
     // Builds Mx_map, My_map from per-material MagnetizationConfig, then calls curl.
     //
-    // For parallel/halbach_continuous/custom patterns: uses tinyexpr compile-once/
-    // eval-many with variables x, y, r, theta bound to pointers.
-    //
-    // For polar_anisotropy: uses 2p wire-current superposition model where
-    // wires at radius R_pc create a p-pole field whose direction defines the
-    // easy axis of magnetization.
-    //
-    // Phase AA: when transient sliding rotates the rotor in theta, the
-    // magnetisation pattern must rotate WITH the rotor (the magnet domains
-    // are physically glued to the iron core and rotate as a rigid body).
-    // The pre-AA code computed the pattern from the absolute lab-frame
-    // theta of each cell, which is equivalent to "the pole boundaries are
-    // welded to the lab frame and the rotor iron passes through them" --
-    // every time a magnet crossed a lab-frame pole boundary, its M flipped.
-    // For a 4-pole rotor sliding 90° per pole pitch, this manufactured a
-    // spurious 6-step periodic discontinuity in the no-load flux linkages
-    // (see the user-supplied ISEEJ-D plot — Phi_C swung by ±2e-2 Wb/m on
-    // every pole crossing while a balanced 3-phase signal should have
-    // had zero mean and equal amplitudes 120° apart).
-    //
-    // Fix: compute the rotor's cumulative angular displacement from the
-    // slide config, then evaluate the pattern in the ROTOR frame
-    // (theta_rotor = theta_lab - rotor_angle - orient) and rotate the
-    // resulting magnetisation vector BACK into the lab frame
-    // (angle_mid_lab = angle_mid_rotor + rotor_angle). This is
-    // mathematically identical to "slide M alongside the image and rotate
-    // each vector by Δθ per step", but avoids any cumulative slide-drift
-    // and naturally handles multi-region slides + antiperiodic seams.
-    //
-    // rotor_angle = 0 at step 0 (and whenever sliding is disabled), so
-    // the static / single-shot path is unchanged.
-    double rotor_angle = 0.0;
-    if (step > 0 && transient_config.enable_sliding && coordinate_system == "polar") {
-        for (const auto& slide : transient_config.slides) {
-            if (slide.kind == "rectangle") continue;
-            const bool is_theta_slide =
-                (r_orientation == "horizontal" && slide.direction == "vertical") ||
-                (r_orientation == "vertical"   && slide.direction == "horizontal");
-            if (is_theta_slide) {
-                rotor_angle += static_cast<double>(step)
-                             * static_cast<double>(slide.pixels_per_step)
-                             * dtheta;
-            }
-        }
-    }
+    // A pattern describes the magnets where they are in the first step. The
+    // slides carry them along as rigid bodies: each pixel takes the
+    // magnetisation of the place its content came from (slide_shift_map),
+    // turned by the angle that the content has turned about the origin of a
+    // polar model. So magnets outside a slide stay as they are, and every
+    // pattern moves with its magnet. Content that came round through an
+    // anti-periodic side is the neighbouring, reversed copy.
+    const bool is_polar = (coordinate_system == "polar");
+    const bool theta_on_rows = (r_orientation == "horizontal");  // polar: rows are theta, columns r
+    const int H = image.rows, W = image.cols;                    // the grids have the shape of the image
 
-    bool is_polar = (coordinate_system == "polar");
-
-    if (is_polar) {
-        int rows = (r_orientation == "horizontal") ? ntheta : nr;
-        int cols = (r_orientation == "horizontal") ? nr : ntheta;
-        Mx_map = Eigen::MatrixXd::Zero(rows, cols);
-        My_map = Eigen::MatrixXd::Zero(rows, cols);
-    } else {
-        Mx_map = Eigen::MatrixXd::Zero(ny, nx);
-        My_map = Eigen::MatrixXd::Zero(ny, nx);
-    }
+    Mx_map = Eigen::MatrixXd::Zero(H, W);
+    My_map = Eigen::MatrixXd::Zero(H, W);
 
     cv::Mat image_flipped;
     cv::flip(image, image_flipped, 0);
+
+    const SlideOrigins origins = slideOrigins();
 
     for (const auto& [mat_name, mc] : material_magnetization) {
         if (!mc.enabled || mc.Hc == 0.0) continue;
@@ -2161,196 +2140,114 @@ void MagneticFieldAnalyzer::computeMagnetizationGrids(int step) {
         }
         if (holder != mat_name) continue;
 
-        const bool is_array_pattern = (mc.pattern == "radial_array" || mc.pattern == "parallel_array");
-        if (mc.pattern == "polar_anisotropy" || is_array_pattern) {
-            // Dedicated loop for polar_anisotropy (Phase D.7) and the two
-            // Phase E.4 array patterns. They all need per-cell pole-sector
-            // bookkeeping that doesn't fit the tinyexpr fast path.
-            int grid_rows = is_polar ? (int)Mx_map.rows() : ny;
-            int grid_cols = is_polar ? (int)Mx_map.cols() : nx;
-            const double orient_rad = mc.orientation_offset_deg * M_PI / 180.0;
+        const double orient_rad = mc.orientation_offset_deg * M_PI / 180.0;
+        const bool is_anisotropy = mc.pattern == "polar_anisotropy";
+        const bool is_array = mc.pattern == "radial_array" || mc.pattern == "parallel_array";
 
-            for (int j = 0; j < grid_rows; j++) {
-                for (int i = 0; i < grid_cols; i++) {
-                    // Check pixel match
-                    int img_i, img_j;
-                    if (is_polar) {
-                        if (r_orientation == "horizontal") { img_i = i; img_j = j; }
-                        else { img_i = i; img_j = j; } // Mx_map has the image shape
-                    } else {
-                        img_i = i; img_j = j;
-                    }
-                    cv::Vec3b pixel = image_flipped.at<cv::Vec3b>(img_j, img_i);
-                    if (pixel != rgb) continue;
-
-                    // Physical coordinates of this cell
-                    double x_phys, y_phys;
-                    if (is_polar) {
-                        int i_r   = (r_orientation == "horizontal") ? i : j;
-                        int j_theta = (r_orientation == "horizontal") ? j : i;
-                        double r_phys = r_start + i_r * dr;
-                        double theta_phys = j_theta * dtheta + theta_offset;  // v1.6 DD: global angle
-                        x_phys = r_phys * std::cos(theta_phys);
-                        y_phys = r_phys * std::sin(theta_phys);
-                    } else {
-                        x_phys = i * dx;
-                        y_phys = j * dy;
-                    }
-
-                    if (mc.pattern == "polar_anisotropy") {
-                        // Phase J: superpose field of p wire currents at
-                        // R_pc, one per pole. Adjacent currents alternate
-                        // sign for the NS layout. theta_k = 2π·k/p.
-                        //
-                        // Phase AA: the virtual wire sources are anchored
-                        // to the rotor, so their lab-frame angular
-                        // positions advance by rotor_angle as the rotor
-                        // turns. Adding rotor_angle to theta_k rotates
-                        // the whole pole pattern with the slide.
-                        double Bx_sum = 0.0, By_sum = 0.0;
-                        for (int k = 0; k < mc.p; k++) {
-                            double theta_k = 2.0 * M_PI * k / mc.p + orient_rad + rotor_angle;
-                            double sign = (k % 2 == 0) ? 1.0 : -1.0;
-                            double dx_w = x_phys - mc.cx - mc.R_pc * std::cos(theta_k);
-                            double dy_w = y_phys - mc.cy - mc.R_pc * std::sin(theta_k);
-                            double r2 = dx_w * dx_w + dy_w * dy_w;
-                            if (r2 < 1e-20) continue;
-                            // μ₀I/2π factor omitted — only direction matters
-                            Bx_sum += sign * (-dy_w) / r2;
-                            By_sum += sign * ( dx_w) / r2;
-                        }
-                        double B_norm = std::sqrt(Bx_sum * Bx_sum + By_sum * By_sum);
-                        Mx_map(j, i) = mc.Hc * Bx_sum / (B_norm + 1e-20);
-                        My_map(j, i) = mc.Hc * By_sum / (B_norm + 1e-20);
-                    } else {
-                        // Phase E.4 / Phase J: radial_array / parallel_array.
-                        // Determine pole sector index k (0 .. p-1) and apply
-                        // alternating sign + per-pole direction.
-                        //
-                        // Phase AA: subtract rotor_angle before determining
-                        // pole_k so the magnet's identity (which pole it
-                        // is on the rotor) is preserved across slides --
-                        // i.e. pole_k is computed in the ROTOR frame, not
-                        // the lab frame. For parallel_array the direction
-                        // we emit (angle_mid) then needs rotor_angle
-                        // added back so the vector is expressed in the
-                        // lab frame Mx/My grid. radial_array's "outward
-                        // radial" direction is intrinsically lab-frame
-                        // (defined by where the pixel is right now), so
-                        // theta_local stays untouched.
-                        double theta_pos = std::atan2(y_phys - mc.cy, x_phys - mc.cx) - orient_rad - rotor_angle;
-                        double twopi = 2.0 * M_PI;
-                        theta_pos = std::fmod(theta_pos, twopi);
-                        if (theta_pos < 0.0) theta_pos += twopi;
-                        double pole_span = twopi / mc.p;     // 2π / p
-                        int k_pole = (int)std::floor(theta_pos / pole_span);
-                        if (k_pole < 0) k_pole = 0;
-                        if (k_pole >= mc.p) k_pole = mc.p - 1;
-                        double sign = ((k_pole % 2) == 0) ? mc.direction_sign : -mc.direction_sign;
-                        if (mc.pattern == "radial_array") {
-                            double theta_local = std::atan2(y_phys - mc.cy, x_phys - mc.cx);
-                            Mx_map(j, i) = sign * mc.Hc * std::cos(theta_local);
-                            My_map(j, i) = sign * mc.Hc * std::sin(theta_local);
-                        } else {  // parallel_array
-                            double angle_mid = (k_pole + 0.5) * pole_span + orient_rad + rotor_angle
-                                             + mc.angle_deg * M_PI / 180.0;
-                            Mx_map(j, i) = sign * mc.Hc * std::cos(angle_mid);
-                            My_map(j, i) = sign * mc.Hc * std::sin(angle_mid);
-                        }
-                    }
-                }
+        // The other patterns (parallel, radial, halbach_continuous, custom, ...)
+        // are expressions: compiled once, evaluated for every pixel.
+        double x_val = 0.0, y_val = 0.0, r_val = 0.0, theta_val = 0.0;
+        const double mu0_phys = MU_0;  // Predefined constant for magnetization expressions
+        te_parser px, py;
+        if (!is_anisotropy && !is_array) {
+            for (te_parser* parser : {&px, &py}) {
+                parser->add_variable_or_function({"x",     &x_val});
+                parser->add_variable_or_function({"y",     &y_val});
+                parser->add_variable_or_function({"r",     &r_val});
+                parser->add_variable_or_function({"theta", &theta_val});
+                parser->add_variable_or_function({"mu0",   &mu0_phys});
             }
-        } else {
-            // tinyexpr compile-once/eval-many for parallel / halbach / custom
-            double x_val = 0.0, y_val = 0.0, r_val = 0.0, theta_val = 0.0;
-            const double mu0_phys = MU_0;  // Predefined constant for magnetization expressions
-
-            te_parser px, py;
-            px.add_variable_or_function({"x",     &x_val});
-            px.add_variable_or_function({"y",     &y_val});
-            px.add_variable_or_function({"r",     &r_val});
-            px.add_variable_or_function({"theta", &theta_val});
-            px.add_variable_or_function({"mu0",   &mu0_phys});
-            py.add_variable_or_function({"x",     &x_val});
-            py.add_variable_or_function({"y",     &y_val});
-            py.add_variable_or_function({"r",     &r_val});
-            py.add_variable_or_function({"theta", &theta_val});
-            py.add_variable_or_function({"mu0",   &mu0_phys});
-
             if (!px.compile(mc.Mx_expr)) {
                 throw std::runtime_error("Failed to compile Mx_expr for material '" + mat_name + "': " + mc.Mx_expr);
             }
             if (!py.compile(mc.My_expr)) {
                 throw std::runtime_error("Failed to compile My_expr for material '" + mat_name + "': " + mc.My_expr);
             }
+        }
 
-            int grid_rows = is_polar ? (int)Mx_map.rows() : ny;
-            int grid_cols = is_polar ? (int)Mx_map.cols() : nx;
-
-            for (int j = 0; j < grid_rows; j++) {
-                for (int i = 0; i < grid_cols; i++) {
-                    int img_i, img_j;
-                    if (is_polar) {
-                        if (r_orientation == "horizontal") { img_i = i; img_j = j; }
-                        else { img_i = i; img_j = j; } // Mx_map has the image shape
-                    } else {
-                        img_i = i; img_j = j;
-                    }
-                    cv::Vec3b pixel = image_flipped.at<cv::Vec3b>(img_j, img_i);
-                    if (pixel != rgb) continue;
-
-                    // Physical coordinates
-                    if (is_polar) {
-                        int i_r   = (r_orientation == "horizontal") ? i : j;
-                        int j_th  = (r_orientation == "horizontal") ? j : i;
-                        r_val     = r_start + i_r * dr;
-                        theta_val = j_th * dtheta;
-                        x_val     = r_val * std::cos(theta_val);
-                        y_val     = r_val * std::sin(theta_val);
-                    } else {
-                        x_val     = i * dx;
-                        y_val     = j * dy;
-                        r_val     = std::sqrt(x_val * x_val + y_val * y_val);
-                        theta_val = std::atan2(y_val, x_val);
-                    }
-
-                    Mx_map(j, i) = px.evaluate();
-                    My_map(j, i) = py.evaluate();
+        // The pattern at (x_val, y_val), also given as (r_val, theta_val).
+        auto pattern = [&](double& mx, double& my) {
+            if (is_anisotropy) {
+                // Phase J: superpose the field of p wire currents at R_pc,
+                // one per pole at theta_k = 2π·k/p. Adjacent currents
+                // alternate in sign for the NS layout. Only the direction
+                // of the field matters (μ₀I/2π omitted).
+                double Bx_sum = 0.0, By_sum = 0.0;
+                for (int k = 0; k < mc.p; k++) {
+                    const double theta_k = 2.0 * M_PI * k / mc.p + orient_rad;
+                    const double sign = (k % 2 == 0) ? 1.0 : -1.0;
+                    const double dx_w = x_val - mc.cx - mc.R_pc * std::cos(theta_k);
+                    const double dy_w = y_val - mc.cy - mc.R_pc * std::sin(theta_k);
+                    const double r2 = dx_w * dx_w + dy_w * dy_w;
+                    if (r2 < 1e-20) continue;
+                    Bx_sum += sign * (-dy_w) / r2;
+                    By_sum += sign * ( dx_w) / r2;
                 }
+                const double B_norm = std::sqrt(Bx_sum * Bx_sum + By_sum * By_sum);
+                mx = mc.Hc * Bx_sum / (B_norm + 1e-20);
+                my = mc.Hc * By_sum / (B_norm + 1e-20);
+            } else if (is_array) {
+                // Phase E.4 / Phase J: the pole sector k (0 .. p-1) gives
+                // the alternating sign, and for parallel_array the direction.
+                const double twopi = 2.0 * M_PI;
+                const double theta_local = std::atan2(y_val - mc.cy, x_val - mc.cx);
+                double theta_pos = std::fmod(theta_local - orient_rad, twopi);
+                if (theta_pos < 0.0) theta_pos += twopi;
+                const double pole_span = twopi / mc.p;
+                const int k_pole = std::min(mc.p - 1, std::max(0, (int)std::floor(theta_pos / pole_span)));
+                const double sign = ((k_pole % 2) == 0) ? mc.direction_sign : -mc.direction_sign;
+                const double angle = mc.pattern == "radial_array"
+                    ? theta_local
+                    : (k_pole + 0.5) * pole_span + orient_rad + mc.angle_deg * M_PI / 180.0;
+                mx = sign * mc.Hc * std::cos(angle);
+                my = sign * mc.Hc * std::sin(angle);
+            } else {
+                mx = px.evaluate();
+                my = py.evaluate();
+            }
+        };
+
+        int turned = 0;                    // theta cells of cos_turn, sin_turn
+        double cos_turn = 1.0, sin_turn = 0.0;
+        for (int j = 0; j < H; j++) {
+            for (int i = 0; i < W; i++) {
+                if (image_flipped.at<cv::Vec3b>(j, i) != rgb) continue;
+
+                // The grid point (j0, i0) where the content was in the first step.
+                int j0 = j, i0 = i;
+                const bool reversed = origins.find(j, i, j0, i0);
+
+                if (is_polar) {
+                    r_val     = r_start + (theta_on_rows ? i0 : j0) * dr;
+                    theta_val = (theta_on_rows ? j0 : i0) * dtheta + theta_offset;
+                    x_val     = r_val * std::cos(theta_val);
+                    y_val     = r_val * std::sin(theta_val);
+                } else {
+                    x_val     = i0 * dx;
+                    y_val     = j0 * dy;
+                    r_val     = std::sqrt(x_val * x_val + y_val * y_val);
+                    theta_val = std::atan2(y_val, x_val);
+                }
+                double mx = 0.0, my = 0.0;
+                pattern(mx, my);
+
+                const int turn = !is_polar ? 0 : theta_on_rows ? j - j0 : i - i0;
+                if (turn != 0) {
+                    if (turn != turned) {
+                        turned = turn;
+                        cos_turn = std::cos(turn * dtheta);
+                        sin_turn = std::sin(turn * dtheta);
+                    }
+                    const double mx0 = mx;
+                    mx = cos_turn * mx0 - sin_turn * my;
+                    my = sin_turn * mx0 + cos_turn * my;
+                }
+                Mx_map(j, i) = reversed ? -mx : mx;
+                My_map(j, i) = reversed ? -my : my;
             }
         }
 
         std::cout << "Magnetization computed for '" << mat_name << "' (" << mc.pattern << ")" << std::endl;
-    }
-
-    // Phase B.5: apply the antiperiodic-wrap sign tracker to the
-    // magnetisation vector. A magnet that has crossed an antiperiodic
-    // seam reverses its M direction, so both Mx and My flip sign.
-    // Jz_mag = curl(M) is computed AFTER this flip so the curl picks up
-    // the correct (negated) magnetisation gradient automatically.
-    if (!slide_sign_map.empty()
-        && slide_sign_map.rows == image.rows
-        && slide_sign_map.cols == image.cols) {
-        const int H = image.rows;
-        const int grid_rows = static_cast<int>(Mx_map.rows());
-        const int grid_cols = static_cast<int>(Mx_map.cols());
-        for (int j = 0; j < grid_rows; j++) {
-            for (int i = 0; i < grid_cols; i++) {
-                int img_i, img_j;
-                if (is_polar) {
-                    if (r_orientation == "horizontal") { img_i = i; img_j = j; }
-                    else                                { img_i = i; img_j = j; } // Mx_map has the image shape
-                } else {
-                    img_i = i; img_j = j;
-                }
-                if (img_j < 0 || img_j >= H || img_i < 0 || img_i >= image.cols) continue;
-                const schar sgn = slide_sign_map.at<schar>(H - 1 - img_j, img_i);
-                if (sgn < 0) {
-                    Mx_map(j, i) = -Mx_map(j, i);
-                    My_map(j, i) = -My_map(j, i);
-                }
-            }
-        }
     }
 
     // Compute equivalent magnetization current Jz_mag = curl(M)
@@ -12460,21 +12357,10 @@ void MagneticFieldAnalyzer::setupMaterialPropertiesForStep(int step) {
         full_matrix_cache_valid = false;
     }
 
-    // Recompute magnetization grids (Mx_map, My_map, Jz_mag_map) for this step.
-    // Required for transient/sliding cases where material positions change.
-    // The slide_sign_map antiperiodic flip is propagated into magnetisation
-    // inside computeMagnetizationGrids().
-    //
-    // Phase AA: pass the step index so computeMagnetizationGrids can
-    // accumulate the rotor's slide-driven angular displacement and
-    // rotate the pattern with the rotor (parallel_array / radial_array /
-    // polar_anisotropy). Without this the magnetisation is recomputed
-    // from absolute lab-frame theta and gets period-of-pole-pitch
-    // discontinuities every time the rotor crosses a pole boundary,
-    // visible as a non-balanced 3-phase flux linkage with spurious
-    // 6-step spikes in a 4-pole / 24-step rotation.
+    // Recompute magnetization grids (Mx_map, My_map, Jz_mag_map) for this step:
+    // the slides carry the magnets, with their magnetisation, along.
     if (!material_magnetization.empty()) {
-        computeMagnetizationGrids(step);
+        computeMagnetizationGrids();
     }
 
 }
@@ -12562,6 +12448,28 @@ void MagneticFieldAnalyzer::slideImageRegion() {
     if (slide_sign_map.empty()) {
         slide_sign_map = cv::Mat(image.rows, image.cols, CV_8S, cv::Scalar(1));
     }
+    if (slide_shift_map.empty() && (!material_magnetization.empty() || iron_loss_grid_)) {
+        slide_shift_map = cv::Mat(image.rows, image.cols, CV_32SC2, cv::Scalar(0, 0));
+    }
+    // Carries slide_shift_map along with a band whose content moves by `move`
+    // pixels along the image columns or rows, and adds the move. Vacated
+    // pixels start anew at 0.
+    auto carryShifts = [&](const cv::Rect& band, bool along_rows, int move, bool wraps) {
+        if (slide_shift_map.empty()) return;
+        cv::Mat part = slide_shift_map(band);
+        const cv::Mat before = part.clone();
+        const int n = along_rows ? part.rows : part.cols;
+        for (int row = 0; row < part.rows; row++) {
+            for (int col = 0; col < part.cols; col++) {
+                int from = (along_rows ? row : col) - move;
+                cv::Vec2i& shift = part.at<cv::Vec2i>(row, col);
+                if (!wraps && (from < 0 || from >= n)) { shift = cv::Vec2i(0, 0); continue; }
+                from = ((from % n) + n) % n;
+                shift = along_rows ? before.at<cv::Vec2i>(from, col) : before.at<cv::Vec2i>(row, from);
+                shift[along_rows ? 1 : 0] += move;
+            }
+        }
+    };
     // Phase B.6: per-rectangle cumulative-displacement state, lazy-init.
     if (rect_slide_states.size() != transient_config.slides.size()) {
         rect_slide_states.assign(transient_config.slides.size(), RectSlideState{});
@@ -12573,12 +12481,13 @@ void MagneticFieldAnalyzer::slideImageRegion() {
     // what each rectangle sees, only the order of pastes does. Band
     // slides keep their pre-B.6 in-place semantics (they don't share
     // the snapshot path).
-    cv::Mat rect_src_image, rect_src_sign;
+    cv::Mat rect_src_image, rect_src_sign, rect_src_shift;
     bool snapshot_taken = false;
     auto ensure_snapshot = [&]() {
         if (snapshot_taken) return;
         rect_src_image = image.clone();
         rect_src_sign  = slide_sign_map.clone();
+        rect_src_shift = slide_shift_map.clone();
         snapshot_taken = true;
     };
 
@@ -12623,7 +12532,7 @@ void MagneticFieldAnalyzer::slideImageRegion() {
             // independent of the order of pastes; fill the source on the
             // LIVE image (idempotent), then paste at the new offset on
             // the LIVE image (later rectangles overlay earlier ones).
-            cv::Mat content_img, content_sign;
+            cv::Mat content_img, content_sign, content_shift;
             int content_offset_x = 0, content_offset_y = 0;
             if (src_xE > src_x && src_yE > src_y) {
                 const cv::Rect src_rect(src_x, src_y, src_xE - src_x, src_yE - src_y);
@@ -12633,6 +12542,11 @@ void MagneticFieldAnalyzer::slideImageRegion() {
                 content_offset_y = src_y - ry0;
                 image(src_rect)          = vac_rgb;
                 slide_sign_map(src_rect) = cv::Scalar(1);
+                if (!slide_shift_map.empty()) {
+                    content_shift = rect_src_shift(src_rect).clone();
+                    content_shift += cv::Scalar(new_int_x - st.prev_int_x, new_int_y - st.prev_int_y);
+                    slide_shift_map(src_rect) = cv::Scalar(0, 0);
+                }
             }
             // Advance cumulative offset for the next step.
             st.prev_int_x = new_int_x;
@@ -12658,6 +12572,7 @@ void MagneticFieldAnalyzer::slideImageRegion() {
                                             paste_xE - paste_x, paste_yE - paste_y);
                     content_img(cont_rect).copyTo(image(dst_rect));
                     content_sign(cont_rect).copyTo(slide_sign_map(dst_rect));
+                    if (!content_shift.empty()) content_shift(cont_rect).copyTo(slide_shift_map(dst_rect));
                 }
             }
             continue;  // rectangle case handled; skip the band logic below.
@@ -12677,6 +12592,8 @@ void MagneticFieldAnalyzer::slideImageRegion() {
                 throw std::runtime_error("Invalid slide region for vertical sliding (x range out of bounds) in slide '" + slide.name + "'");
             }
             const int H = image.rows;
+            // shift > 0 moves the content towards smaller row indices.
+            carryShifts(cv::Rect(x_start, 0, x_end - x_start, H), true, -shift, mode != "vacuum");
             for (int col = x_start; col < x_end; col++) {
                 if (mode == "vacuum") {
                     // No wrap: shift content by `shift` rows, vacated band
@@ -12741,6 +12658,7 @@ void MagneticFieldAnalyzer::slideImageRegion() {
                 throw std::runtime_error("Invalid slide region for horizontal sliding (y range out of bounds) in slide '" + slide.name + "'");
             }
             const int W = image.cols;
+            carryShifts(cv::Rect(0, y_start, W, y_end - y_start), false, shift, mode != "vacuum");
             for (int row = y_start; row < y_end; row++) {
                 if (mode == "vacuum") {
                     cv::Mat row_data = image.row(row).clone();
@@ -12824,12 +12742,18 @@ void MagneticFieldAnalyzer::performTransientAnalysis(const std::string& output_d
         return;
     }
 
+    // The chunks of a sweep record into the iron loss of the instance that
+    // dispatches them, which writes it at the end.
+    const bool whole_sweep = transient_step_end_ < 0;
+    if (whole_sweep) beginIronLoss();
+
     // Chunked sweep parallelism: split the step range into contiguous chunks
     // run by concurrent analyzer instances. Dispatch only when this instance
     // has no explicit chunk range yet (workers and the owner's own chunk have
     // transient_step_end_ >= 0 and fall through to the loop below).
-    if (transient_config.parallel_chunks > 1 && transient_step_end_ < 0) {
+    if (transient_config.parallel_chunks > 1 && whole_sweep) {
         runTransientChunks(output_dir);
+        finishIronLoss(output_dir);
         return;
     }
 
@@ -13710,6 +13634,7 @@ void MagneticFieldAnalyzer::performTransientAnalysis(const std::string& output_d
         // 3.1. Calculate total magnetic energy (reuses calculated field from step)
         double total_energy = calculateTotalMagneticEnergy(step);
         std::cout << "Step " << step+1 << " Total Magnetic Energy: " << total_energy << " J/m" << std::endl;
+        recordIronLoss(step);
 
         // <<PROFILING_TIMER_BEGIN>>
         prof_d_energy = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -13838,6 +13763,7 @@ void MagneticFieldAnalyzer::performTransientAnalysis(const std::string& output_d
     // Export flux linkage results to CSV (if any paths were defined).
     // Chunk workers skip it (chunk-local history; the dispatcher merges).
     if (!transient_chunk_worker_) exportFluxLinkageCSV(output_dir);
+    if (whole_sweep) finishIronLoss(output_dir);
 }
 
 // Chunked sweep parallelism (transient.parallel_chunks = K > 1): split the
@@ -13878,6 +13804,7 @@ void MagneticFieldAnalyzer::runTransientChunks(const std::string& output_dir) {
         auto w = std::make_unique<MagneticFieldAnalyzer>(config_path, image_path_);
         w->setTransientChunkRange(bounds[k], bounds[k + 1], /*is_worker=*/true);
         w->setQuietSolver(true);   // concurrent NK/AMGCL prints would garble the log
+        w->setIronLossGrid(iron_loss_grid_);
         workers.push_back(std::move(w));
     }
     setTransientChunkRange(bounds[0], bounds[1], /*is_worker=*/false);

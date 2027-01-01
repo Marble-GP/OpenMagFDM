@@ -19,6 +19,9 @@
   ja: [磁石の着磁パターンには何がありますか?, 'parallel、parallel_array、halbach_continuous、polar_anisotropy、custom などです。magnetization の pattern に書きます。']
   en: [Which magnetisation patterns are there?, 'parallel, parallel_array, halbach_continuous, polar_anisotropy, custom and others, given as pattern in magnetization.']
 - section: CONFIGURATION / Materials, presets and magnetisation
+  ja: [halbach_continuous の p と field_side の意味は?, 'p は磁界の極数、field_side は磁界が出る側です。内側ロータには field_side: outside、外側ロータや内径側の磁界には inside(既定)を使います。反対側にはほとんど磁界が出ません。']
+  en: [What do p and field_side mean for halbach_continuous?, 'p is the number of poles of the field and field_side the side of the ring it is on: outside for an inner rotor, inside (default) for an outer rotor or a bore. The other side has next to no field.']
+- section: CONFIGURATION / Materials, presets and magnetisation
   ja: [飽和する鉄心(B-H カーブ)はどう定義しますか?, 材料かプリセットに B-H の表または式を書くか、H に依存する mu_r を書き、nonlinear_solver を有効にします。]
   en: [How do I define saturating iron with a B-H curve?, 'Give the material or its preset a B-H table or formula, or an H-dependent mu_r, and enable nonlinear_solver.']
 - section: CONFIGURATION / Materials, presets and magnetisation
@@ -34,21 +37,36 @@
   ja: [回転子を回す過渡解析はどう設定しますか?, 'transient の enabled と enable_sliding を true、total_steps にステップ数を書き、slides に kind: band の帯と 1 ステップの移動量(極座標では angle_deg)を書きます。']
   en: [How do I set up a transient run with a turning rotor?, 'Set enabled and enable_sliding of transient to true, give total_steps, and describe a slide of kind band with its movement per step (angle_deg in polar coordinates).']
 - section: CONFIGURATION / Transient motion
+  ja: [回転子を回すと、磁石の磁化の向きも一緒に回りますか?, 'はい。pattern は最初のステップの磁石を表し、磁石と一緒に動いて回ります。滑りの帯の外にある磁石はそのままです。']
+  en: [Does the magnetisation turn with the rotor?, 'Yes. The pattern describes the magnets in the first step, and moves and turns with them. Magnets outside the slides stay as they are.']
+- section: CONFIGURATION / Transient motion
   ja: [スライドした端からはみ出した部分はどうなりますか?, 'wrap_mode で決まります。auto、periodic、antiperiodic、vacuum(真空で埋める)から選びます。']
   en: [What happens to content that slides out at the edge?, 'wrap_mode decides: auto, periodic, antiperiodic or vacuum.']
+- section: CONFIGURATION / Period and steps of the iron loss
+  ja: [鉄損を求めるとき、過渡解析は何度分・何ステップ回せばよいですか?, 'ちょうど 1 周期分です。固定子は電気角 1 周期、回転子はスロットも同じ位置に戻る 360 / gcd(スロット数, 極対数) 度です。周期の始点と終点を重ねて数えず、60 ステップなら 1 周期を 60 等分します。']
+  en: ['How far and in how many steps must the machine turn for the iron loss?', 'Exactly one period: one electrical period for a stator, 360 / gcd(slots, pole pairs) degrees for a rotor, where the slots lie as before too. The first step of the next period does not belong to it: 60 steps divide the period by 60.']
+- section: CONFIGURATION / Iron loss
+  ja: [電磁鋼板の損失が W/kg で分かっているときは?, 'materials.<名前>.iron_loss に unit: W/kg と density [kg/m3] を書きます。c1、c2、k は周波数の違う 2 本の損失曲線から決められます。B が一定なら、損失 / f は f に対する直線になり、切片が c1 B^k、傾きが c2 B^2 です。']
+  en: ['The loss of my sheet is given in W/kg. How do I enter it?', 'Give unit: W/kg and density [kg/m3] in materials.<name>.iron_loss. Two loss curves at different frequencies give c1, c2 and k: at a constant B, loss / f is a straight line over f that starts at c1 B^k and has the slope c2 B^2.']
+- section: CONFIGURATION / Steps, mesh and harmonics of the iron loss
+  ja: [渦電流損が高い次数の高調波ばかりで大きくなるのはなぜですか?, '画素単位の移動や粗いメッシュが、実際にはない高調波を作るためです。渦電流損は周波数の 2 乗で効きます。IronLoss/harmonics.csv を見て iron_loss.max_harmonic で打ち切り、ステップとメッシュを細かくします。']
+  en: ['Why does the eddy-current loss come mostly from high harmonics?', 'Movement by whole pixels and coarse meshes make harmonics that the real field does not have, and this term grows with the square of the frequency. Look at IronLoss/harmonics.csv, cut them off with iron_loss.max_harmonic, and use finer steps and meshes.']
+- section: CONFIGURATION / Result files of the iron loss
+  ja: [鉄損の結果はどこで見られますか?, '結果フォルダーの IronLoss/ にある iron_loss.csv(材料ごと)、harmonics.csv(次数ごと)、損失密度の分布です。WebUI では Results の「Over one period」と 3D View の「Iron loss」に出ます。2D の値は奥行き 1 m あたりなので、積厚を掛けます。']
+  en: ['Where do I find the iron loss of a result?', 'In IronLoss/ of the result: iron_loss.csv (by material), harmonics.csv (by harmonic) and the map of the density. The WebUI shows them on Results under "Over one period" and in the panel "Iron loss" of the 3D View. 2D values are per metre of depth: multiply them by the stack length.']
 - section: CONFIGURATION / Windows CPU use
   ja: [2D の計算を速くするには何をすればよいですか?, '長い掃引には parallel_chunks: 2~4 が有効です。スレッド数を物理コア数より増やしても、メモリ帯域で頭打ちになり、ほとんど速くなりません。']
   en: [How can I make 2D runs faster?, 'For long sweeps use parallel_chunks 2 to 4. More threads than physical cores hardly help, because memory bandwidth is the limit.']
-- section: CONFIGURATION / Solver engine (FDM or FEM)
+- section: CONFIGURATION / Limits of the FEM
   ja: [FDM と FEM の結果が少し違うのはなぜですか?, 主に場のメッシュによる離散化誤差の違いです。比べるときは両方を細かくしてください。]
   en: [Why do FDM and FEM results differ a little?, 'By their discretisation error, mostly of the field mesh. Refine both for a comparison.']
-- section: CONFIGURATION / Solver engine (FDM or FEM)
+- section: CONFIGURATION / FEM mesh and element size
   ja: [FEM のメッシュを自動で細かくする機能はありますか?, 'solver.fem.refinement の enabled を true にします。max_rounds で回数、force_tolerance で力の変化による停止を決めます。']
   en: [Can the FEM refine its mesh by itself?, 'Yes: set enabled in solver.fem.refinement; max_rounds limits the rounds and force_tolerance stops when the forces settle.']
 - section: CONFIGURATION / Force, flux and output
   ja: [物体にかかる電磁力やトルクを出力するには?, '力を求めたい材料に calc_force: true を書きます。静解析でも過渡解析でも使えます。']
   en: [How do I get the force or torque on a body?, 'Set calc_force: true on its material, in static and transient analyses.']
-- section: CONFIGURATION / Force, flux and output
+- section: CONFIGURATION / Flux linkage
   ja: [コイルの鎖交磁束を出力するには?, 'flux_linkage に name と、往きの材料 material_a、帰りの材料 material_b を書きます。点や経路で指定する形もあります。']
   en: [How do I output the flux linkage of a coil?, 'Add an entry to flux_linkage with name, material_a (go side) and material_b (return side). There is also a point/path form.']
 - section: CONFIGURATION_3D / Running
@@ -78,6 +96,15 @@
 - section: CONFIGURATION_3D / Sliding surface
   ja: [アキシャルギャップや円錐形のギャップのモータも解析できますか?, 'はい。mesh_3d を使います。sliding_surface に、アキシャルギャップなら z、円錐やその他の形なら profile: [[r, z], ...] を書きます。ラジアルギャップは radius です。回転軸は z 軸です。']
   en: [Can I analyse a motor with an axial or a conical air gap?, 'Yes, with mesh_3d: sliding_surface takes z for an axial gap, profile: [[r, z], ...] for a cone or any other shape, and radius for a radial gap. The rotor turns about the z axis.']
+- section: CONFIGURATION_3D / Sectors of whole models
+  ja: [CAD から作る 3D モデルを、1 極分や 1/4 だけにして計算を軽くできますか?, 'はい。mesh_3d.sector に count(1 周の扇形の数)と start_deg を書きます。隣の扇形で磁界が反転する 1 極分なら anti_periodic: true です。CAD と parts は機械全体のままでよく、トルクなどの結果も機械全体の値です。端面がコイルの端巻線を横切っても、電流は反対側の端面へ続きます。反周期では、隣の極のコイルに符号を逆にした jz の材料を付けます。']
+  en: ['Can a 3D model from a CAD file be cut to one pole or a quarter to save time?', 'Yes: mesh_3d.sector with count (sectors per turn) and start_deg; anti_periodic: true for one pole. CAD file and parts stay those of the whole machine, and so do the results. The sides may cut end windings: the current goes on at the other side. When anti-periodic, give the coils one pole on a material with jz of the other sign.']
+- section: CONFIGURATION_3D / Models without a rotor
+  ja: [回転しない装置(アクチュエータや電磁石など)を 3D で解析できますか?, 'はい。mesh_3d で rotor と sliding_surface を書かなければ、部品は静止したままです。部品を直線的に動かすには transient.slides に kind: linear、parts、displacement: [x, y, z] を書きます。力は calc_force、結果は Steps/steps.csv と Forces/forces.csv です。']
+  en: ['Can 3D analyse devices that do not turn, such as actuators and electromagnets?', 'Yes: leave rotor and sliding_surface out of mesh_3d and the parts stand still. Parts that move along a line take transient.slides with kind: linear, parts and displacement: [x, y, z]. calc_force gives the force; the results are in Steps/steps.csv and Forces/forces.csv.']
+- section: CONFIGURATION_3D / Models without a rotor
+  ja: [3D の静止モデルや直線運動のモデルで、対称面を使って一部だけを解くには?, 'mesh_3d.air の x0、y0、z0 などを対称面の位置に置きます。面は何も書かなければ磁束が平行、mesh_3d.natural に書いた面は磁束が垂直です。力とエネルギーは解いた部分の値なので、分割の数だけ掛けます。']
+  en: ['How do I use symmetry planes in a 3D model without a rotor?', 'Put the sides of mesh_3d.air (x0, y0, z0, ...) on the planes. The flux is parallel to a side unless mesh_3d.natural lists it: then it is normal to it. Forces and energies are those of the part modelled; multiply them by the number of parts.']
 - section: CONFIGURATION_3D / Air-gap band and section mesh
   ja: [gap_band とは何で、どこに置きますか?, '回転子を回すための、規則正しいメッシュの帯です。r_inner と r_outer を空隙の中に置きます。帯は空気だけを覆えます。']
   en: [What is gap_band and where does it go?, 'A structured band of mesh in which the rotor turns. r_inner and r_outer lie inside the air gap; it may cover only air.']
@@ -88,8 +115,8 @@
   ja: [3D で三相の電流を回転に合わせて変えるには?, 'jz に式を書きます。例(2 極対): "$Je*cos(2*$rotor_angle + $te0)"。係数は極対数、Je と te0 は variables で定義します。$rotor_angle はそのステップの回転角 [rad] です。']
   en: [How do the phase currents follow the rotor in 3D?, 'Write jz as an expression such as "$Je*cos(2*$rotor_angle + $te0)" for 2 pole pairs, with Je and te0 defined in variables; $rotor_angle is the rotor angle of the step [rad].']
 - section: CONFIGURATION_3D / Forces
-  ja: [3D の力の結果にある _other とは何ですか?, 'calc_force のない材料、端部リング、境界にかかる力の合計です。1 ステップのすべての行を足すと 0 になります。']
-  en: [What is _other in the 3D forces?, 'The sum over the materials without calc_force, the end rings and the boundary. All rows of a step add up to zero.']
+  ja: [3D の力の結果にある _other とは何ですか?, 'calc_force のない材料、端部リング、境界にかかる力の合計です。1 ステップのすべての行を足すと 0 になります。WebUI の 3D View では Everything else と表示されます。']
+  en: [What is _other in the 3D forces?, 'The sum over the materials without calc_force, the end rings and the boundary. All rows of a step add up to zero. The 3D View of the WebUI calls it Everything else.']
 - section: CONFIGURATION_3D / Rotor steps
   ja: [3D で回転子を回す角度に制限はありますか?, '1 ステップの角度と初期角度は、空隙の帯の 1 目盛り(360 / sectors 度)の整数倍にします。']
   en: [Is the rotor's step angle in 3D restricted?, 'The turn per step and the initial angle must be whole band steps (360 / sectors degrees).']
@@ -97,8 +124,8 @@
   ja: [3D の非線形計算が収束しないときは?, 'solver_3d.newton の max_iterations を増やします。warm_start が有効なら、収束しないステップは step_splits の回数まで分割して解き直されます。']
   en: [What helps when a nonlinear 3D step does not converge?, 'Raise max_iterations in solver_3d.newton. With warm_start such a step is solved again in substeps, up to step_splits halvings.']
 - section: CONFIGURATION_3D / Results folder
-  ja: [3D の結果フォルダーには何が入りますか?, 'fem_report.json(要約と警告)、Torque/、Forces/、FluxLinkage/ の CSV、Fields/ の .vtu(磁界)、Mesh/ です。.vtu は ParaView でも開けます。']
-  en: [What is in the folder of a 3D result?, 'fem_report.json (summary and warnings), CSV files in Torque/, Forces/ and FluxLinkage/, the fields as .vtu in Fields/, and Mesh/. ParaView opens .vtu files.']
+  ja: [3D の結果フォルダーには何が入りますか?, 'fem_report.json(要約と警告)、Torque/、Forces/、FluxLinkage/、IronLoss/ の CSV、Fields/ の .vtu(磁界)、Mesh/ です。.vtu は ParaView でも開けます。']
+  en: [What is in the folder of a 3D result?, 'fem_report.json (summary and warnings), CSV files in Torque/, Forces/, FluxLinkage/ and IronLoss/, the fields as .vtu in Fields/, and Mesh/. ParaView opens .vtu files.']
 - section: OPERATIONS / Installation and startup
   ja: [インストールに必要な環境は?, 'Windows 版ソルバーは AVX2 対応の CPU、Linux 版は x86_64 が必要です。配布版の WebUI は Node を内蔵しています。ソースから動かす場合は Node.js 24.22.1 を使います。']
   en: [What are the system requirements?, 'AVX2 for the Windows solver, x86_64 on Linux. The packaged WebUI embeds Node; from source use Node.js 24.22.1.']

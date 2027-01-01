@@ -308,7 +308,7 @@
     "materials": {
       "description": "Material definitions (any material name is allowed)",
       "acceptsAnyChild": true,
-      "childrenProperties": ["rgb", "mu_r", "B-H", "bh_type", "jz", "calc_force", "anti_aliasing", "preset", "magnetization", "fem_max_spacing"],
+      "childrenProperties": ["rgb", "mu_r", "B-H", "bh_type", "jz", "calc_force", "anti_aliasing", "preset", "magnetization", "iron_loss", "fem_max_spacing"],
       "example": "materials:\n  air:\n    rgb: [255, 255, 255]\n    mu_r: 1.0\n    jz: 0.0\n  iron:\n    rgb: [128, 128, 128]\n    mu_r: 1000.0\n    jz: 0.0\n    calc_force: true"
     },
     "rgb": {
@@ -356,7 +356,7 @@
     "material_presets": {
       "description": "User-defined material presets for reuse. Define B-H curves or formulas once, reference by name",
       "acceptsAnyChild": true,
-      "childrenProperties": ["mu_r", "B-H", "bh_type"],
+      "childrenProperties": ["mu_r", "B-H", "bh_type", "iron_loss"],
       "example": "material_presets:\n  my_steel:\n    mu_r: [[0, 100, 500], [5000, 4500, 3000]]\n  my_bh:\n    B-H: [[0, 100, 500, 2000], [0, 0.3, 1.0, 1.5]]"
     },
     "flux_linkage": {
@@ -398,6 +398,11 @@
       "description": "v1.6.1 transient analysis. Prefer slides: for motion; legacy single-slide keys remain compatible. Decimal/exponent band bounds are physical metres, integer bounds are pixel indices. Cartesian supports multiple slides; polar currently applies slides[0].",
       "children": ["enabled", "enable_sliding", "total_steps", "parallel_chunks", "slides", "export_fields", "slide_direction", "slide_region_start", "slide_region_end", "slide_pixels_per_step", "slide_angle_deg", "slide_angle_rad"],
       "example": "transient:\n  enabled: true\n  total_steps: 100\n  parallel_chunks: 3\n  enable_sliding: true\n  slides:\n    - name: rotor\n      direction: vertical\n      region_start: 0.05\n      region_end: 0.09\n      angle_deg: 0.25\n      pixels_per_step: 1\n      wrap_mode: auto"
+    },
+    "iron_loss": {
+      "description": "Iron loss after a transient analysis over one period of the field, from the harmonics of the flux density at every point: c1 f B^k + c2 (f B)^2 per harmonic. At the top of the file the period and its steps; in a material its coefficients c1, c2 and k.",
+      "children": ["period", "steps", "max_harmonic"],
+      "example": "iron_loss:\n  period: \"1/50\"   # [s]\n  steps: 60         # the last 60 steps are the period"
     },
     "slides": {
       "description": "v1.6.1 list of independent band/rectangle slides. Cartesian fully supports multiple entries; polar currently applies slides[0] only and warns about additional entries.",
@@ -669,18 +674,18 @@
     },
     "magnetization": {
       "description": "Permanent magnet magnetization model. Implements equivalent magnetization current Jz_mag=∇×M. Specify Br (preferred) or Hc, then pattern and direction parameters",
-      "children": ["Br", "Hc", "pattern", "angle", "p", "cx", "cy", "R_pc", "orientation_offset", "direction", "Mx", "My"],
+      "children": ["Br", "Hc", "pattern", "angle", "p", "cx", "cy", "R_pc", "orientation_offset", "direction", "field_side", "Mx", "My"],
       "validParents": ["materials"],
       "example": "magnetization:\n  Br: 1.27\n  pattern: parallel\n  angle: 0.0"
     },
     "pattern": {
-      "description": "Magnetization pattern type:\n  parallel — uniform direction (specify angle)\n  radial — outward (or inward via direction) from center (cx, cy)\n  tangential — counter-clockwise (or clockwise via direction) from center (cx, cy)\n  halbach_continuous — continuous Halbach array (p, cx, cy, orientation_offset); M ∝ cos((p/2)·θ)\n  polar_anisotropy — pole-following easy axis from p orientation centres OJ on a pitch circle (p, R_pc, cx, cy, orientation_offset); see Kano 2025 §3.2\n  radial_array — alternating radial-out / radial-in per pole sector (axially-magnetised SPM, p sectors)\n  parallel_array — uniform parallel within each pole sector along the sector mid-axis, alternating per pole (axially-magnetised IPM with rectangular magnets, p sectors)\n  custom — user expression (Mx, My)",
+      "description": "Magnetization pattern type:\n  parallel — uniform direction (specify angle)\n  radial — outward (or inward via direction) from center (cx, cy)\n  tangential — counter-clockwise (or clockwise via direction) from center (cx, cy)\n  halbach_continuous — continuous Halbach array with a field of p poles on one side of the ring (p, field_side, cx, cy, orientation_offset, direction)\n  polar_anisotropy — pole-following easy axis from p orientation centres OJ on a pitch circle (p, R_pc, cx, cy, orientation_offset); see Kano 2025 §3.2\n  radial_array — alternating radial-out / radial-in per pole sector (axially-magnetised SPM, p sectors)\n  parallel_array — uniform parallel within each pole sector along the sector mid-axis, alternating per pole (axially-magnetised IPM with rectangular magnets, p sectors)\n  custom — user expression (Mx, My)",
       "values": ["parallel", "radial", "tangential", "halbach_continuous", "polar_anisotropy", "radial_array", "parallel_array", "custom"],
       "example": "pattern: parallel",
       "validParents": ["magnetization"]
     },
     "direction": {
-      "description": "Sign / orientation flag for radial, tangential, radial_array, and parallel_array patterns. 'outward' (default) puts the first pole positive / radial pointing out; 'inward' flips the sign. Use to express the second half of an NS alternation when each side is its own colour, or to set the initial pole of an array pattern.",
+      "description": "Sign / orientation flag for radial, tangential, halbach_continuous, radial_array, and parallel_array patterns. 'outward' (default) puts the first pole positive / radial pointing out; 'inward' flips the sign. Use to express the second half of an NS alternation when each side is its own colour, or to set the initial pole of an array pattern.",
       "type": "string",
       "values": ["outward", "inward"],
       "example": "direction: outward",
@@ -705,7 +710,7 @@
       "validParents": ["magnetization"]
     },
     "p": {
-      "description": "Number of POLES for 'halbach_continuous', 'polar_anisotropy', 'radial_array', and 'parallel_array' patterns. A 4-pole machine uses p=4. Even values give a closed NS alternation (odd values are accepted but the M field does not close at θ=2π). For sector-based patterns the number of sectors equals p with each spanning 2π/p radians (360/p degrees). halbach_continuous internally uses p/2 in its M ∝ cos((p/2)·θ) formula. polar_anisotropy uses p OJ centres on the pitch circle.",
+      "description": "Number of POLES for 'halbach_continuous', 'polar_anisotropy', 'radial_array', and 'parallel_array' patterns. A 4-pole machine uses p=4. Even values give a closed NS alternation (odd values are accepted but the M field does not close at θ=2π). For sector-based patterns the number of sectors equals p with each spanning 2π/p radians (360/p degrees). polar_anisotropy uses p OJ centres on the pitch circle.",
       "type": "integer",
       "example": "p: 4     # 4-pole machine",
       "validParents": ["magnetization"]
@@ -720,6 +725,13 @@
       "description": "Center y-coordinate [m] for 'radial', 'tangential', 'halbach_continuous', 'polar_anisotropy' patterns",
       "type": "number",
       "example": "cy: 0.0",
+      "validParents": ["magnetization"]
+    },
+    "field_side": {
+      "description": "halbach_continuous: the side of the ring with the field. 'inside' (default) for an outer rotor or a field in the bore; 'outside' for an inner rotor. The other side has next to no field. Since version 2.1.0 the field has p poles (before: p - 2, always inside)",
+      "type": "string",
+      "values": ["inside", "outside"],
+      "example": "field_side: outside",
       "validParents": ["magnetization"]
     },
     "R_pc": {
@@ -880,6 +892,11 @@
       "trigger": "transient",
       "snippet": "enabled: true\nenable_sliding: true\ntotal_steps: 1\nslide_direction: vertical\nslide_region_start: 0.0    # decimal = metres (polar: radius; cartesian: x/y), integer = pixel index\nslide_region_end: 0.05\nslide_pixels_per_step: 1\n# parallel_chunks: 3   # optional: run the sweep in N concurrent chunks (~1.3-1.9x, memory-bandwidth-bound)"
     },
+    "iron_loss_template": {
+      "name": "Iron Loss Template",
+      "trigger": "iron_loss",
+      "snippet": "period: \"1/50\"   # of the field in every part that has coefficients [s]\n# steps: 60       # steps in the period, the last ones of the run; default: transient.total_steps\n# max_harmonic: 13"
+    },
     "nonlinear_picard": {
       "name": "Nonlinear Solver - Picard Method",
       "trigger": "nonlinear_solver",
@@ -933,7 +950,7 @@
     "magnetization_halbach": {
       "name": "Magnetization - Halbach Array (continuous)",
       "trigger": "magnetization",
-      "snippet": "Br: 1.2\npattern: halbach_continuous\np: 4          # poles (4-pole machine)\ncx: 0.0\ncy: 0.0\norientation_offset: -45    # sector 0 centred on θ=0"
+      "snippet": "Br: 1.2\npattern: halbach_continuous\np: 4          # poles (4-pole machine)\nfield_side: outside    # outside: inner rotor, inside: outer rotor or bore\ncx: 0.0\ncy: 0.0\norientation_offset: -45    # sector 0 centred on θ=0"
     },
     "magnetization_polar_anisotropy": {
       "name": "Magnetization - Polar Anisotropy (Kano 2025 §3.2)",

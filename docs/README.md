@@ -1,6 +1,6 @@
 # OpenMagFDM documentation
 
-Latest release: **v2.0.0**. See the [Changelog](../CHANGELOG.md).
+Latest release: **v2.1.0**. See the [Changelog](../CHANGELOG.md).
 
 ## User and administrator manuals
 
@@ -21,6 +21,7 @@ retain their original language.
 
 ## Release history
 
+- [v2.1.0 release notes](releases/RELEASE_NOTES_v2.1.0.md)
 - [v2.0.0 release notes](releases/RELEASE_NOTES_v2.0.0.md)
 - [v1.8.0 release notes](releases/RELEASE_NOTES_v1.8.0.md)
 - [v1.7.5 release notes](releases/RELEASE_NOTES_v1.7.5.md)

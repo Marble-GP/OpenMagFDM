@@ -1,5 +1,6 @@
 // Shared Plotly heatmap, contour, sizing and zoom state.
 import { AppState } from '../core/state.js';
+import { axisRange, axisValues, gridAxes, gridPicture } from './axes.js';
 import { transformPolarToCartesian } from '../results/polar-transform.js';
 import {
     newPlotForRender, preparePlotlyContainer, removeZoomTracking, showPlotMessage, snapshotPolarView,
@@ -24,6 +25,9 @@ function resolvePlotContainer(elementOrId) {
         : elementOrId;
 }
 
+// Plotly may hold the title as an object.
+const axisTitle = axis => axis.title?.text ?? axis.title ?? '';
+
 /**
  * Save current zoom state of a plot
  * @param {string} containerId - Plot container ID
@@ -32,8 +36,8 @@ function resolvePlotContainer(elementOrId) {
 function saveZoomState(containerId, layout) {
     if (layout && layout.xaxis && layout.yaxis) {
         AppState.plotZoomStates[containerId] = {
-            xaxis: { range: layout.xaxis.range },
-            yaxis: { range: layout.yaxis.range }
+            xaxis: { range: layout.xaxis.range, title: axisTitle(layout.xaxis) },
+            yaxis: { range: layout.yaxis.range, title: axisTitle(layout.yaxis) }
         };
     }
 }
@@ -49,6 +53,8 @@ export function restoreZoomState(containerId, layout) {
     if (savedState && savedState.xaxis && savedState.yaxis) {
         if (!layout.xaxis) layout.xaxis = {};
         if (!layout.yaxis) layout.yaxis = {};
+        // A zoom over r and θ says nothing about the arc view, nor the other way round.
+        if (['xaxis', 'yaxis'].some(key => savedState[key].title !== axisTitle(layout[key]))) return layout;
         layout.xaxis.range = savedState.xaxis.range;
         layout.yaxis.range = savedState.yaxis.range;
     }
@@ -76,7 +82,46 @@ export function setupZoomTracking(containerOrId) {
     container.on('plotly_relayout', handler);
 }
 
-export async function plotHeatmap(elementOrId, data, title, usePhysicalAxes = false, useHarmonicMean = false, renderContext = null) {
+// The drag mode that the tile of a plot shows: a plot drawn anew has to go on in it.
+export function tileDragmode(container) {
+    const mode = container.closest('.plot-tile')?.querySelector('.interaction-mode-btn')?.dataset.mode;
+    return mode === 'zoom' || mode === 'pan' ? mode : false;
+}
+
+// Keeps the view of a plot inside a tile in state.zoomRange when the user zooms or pans.
+export function trackZoomRange(plotDiv, state) {
+    plotDiv.on('plotly_relayout', eventData => {
+        if (!Object.keys(eventData || {}).some(key => /^[xy]axis\.(range|autorange)/.test(key))) return;
+        const { xaxis, yaxis } = plotDiv._fullLayout;
+        state.zoomRange = { xRange: [...xaxis.range], yRange: [...yaxis.range] };
+    });
+}
+
+/**
+ * A picture over the axes {x, y} of plots/axes.js, with the traces on it
+ * @param {HTMLElement} container - Emptied plot container
+ * @param {{x: object, y: object}} axes - From gridAxes()
+ * @param {string} source - Address of the picture
+ */
+export async function plotPicture(container, axes, source, renderContext, { traces = [], title = null } = {}) {
+    const { width, height } = getContainerSize(container), axis = side => ({ title: side.title, range: axisRange(side), showgrid: false });
+    const layout = restoreZoomState(container.id, {
+        width, height, margin: { l: 35, r: 10, t: title ? 25 : 10, b: 35 }, ...(title && { title: { text: title, font: { size: 12 } } }),
+        xaxis: { ...axis(axes.x), ...(axes.sameScale && { scaleanchor: 'y', scaleratio: 1 }) }, yaxis: axis(axes.y),
+        images: [gridPicture(axes, source, traces.length ? 'below' : 'above')], dragmode: false
+    });
+    await newPlotForRender(container, traces, layout, { responsive: true, displayModeBar: AppState.showPlotlyModeBar }, renderContext);
+    setupZoomTracking(container);
+}
+
+// The axes of the plane around a polar model, from -r_end to r_end.
+export function arcAxes(conditions, sameScale) {
+    const r = (conditions.polar?.r_end || conditions.r_o || 1) * 1000, axis = title => ({ title, start: -r, end: r, step: 0 });
+    return { x: axis('X [mm]'), y: axis('Y [mm]'), sameScale };
+}
+
+// signed: Az and Jz change their sign at the anti-periodic sides of a sector
+export async function plotHeatmap(elementOrId, data, title, usePhysicalAxes = false, useHarmonicMean = false, renderContext = null, signed = false) {
     const container = resolvePlotContainer(elementOrId);
     const elementId = container?.id || String(elementOrId);
     const analysisConditions = renderContext?.analysisConditions || AppState.analysisConditions;
@@ -136,86 +181,18 @@ export async function plotHeatmap(elementOrId, data, title, usePhysicalAxes = fa
 
     // Generate physical axes if requested and conditions are available
     let xaxis, yaxis;
-    if (usePhysicalAxes && analysisConditions) {
-        const rows = data.length;
-        const cols = data[0]?.length || 0;
-        const coordSys = analysisConditions.coordinate_system || 'cartesian';
-
-        if (coordSys === 'polar' && polarView.cartesianTransform) {
-            // Apply polar to cartesian transformation
-            const transformedData = transformPolarToCartesian(
-                data,
-                analysisConditions,
-                polarView.fullModel,
-                useHarmonicMean,
-                polarView.fullModelMultiplier
-            );
-
-            trace.x = transformedData.x;
-            trace.y = transformedData.y;
-            trace.z = transformedData.z;
-
-            const r_o = analysisConditions.polar?.r_end || analysisConditions.r_o || 1;
-            xaxis = {
-                title: 'X [mm]',
-                range: [-r_o * 1000, r_o * 1000],
-                ...(polarView.aspectLocked !== false && { scaleanchor: 'y', scaleratio: 1 })
-            };
-            yaxis = {
-                title: 'Y [mm]',
-                range: [-r_o * 1000, r_o * 1000]
-            };
-        } else if (coordSys === 'polar') {
-            // Original polar view (r vs theta)
-            const theta_start = analysisConditions.theta_start || 0;
-            const dr = analysisConditions.dr || 0.001;
-            const dtheta = analysisConditions.dtheta || 0.001;
-            const r_orientation = analysisConditions.polar?.r_orientation || 'horizontal';
-
-            // Determine nr and ntheta based on r_orientation
-            let nr, ntheta;
-            if (r_orientation === 'horizontal') {
-                // data[theta][r]: rows = ntheta, cols = nr
-                nr = cols;
-                ntheta = rows;
-            } else {
-                // data[r][theta]: rows = nr, cols = ntheta
-                nr = rows;
-                ntheta = cols;
-            }
-
-            // r: mm (from 0), theta: radians
-            const rVals = Array.from({ length: nr }, (_, i) => i * dr * 1000);
-            const thetaVals = Array.from({ length: ntheta }, (_, i) => theta_start + i * dtheta);
-
-            if (r_orientation === 'horizontal') {
-                trace.x = rVals;
-                trace.y = thetaVals;
-                xaxis = { title: 'r - r_start [mm]' };
-                yaxis = { title: 'θ [rad]' };
-            } else {
-                trace.x = thetaVals;
-                trace.y = rVals;
-                xaxis = { title: 'θ [rad]' };
-                yaxis = { title: 'r - r_start [mm]' };
-            }
-        } else {
-            // Cartesian coordinates
-            const dx = analysisConditions.dx || 0.001;
-            const dy = analysisConditions.dy || 0.001;
-
-            // Cartesian: both in mm
-            const xVals = Array.from({ length: cols }, (_, i) => i * dx * 1000);
-            const yVals = Array.from({ length: rows }, (_, i) => i * dy * 1000);
-
-            trace.x = xVals;
-            trace.y = yVals;
-            xaxis = { title: 'X [mm]' };
-            yaxis = { title: 'Y [mm]' };
-        }
+    if (usePhysicalAxes && polarView.cartesianTransform) {
+        Object.assign(trace, transformPolarToCartesian(data, analysisConditions, {
+            repeats: polarView.fullModel ? polarView.fullModelMultiplier : 1, harmonicMean: useHarmonicMean, signed
+        }));
+        const axes = arcAxes(analysisConditions);
+        xaxis = { title: axes.x.title, range: [axes.x.start, axes.x.end], ...(polarView.aspectLocked !== false && { scaleanchor: 'y', scaleratio: 1 }) };
+        yaxis = { title: axes.y.title, range: [axes.y.start, axes.y.end] };
     } else {
-        xaxis = { title: 'X [pixels]' };
-        yaxis = { title: 'Y [pixels]' };
+        const axes = gridAxes(usePhysicalAxes ? analysisConditions : null, data.length, data[0]?.length || 0);
+        if (usePhysicalAxes && analysisConditions) Object.assign(trace, { x: axisValues(axes.x), y: axisValues(axes.y) });
+        xaxis = { title: axes.x.title };
+        yaxis = { title: axes.y.title };
     }
 
     // Update title for full model

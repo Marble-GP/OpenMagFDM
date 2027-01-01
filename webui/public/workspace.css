@@ -420,6 +420,9 @@ body[data-dimension="3"] .only-2d:not(.opened), body:not([data-dimension="3"]) .
 .view3d-details .panel { margin:0; }
 .view3d-details[hidden] { display:none; }
 .view3d-details:has(> #view3dRun[hidden]) { grid-template-columns:minmax(0,1fr); }
+#view3dForces { grid-column:1/-1; }
+#view3dForceTable :is(th, td):not(:first-child) { text-align:right; font-variant-numeric:tabular-nums; }
+#view3dForceChoice { margin:14px 0; }
 .view3d-details h4 { font-size:var(--body); margin:14px 0 6px; }
 .view3d-data { display:grid; grid-template-columns:auto minmax(0,1fr); gap:5px 14px; margin:0; font-size:var(--small); }
 .view3d-data dt { color:var(--muted); }

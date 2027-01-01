@@ -268,12 +268,16 @@ test('a 3D result: summary, pictures, values and a mesh-only run', async t => {
     const report = { engine: 'fem3d', dimension: 3, status: 'not_converged', materials: ['air', 'iron', 'magnet'], warnings: [`coarse mesh in ${path.join(f.base, 'outputs', 'user_a', 'run')}`] };
     await write('fem_report.json', JSON.stringify(report));
     await write('Torque/torque.csv', 'step,rotor_angle_deg,torque_Nm,converged\n0,0,1.5,1\n1,5,-0.5,0\n');
+    await write('Forces/forces.csv', 'step,rotor_angle_deg,body,force_x_N,force_y_N,force_z_N,torque_x_Nm,torque_y_Nm,torque_z_Nm\n0,0,magnet,1,0,0,0,0,2\n0,0,_other,-1,0,0,0,0,-2\n1,5,magnet,3,0,0,0,0,-1\n1,5,_other,-3,0,0,0,0,1\n');
     await write('Fields/step_0000.vtu', vtu(BOX, WEDGES, fieldsOf(4))); await write('Fields/step_0001.vtu', vtu(BOX, TETRAHEDRA, fieldsOf(12)));
     await write('.inputs/config.yaml', 'dimension: 3\nmaterials: {iron: {rgb: [9, 8, 7]}, magnet: {rgb: [300, 0, 0]}}\n');
     const summary = await f.call('result_summary', { id });
     assert.equal(summary.converged, false);
     assert.deepEqual([summary.steps, summary.totalSteps], [[0, 1], 2]);
     assert.deepEqual([summary.torque.mean_Nm, summary.torque.peak_to_peak_Nm, summary.torque.not_converged_steps], [.5, 2, [1]]);
+    assert.deepEqual(summary.forces.bodies.map(b => [b.body, b.steps, b.mean_force_N[0], b.peak_to_peak_force_N[0], b.mean_torque_Nm[2], b.peak_to_peak_torque_Nm[2]]), [['magnet', 2, 2, 2, .5, 3], ['_other', 2, -2, 2, -.5, 3]]);
+    assert.equal(summary.motion, null);
+    assert.equal(summary.iron_loss, null);
     assert.deepEqual(summary.warnings, ['3D: some steps did not converge; their results are diagnostic.', `3D: coarse mesh in results${path.sep}run`]);
     const slice = await f.call('result_field3d_slice', { id, field: 'material' });
     assert.deepEqual([slice.step, slice.file, slice.materials[0].rgb], [1, `${id}/Fields/step_0001.vtu`, [9, 8, 7]]);
@@ -284,14 +288,34 @@ test('a 3D result: summary, pictures, values and a mesh-only run', async t => {
     assert.deepEqual([circle.columns[0], circle.rows.map(row => row[0]), circle.outside], ['theta_deg', [15, 45, 75], 0]);
     for (const wrong of [{}, { points: [[0, 0, 0]], circle: { radius: 1, z: 0 } }]) await assert.rejects(f.call('result_field3d_sample', { id, ...wrong }), { code: 'INVALID_INPUT' });
 
+    // the iron loss belongs to the run: its own file on the mesh of the first step
+    await assert.rejects(f.call('result_field3d_slice', { id, field: 'loss_density' }), { code: 'NOT_FOUND', message: /no iron loss/ });
+    const row = { hysteresis: 1, eddy: 2, total: 3 };
+    await write('IronLoss/iron_loss.json', JSON.stringify({ period_s: .02, steps: 2, unit: 'W', materials: [{ material: 'iron', ...row }], total: row, warnings: ['kept in the report'] }));
+    await write('IronLoss/density.vtu', vtu(BOX, WEDGES, [['loss_density', 'Float64', 1, [7, 7, 0, 0]], ['material', 'Int32', 1, [1, 1, 2, 2]]]));
+    const lossy = await f.call('result_summary', { id });
+    assert.deepEqual([lossy.iron_loss.file, lossy.iron_loss.total, lossy.iron_loss.materials[0].material], [`${id}/IronLoss/iron_loss.json`, row, 'iron']);
+    assert.deepEqual(lossy.warnings, summary.warnings, 'its warnings are those of the report');
+    const loss = await f.call('result_field3d_slice', { id, field: 'loss_density', step: 1 });
+    assert.deepEqual([loss.step, loss.file, loss.materials.map(m => m.max)], [null, `${id}/IronLoss/density.vtu`, [7, 0]]);
+    assert.deepEqual((await f.call('result_field3d_sample', { id, fields: ['loss_density'], points: [[.5, .25, .5]] })).rows[0].slice(3), ['iron', 7]);
+    await assert.rejects(f.call('result_field3d_sample', { id, fields: ['B', 'loss_density'], points: [[0, 0, 0]] }), { code: 'INVALID_INPUT', message: /ask for it alone/ });
+
+    // a model without a rotor: its steps in place of the torque
+    await fs.rename(path.join(f.base, 'outputs', 'user_a', 'run', 'Torque'), path.join(f.temp, 'Torque'));
+    await write('Steps/steps.csv', 'step,coenergy_J,energy_J,converged,seconds,step_splits,a,b_x_m,a,b_y_m,a,b_z_m,pin_x_m,pin_y_m,pin_z_m\n0,2,1,1,3,0,0,0,0,0,0,1\n1,3,1,0,3,0,0,0,-0.001,0,0,2\n2,4,1,1,3,0,0\n');
+    const still = await f.call('result_summary', { id });
+    assert.equal(still.torque, null);
+    assert.deepEqual(still.motion, { file: `${id}/Steps/steps.csv`, steps: 2, first_coenergy_J: 2, last_coenergy_J: 3, slides: [{ name: 'a,b', first_m: [0, 0, 0], last_m: [0, 0, -.001] }, { name: 'pin', first_m: [0, 0, 1], last_m: [0, 0, 2] }], not_converged_steps: [1] });
+
     // a mesh-only run of a section model: the section's triangles, their regions named by the mesh check
     await fs.rename(path.join(f.base, 'outputs', 'user_a', 'run', 'Fields'), path.join(f.temp, 'Fields'));
-    await fs.rename(path.join(f.base, 'outputs', 'user_a', 'run', 'Torque'), path.join(f.temp, 'Torque'));
+    for (const name of ['Steps', 'Forces']) await fs.rename(path.join(f.base, 'outputs', 'user_a', 'run', name), path.join(f.temp, name));
     await write('fem_report.json', JSON.stringify({ ...report, status: 'mesh_only', warnings: [] }));
     await write('Mesh/section.vtu', vtu(BOX.slice(0, 6), HALVES, [['region', 'Int32', 1, [4, 4, 5, 5]]]));
     await write('Mesh/mesh_check.json', JSON.stringify({ faces: [{ face: 4, material: 'magnet' }, { face: 5, material: null }] }));
     const meshed = await f.call('result_summary', { id });
-    assert.deepEqual([meshed.converged, meshed.steps, meshed.torque], [null, [], null]);
+    assert.deepEqual([meshed.converged, meshed.steps, meshed.torque, meshed.motion, meshed.forces], [null, [], null, null, null]);
     const section = await f.call('result_field3d_slice', { id, field: 'material', bounds: [0, 2, 0, 1] });
     assert.deepEqual(section.materials.map(entry => [entry.material, entry.area_m2]), [['air', 1], ['magnet', 1]]);
     assert.equal(section.plane.section, true);

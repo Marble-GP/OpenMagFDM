@@ -62,6 +62,8 @@ export function applyMagnetizationStateToControls(item, hex, m) {
     item.querySelectorAll(`input[data-role="magDirParr"][data-detect-hex="${hex}"]`).forEach(r => {
         r.checked = (r.value === (m.direction || 'outward'));
     });
+    setSel('magDirHalbach', m.direction || 'outward');
+    setSel('magFieldSide', m.field_side || 'inside');
     setVal('magPArr', m.p);
     setVal('magCxArr', m.cx);
     setVal('magCyArr', m.cy);
@@ -154,6 +156,10 @@ export function bindMagnetizationControls(grid) {
         el.addEventListener('input', () => updateNum(el, 'cx')));
     grid.querySelectorAll('input[data-role="magCy2"]').forEach(el =>
         el.addEventListener('input', () => updateNum(el, 'cy')));
+    grid.querySelectorAll('select[data-role="magFieldSide"]').forEach(el =>
+        el.addEventListener('change', () => updateStr(el, 'field_side')));
+    grid.querySelectorAll('select[data-role="magDirHalbach"]').forEach(el =>
+        el.addEventListener('change', () => updateStr(el, 'direction')));
     // polar_anisotropy: p / Kn / offset / cx / cy
     grid.querySelectorAll('input[data-role="magP3"]').forEach(el =>
         el.addEventListener('input', () => updateP(el)));
@@ -231,6 +237,7 @@ export function defaultMagnetizationState() {
         // explicit offset we stop overwriting it.
         _offset_explicit: false,
         direction: 'outward',
+        field_side: 'inside',   // halbach_continuous
         Mx: '',             // tinyexpr expression
         My: '',
     };
@@ -322,9 +329,12 @@ export function evalMagnetizationDirection(m, theta_rad, r_norm) {
         return { angle_rad: theta_rad + Math.PI / 2, sign: dirSign };
     }
     if (m.pattern === 'halbach_continuous') {
-        // Phase J: p = poles; the rotation rate is p/2.
+        // M turns by p/2 rounds against the radius: forwards for a field
+        // inside the ring, backwards for one outside. It is radial at the
+        // middle of the first pole, which begins at the offset.
         const p = Math.max(1, Math.round(Number(m.p) || 1));
-        return { angle_rad: (p / 2) * (theta_rad - orient_rad), sign: 1 };
+        const turn = (m.field_side === 'outside' ? -1 : 1) * p / 2;
+        return { angle_rad: theta_rad + turn * (theta_rad - orient_rad - Math.PI / p), sign: dirSign };
     }
     if (m.pattern === 'radial_array' || m.pattern === 'parallel_array') {
         // Phase J: p sectors of 2π/p each.
@@ -470,6 +480,9 @@ export function appendMagnetizationBlock(lines, indent, m) {
         if (dir !== 'outward') lines.push(`${sub}direction: ${dir}`);
     } else if (m.pattern === 'halbach_continuous') {
         lines.push(`${sub}p: ${Math.max(1, Math.round(Number(m.p) || 1))}`);
+        lines.push(`${sub}field_side: ${m.field_side === 'outside' ? 'outside' : 'inside'}    # the side of the ring with the field`);
+        // Always named: without it the direction of a preset would stay in force.
+        lines.push(`${sub}direction: ${dir}    # of the first pole`);
         lines.push(`${sub}cx: ${Number(m.cx) || 0}`);
         lines.push(`${sub}cy: ${Number(m.cy) || 0}`);
         if (Number(m.orientation_offset) !== 0) {
@@ -525,6 +538,13 @@ export function seedMagnetizationFromLibrary(assign, libProps) {
     if (m.cx === 0) m.cx = ctx.cx_phys;
     if (m.cy === 0) m.cy = ctx.cy_phys;
     const lm = libProps && libProps.magnetization;
+    // What the magnet picked before gave does not stay for one that does not name it.
+    const before = m._library || {};
+    m._library = {};
+    for (const [key, values] of [['direction', ['outward', 'inward']], ['field_side', ['inside', 'outside']]]) {
+        if (values.includes(lm?.[key])) m[key] = m._library[key] = lm[key];
+        else if (before[key] && m[key] === before[key]) m[key] = values[0];
+    }
     if (!lm) return;
     if (lm.pattern && m.pattern === 'parallel' && lm.pattern !== 'parallel') {
         m.pattern = lm.pattern;

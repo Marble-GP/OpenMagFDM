@@ -12,6 +12,7 @@ export const ResultsWorkspace = (() => {
     const leaf = path => String(path || '').split(/[\\/]/).pop();
     const timelineTypes = new Set(['force_x_time', 'force_y_time', 'torque_time',
         'energy_time', 'virtual_work', 'flux_linkage_time', 'back_emf_time']);
+    const periodTypes = new Set(['iron_loss', 'iron_loss_harmonics', 'iron_loss_density']); // they belong to no step
     // Avoid repeated live-region announcements while only the field step changes.
     const text = (id, value) => { const el = byId(id); if (el && el.textContent !== value) el.textContent = value; };
     const hidden = (id, value) => { const el = byId(id); if (el) el.hidden = value; };
@@ -95,8 +96,8 @@ export const ResultsWorkspace = (() => {
         const content = container.closest('.plot-tile');
         const label = content?.querySelector('.plot-source');
         if (!label) return;
-        const timeline = timelineTypes.has(content.dataset.plotType), view = !timeline && context.polarView?.isPolar ? context.polarView : {};
-        const parts = [timeline ? seriesSummary(status === 'ready' ? traces : null) : `Step ${context.step}`];
+        const timeline = timelineTypes.has(content.dataset.plotType), period = periodTypes.has(content.dataset.plotType), view = !timeline && context.polarView?.isPolar ? context.polarView : {};
+        const parts = [timeline ? seriesSummary(status === 'ready' ? traces : null) : period ? 'One period' : `Step ${context.step}`];
         if (view.cartesianTransform) parts.push('arc view');
         if (view.fullModel) parts.push('full machine');
         label.textContent = status === 'ready' ? parts.join(', ') : status === 'loading' ? 'Loading…' : 'Not available';

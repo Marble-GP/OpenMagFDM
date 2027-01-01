@@ -13,6 +13,9 @@
 // grad l_j (constant: B is constant in each tetrahedron). The discrete gradient G, the nodal vector interpolation Pi
 // and the nu-weighted P1 Laplacian feed the Hiptmair-Xu preconditioner (krylov::EdgeSystem), as for the prisms.
 //
+// A sector of a machine (TetMesh::sector) has the unknowns of its first side on the second one too, turned and, when it is
+// anti-periodic, of the other sign. Sources, energies and linkages are the sector's.
+//
 // Nonlinear materials (B-H curves, also along the normal of laminated iron) make the solve a Newton iteration with the
 // prism path's options (NewtonOptions: energy line search, Eisenstat-Walker CG tolerances, the preconditioner kept
 // over the iterations). B is constant in a tetrahedron, so the law is evaluated once per tetrahedron and the tangent

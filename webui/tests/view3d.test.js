@@ -286,11 +286,13 @@ test('results and model files go to the browser as meshes and fields', async t =
     const field = vtu(mesh, [['material', 'Int32', 1, Int32Array.from(mesh.group, k => k - 1)], ['B', 'Float64', 3, B], ['secret', 'Float64', 1, new Float64Array(n)]]);
     const report = { engine: 'fem3d', status: 'ok', materials: ['iron'], warnings: ['careful'], estimate: { unknowns: 7 }, peak_memory_gb: 1 };
     await run('full', { 'fem_report.json': JSON.stringify(report), 'Fields/step_0000.vtu': field, 'Fields/step_0002.vtu': field, 'Torque/torque.csv': 'step,rotor_angle_deg,torque_Nm,converged\n0,0,1.5,1\n1,5,2.5,0\n',
+        'Forces/forces.csv': 'step,rotor_angle_deg,body,force_x_N,force_y_N,force_z_N,torque_x_Nm,torque_y_Nm,torque_z_Nm\n0,0,iron, long,1,2,3,4,5,6\n0,0,_other,-1,-2,-3,-4,-5,-6\n1,5,iron, long,nan,2,3,4,5,6\n1,5,_other\n',
         '.inputs/config.yaml': 'materials:\n  iron: {rgb: [1, 2, 3], mu_r: 1000}\n', 'run-inputs.json': JSON.stringify({ files: [{ id: 'configs/m.yaml' }] }) });
     const triangles = { points: mesh.points, cells: 2, connectivity: Uint32Array.of(0, 1, 2, 1, 2, 3) };
     await run('section', { 'fem_report.json': JSON.stringify({ ...report, status: 'mesh_only' }), 'Mesh/section.vtu': vtu(triangles, [['region', 'Int32', 1, Int32Array.of(4, 9)]]), 'Mesh/mesh_check.json': JSON.stringify({ faces: [{ face: 4, material: null }, { face: 9, material: 'iron' }] }) });
     await run('broken', { 'fem_report.json': JSON.stringify({ ...report, status: 'error', error: 'no memory' }), 'Mesh/mesh.vtu': field.subarray(0, 900) });
     await run('empty', { 'fem_report.json': JSON.stringify({ ...report, status: 'error', error: 'no part in /srv/app/models/a.step' }) });
+    await run('moved', { 'fem_report.json': JSON.stringify(report), 'Fields/step_0000.vtu': field, 'Steps/steps.csv': 'step,coenergy_J,converged,step_splits,pin_x_m,pin_y_m,pin_z_m\n0,2,1,0,0,0,0.001\n' });
     await run('flat', { 'fem_report.json': JSON.stringify({ engine: 'fem' }) });
     await fs.writeFile(await ws.resolve('models/a.step', { create: true }), 'step');
 
@@ -312,11 +314,14 @@ test('results and model files go to the browser as meshes and fields', async t =
     const problem = async address => { const response = await get(address), { code, success } = await response.json(); assert.equal(success, false); return [response.status, code]; };
 
     const listed = await (await get('')).json();
-    assert.deepEqual(listed.results.map(r => [r.name, r.steps, r.status, r.config]).sort(), [['broken', 0, 'error', null], ['empty', 0, 'error', null], ['full', 2, 'ok', 'm.yaml'], ['section', 0, 'mesh_only', null]]);
+    assert.deepEqual(listed.results.map(r => [r.name, r.steps, r.status, r.config]).sort(), [['broken', 0, 'error', null], ['empty', 0, 'error', null], ['full', 2, 'ok', 'm.yaml'], ['moved', 1, 'ok', null], ['section', 0, 'mesh_only', null]]);
     assert.deepEqual(listed.models.map(m => m.name), ['a.step']);
 
     const { result } = await (await get('/results/full')).json();
     assert.deepEqual([result.steps, result.hasMesh, result.sectionOnly, result.report.warnings, result.torque], [[0, 2], true, false, ['careful'], [{ step: 0, angle: 0, torque: 1.5, converged: true }, { step: 1, angle: 5, torque: 2.5, converged: false }]]);
+    assert.deepEqual([result.moves, (await (await get('/results/moved')).json()).result.moves], [[], [{ step: 0, coenergy: 2, converged: true, places: [{ name: 'pin', at: [0, 0, .001] }] }]]);
+    // a value that is no number and a row cut off by the end of a run are left out
+    assert.deepEqual(result.forces, [{ step: 0, angle: 0, body: 'iron, long', force: [1, 2, 3], torque: [4, 5, 6] }, { step: 0, angle: 0, body: '_other', force: [-1, -2, -3], torque: [-4, -5, -6] }]);
     // the length is known beforehand, for the progress in the browser
     const answered = await get('/results/full/mesh?step=2'), whole = await answered.arrayBuffer(), read = readMesh(whole);
     assert.equal(answered.headers.get('Content-Length'), String(whole.byteLength));
@@ -325,6 +330,18 @@ test('results and model files go to the browser as meshes and fields', async t =
     assert.deepEqual([...read.mesh.points], [...mesh.points]); assert.deepEqual([...read.mesh.connectivity], [...mesh.connectivity]); assert.deepEqual([...read.mesh.group], [...mesh.group].map(k => k - 1));
     assert.deepEqual([...new Float32Array(await (await get('/results/full/field?step=2&field=B')).arrayBuffer())], [...Float32Array.from(B)]);
     assert.throws(() => readMesh(new Uint8Array(0).buffer));
+    assert.equal(result.ironLoss, null);
+
+    // the iron loss of the run is a field of the steps that have the mesh of the first one
+    const density = Float64Array.from({ length: n }, (_, k) => k), other = box(2, 2, 2, 2);
+    await run('lossy', { 'fem_report.json': JSON.stringify(report), 'Fields/step_0000.vtu': field, 'Fields/step_0001.vtu': vtu(other, [['material', 'Int32', 1, new Int32Array(other.cells)]]),
+        'IronLoss/density.vtu': vtu(mesh, [['loss_density', 'Float64', 1, density]]), 'IronLoss/iron_loss.json': JSON.stringify({ materials: [{ material: 'iron', total: 2 }], total: { total: 2 } }) });
+    assert.equal((await (await get('/results/lossy')).json()).result.ironLoss.total.total, 2);
+    const arrays = async step => readMesh(await (await get(`/results/lossy/mesh?step=${step}`)).arrayBuffer()).header.arrays.map(a => a.name);
+    assert.deepEqual([await arrays(0), await arrays(1)], [['B', 'loss_density'], []]);
+    assert.deepEqual([...new Float32Array(await (await get('/results/lossy/field?step=0&field=loss_density')).arrayBuffer())], [...density]);
+    assert.deepEqual(await problem('/results/lossy/field?step=1&field=loss_density'), [404, 'NOT_FOUND']);
+    assert.deepEqual(await problem('/results/full/field?step=0&field=loss_density'), [404, 'NOT_FOUND']);
 
     // while the solver runs there is no report: the names come from the configuration
     await run('running', { 'Fields/step_0000.vtu': field, '.inputs/config.yaml': 'materials:\n  iron: {rgb: [1, 2, 3], mu_r: 1000}\n' });

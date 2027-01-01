@@ -1,0 +1,26 @@
+# TEAM problem 20, a 3D static force problem: the pull on the centre pole of a yoke, 5000 ampere turns.
+# The quarter x >= 0, y >= 0: the flux is parallel to both symmetry planes. The force is a quarter of the whole. See README.md.
+dimension: 3
+variables: {AT: 5000}
+mesh_3d:
+  cad: team20.geo
+  parts:
+    yoke: {solids: 1, max_size: 0.006}
+    pole: {solids: 2, max_size: 0.003}
+    coil: {solids: 4, max_size: 0.006}
+  air: {x0: 0, y0: 0, x1: 0.2, y1: 0.15, z0: -0.1, z1: 0.25}
+  sizes:
+    max: 0.03
+    refine:                       # the gap of 1.5 mm below the pole, and that beside its top
+      - {box: [0, 0, 0.0245, 0.014, 0.0065, 0.027], size: 0.0008}
+      - {box: [0.011, 0, 0.122, 0.015, 0.0065, 0.128], size: 0.0006}
+materials:
+  air: {mu_r: 1}
+  yoke: &steel
+    calc_force: true
+    B-H:
+      - [0, 27, 58, 100, 153, 185, 205, 233, 255, 285, 320, 355, 405, 470, 555, 673, 836, 1065, 1220, 1420, 1720, 2130, 2670, 3480, 4500, 5950, 7650, 10100, 13000, 15900, 21100, 26300, 32900, 42700, 61700, 84300, 110000, 135000]
+      - [0, 0.01, 0.025, 0.05, 0.10, 0.15, 0.20, 0.30, 0.40, 0.50, 0.60, 0.70, 0.80, 0.90, 1.00, 1.10, 1.20, 1.30, 1.35, 1.40, 1.45, 1.50, 1.55, 1.60, 1.65, 1.70, 1.75, 1.80, 1.85, 1.90, 1.95, 2.00, 2.05, 2.10, 2.15, 2.20, 2.25, 2.30]
+  pole: *steel
+  coil: {jz: "$AT/$A"}
+solver_3d: {linear: {tolerance: 1.0e-9}}

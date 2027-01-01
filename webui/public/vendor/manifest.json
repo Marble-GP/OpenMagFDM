@@ -21,8 +21,8 @@
   },
   {
     "file": "js-yaml.min.js",
-    "url": "https://cdnjs.cloudflare.com/ajax/libs/js-yaml/4.1.0/js-yaml.min.js",
-    "sha256": "45dc3dd03dc07a06705a2c2989b8c7f709013f04bd5386e3279d4e447f07ebd7"
+    "url": "https://cdn.jsdelivr.net/npm/js-yaml@4.3.3/dist/js-yaml.min.js",
+    "sha256": "51ab4b7f187cc9b410a061a2e28d5800cac6b43a69d4a5fa8f6ce6f02b2f83a1"
   },
   {
     "file": "ace/ace.js",
@@ -66,7 +66,7 @@
   },
   {
     "file": "js-yaml-LICENSE",
-    "url": "https://cdn.jsdelivr.net/npm/js-yaml@4.1.0/LICENSE",
+    "url": "https://cdn.jsdelivr.net/npm/js-yaml@4.3.3/LICENSE",
     "sha256": "a07bc24468b9654ce76a547d47a2db282d07733b715db4c73a98bd63961f9550"
   }
 ]

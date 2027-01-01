@@ -1975,6 +1975,83 @@ void FemEngine::exportResults(const std::string& outDir) {
     mark("postprocess");
 }
 
+void FemEngine::recordIronLoss() {
+    if (!model_ || !model_->ironLossGrid()) return;
+    const std::vector<std::string> names = model_->ironLossMaterials();
+    std::vector<int> lawOf(matData_.size(), -1); // sign twins have the name of their material
+    for (size_t m = 0; m < matData_.size(); ++m)
+        for (size_t l = 0; l < names.size(); ++l)
+            if (!matData_[m].antiAliased && matData_[m].name == names[l]) lawOf[m] = (int)l;
+    // The flux density is constant in a triangle, and the triangles of a moving
+    // part change from step to step: taken as it is, it would jump at every
+    // point and add harmonics the field does not have. The mean at the nodes
+    // over the triangles of the material, linear in between, follows the field
+    // closely enough (area-weighted; per node and law).
+    const size_t laws = names.size(), nodes = mesh_.vertices.size();
+    std::vector<std::array<double, 3>> mean(nodes * laws, {0.0, 0.0, 0.0});
+    for (const auto& t : mesh_.triangles) {
+        const int law = lawOf[t.material];
+        if (law < 0) continue;
+        double g[3][2], area = 0.0, signedArea = 0.0, bx = 0.0, by = 0.0;
+        triangleGradients(mesh_.vertices[t.v[0]].p, mesh_.vertices[t.v[1]].p, mesh_.vertices[t.v[2]].p, g, area, signedArea);
+        if (area < kDegenerate) continue;
+        elementFluxDensity(A_, t.v, g, bx, by);
+        for (int v : t.v) {
+            std::array<double, 3>& m = mean[(size_t)v * laws + law];
+            m[0] += area * bx; m[1] += area * by; m[2] += area;
+        }
+    }
+    const DomainRect d = physicalBox();
+    model_->recordIronLoss(step_, [&](int iy, int ix, int law, double* b) {
+        const Point2D p = pixelPoint(ix, iy);
+        const auto own = [&](int ti) { return lawOf[mesh_.triangles[ti].material] == law; };
+        int ti = findTriangle(p.x, p.y);
+        if (ti < 0 || !own(ti)) {
+            // The meshed outline cuts the corners of the pixels: the point of
+            // a pixel at the edge may lie in the neighbouring material. Its
+            // flux density is that of the nearest triangle of its own.
+            const double r = std::hypot(p.x, p.y);
+            const double pixel = polar() ? std::max(meshOpts_.polar.dr, r * meshOpts_.polar.dtheta) : std::max(dx_, dy_);
+            const int reach = std::min(16, 1 + (int)std::ceil(pixel / triangleCell_));
+            const int cx = std::max(0, std::min(gridNx_-1, (int)std::floor((p.x - d.x0) / triangleCell_)));
+            const int cy = std::max(0, std::min(gridNy_-1, (int)std::floor((p.y - d.y0) / triangleCell_)));
+            double best = -std::numeric_limits<double>::infinity();
+            ti = -1;
+            for (int gy = std::max(0, cy - reach); gy <= std::min(gridNy_-1, cy + reach); ++gy)
+                for (int gx = std::max(0, cx - reach); gx <= std::min(gridNx_-1, cx + reach); ++gx)
+                    for (int cand : triangleGrid_[(size_t)gy * gridNx_ + gx]) {
+                        if (!own(cand)) continue;
+                        double m0 = -std::numeric_limits<double>::infinity(), m1 = m0, m2 = m0;
+                        pointInTri(p.x, p.y, mesh_, cand, m0, m1, m2);
+                        const double worst = std::min({m0, m1, m2});
+                        if (std::isfinite(worst) && worst > best) { best = worst; ti = cand; }
+                    }
+            if (ti < 0) return false;
+        }
+        const auto& t = mesh_.triangles[ti];
+        // a point outside its triangle takes the value at the triangle's edge
+        double w[3] = {1.0, 0.0, 0.0}, bx = 0.0, by = 0.0, sum = 0.0;
+        pointInTri(p.x, p.y, mesh_, ti, w[0], w[1], w[2]);
+        for (int k = 0; k < 3; ++k) {
+            const std::array<double, 3>& m = mean[(size_t)t.v[k] * laws + law];
+            w[k] = std::max(0.0, w[k]);
+            if (!(m[2] > 0.0)) continue;
+            bx += w[k] * m[0] / m[2]; by += w[k] * m[1] / m[2]; sum += w[k];
+        }
+        if (!(sum > 0.0)) return false;
+        bx /= sum; by /= sum;
+        const double r = std::hypot(p.x, p.y);
+        if (polar() && r > 0.0) { // Br, Btheta turn with the material
+            b[0] = (bx * p.x + by * p.y) / r;
+            b[1] = (by * p.x - bx * p.y) / r;
+        } else {
+            b[0] = bx;
+            b[1] = by;
+        }
+        return true;
+    });
+}
+
 int FemEngine::baseMaterialOf(int mid) const {
     if (mid < 0 || mid >= (int)matData_.size() || matData_[mid].antiAliased) return -1;
     if (mid < (int)baseMaterials_) return mid;
@@ -3734,6 +3811,17 @@ int FemEngine::run(const std::string& outDir, FemEngineResult* info) {    FemEng
     mark("parse_config");
     if (!loadImage(err)) return failWith("config_error", false);
     mark("load_image");
+    // The chunks of a sweep record into the iron loss of the first one's engine.
+    if (chunkWorker_) {
+        if (model_) model_->setIronLossGrid(ironLossGrid_);
+    } else if (model_ && !meshOnly_) {
+        try { model_->beginIronLoss(); }
+        catch (const std::exception& e) {
+            err = std::string("FEM_UNSUPPORTED: ") + e.what();
+            return failWith("config_error", false);
+        }
+        ironLossGrid_ = model_->ironLossGrid();
+    }
     // One step, or every step of a transient analysis: the model slides the
     // image (after each step, as the FDM), the mesh is rebuilt for the new
     // image and the previous step's field is the initial guess.
@@ -3750,6 +3838,7 @@ int FemEngine::run(const std::string& outDir, FemEngineResult* info) {    FemEng
             auto w = std::make_unique<FemEngine>(configPath_, imagePath_);
             w->chunked_ = w->chunkWorker_ = true;
             w->chunkBegin_ = bounds[k]; w->chunkEnd_ = bounds[k + 1];
+            w->ironLossGrid_ = ironLossGrid_;
             workers.push_back(std::move(w));
         }
         cancel_ = std::make_shared<std::atomic<bool>>(false);
@@ -3863,6 +3952,7 @@ int FemEngine::run(const std::string& outDir, FemEngineResult* info) {    FemEng
                                lastResidual_, res.nodes, res.triangles,
                                refineStatus_, refineRounds_, refineForceChange_, refineForceGoal_});
         if (src == 2) nonconverged = true;
+        if (src != 1) recordIronLoss();
         try {
             exportResults(outDir);
         } catch (const std::exception& e) {
@@ -3915,6 +4005,13 @@ int FemEngine::run(const std::string& outDir, FemEngineResult* info) {    FemEng
             return failWith("export_failed", false);
         }
         if (workerFailed) return failWith(workerStatus, false);
+    }
+    if (rc == 0 && !chunkWorker_ && ironLossGrid_) {
+        try { model_->finishIronLoss(outDir); }
+        catch (const std::exception& e) {
+            err = std::string("FEM_EXPORT_FAILED: ") + e.what();
+            return failWith("export_failed", false);
+        }
     }
     if (rc == 0 && nonconverged) rc = 2;
     res.exitCode = rc;

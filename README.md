@@ -1,7 +1,7 @@
 # OpenMagFDM
 
-OpenMagFDM is a magnetic field analysis tool for 2D models and for rotating
-machines in 3D. In 2D, RGB images define material regions, and a C++17 finite
+OpenMagFDM is a magnetic field analysis tool for 2D models, and in 3D for rotating
+machines, actuators and other devices. In 2D, RGB images define material regions, and a C++17 finite
 difference solver (or, on request, an image-based finite element solver) performs
 the calculation. In 3D, a finite element solver works on an extruded machine section
 or on a whole CAD model. A WebUI
@@ -9,8 +9,22 @@ provides configuration editing, image preprocessing and result visualization.
 It supports nonlinear B-H materials, permanent magnets, and transient analyses with
 prescribed motion.
 
-**Latest release: v2.0.0** · [Release notes](docs/releases/RELEASE_NOTES_v2.0.0.md) ·
+**Latest release: v2.1.0** · [Release notes](docs/releases/RELEASE_NOTES_v2.1.0.md) ·
 [Changelog](CHANGELOG.md) · [Documentation](docs/README.md)
+
+## v2.1.0
+
+Permanent magnets in 2D models now keep their magnetisation as they move, in every
+pattern, and `halbach_continuous` gives a field of `p` poles, inside or outside the
+ring. **Some results of earlier versions are wrong and must be run again;** the release
+notes list the cases.
+
+New are the iron loss from Steinmetz coefficients in 2D and 3D, and in 3D models from CAD
+files that stand still or move along lines, such as actuators, and that hold only one
+pole or another equal sector of a machine. Two TEAM benchmark problems check the 3D
+solver against measurements. The WebUI shows the forces on the parts of a 3D result, and
+its plots of polar results are corrected.
+See the [v2.1.0 release notes](docs/releases/RELEASE_NOTES_v2.1.0.md).
 
 ## v2.0.0
 
@@ -179,9 +193,11 @@ See [Operations](docs/OPERATIONS.md#assistant).
 - Cartesian/polar domains, periodic/anti-periodic boundaries and prescribed magnetization.
 - Nonlinear B-H materials, Newton-Krylov, AMGCL, OpenMP and optional domain decomposition.
 - Transient prescribed rotation/motion, flux linkage, force and torque evaluation.
+- Iron loss from Steinmetz coefficients over the harmonics of the flux density.
 - Rotating machines in 3D from polygon sections, label images, CAD sections or whole CAD
   models, with radial, axial or conical air gaps, sector models, skew, end windings and
   laminated cores.
+- Actuators, solenoids and other devices in 3D whose parts stand still or move along lines.
 - TIFF/CSV field output, distribution/time-series plots and Az field lines without input images.
 - Shared WebUI/REST/MCP job management, frozen inputs and revision-checked mutations.
 - Per-workspace file limits, account ownership and explicit HTTPS sharing.
@@ -244,5 +260,5 @@ archived historical records retain their original language.
 Report problems through [GitHub Issues](https://github.com/Marble-GP/OpenMagFDM/issues)
 with version, OS and reproduction steps. Remove credentials from shared logs/configurations.
 Dependency licenses are included with their source and vendor files, and in the folder
-`licences` of the solver packages. The packages contain Open CASCADE Technology (LGPL 2.1)
+`licences` of the packages. The solver packages contain Open CASCADE Technology (LGPL 2.1)
 as separate shared libraries; its source is offered beside them on the release page.

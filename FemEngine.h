@@ -19,6 +19,7 @@
 class MagneticFieldAnalyzer;
 
 namespace omfdm {
+struct IronLossGrid;
 namespace fem {
 
 // Validate and normalise a soft-magnetic B-H table in place (see FemEngine.cpp).
@@ -172,6 +173,10 @@ private:
     // Shared by the chunks of one sweep: set when one fails, so the others
     // stop at their next step.
     std::shared_ptr<std::atomic<bool>> cancel_;
+    // Iron loss: the record the first chunk's engine made (null: none).
+    std::shared_ptr<omfdm::IronLossGrid> ironLossGrid_;
+    // The flux density of the solved step at the pixels of lossy materials.
+    void recordIronLoss();
     void writeFluxFiles(const std::string& outDir) const;
     std::vector<std::vector<int>> vertexTriangles_; // vertex -> incident elements
     // Gauge node of a domain without a Dirichlet side: in the air farthest

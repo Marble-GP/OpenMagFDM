@@ -1,6 +1,6 @@
 # MCP integration
 
-This manual covers the local integration shipped with v2.0.0. Agents access a
+This manual covers the local integration shipped with v2.1.0. Agents access a
 fixed workspace and perform explicitly permitted operations. See [REST API](REST_API.md)
 for ordinary HTTP clients.
 
@@ -76,7 +76,7 @@ model), `models/NAME.msh` (Gmsh mesh) or `images/NAME.png` (label image).
 | Check the case | `analysis_check`: reads the YAML and its files as the solver does, without a run |
 | Check the mesh | `analysis_start` with `meshOnly: true`, then `result_summary` (warnings, memory estimate) and `result_field3d_slice` with field `material` |
 | Solve | `analysis_start` without `image`; `analysis_get` for progress, `analysis_cancel` to stop |
-| Read the results | `result_summary` (convergence, torque over the steps), `results_table` (the CSV files), `result_field3d_slice` (a picture of any plane with its numbers), `result_field3d_sample` (values at points or on an air-gap circle) |
+| Read the results | `result_summary` (convergence, torque over the steps, forces on the parts), `results_table` (the CSV files), `result_field3d_slice` (a picture of any plane with its numbers), `result_field3d_sample` (values at points or on an air-gap circle) |
 
 `model_inspect`, `analysis_check` and `analysis_start` need the `run` permission;
 they start `MagFEM3D`, which runs Gmsh for CAD models. Gmsh `.geo` scripts and the

@@ -2,6 +2,88 @@
 
 All notable user-facing changes are summarized here.
 
+## 2.1.0
+
+- Iron loss, in the FDM, the FEM and the 3D solver: `iron_loss` with the period of the
+  field, and `c1`, `c2`, `k` in the materials, give `c1 f B^k + c2 (f B)^2` over the harmonics
+  of the flux density in every pixel or element, taken in the frame of the moving part. The
+  folder `IronLoss` has the hysteresis and eddy-current loss by material and by harmonic and
+  the map of the loss density. The WebUI draws them on Results ("Over one period") and in the
+  3D View, the editor completes and checks the keys, and MCP gives them with
+  `result_summary`.
+- 3D without a rotor: actuators, solenoids and other devices from a whole CAD model
+  (`mesh_3d` without `rotor`). Parts stand still or move along any path by
+  `transient.slides` with `kind: linear`; Gmsh meshes every position. A model may end at
+  planes of symmetry (`mesh_3d.natural`), and `mesh_3d.sizes.refine` makes elements smaller
+  in boxes. `Steps/steps.csv` has the energies of the steps.
+- 3D: a whole model (`mesh_3d`) can be solved as one of its equal sectors, with
+  `mesh_3d.sector: { count, anti_periodic, start_deg }`. The run cuts the sector out of the CAD
+  file of the whole machine and gives the whole machine's torque, energies, linkages,
+  forces and iron loss. The sides may cut end windings: the current goes on at the other side.
+  It warns when the machine does not repeat as stated. A pole of the
+  IEEJ-D motor takes a quarter of the elements.
+- 3D: the TEAM benchmark problems 13 (nonlinear steel plates round a coil) and 20 (force on
+  a plunger) in `benchmarks/team`, with the comparison with the published values. The
+  tests solve both.
+- 2D models with moving magnets, FDM and FEM: the magnetisation now moves and turns with
+  the magnet in every pattern. **Results of v2.0.0 and earlier are wrong from the second
+  step on in these cases; run such models again:**
+  - polar, a turning magnet with `parallel`, `halbach_continuous` or `custom` (also a
+    demagnetisation curve without a `magnetization` block): its direction stayed as in the
+    first step. A pattern about a centre `cx`, `cy` off the axis stayed there;
+  - polar sector with anti-periodic sides and `slides:`, `radial_array`, `parallel_array`
+    or `polar_anisotropy`: a pole that had come round through the seam had the wrong sign.
+    With the old `slide_*` keys it was right, while `radial` and `tangential` were wrong;
+  - polar, `radial_array`, `parallel_array` or `polar_anisotropy` on a part that does not
+    turn: its poles turned with the slide;
+  - Cartesian, a moving magnet whose pattern depends on the position (all but
+    `parallel`): the pattern stayed in place while the magnet moved through it.
+
+  Static analyses, full turns with `radial`, `radial_array` or `parallel_array` about the
+  axis, and the 3D solver are not affected by this.
+- `halbach_continuous`, 2D and 3D: the field now has `p` poles, as the manual says; before
+  it had `p - 2` (none at all for `p: 2`). **Results of models with this pattern change;
+  run them again.** The new key `field_side: inside | outside` chooses the side of the ring
+  with the field, `outside` for an inner rotor. Without it the field is inside as before,
+  and the log says so. The first pole now begins at `orientation_offset`, as in the array
+  patterns, and `direction` sets its sign.
+- WebUI: the preview of `polar_anisotropy` on the image drew its arrows for a pitch circle
+  1.6 times too large.
+- `polar_domain.theta_offset` also turns the positions of `radial`, `tangential`,
+  `halbach_continuous` and `custom`. **Results with such a pattern and an offset other
+  than 0 change, also static ones.** The bands of `domain_decomposition` and the
+  magnetisation preview in the WebUI follow it too.
+- WebUI: the page 3D View shows the forces and torques on the `calc_force` parts for the
+  step shown, and each of them over the steps. The assistant and MCP get their mean and
+  peak-to-peak values with `result_summary`. The magnet of the 3D starter has `calc_force`.
+- WebUI, plots of polar results:
+  - in the arc view the field lines and the material edges were mirrored: in the angle, or
+    in the radius with `r_orientation: vertical`. They now lie on the field maps;
+  - the full machine of an anti-periodic sector shows `Az` and `Jz` with the other sign in
+    every second copy. Before, all copies had the sign of the first;
+  - the input image and the coarsening mask have the right axes with
+    `r_orientation: vertical`, and the input image follows the arc view.
+- WebUI: "Line profile" and "Flux between two points" work again. They had stayed empty
+  since v1.7.1. In polar results the profile is drawn over the length in the machine and
+  gives the radial and the circumferential components.
+- WebUI: field lines and the two plots above no longer need a saved input image.
+- 3D, whole models (`mesh_3d`): a step that does not converge is solved again in substeps,
+  as in the section models (`solver_3d.newton.step_splits`). `Torque/torque.csv` has the
+  new last column `step_splits`.
+- 3D, sector models of a section: once the rotor had turned past the sector, the field files
+  still named the materials of the magnets that had turned out of it. They now name those
+  of the magnets shown. `B`, `M` and the results were right.
+- Manuals: where the positions in a magnetisation pattern are measured from in 2D and
+  in 3D, and how to reuse a 2D file with such magnets in 3D; what `fem_max_spacing` is
+  for, and that the mesh keys of the 2D FEM need `engine: fem`. Long sections are split
+  under headings of their own.
+- WebUI: `js-yaml` 4.3.3, on the server and in the browser. A YAML file of about 1 MB made
+  for it could use up the server's memory and stop it (GHSA-2xrw-5p2q-h55j).
+- WebUI packages: the folder `licences` holds the licences of Node.js and of the npm
+  packages inside `webui-server`.
+- Assistant: it reads up to five sections of the manuals for an answer, one more than
+  before.
+
 ## 2.0.0 — 2026-12-25
 
 - 3D: the solver `MagFEM3D` for rotating machines is a part of the solver packages

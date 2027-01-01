@@ -247,7 +247,7 @@ function renderDetectChips() {
             ['parallel',           'parallel (uniform angle)'],
             ['radial',             'radial (outward/inward from centre)'],
             ['tangential',         'tangential (CCW/CW around centre)'],
-            ['halbach_continuous', 'halbach_continuous (p, centre, offset)'],
+            ['halbach_continuous', 'halbach_continuous (p poles, field on one side)'],
             ['polar_anisotropy',   'polar_anisotropy (p, Kn=Fn/Rm, centre, offset)'],
             ['radial_array',       'radial_array (NS alternating radial, p poles)'],
             ['parallel_array',     'parallel_array (NS alternating sector-parallel, p poles)'],
@@ -299,6 +299,8 @@ function renderDetectChips() {
             </span>
             <span data-mag-params="halbach-${hex}" style="display:none; flex-wrap:wrap; gap:4px 10px; align-items:center;">
                 <label>p <input type="number" min="1" step="1" data-detect-hex="${hex}" data-role="magP"></label>
+                <label title="Outside for an inner rotor, inside for an outer rotor or a bore">field <select data-detect-hex="${hex}" data-role="magFieldSide"><option value="inside">inside the ring</option><option value="outside">outside the ring</option></select></label>
+                <label title="Direction of the first pole">first pole <select data-detect-hex="${hex}" data-role="magDirHalbach"><option value="outward">outward</option><option value="inward">inward</option></select></label>
                 <label>offset <input type="number" step="1" data-detect-hex="${hex}" data-role="magOffset"> deg</label>
                 <label>cx <input type="number" step="0.001" data-detect-hex="${hex}" data-role="magCx2"> m</label>
                 <label>cy <input type="number" step="0.001" data-detect-hex="${hex}" data-role="magCy2"> m</label>

@@ -100,6 +100,12 @@ transient:
       wrap_mode: auto
   export_fields: [Az, Mu, H, Jz, InputImg, Forces, EnergyDensity]
 
+# Iron loss of a transient run over one period of the field. The iron also needs the
+# coefficients of c1 f B^k + c2 (f B)^2, for example iron_loss: {c1: 180, c2: 1.2, k: 1.8}.
+# iron_loss:
+#   period: 1/50           # [s], the time of the last `steps` steps
+#   steps: $N_step
+
 # Optional polar accuracy mode. Keep the air gap, magnets, coils and saturated
 # teeth in cf=1 bands; place interfaces inside iron. Disabled unless both
 # enabled=true and at least one band are supplied.

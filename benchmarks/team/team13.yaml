@@ -1,0 +1,28 @@
+# TEAM problem 13, a 3D non-linear magnetostatic model: a plate between two channels in a square coil of 1000 ampere turns.
+# The half above the symmetry plane z = 0, which the flux of the coil crosses at a right angle. See README.md.
+dimension: 3
+variables: {AT: 1000}
+mesh_3d:
+  cad: team13.geo
+  parts:
+    plate: {solids: 1, max_size: 0.0025}
+    right: {solids: 2, max_size: 0.003}
+    left: {solids: 3, max_size: 0.003}
+    coil: {solids: 4, max_size: 0.015}
+  air: {x0: -0.3, x1: 0.3, y0: -0.3, y1: 0.3, z0: 0, z1: 0.25}
+  natural: [z0]
+  sizes:
+    max: 0.05
+    refine:                       # the gaps of 0.5 mm
+      - {box: [0.0016, 0.015, 0.059, 0.0021, 0.025, 0.0635], size: 0.0004}
+      - {box: [-0.0021, -0.025, 0.059, -0.0016, -0.015, 0.0635], size: 0.0004}
+materials:
+  air: {mu_r: 1}
+  plate: &steel
+    B-H:
+      - [0, 16, 30, 54, 93, 143, 191, 210, 222, 233, 247, 258, 272, 289, 313, 342, 377, 433, 509, 648, 933, 1228, 1934, 2913, 4993, 7189, 9423, 12000, 15000, 19000, 24000, 30000, 37000, 48000, 100000, 300000, 1e+06]
+      - [0, 0.0025, 0.005, 0.0125, 0.025, 0.05, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1, 1.1, 1.2, 1.3, 1.4, 1.5, 1.55, 1.6, 1.65, 1.7, 1.75, 1.8, 1.85, 1.9043, 1.9701, 2.0415, 2.1115, 2.1715, 2.2187, 2.2857, 2.537, 3.4166]
+  right: *steel
+  left: *steel
+  coil: {jz: "$AT/2/$A"}   # half of the coil's section is in the model
+solver_3d: {linear: {tolerance: 1.0e-9}}

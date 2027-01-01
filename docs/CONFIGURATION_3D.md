@@ -7,7 +7,9 @@ band that turns the rotor in whole band steps. The magnetic vector potential
 is solved with edge elements, with linear or nonlinear (B-H) iron, permanent
 magnets and current-driven windings; the torque comes from the Arkkio method
 in the band. A whole 3D model (a CAD model meshed by Gmsh with tetrahedra, or
-a Gmsh mesh) takes the place of the section with `mesh_3d`.
+a Gmsh mesh) takes the place of the section with `mesh_3d`. Such a model may
+also have no rotor: actuators, solenoids and other devices whose parts stand
+still or move along lines ([Models without a rotor](#models-without-a-rotor)).
 
 MagFEM3D is a part of the solver packages for Windows, Linux and macOS. From the
 source it is built with `-DOMFDM_BUILD_3D=ON`. Whole CAD models also need
@@ -127,7 +129,9 @@ gmsh.info have the Netgen optimiser (`netgen`), which the packages of Debian and
 Guide values for the IEEJ-D benchmark motor as a whole CAD model, nonlinear, on a desktop
 computer with 24 processor threads: about 4 minutes for a mesh of 2 million tetrahedra,
 6 minutes for the first rotor step, and 2 to 2.5 minutes for each further step, which
-starts from the one before.
+starts from the one before. As [one pole of four](#sectors-of-whole-models) with the same
+element sizes it has 0.5 million tetrahedra: about 1.5 minutes for the mesh, 2 minutes for
+the first step and 40 seconds for each further one.
 
 ## Compatibility with the 2D YAML
 
@@ -136,16 +140,16 @@ analysis can be turned into a 3D one by adding `dimension: 3`, the section and
 the 3D-only blocks.
 
 - Shared keys: `variables`, `omp`, `material_presets`, `materials`,
-  `flux_linkage` (the material form) and `transient` (`total_steps`, the
-  first slide and `export_fields`).
+  `flux_linkage` (the material form), `transient` (`total_steps`, the
+  first slide and `export_fields`) and `iron_loss`.
 - 3D-only keys: `section`, `gap_band`, `section_mesh`, `stack` (or
   `mesh_3d` in their place), `solver_3d`, `torque`, `export`.
 - 2D-only keys (`coordinate_system`, `mesh`, `polar_domain`,
   `boundary_conditions`, `polar_boundary_conditions`, `nonlinear_solver`,
   `domain_decomposition`, `solver`) and 2D-only material keys
   (`fem_max_spacing`, `coarsen`, `coarsen_ratio`) give a warning and are
-  ignored (the periodic seams of a 2D sector model are `section.sector` in
-  3D). Any other unknown key is an error.
+  ignored (the periodic seams of a 2D sector model are `section.sector` or
+  `mesh_3d.sector` in 3D). Any other unknown key is an error.
 - Lengths are metres. Angles carry `_deg` in their name, except the 2D names
   that are radians (`theta_range`, `theta_offset`).
 - Numbers may be expressions (tinyexpr, as in 2D). `$name` stands for a user
@@ -170,6 +174,7 @@ material_presets: {}
 materials: {}
 flux_linkage: []
 transient: {}
+iron_loss: {}
 solver_3d: {}
 torque: {}
 export: {}
@@ -303,6 +308,8 @@ give the result as `section.polygons`.
 
 ### Sector models
 
+(Of a whole 3D model: [Sectors of whole models](#sectors-of-whole-models).)
+
 ```yaml
 section:
   polygons: motor.json         # the whole machine's section
@@ -350,7 +357,8 @@ and takes 40 % of the whole model's time.
 ## Whole 3D models (mesh_3d)
 
 Instead of a section extruded along z, `mesh_3d` takes the whole machine in
-3D: a CAD model that Gmsh meshes with tetrahedra, or a finished Gmsh mesh.
+3D: a CAD model that Gmsh meshes with tetrahedra, or a
+[finished Gmsh mesh](#finished-gmsh-meshes-msh).
 End windings, skewed rotors and other shapes that change along z are modelled
 as drawn, and the air gap may have any shape round the axis: radial, axial,
 conical, or several of them joined. The rotor turns about the z axis by whole
@@ -371,7 +379,7 @@ mesh_3d:
   rotor: [rotor_core, magnet]    # the parts that turn
   sliding_surface:
     radius: 0.04025        # [m], in a radial air gap; or z: (axial gap), or profile: (any other), see below
-    sectors: 720           # steps per turn, a multiple of 4
+    sectors: 720           # steps per turn, a multiple of 4 (in a sector model see there)
     ring_size: 0           # spacing of its rings along the gap [m]; 0: twice sizes.gap
   sizes:
     gap: 0                 # element size at the sliding surface [m]; 0: its angular step
@@ -380,6 +388,8 @@ mesh_3d:
     curvature_points: 12   # elements per full circle on curved faces; 0: off
     netgen: true           # Gmsh's Netgen optimiser after meshing (left out with a warning when gmsh was built without it, as in
                            # the packages of Debian and Ubuntu)
+  sector: { count: 4, anti_periodic: true, start_deg: 0 }   # optional: one sector of the machine, see below
+  natural: [z0]            # optional: ends of the air that are symmetry planes with the flux normal to them (z0, z1)
   air:                     # the air cylinder about z round the model
     radius: 0              # [m]; 0: the solids' extent plus padding
     z0: -0.01              # bottom and top [m], both or neither; default: the solids' ends plus padding
@@ -397,7 +407,8 @@ Gmsh is not part of MagFEM3D: the run writes a `.geo` script and runs the
 own unit and converted to metres. A `.geo` file instead of a CAD file holds
 Gmsh commands of the OpenCASCADE factory, in metres, that make the solids.
 Every solid must be in exactly one part. The air round the solids is meshed
-too.
+too. Without `rotor` and `sliding_surface` the model has no rotor
+([Models without a rotor](#models-without-a-rotor)).
 
 ### Sliding surface
 
@@ -427,23 +438,167 @@ Put it in the middle of the gap. `sectors` is a multiple of 4; its step of
 360 / `sectors` degrees should be no wider than the air gap at the largest radius of the gap, and `ring_size`
 about one to four such steps.
 
-For the magnets and the sheets of such machines see `axial_array`, `elevation`
-and `lamination.normal` under [Materials](#materials).
+For the magnets of such machines see `axial_array` and `elevation` under
+[Magnets](#magnets), for the sheets `normal` under
+[Laminated iron](#laminated-iron).
 
-### Finished meshes
+### Sectors of whole models
 
-A finished mesh is given as `msh: machine.msh` (Gmsh format 4.1 or 2.2,
-metres). It needs a physical surface `sliding` (or the name in
+```yaml
+mesh_3d:
+  cad: motor.step              # the whole machine, or the sector alone
+  parts: { ... }               # as for the whole machine
+  sector: { count: 4, anti_periodic: true, start_deg: 7.5 }
+```
+
+A machine that repeats `count` times round the z axis can be solved on one
+sector, with and without a rotor: the space between the half planes at `start_deg`
+(default 0) and `start_deg + 360 / count`. With `anti_periodic: true` the field is
+reversed from one sector to the next: a pole pitch, `count` the number of poles (an
+even number). Without it the field repeats: `count` the number of pole pairs, or
+another divisor of the machine's symmetry.
+
+- Give the CAD file of the whole machine, with all its solids in `parts`. The run cuts
+  the sector out of it with Gmsh, and gives its two sides the same mesh. From the
+  other solids it reads what each part is in the other sectors: the opposite magnet,
+  the winding's return side.
+- The sides may cut anything: iron, magnets, air, coil sides and end windings. A current that
+  leaves through one side comes back in through the other, reversed when anti-periodic. So a
+  distributed winding whose end turns overlap all round the machine can be solved as one pole.
+  A `start_deg` that leaves thin slices of a part at the sides costs elements.
+- Coils are joined through the sides by their materials. In an anti-periodic machine the coils one
+  sector on carry the opposite current: give them a material of their own, such as
+  `coil_A_pos` and `coil_A_neg` with `jz` of the other sign. Coils of one material must not touch
+  each other, as in a whole model.
+- A ring coil about the axis closes through the sides too. It carries the same current all
+  round, so it needs a periodic sector.
+- `sliding_surface.sectors` is still counted over the full turn. It must be a multiple of
+  `count`, and with 2 or 3 sectors of `2 * count`. The rotor may turn as far as you like.
+- Without a rotor, parts can move along z only. The air is a cylinder about z, and
+  `coils.axis` can only be along z.
+- `sizes.refine` boxes count where they lie in the sector. They are not repeated.
+
+The results are the whole machine's: torque, energies, linkages, iron loss, and in `jz` the area
+`$A`. A force body is a part with its copies in all sectors, named by their materials
+(for example `magnet_north+magnet_south`): its force along z and its torque about z are the whole
+machine's, its forces across the axis zero. Where such parts lie side by side, as the coils of a
+slot, the whole model has them as two bodies and divides the air around them otherwise, so the rows of
+the iron and the magnets beside them can differ a little (0.4 % in a small test machine). `Mesh/` and `Fields/` show the sector. Once the
+rotor has turned out of it, the field files show the copy of the rotor that has
+turned in.
+
+The run checks the statement, `--mesh-only` too: a warning tells when the solids do not
+repeat, when a part's copy has another law (or `iron_loss`) or its magnetisation is not turned with it
+(and reversed when anti-periodic), or when the currents of a step do not fit. The
+results are then not the machine's. When the two sides do not have the same outlines, the
+run stops.
+
+A CAD file with the sector alone, drawn to its sides, and a [Gmsh mesh](#finished-gmsh-meshes-msh)
+of one work too. The copies are then taken to be alike (with reversed magnets and
+currents when anti-periodic) and nothing can be checked. End windings through the sides of an
+anti-periodic sector need the file of the whole machine, which tells how the coils go on. `parts` has
+the sector's coil sides only, and `$A` is their area times `count`. In `flux_linkage` name a coil side that is in
+the sector as `material_a`. If the winding's return side is in the next pole, it is not there to be `material_b`:
+double the value. A mesh needs the same triangles on both sides (in Gmsh
+`Periodic Surface`).
+
+A sector gives the same result as the whole machine on copies of its mesh, to the solver's tolerance
+(torque, linkages, forces, iron loss, fields). On meshes of their own the meshes' errors
+differ too: two quarters of the IEEJ-D motor (nonlinear iron), cut at different angles, gave
+the whole motor's torque within 0.1 % at one rotor position, and 0.5 % above and 0.7 % below it at
+another.
+
+### Finished Gmsh meshes (msh)
+
+A mesh that you have made in Gmsh yourself is given as `msh: machine.msh`
+instead of `cad`. MagFEM3D reads the Gmsh mesh formats 4.1 (text or binary) and
+2.2 (text only), with lengths in metres. The names of the physical volumes are
+the part names.
+
+The mesh needs a physical surface `sliding` (or the name in
 `sliding_surface: { name: ... }`) whose triangles form the structured sliding
 surface: rings about the z axis with the same number of equally spaced nodes,
 and a triangulation that repeats with every step. The rotor side is
 everything connected to the `rotor` volumes through faces off that surface.
-With `msh`, the Gmsh keys (`gmsh`, `parts`, `sizes`, `air`, and the sliding
+With a [sector](#sectors-of-whole-models) the rings run from side to side. With `msh`, the Gmsh keys (`gmsh`, `parts`, `sizes`, `air`, and the sliding
 surface's shape, sectors and ring size) are errors; `natural: [names]`
-lists physical surfaces that are symmetry planes (flux normal to them). Where
+lists physical surfaces that are symmetry planes (flux normal to them), where
+`cad` takes the names of the air's sides. Where
 the surface meets the axis, its ring is the one node there.
 
+### Models without a rotor
+
+Leave out `rotor` and `sliding_surface`, and the parts stand still or move
+along lines. The currents may change with `$step` in both cases.
+
+```yaml
+# a quarter of an actuator: a plunger drawn into a coil, 20 steps of 0.5 mm
+mesh_3d:
+  cad: actuator.step
+  parts:
+    yoke: { solids: 1, max_size: 0.002 }
+    plunger: { solids: 2, max_size: 0.001 }
+    coil: 3
+  air: { x0: 0, y0: 0, padding: 0.05 }   # a box; the sides x0 and y0 are symmetry planes
+  sizes:
+    max: 0.01
+    refine:                              # smaller elements in boxes [x0, y0, z0, x1, y1, z1] [m]
+      - { box: [0, 0, "0.02 - 0.0005*$step", 0.006, 0.006, "0.021 - 0.0005*$step"], size: 0.0003 }
+materials:
+  yoke: { preset: pure_iron }
+  plunger: { preset: pure_iron, calc_force: true }
+  coil: { jz: "800/$A" }                 # 800 ampere turns
+transient:
+  enabled: true
+  total_steps: 20
+  slides:
+    - { name: plunger, kind: linear, parts: [plunger], displacement: [0, 0, "-0.0005*$step"] }
+```
+
+- `slides`, `kind: linear`: `parts` are moved by `displacement`, `[x, y, z]`
+  in metres from their places in the file, each a number or an expression of
+  `$step` and the `variables`. Several slides move independently; a part is in
+  one of them at most. The magnetisation moves with its part. The model is
+  meshed again wherever the parts have moved, so any path will do and parts may
+  touch at some step, but they must not overlap. `cad` only.
+- `air` is a box with the sides `x0`, `x1`, `y0`, `y1`, `z0`, `z1` [m]. A side
+  that is not given lies `padding` (default: the solids' largest extent) outside
+  the solids, over all steps. With `radius` it is a cylinder about z as in models
+  with a rotor.
+- Symmetry planes: give a part of the model and put the sides of the air on
+  the planes. On a side the flux is parallel to it (the default), as on a plane
+  that the current crosses at a right angle; the sides listed in `natural` have the flux
+  normal to them, as between the two poles of a pair or across the middle of a coil.
+  The solids end at the planes. The results are those of the part that is
+  modelled: multiply the energies, and the forces along the planes, by the
+  number of parts.
+- `sizes`: without a sliding surface there is no `gap`. A part without
+  `max_size` gets a twentieth of the solids' largest extent, and `max` is five
+  times that unless given. In the air the size grows with the distance from the
+  parts by `growth - 1` per unit length. A force needs three or more elements across an
+  air gap: use `refine`, whose boxes may move with `$step`.
+- `msh` works as with a rotor, without a surface `sliding`; its parts cannot
+  move.
+
+The results are those of a model with a rotor, with `Steps/steps.csv` in place of
+the torque (see [Results folder](#results-folder)). The force on the moving part
+is its row in `Forces/forces.csv` (`calc_force`). `--mesh-only` meshes the first
+step and checks for every other one that the parts lie in the air and do not
+overlap. A run takes Gmsh's time for every position: the time per step is that
+of the mesh and of a cold start.
+
+Checked against the closed form for two block magnets of 10 x 10 x 5 mm, 3 and
+5 mm apart and 4 mm aside: the force is within 2 % with elements of 0.7 mm in
+the gap, and its error falls with the square of the element size. Two TEAM
+benchmark problems with saturated steel are in
+[benchmarks/team](https://github.com/Marble-GP/OpenMagFDM/tree/main/benchmarks/team),
+with their configurations: the flux density of problem 13 is within 2 % (root mean
+square over 25 sections) of the measurements, the force of problem 20 within 2 %
+of its reference.
+
 ### Names, coils and torque
+
+#### Names and materials
 
 - Each part (or physical volume) takes the material of its name. The air
   that Gmsh adds is `air`: the `air` material when there is one, else
@@ -456,10 +611,13 @@ the surface meets the axis, its ring is the one node there.
 - The exterior surface is flux-parallel (tangential A = 0), apart from
   `natural` surfaces.
 
-Coils: every material with `jz` (or one named in `flux_linkage`) is a
+#### Coils and conductors
+
+Every material with `jz` (or one named in `flux_linkage`) is a
 winding. Each connected piece of it is a conductor; the current follows the
 conductor's own shape from a conduction problem inside it, so bends, end
-windings and skewed sides need no drawn path. A conductor can be:
+windings and skewed sides need no drawn path (`coil_ends` belongs to the
+`stack` of the section models). A conductor can be:
 
 - `terminals`: it reaches the flux-parallel boundary in exactly two patches,
   such as a bar through the whole model: the current enters through one and
@@ -483,13 +641,17 @@ density J in a slot of area S (one conductor in the material), write
 The positive sense is automatic: along +z for a coil side or a bar, the
 outward radius for a tooth coil's moment, +z for a coil about the axis and for
 the tooth coils of an axial gap.
+In a [model without a rotor](#models-without-a-rotor) whose parts move, every
+coil keeps the sense it has at the first step.
 `coils.axis` sets it for bars and loops (a hairpin's sense stays automatic).
 Give it for the tooth coils of a conical gap, whose moments lie between the
 radius and the axis (`axis: [0, 0, 1]`).
 `fem_report.json` lists each conductor (`coils`: kind, tetrahedra, section,
 mean length, rotor side).
 
-Steps and torque: the turn per step and the initial angle must be whole
+#### Steps and torque
+
+The turn per step and the initial angle must be whole
 steps of the sliding surface (360 / `sectors` degrees). The torque on the
 rotor side is the virtual work of a turn whose weight falls linearly across
 the air gap, with the distance from the sliding surface: from 1 at the
@@ -499,6 +661,8 @@ ramp; it must leave the weight 1 on every rotor part and 0 on every stator
 part. Each step starts from the
 last converged one: the rotor side's edge values turn with it, and its edges
 to the sliding surface start from paths along the surface.
+
+#### Warnings about coarse or badly shaped meshes
 
 A mesh too coarse for the torque warns (`fem_report.json`: `warnings`), the
 first two already with `--mesh-only`:
@@ -515,6 +679,8 @@ first two already with `--mesh-only`:
   0.1 to 3 %.
 
 No warning is no proof: check a result that matters on a finer mesh.
+
+#### Measured accuracy
 
 Measured on a small two-pole test machine: the same model in tetrahedra (its
 prisms split, through `msh`) gives the torque within 1 % of the peak and the
@@ -681,54 +847,79 @@ materials:
   `dmu_r_extrapolation` is 2D only (ignored with a warning). A magnet needs a
   constant `mu_r`.
 - `B-H`: a formula of `$H` (B in T, H in A/m) or a table `[[H...], [B...]]`
-  with H >= 0 for soft iron. A magnet may give its demagnetisation curve
-  instead of `Br` and `mu_r`, read as in 2D: a table with H < 0, or a formula
-  with B != 0 at H = 0 (`bh_type: auto`, the default) or with
-  `bh_type: magnet`. A table through both quadrants with B = 0 at H = 0
-  (a symmetric curve), or any table with `bh_type: soft`, is soft iron (its
-  H >= 0 half). The remanence Br is B at H = 0 (the table's segment
-  across or nearest to H = 0, extended to it), the recoil `mu_r` the slope there (at
-  least 1), and the magnet is the linear one with these values: the curve's
-  knee is not followed. `magnetization` then needs no `Br`; without it the
-  magnet is parallel along x (a warning). `bh_type: soft` reads a formula
-  with B != 0 at H = 0 as soft iron. A table with B != 0 at H = 0 and no
-  H < 0 is an error, as in the 2D FEM. The run logs Br, the recoil `mu_r`
-  and Hcb (where B = 0) and writes them to `fem_report.json`
-  (`demagnetisation_curves`).
+  with H >= 0 for soft iron. A table through both quadrants with B = 0 at
+  H = 0 (a symmetric curve), or any table with `bh_type: soft`, is soft iron
+  (its H >= 0 half), and `bh_type: soft` reads a formula with B != 0 at H = 0
+  as soft iron. A table with B != 0 at H = 0 and no H < 0 is an error, as in
+  the 2D FEM. The demagnetisation curve of a magnet goes here too (see
+  Magnets below).
 - `preset`: merges a `material_presets` entry under the material's own keys.
-- `magnetization`: `Br` (M0 = Br / (mu0 mu_r)) or `Hc`, and the 2D patterns
-  `parallel` (`angle` [deg]), `radial`, `tangential` (`direction`:
-  outward | inward, centre `cx`, `cy`), `halbach_continuous`, `radial_array`,
-  `parallel_array` (`p` poles, `orientation_offset` [deg], `angle`),
-  `polar_anisotropy` (`p`, `R_pc`) and `custom` (`Mx`, `My` of `x`, `y`, `r`,
-  `theta`). With `mesh_3d` magnets may also point along z: `axial`
-  (`direction`: +z | -z), `axial_array` (`p` poles in turn, the first towards
-  `direction` from `orientation_offset` on, for the magnets of an axial gap),
-  `elevation` [deg], which lifts `parallel`, `radial`, `radial_array` and
-  `parallel_array` out of the section towards +z (a reversed pole points the
-  opposite way; `radial_array` with `elevation: 45` for a cone), and `Mz` in
-  `custom`, where `z` is a variable too. The pattern is evaluated at each triangle's
-  (tetrahedron's) centroid with the
-  rotor at angle 0 and turns with the rotor. Coordinates are about the
-  rotation axis: a 2D Cartesian image measures `cx`, `cy` and the custom `x`,
-  `y` from the image corner, so shift them when reusing a 2D file.
+- `magnetization`: the strength and direction of a magnet, see Magnets below.
 - `jz`: the current density [A/m^2] along z, a constant or an expression of
   `$step`, `$rotor_angle` and `$A`. Each material with a `jz` expression, or used in
   `flux_linkage`, is a winding group (a constant `jz: 0` is not).
-- `lamination`: iron of sheets stacked along z with `stacking_factor` kf in
-  (0, 1]. Along z the sheets and the gaps between them are in series,
-  H_z = kf h(B_z) + (1 - kf) B_z / mu0 (h the B-H law or mu_r); in-plane in
-  parallel, B = kf B(H) + (1 - kf) mu0 H. With `in_plane: false` the in-plane
-  law is used as given (it already describes the stack, as a 2D model without
-  a stacking factor assumes) and only the axial law changes. Iron only. With
-  `mesh_3d`, `normal` gives the direction across the sheets: `z` (the
-  default), `radial` for a core wound of tape round the axis, as in many axial
-  machines, or `[nx, ny, nz]` with the rotor at angle 0.
+- `lamination`: iron built of sheets, see Laminated iron below.
 - `calc_force: true`: report the force and torque on the material in
   `Forces/forces.csv` (see Forces below).
+- `iron_loss`: the coefficients `c1`, `c2`, `k` of the material's loss (see Iron
+  loss below).
 
 An air material has `mu_r: 1` and no B-H curve, magnetisation or winding. A material with a B-H curve is iron; a material with magnetisation is a
 magnet and needs a linear `mu_r`.
+
+### Magnets
+
+`magnetization` takes the strength, `Br` (M0 = Br / (mu0 mu_r)) or `Hc`, and a
+`pattern`:
+
+- As in 2D: `parallel` (`angle` [deg]), `radial`, `tangential` (`direction`:
+  outward | inward, centre `cx`, `cy`), `halbach_continuous` (`p` poles,
+  `field_side`: inside | outside, the side of the ring with the field; an
+  inner rotor needs outside), `radial_array`,
+  `parallel_array` (`p` poles, `orientation_offset` [deg], `angle`),
+  `polar_anisotropy` (`p`, `R_pc`) and `custom` (`Mx`, `My` of `x`, `y`, `r`,
+  `theta`).
+- With `mesh_3d` magnets may also point along z: `axial` (`direction`:
+  +z | -z), `axial_array` (`p` poles in turn, the first towards `direction`
+  from `orientation_offset` on, for the magnets of an axial gap), `elevation`
+  [deg], which lifts `parallel`, `radial`, `radial_array` and
+  `parallel_array` out of the section towards +z (a reversed pole points the
+  opposite way; `radial_array` with `elevation: 45` for a cone), and `Mz` in
+  `custom`, where `z` is a variable too.
+
+The pattern is evaluated at each triangle's (tetrahedron's) centroid with the
+rotor at angle 0 and turns with the rotor.
+
+Positions in a pattern differ from 2D. In 3D the centre `cx`, `cy` (default 0)
+and the variables `x`, `y`, `r` and `theta` of `custom` are measured from the
+rotation axis, also when the section is an image. A Cartesian 2D model measures
+them from the bottom left pixel of its image. To reuse such a 2D file whose
+axis is at (xa, ya), subtract xa from `cx` and ya from `cy`, and rewrite the
+formulas of `custom` for positions about the axis: `(x + xa)` for `x`, `(y + ya)`
+for `y`, `sqrt((x + xa)^2 + (y + ya)^2)` for `r` and `atan2(y + ya, x + xa)`
+for `theta`.
+
+Instead of `Br` and `mu_r` a magnet may give its demagnetisation curve as
+`B-H`, read as in 2D: a table with H < 0, or a formula with B != 0 at H = 0
+(`bh_type: auto`, the default) or with `bh_type: magnet`. The remanence Br is B
+at H = 0 (the table's segment across or nearest to H = 0, extended to it), the
+recoil `mu_r` the slope there (at least 1), and the magnet is the linear one
+with these values: the curve's knee is not followed. `magnetization` then needs
+no `Br`; without `magnetization` the magnet is parallel along x (a warning). The
+run logs Br, the recoil `mu_r` and Hcb (where B = 0) and writes them to
+`fem_report.json` (`demagnetisation_curves`).
+
+### Laminated iron
+
+`lamination` describes iron of sheets stacked along z with `stacking_factor` kf
+in (0, 1]. Along z the sheets and the gaps between them are in series,
+H_z = kf h(B_z) + (1 - kf) B_z / mu0 (h the B-H law or mu_r); in-plane in
+parallel, B = kf B(H) + (1 - kf) mu0 H. With `in_plane: false` the in-plane
+law is used as given (it already describes the stack, as a 2D model without
+a stacking factor assumes) and only the axial law changes. Iron only. With
+`mesh_3d`, `normal` gives the direction across the sheets: `z` (the
+default), `radial` for a core wound of tape round the axis, as in many axial
+machines, or `[nx, ny, nz]` with the rotor at angle 0.
 
 ## Flux linkage
 
@@ -777,11 +968,15 @@ model's [N, N m], torques about the origin (the rotation axis is z).
   curve and no magnet) is the Lorentz force on its current, ring ends excluded;
   the iron it lies on gets the rest of their joint force.
 - `_other` is the sum of the materials without `calc_force`, the end rings
-  and the boundary: all rows of a step add up to zero.
+  and the boundary: all rows of a step add up to zero. The page *3D View* of the
+  WebUI, which shows the rows of a step and each value over the steps under
+  "Forces on the parts", calls it "Everything else".
 - In half a machine, cut by a symmetry plane across the axis (`mesh_3d`), the
   rows are the forces on the half. Twice `force_x_N`, `force_y_N` and
   `torque_z_Nm` is the whole part's; the other three hold the pull across the
-  cut, and by symmetry the whole part has none of them.
+  cut, and by symmetry the whole part has none of them. The same holds for the
+  planes x = 0 and y = 0 of [models without a rotor](#models-without-a-rotor):
+  the force along the plane counts, twice for each plane.
 
 The sum of the rows of an assembly (for example the rotor core and its
 magnets) is the assembly's force; the rotor's torque agrees with the
@@ -816,6 +1011,46 @@ one step is solved with the rotor at 0; one step at another angle is
 `te: "$te0 + 2*$rotor_angle"`. Pixel-based slide keys of 2D give a warning
 and are ignored.
 
+## Iron loss
+
+```yaml
+transient: { enabled: true, total_steps: 60, slides: [ { kind: band, angle_deg: 1.5 } ] }
+iron_loss:
+  period: 1/200          # T [s], the time of the 60 steps
+  steps: 60              # steps in T: the last ones of the run; default: all of them
+  max_harmonic: 20       # default: every harmonic the steps resolve (steps / 2)
+materials:
+  core: { rgb: [128, 128, 128], preset: steel, lamination: { stacking_factor: 0.96 },
+          iron_loss: { c1: 180, c2: 1.2, k: 1.8 } }   # W/m3; or unit: W/kg with density
+```
+
+The loss density is the sum of `c1 f B^k + c2 (f B)^2` over the harmonics of the
+flux density in every element, as in 2D. What the terms and coefficients mean, how
+long the period of a stator and of a rotor is, and how many steps it takes is in the
+[2D reference](CONFIGURATION.md#iron-loss). In 3D:
+
+- The flux density is taken in the frame of the part: it turns with the rotor and
+  moves with the parts of [models without a rotor](#models-without-a-rotor). Those are
+  meshed anew at every position; the flux density is averaged at the nodes of a
+  material there, and a finer mesh in the moving iron makes its loss smoother.
+- In laminated iron the loss is that of the sheets: with the stacking factor `kf` the
+  flux density along them is higher by `1 / kf`, and they fill `kf` of the volume. Give
+  the coefficients of the sheet. Flux across the sheets counts with the same
+  coefficients, although its eddy currents are wider in reality: there the loss is
+  too low.
+- Losses are watts of the whole machine: a sector model counts all its
+  sectors. Of a half or a quarter between planes of symmetry (`mesh_3d`, `natural`
+  and `air`) they are those of the model: multiply them.
+- The flux density of the period takes 12 bytes per step and element of lossy
+  material; the memory estimate has it.
+- The loss is calculated from the finished fields and does not act back on them.
+
+The results are in `IronLoss/` (see Results folder), in `fem_report.json`
+(`iron_loss`) and in the page 3D View: the panel "Iron loss", and under "Colour" the
+field "iron loss density". In closed-form tests (rings that turn against each other,
+a coil with a third harmonic, a block that swings beside a magnet) the loss was within
+0.1 % for section models and 2 % for tetrahedra.
+
 ## Solver
 
 ```yaml
@@ -839,7 +1074,7 @@ torque:
 
 With `mesh_3d`: the Newton iterations default to 60 unless given (a cold
 start of a whole machine takes more than a section model's), and
-`step_splits` and `partition_virtual_work` are not used. Long thin
+`partition_virtual_work` is not used. Long thin
 tetrahedra in the air gap raise CG's rounding floor: on the test machine the
 true residual stops near 5e-10, and a step that starts from the last one
 begins some 50 times above the source. A linear tolerance below 1e-9 warns
@@ -854,6 +1089,9 @@ and may not converge; the default 1e-8 is safe.
 | `Forces/forces.csv` | per step and `calc_force` body: `step`, `rotor_angle_deg`, `body`, `force_x_N`, `force_y_N`, `force_z_N`, `torque_x_Nm`, `torque_y_Nm`, `torque_z_Nm` (whole stack, about the origin), then `_other` |
 | `FluxLinkage/flux_linkage.csv` | `step` and one column per `flux_linkage` entry [Wb] (the 2D columns) |
 | `FluxLinkage/winding_linkage.csv` | per winding group: its current density and psi = integral of A . j over the group per unit current density [Wb m^2] |
+| `IronLoss/iron_loss.csv` | with `iron_loss`, per material and `_TOTAL`: `volume_m3`, `hysteresis_W`, `eddy_W`, `total_W`, `mean_W_per_m3`, `max_W_per_m3` |
+| `IronLoss/harmonics.csv` | per material and harmonic: `frequency_Hz`, `amplitude_T` (root of the mean square over the material), `hysteresis_W`, `eddy_W` |
+| `IronLoss/iron_loss.json`, `IronLoss/density.vtu` | the same sums with the period, the steps used and the warnings; the mesh of the first step with `loss_density`, `hysteresis_density` and `eddy_density` [W/m3] |
 | `Fields/step_NNNN.vtu` | prisms with B, H, A, J, M (vectors), `B_magnitude`, `H_magnitude`, `mu_r`, `energy_density` and `material` (its number in the report's `materials`, -1 for faces of no material; see Field output) |
 | `Mesh/section.vtu` | the section triangles with their region |
 | `Mesh/mesh.vtu` | the whole prism mesh with its `material`, of runs without field files (`--mesh-only`, `export.fields: false`) |
@@ -870,21 +1108,33 @@ With `mesh_3d` the folder differs as follows:
   work), `coenergy_J`, `energy_J`, `converged`, `newton_iterations`,
   `cg_iterations`, `residual`, `preconditioner_builds`, `seconds`,
   `gap_rotor_side_Nm`, `gap_stator_side_Nm` (the torque from the part of the ramp
-  on either side of the sliding surface).
+  on either side of the sliding surface), `step_splits`.
+- `Steps/steps.csv` replaces it in a model without a rotor: `step`,
+  `coenergy_J`, `energy_J`, `converged`, `newton_iterations`, `cg_iterations`,
+  `residual`, `preconditioner_builds`, `seconds` (Gmsh's time included),
+  `step_splits`, then per slide its displacement `NAME_x_m`, `NAME_y_m`,
+  `NAME_z_m`.
 - `Mesh/`: `mesh_check.json` (nodes, tetrahedra, edges, the shape quality
   12 (3V)^(2/3) / the sum of squared edge lengths: smallest, median and the
   count below 0.1; the sliding surface; the air gap where the element size
   per gap width is largest: that ratio, the width, how far the rotor and the
   stator are from the sliding surface, the radius; per material its tetrahedra
   and volume) and `mesh.vtu` (each tetrahedron's material and side); with `cad`
-  also Gmsh's `machine.msh`, `machine.geo` and `gmsh.log`.
+  also Gmsh's `machine.msh`, `machine.geo` and `gmsh.log`. With moving parts it is
+  the mesh of the first step; every field file holds the mesh of its own step.
+  Of a sector cut from a CAD file also its solids, `sector.brep`.
 - `Fields/step_NNNN.vtu`: tetrahedra in the step's position, the same arrays.
-- `fem_report.json`: `mesh` (as `mesh_check.json`), `coils`, `torque` (the
+- `fem_report.json`: `mesh` (as `mesh_check.json`; of a sector also `sector`), `coils` (in a
+  sector each conductor's `sectors`: its materials from sector to sector, and `through_sides` when
+  it goes on through the sides; it is listed once, under its first material), `torque` (the
   weight's ramp as distances from the sliding surface, positive on the rotor's
   side; with a cylinder also its radii and `outer_rotor`; `largest_gap_spread_Nm`,
   `relative_gap_spread`), `steps` (`sliding_steps_per_step`,
   `initial_angle_deg`, `step_angle_deg`), `solver` and `estimate` (with
-  `tetrahedra` for `prisms`); no section or band.
+  `tetrahedra` for `prisms`); no section or band. Without a rotor no `torque`,
+  but `motion`: `kind` (`none` or `linear`), the `slides` with their first and
+  last displacements, `meshes`, `mesh_seconds`, `most_tetrahedra`, and of a
+  mesh-only run `positions_checked`.
 - `.inputs/`: the YAML and a copy of the CAD file (`model.*`) or the mesh
   (`mesh.*`).
 
@@ -925,14 +1175,16 @@ A step that does not converge is written with `converged` 0 and the run
 ends with exit code 2. With B-H curves the next step starts from the last
 converged solution, not from that one, and with `warm_start` the step is
 first solved again from the last converged solution in 2, then 4, ...
-substeps (`step_splits` halvings; the rotor angle rounded to whole band
-steps, the currents in between linear); `step_splits` in `torque.csv` is
-the halvings it took. A turn by one band step at fixed currents cannot be
-split: raise `newton.max_iterations` instead.
+substeps (`step_splits` halvings; the rotor angle rounded to whole steps of
+the band or the sliding surface, the currents in between linear);
+`step_splits` in `torque.csv` is the halvings it took. A turn by one such
+step at fixed currents cannot be split, nor can the first step of the run:
+raise `newton.max_iterations` instead.
 
 ## Not in 3D
 
 The knee of a demagnetisation curve (irreversible demagnetisation; 2D does
 not follow it either), `dmu_r_extrapolation`, point and path flux linkage,
 domain decomposition, 2D boundary conditions, Amperian and Maxwell-stress
-force estimators (3D forces are virtual work), eddy currents.
+force estimators (3D forces are virtual work), eddy currents in the field (the
+[iron loss](#iron-loss) estimates those of the sheets afterwards).
