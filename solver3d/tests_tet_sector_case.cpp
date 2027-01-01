@@ -2,6 +2,7 @@
 // both sides (gmsh_machine.h), and its run from a YAML against that of the whole machine.
 //   mesh     the sector's volume, sides and sliding surface
 //   run      a run against the same run of the whole machine made of the sector's mesh and its copies: every result equal
+//   ends     the same of a distributed winding whose end windings go through the sides
 //   whole    against the whole machine meshed on its own; a CAD file that holds the sector alone
 //   still    a model without a rotor, a part moving along the axis
 //   reader   the keys, what is refused, and the warnings of a machine that does not repeat as stated
@@ -63,6 +64,44 @@ Cylinder(1000) = {0, 0, 0, 0, 0, L, 20 * mm};
 Cylinder(1001) = {0, 0, 0, 0, 0, L, 10.5 * mm};
 BooleanDifference(1002) = { Volume{1000}; Delete; }{ Volume{1001}; Delete; };
 BooleanDifference(2) = { Volume{1002}; Delete; }{ Volume{101:100+6*p}; };
+)";
+    return g.str();
+}
+// The same machine with coils of a pole pitch, 201 .. in the order of their slots, in place of the coil sides: coil k goes up
+// in the one half of slot k and down in the other half of slot k + 3. Its end windings lie outside the slots' radii, those
+// of the three phases over each other.
+std::string lapMachine(int p) {
+    std::ostringstream g;
+    g << machine(p) << "Recursive Delete { Volume{101:100+6*p}; }\n" << R"(
+Macro Piece
+  v = newv;
+  Cylinder(v) = {0, 0, z, 0, 0, h, r1, span * Pi / 180 / p};
+  Cylinder(v + 1) = {0, 0, z, 0, 0, h, r0, span * Pi / 180 / p};
+  BooleanDifference(v + 2) = { Volume{v}; Delete; }{ Volume{v + 1}; Delete; };
+  Rotate {{0, 0, 1}, {0, 0, 0}, from * Pi / 180 / p} { Volume{v + 2}; }
+  pieces() += v + 2;
+Return
+For k In {0:6*p-1}
+  pieces() = {};
+  level = (1 + 2.4 * (k % 3)) * mm;
+  up = 30 + 60 * k + 2;
+  down = 30 + 60 * (k + 3) - 9;
+  span = 7;
+  For side In {0:1}
+    from = side ? down : up;
+    r0 = 10.5 * mm; r1 = 14 * mm; z = -level - 1.8 * mm; h = L - 2 * z;
+    Call Piece;
+    r1 = 16.5 * mm; h = 1.8 * mm;
+    Call Piece;
+    z = L + level;
+    Call Piece;
+  EndFor
+  from = up; span = down + 7 - up; r0 = 14.5 * mm;
+  Call Piece;
+  z = -level - 1.8 * mm;
+  Call Piece;
+  BooleanUnion(201 + k) = { Volume{pieces(0)}; Delete; }{ Volume{pieces({1:#pieces()-1})}; Delete; };
+EndFor
 )";
     return g.str();
 }
@@ -134,7 +173,7 @@ void meshes(const fs::path& gmsh, const fs::path& root) {
 
 // the materials of machine(p) by their solids; coil sides of phase belts A+ C- B+ A- C+ B-
 const char* kBelt[6] = {"A_pos", "C_neg", "B_pos", "A_neg", "C_pos", "B_neg"};
-std::string partsOf(int p) {
+std::string partsOf(int p, int firstCoil = 101) {
     std::ostringstream y;
     const auto part = [&](const std::string& name, int from, int step) {
         y << ", " << name << ": [";
@@ -144,7 +183,7 @@ std::string partsOf(int p) {
     y << "rotor: 1, stator: 2";
     part("north", 11, 2);
     part("south", 12, 2);
-    for (int k = 0; k < 6; ++k) part(kBelt[k], 101 + k, 6);
+    for (int k = 0; k < 6; ++k) part(kBelt[k], firstCoil + k, 6);
     return y.str();
 }
 // the material at a point of the machine: `name` is that of its copy in the sector
@@ -332,7 +371,7 @@ void writeWhole(const fs::path& from, const fs::path& to, int count, bool anti, 
 }
 
 // a sector's results against the whole machine's on the copies of its mesh
-void sameResults(const Outcome& s, const Outcome& w, double limit) {
+void sameResults(const Outcome& s, const Outcome& w, double limit, double bodyLimit) {
     for (const char* column : {"torque_Nm", "coenergy_J", "energy_J"})
         if (s.steps.at(0).count(column)) below(apart(s.steps, w.steps, column), limit, column);
     if (s.steps.at(0).count("gap_rotor_side_Nm"))
@@ -379,8 +418,8 @@ void sameResults(const Outcome& s, const Outcome& w, double limit) {
     const double arm = .0105, forceScale = std::max(most[2], most[3] / arm), torqueScale = arm * forceScale; // the air gap's radius
     check(a.size() == b.size() && a.size() > 0, "forces.csv: the same rows", double(a.size()));
     check(across == 0, "forces.csv: no force across the axis", across);
-    below(std::max({worst[0], worst[1], worst[2]}) / forceScale, 20 * limit, "the bodies' forces (of the largest at the air gap)");
-    below(worst[3] / torqueScale, 20 * limit, "the bodies' torques");
+    below(std::max({worst[0], worst[1], worst[2]}) / forceScale, bodyLimit, "the bodies' forces (of the largest at the air gap)");
+    below(worst[3] / torqueScale, bodyLimit, "the bodies' torques");
     if (!s.losses.empty() || !w.losses.empty())
         for (const char* column : {"hysteresis_W", "eddy_W", "total_W", "volume_m3"}) below(apart(s.losses, w.losses, column), limit, std::string("iron loss, ") + column);
 }
@@ -418,12 +457,44 @@ void runs(const fs::path& root, const std::string& part) {
         std::cout << "    torque " << s.steps[1].at("torque_Nm") << " and " << w.steps[1].at("torque_Nm") << " N*m, CG " << s.steps[1].at("cg_iterations") << " and "
                   << w.steps[1].at("cg_iterations") << '\n';
         check(s.report["mesh"]["sector"]["count"] == c.count && s.report["mesh"]["sector"]["copies"] == "from the CAD file", "fem_report: the sector");
-        sameResults(s, w, 1e-5);
+        sameResults(s, w, 1e-5, 2e-4);
         for (int step : {0, 1, 3}) sameField(s, w, "step_000" + std::to_string(step) + ".vtu", 1e-4);
     }
 }
 
 // the values of two runs on meshes of their own
+void ends(const fs::path& root) {
+    std::cout << "a quarter of 4 poles with a distributed winding, its end windings through the sides\n";
+    const fs::path dir = root / "ends";
+    fs::create_directories(dir);
+    write(dir / "machine.geo", lapMachine(2));
+    const std::string rest = machineRest(2, 2, 6, 99, false), rotor = "  rotor: [rotor, north, south]\n", coils = "  coils: {stranded: false}\n";
+    const Outcome s = runCase(dir, "sector", "dimension: 3\nmesh_3d:\n  cad: machine.geo\n  parts: {" + partsOf(2, 201) + "}\n" + rotor + coils + sectorKey(4, true, 0) +
+                                                 "  sliding_surface: {radius: 0.01025, sectors: 120, ring_size: 0.001}\n  sizes: {netgen: false}\n" + rest);
+    for (const auto& w : s.report["warnings"]) std::cout << "    warning: " << w.get<std::string>().substr(0, 200) << '\n';
+    check(!s.warned("mesh_3d.sector"), "no warning about the sector");
+    // the sector's own coils are at home in it, the other belts' pieces are of theirs
+    for (const char* belt : kBelt) {
+        const bool own = std::string(belt) == "A_pos" || std::string(belt) == "B_pos" || std::string(belt) == "C_neg";
+        const Json& list = s.report["coils"][belt]["conductors"];
+        check(list.size() == (own ? 1u : 0u) && (!own || (list[0]["kind"] == "loop" && list[0]["through_sides"] == true)), std::string(belt) + ": its coil in the sector",
+              double(list.size()));
+    }
+    writeWhole(s.folder / "Mesh" / "machine.msh", dir / "whole.msh", 4, true, 0, [&](const std::string& name, const Vec& x) {
+        const int quarter = int(std::floor(std::atan2(x[1], x[0]) / (pi / 2))) + 4;
+        if (quarter % 2 == 0 || name == "rotor" || name == "stator" || name == "air") return name;
+        if (name == "north" || name == "south") return std::string(name == "north" ? "south" : "north");
+        return name.substr(0, 2) + (name.substr(2) == "pos" ? "neg" : "pos");
+    });
+    const Outcome w = runCase(dir, "whole", "dimension: 3\nmesh_3d:\n  msh: whole.msh\n" + rotor + coils + rest);
+    std::cout << "    " << s.report["mesh"]["tetrahedra"] << " tetrahedra; torque " << s.steps[1].at("torque_Nm") << " and " << w.steps[1].at("torque_Nm") << " N*m, CG "
+              << s.steps[1].at("cg_iterations") << " and " << w.steps[1].at("cg_iterations") << '\n';
+    for (const char* belt : kBelt) below(std::abs(s.report["coils"][belt]["section_m2"].get<double>() / w.report["coils"][belt]["section_m2"].get<double>() - 1), 1e-9, std::string(belt) + ": its section");
+    // A+ and A- share the slots: one body in the sector, two in the whole machine, so the air between the bodies is divided otherwise
+    sameResults(s, w, 1e-5, .01);
+    for (int step : {0, 1}) sameField(s, w, "step_000" + std::to_string(step) + ".vtu", 1e-4);
+}
+
 void near(const Outcome& s, const Outcome& w, const std::string& column, double limit, const std::string& what) {
     below(apart(s.steps, w.steps, column), limit, what + ": " + column);
 }
@@ -514,7 +585,7 @@ EndFor
     below(std::abs(ring["conductors"][0]["length_m"].get<double>() / (pi * .019) - 1), .02, "and its length round the axis");
     writeWhole(s.folder / "Mesh" / "machine.msh", dir / "whole.msh", 3, false, 0, [](const std::string& name, const Vec&) { return name; });
     const Outcome w = runCase(dir, "whole", yaml("  msh: whole.msh\n", ""));
-    sameResults(s, w, 1e-5);
+    sameResults(s, w, 1e-5, 2e-4);
     sameField(s, w, "step_0001.vtu", 1e-4);
 
     const std::string slide = ", slides: [{name: plunger, kind: linear, parts: [plunger], displacement: [0, 0, '-0.0008*$step']}]";
@@ -599,6 +670,7 @@ int main(int argc, char** argv) {
         }
         if (part.empty() || part == "mesh") meshes(gmsh, root);
         if (part.empty() || part.rfind("run", 0) == 0) runs(root, part);
+        if (part.empty() || part == "ends") ends(root);
         if (part.empty() || part == "whole") wholes(gmsh, root);
         if (part.empty() || part == "still") still(root);
     } catch (const std::exception& e) {

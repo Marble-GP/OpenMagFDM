@@ -32,7 +32,8 @@ turns with `radial`, `radial_array` or `parallel_array` about the axis were righ
   stand still or move along lines, and Gmsh meshes every position. Planes of symmetry cut
   the model to a half, a quarter or an eighth.
 - **One sector of a machine in 3D:** `mesh_3d.sector` solves one pole, or another equal part,
-  of a machine from its whole CAD file. The results are those of the whole machine. One pole of
+  of a machine from its whole CAD file. The results are those of the whole machine. The sides may
+  cut end windings: a distributed winding is solved as one pole too. One pole of
   the IEEJ-D motor takes a quarter of the elements, and the torque is within 0.7 % of the
   whole motor's.
 - **TEAM benchmark problems:** in problem 13 the flux density is within 2 % (root mean
@@ -75,7 +76,8 @@ but note these changes:
   Gmsh.
 - The field has no eddy currents. The iron loss is calculated from it afterwards and does
   not act back on it.
-- In a sector of a whole 3D model the sides must not cut an end winding.
+- In a sector of a whole 3D model without a rotor, parts move along z only. A ring coil about
+  the axis needs a periodic sector.
 - The macOS solvers use one processor thread.
 - The macOS WebUI package targets Intel x64 and requires Rosetta 2 on Apple
   Silicon.

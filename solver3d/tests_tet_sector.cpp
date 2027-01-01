@@ -2,7 +2,8 @@
 // machine made of its copies, turned about the z axis with their sources (of the other sign in every second one when
 // anti-periodic). The two have the same discrete solution, so everything agrees to the solver's tolerance: edge values,
 // flux densities, energies, linkages, and with a rotor that has turned by any number of steps, also past whole sectors, the
-// torque and the forces. Also the pairing of the sides of a mesh and its refusals, and the start of the next step.
+// torque and the forces. Also the pairing of the sides of a mesh and its refusals, the start of the next step, and coils that
+// go on through the sides.
 #include "bh.h"
 #include "tet_coil.h"
 #include "tet_force.h"
@@ -279,6 +280,161 @@ void conductors() {
     });
 }
 
+// Coils that go on through the sides, of materials 0 and 1: 1 is the copies' in every second sector of an anti-periodic
+// machine, with the opposite current.
+struct CoilMesh {
+    TetMesh mesh;
+    ConductorParts parts;
+};
+// The material of a cell: ring, cell from side to side and level of its centre (0 to 3; below and above is air)
+using CellMaterial = std::function<int(int ring, int cell, int level)>;
+CoilMesh coilMesh(int count, bool anti, const CellMaterial& material) {
+    const std::vector<double> levels{-.004, 0, .003, .0075, .012, .016, .02};
+    const int steps = 10;
+    std::vector<int> slide;
+    CoilMesh c;
+    c.mesh = tetsFromPrisms(PrismMesh(section(count, anti, .2, .006, .03, steps, slide), levels), slide, count * steps, kSliding);
+    for (size_t t = 0; t < c.mesh.tetrahedra(); ++t) {
+        const Vec x = c.mesh.centroid(t);
+        double angle = std::atan2(x[1], x[0]) - .2;
+        angle -= 2 * pi * std::floor(angle / (2 * pi));
+        const int level = int(std::upper_bound(levels.begin(), levels.end(), x[2]) - levels.begin()) - 2;
+        const int m = level < 0 || level > 3 ? -1 : material(int((std::hypot(x[0], x[1]) - .006) / (.03 - .006) * kRings), int(angle / c.mesh.sector.angle() * steps), level);
+        c.parts.material.push_back(m);
+        c.parts.next.push_back(m < 0 ? -1 : anti ? 1 - m : m);
+    }
+    return c;
+}
+ConductorParts wholeParts(const CoilMesh& c) {
+    ConductorParts p;
+    for (int k = 0; k < c.mesh.sector.count; ++k)
+        for (int m : c.parts.material) p.material.push_back(m >= 0 && c.mesh.sector.sign(k) < 0 ? 1 - m : m);
+    return p;
+}
+// per tetrahedron the current density with 1 A/m^2 in material 0 and its opposite in 1
+std::vector<Vec> densities(const TetMesh& m, const std::vector<Conductor>& list) {
+    std::vector<Vec> J(m.tetrahedra(), Vec{0, 0, 0});
+    for (const Conductor& c : list)
+        for (size_t i = 0; i < c.tets.size(); ++i)
+            for (size_t d = 0; d < 3; ++d) J[c.tets[i]][d] += (c.material == 0 ? 1 : -1) * c.area * c.density[i][d];
+    return J;
+}
+void coilsThroughSides() {
+    std::cout << "coils through the sides\n";
+    // stranded loops: the sections are found in steps of the potential, which begins at another node of every coil
+    const auto agrees = [&](const CoilMesh& c, const CoilOptions& o, const WholeOfSector& whole, int conductors, const std::string& what) {
+        const std::vector<Conductor> a = findConductors(c.mesh, c.parts, {}, o), b = findConductors(whole.mesh, wholeParts(c), {}, o);
+        const int count = c.mesh.sector.count;
+        check(int(a.size()) == conductors && int(b.size()) == count * conductors, what + ": conductors, in the whole machine " + std::to_string(b.size()), double(a.size()));
+        const std::vector<Vec> ja = turnedCopies(densities(c.mesh, a), c.mesh.sector), jb = densities(whole.mesh, b);
+        double worst = 0, most = 0;
+        for (size_t t = 0; t < ja.size(); ++t) {
+            worst = std::max(worst, length(minus(ja[t], jb[t])));
+            most = std::max(most, length(jb[t]));
+        }
+        below(worst / most, o.stranded && a[0].kind == Conductor::Kind::Loop ? 1e-2 : 1e-7, what + ": current density in every copy");
+        below(std::max(std::abs(a[0].area / b[0].area - 1), std::abs(a[0].length / b[0].length - 1)), 1e-9, what + ": the whole coil's section and length");
+        check(a[0].material == 0 && std::is_sorted(a[0].tets.begin(), a[0].tets.end()), what + ": at home in the first material");
+        return a;
+    };
+    // a full pitch: one side in the cells 2 and 3, the other in 10 and 11 (0 and 1 of the next sector), joined above and below;
+    // there it touches its copies
+    const CellMaterial pitch = [](int ring, int cell, int level) {
+        if (ring < 6 || ring > 7) return -1;
+        const bool end = level == 0 || level == 3;
+        return cell < 2 ? 1 : end || cell < 4 ? 0 : -1;
+    };
+    // a tooth's coil that fills the slots up to the sides, where it touches its copies
+    const CellMaterial tooth = [](int ring, int cell, int level) { return ring == 6 || ring == 7 ? (level == 0 || level == 3 || cell < 2 || cell > 7 ? 0 : -1) : -1; };
+    for (bool stranded : {true, false}) {
+        const std::string kind = stranded ? ", stranded" : ", solid";
+        CoilOptions o;
+        o.stranded = stranded;
+        // in a periodic sector all the copies are of one material: the coils keep apart (cell 2)
+        const CoilMesh c3 = coilMesh(3, false, [](int ring, int cell, int level) {
+            const bool end = level == 0 || level == 3;
+            return (ring == 6 || ring == 7) && (end ? cell != 2 : cell == 1 || cell == 3) ? 0 : -1;
+        });
+        const auto a = agrees(c3, o, wholeOf(c3.mesh), 1, "a pitch of a third" + kind);
+        check(a[0].kind == Conductor::Kind::Loop && !a[0].around && a[0].turn.size() == a[0].tets.size(), "a loop, its pieces in two sectors");
+        const CoilMesh c4 = coilMesh(4, true, pitch);
+        const WholeOfSector w4 = wholeOf(c4.mesh);
+        const auto b = agrees(c4, o, w4, 1, "a pole pitch" + kind);
+        check(b[0].kind == Conductor::Kind::Loop, "a loop");
+        agrees(coilMesh(2, true, pitch), o, wholeOf(coilMesh(2, true, pitch).mesh), 1, "half a turn" + kind);
+        const CoilMesh teeth = coilMesh(4, true, tooth);
+        const auto d = agrees(teeth, o, wholeOf(teeth.mesh), 1, "a coil that touches its copies" + kind);
+        check(d[0].kind == Conductor::Kind::Loop && d[0].turn.empty(), "a loop in the sector");
+        // bars that the sides cut lengthwise are whole again
+        o.reference = {0, 0, 1};
+        const CoilMesh bars = coilMesh(4, true, [](int ring, int cell, int level) { return ring < 6 || ring > 7 || level == 0 || level == 3 ? -1 : cell == 0 ? 1 : cell == 9 ? 0 : -1; });
+        check(agrees(bars, o, wholeOf(bars.mesh), 1, "bars the sides cut" + kind)[0].kind == Conductor::Kind::Ends, "open bars");
+
+        // the field of the pole pitch's coils (the winding's current is not divergence-free: the conductors close it)
+        TetModel s;
+        s.mesh = &c4.mesh;
+        for (size_t t = 0; t < c4.mesh.tetrahedra(); ++t) s.nu.push_back(1 / (c4.mesh.tetEntity[t] - 1 == kCore ? 800 * mu0 : mu0));
+        const std::vector<Vec> J = densities(c4.mesh, b);
+        s.windings.resize(1);
+        for (size_t t = 0; t < J.size(); ++t) {
+            s.conductor.push_back(c4.parts.material[t] >= 0);
+            if (c4.parts.material[t] < 0) continue;
+            s.windings[0].tets.push_back(t);
+            s.windings[0].current.push_back(J[t]);
+        }
+        s.current = J;
+        for (Vec& j : s.current)
+            for (double& x : j) x *= 4e6;
+        MagnetoOptions m;
+        m.tolerance = 1e-10;
+        m.maxIterations = 3000;
+        m.gaugeSolution = true;
+        const TetModel w = wholeModel(s, w4.mesh);
+        const TetResult rs = solveTet(s, m), rw = solveTet(w, m);
+        const Difference x = compare(s, rs, rw);
+        check(x.converged, "its field converged, CG iterations (whole " + std::to_string(x.wholeIterations) + ")", x.sectorIterations);
+        below(x.B, 2e-7, "flux density in every copy");
+        below(x.energy, 1e-8, "energy");
+        below(x.linkage, 1e-7, "linkage");
+        // the forces on the coils, one body with all their copies, and on a block of iron beside them
+        std::vector<int> body(c4.mesh.tetrahedra(), -1);
+        std::vector<uint8_t> is(body.size(), kNonMagnetic);
+        for (size_t t = 0; t < body.size(); ++t) {
+            const Vec at = c4.mesh.centroid(t);
+            if (c4.parts.material[t] >= 0) body[t] = 0;
+            else if (c4.mesh.tetEntity[t] - 1 == kCore && at[2] > 0 && at[2] < .012 && std::atan2(at[1], at[0]) < .9) body[t] = 1, is[t] = kSoft;
+        }
+        for (size_t t = 0; t < body.size(); ++t)
+            if (body[t] != 1) s.nu[t] = 1 / mu0;
+        const TetModel w1 = wholeModel(s, w4.mesh);
+        const auto fs = tetBodyForces(s, solveTet(s, m).B, body, is, 2), fw = tetBodyForces(w1, solveTet(w1, m).B, repeated(body, 4), repeated(is, 4), 2);
+        for (size_t k : {0, 1}) {
+            const std::string of = k ? "the iron's" : "the coils'";
+            below(std::abs(4 * fs[k].torque[2] - fw[k].torque[2]) / std::abs(fw[1].torque[2]), 1e-6, of + " torque");
+            below(std::abs(4 * fs[k].force[2] - fw[k].force[2]) / std::abs(fw[1].force[2]), 1e-6, of + " axial force");
+        }
+    }
+    refuses("an anti-periodic sector that does not tell its copies' materials", "through the sector's side", [&] {
+        CoilMesh c = coilMesh(4, true, pitch);
+        for (int& m : c.parts.next) m = -1;
+        findConductors(c.mesh, c.parts);
+    });
+    refuses("a ring of one material in an anti-periodic sector", "needs a periodic sector", [&] {
+        CoilMesh c = coilMesh(4, true, [](int ring, int, int level) { return (ring == 6 || ring == 7) && (level == 1 || level == 2) ? 0 : -1; });
+        c.parts.next = c.parts.material;
+        findConductors(c.mesh, c.parts);
+    });
+    // two strips that change their places from side to side
+    refuses("a coil that goes on round the axis into itself", "into a copy of itself", [&] {
+        const CoilMesh c = coilMesh(3, false, [](int ring, int cell, int level) {
+            const bool first = ring == 6 && ((level == 0 && cell <= 4) || cell == 4 || (level == 3 && cell >= 4));
+            const bool second = (ring >= 6 && ring <= 8 && ((level == 3 && cell == 0) || (level == 0 && cell == 9))) || (ring == 8 && (level == 3 || cell == 9));
+            return first || second ? 0 : -1;
+        });
+        findConductors(c.mesh, c.parts);
+    });
+}
+
 const std::vector<double> kLevels{0, .003, .0075, .012, .016};
 const double kR1 = .03;
 } // namespace
@@ -443,6 +599,7 @@ int main() {
         }
 
         conductors();
+        coilsThroughSides();
 
         std::cout << "refusals\n";
         std::vector<int> slide;

@@ -4,6 +4,7 @@
 #include <Eigen/SparseCholesky>
 #include <algorithm>
 #include <cmath>
+#include <map>
 #include <numeric>
 #include <sstream>
 #include <stdexcept>
@@ -89,21 +90,40 @@ struct FaceRecord {
 
 std::string kindName(Conductor::Kind k) { return k == Conductor::Kind::Loop ? "loop" : k == Conductor::Kind::Ends ? "open bar" : "conductor with terminals"; }
 
-// a sector's face on one of its sides: its sorted nodes and the tetrahedron at the face it is joined with
+// a sector's face on one of its sides: its sorted nodes and the tetrahedron at the face it is joined with (kNoTet: that is
+// another conductor's for certain)
+constexpr size_t kNoTet = size_t(-1);
 struct SideFace {
     NodeTriple key;
     size_t other;
     bool operator<(const SideFace& o) const { return key < o.key; }
 };
+using ExteriorFaces = std::vector<std::pair<NodeTriple, uint8_t>>; // sorted nodes, 1: natural
 
-// One connected conductor: its sorted tetrahedra and their face records (sorted).
-Conductor analyse(const TetMesh& m, std::vector<size_t> tets, const std::vector<FaceRecord>& records,
-                  const std::vector<std::pair<NodeTriple, uint8_t>>& exterior, const std::vector<SideFace>& sides, const CoilOptions& options,
-                  std::vector<int>& nodeScratch, std::vector<int>& edgeScratch) {
+// the face records of some tetrahedra, sorted
+std::vector<FaceRecord> faceRecords(const TetMesh& m, const std::vector<size_t>& tets) {
+    std::vector<FaceRecord> records;
+    records.reserve(4 * tets.size());
+    for (size_t t : tets)
+        for (int k = 0; k < 4; ++k) {
+            NodeTriple key{};
+            for (int j = 0, n = 0; j < 4; ++j)
+                if (j != k) key[size_t(n++)] = m.tets[t][size_t(j)];
+            std::sort(key.begin(), key.end());
+            records.push_back({key, t, k});
+        }
+    std::sort(records.begin(), records.end());
+    return records;
+}
+
+// One connected conductor: its sorted tetrahedra and their face records (sorted). `first`: its first tetrahedron's number
+// in the messages.
+Conductor analyse(const TetMesh& m, std::vector<size_t> tets, const std::vector<FaceRecord>& records, const ExteriorFaces& exterior,
+                  const std::vector<SideFace>& sides, const CoilOptions& options, size_t first, std::vector<int>& nodeScratch,
+                  std::vector<int>& edgeScratch) {
     Conductor c;
     c.tets = std::move(tets);
     const size_t nt = c.tets.size();
-    const size_t first = c.tets.front();
     auto fail = [&](const std::string& why) {
         std::ostringstream msg;
         msg << "Coil conductor at tetrahedron " << first << " (" << nt << " tetrahedra): " << why;
@@ -217,10 +237,12 @@ Conductor analyse(const TetMesh& m, std::vector<size_t> tets, const std::vector<
     const long long chi = (long long)V - (long long)E + (long long)F - (long long)nt;
     const long long holes = components - chi;
 
-    // A ring round the axis, from side to side of the sector: its copies make one closed conductor
-    const bool ring = ringFaces > 0;
+    // A ring round the axis, from side to side of the sector: its copies make one closed conductor (a closed coil that
+    // touches its own copies in an anti-periodic sector does not: theirs is the opposite current)
+    const bool ring = ringFaces > 0 && !(m.sector.anti && holes == 1);
     c.around = ring;
-    const std::string crossing = "it goes through the sector's side, where its current would leave the model: turn the sector (start_deg) so "
+    const std::string crossing = "it goes through the sector's side, and no conductor of the same current goes on there: give the CAD file of the "
+                                 "whole machine (an anti-periodic sector drawn alone does not tell how a coil goes on), or turn the sector (start_deg) so "
                                  "that its sides run between the coils, or lengthwise through coil sides drawn without end windings";
     if (ring) {
         if (ringFaces != sideFaces || holes != 0) fail(crossing);
@@ -712,13 +734,74 @@ Conductor analyse(const TetMesh& m, std::vector<size_t> tets, const std::vector<
 }
 } // namespace
 
+namespace {
+// A conductor that goes on through a sector's sides, its pieces put together: a mesh of its own, tetrahedron i being that of
+// the sector's tets[i] turned by turn[i] sectors.
+struct Unfolded {
+    TetMesh mesh;
+    std::vector<size_t> tets; // ascending
+    std::vector<int> turn;
+    ExteriorFaces exterior;
+    std::vector<SideFace> sides; // those it does not go through
+};
+Unfolded unfold(const TetMesh& m, const std::vector<std::pair<size_t, int>>& tets, const ExteriorFaces& exterior, const std::vector<SideFace>& sides,
+                const std::set<NodeTriple>& open) {
+    Unfolded u;
+    std::map<std::pair<int, int>, int> node; // a master and the sectors it has been turned -> the node there
+    std::map<int, std::pair<double, double>> turns;
+    for (const auto& [t, turn] : tets) {
+        std::array<int, 4> v{};
+        for (size_t k = 0; k < 4; ++k) {
+            const size_t n = size_t(m.tets[t][k]);
+            const int at = m.sector.axis[n] ? 0 : turn + m.sector.turn[n];
+            const auto [it, added] = node.emplace(std::make_pair(m.sector.master[n], at), int(u.mesh.nodes.size()));
+            if (added) {
+                const auto cs = turns.emplace(turn, std::make_pair(std::cos(turn * m.sector.angle()), std::sin(turn * m.sector.angle()))).first->second;
+                u.mesh.nodes.push_back(turnedAboutZ(m.nodes[n], cs.first, cs.second));
+            }
+            v[k] = it->second;
+        }
+        u.tets.push_back(t);
+        u.turn.push_back(turn);
+        u.mesh.tets.push_back(v);
+        u.mesh.tetEntity.push_back(1);
+        for (size_t k = 0; k < 4; ++k) {
+            NodeTriple from{}, to{};
+            for (size_t j = 0, n = 0; j < 4; ++j)
+                if (j != k) {
+                    from[n] = m.tets[t][j];
+                    to[n++] = v[j];
+                }
+            std::sort(from.begin(), from.end());
+            std::sort(to.begin(), to.end());
+            const auto out = std::lower_bound(exterior.begin(), exterior.end(), std::make_pair(from, uint8_t(0)));
+            if (out != exterior.end() && out->first == from) u.exterior.push_back({to, out->second});
+            const auto side = std::lower_bound(sides.begin(), sides.end(), SideFace{from, 0});
+            if (side != sides.end() && side->key == from && !open.count(from)) u.sides.push_back({to, kNoTet});
+        }
+    }
+    std::sort(u.exterior.begin(), u.exterior.end());
+    std::sort(u.sides.begin(), u.sides.end());
+    u.mesh.finish();
+    return u;
+}
+} // namespace
+
 std::vector<Conductor> findConductors(const TetMesh& m, const std::vector<uint8_t>& inside, const std::set<int>& naturalSurfaces,
                                       const CoilOptions& options) {
+    ConductorParts parts;
+    parts.material.reserve(inside.size());
+    for (uint8_t in : inside) parts.material.push_back(in ? 0 : -1);
+    return findConductors(m, parts, naturalSurfaces, options);
+}
+
+std::vector<Conductor> findConductors(const TetMesh& m, const ConductorParts& parts, const std::set<int>& naturalSurfaces, const CoilOptions& options) {
     const size_t T = m.tets.size();
-    require(inside.size() == T, "findConductors: one mark per tetrahedron");
+    require(parts.material.size() == T, "findConductors: one mark per tetrahedron");
+    require(parts.next.empty() || (parts.next.size() == T && m.sector.count > 0), "findConductors: the next sector's material per tetrahedron of a sector");
     require(m.tetEdges.size() == T, "findConductors: the mesh is not finished");
     // exterior faces (sorted nodes) and whether they are natural
-    std::vector<std::pair<NodeTriple, uint8_t>> exterior;
+    ExteriorFaces exterior;
     exterior.reserve(m.boundaryFaces.size());
     for (size_t f = 0; f < m.boundaryFaces.size(); ++f) {
         NodeTriple key = m.boundaryFaces[f];
@@ -731,50 +814,126 @@ std::vector<Conductor> findConductors(const TetMesh& m, const std::vector<uint8_
         exterior.emplace_back(key, uint8_t(natural ? 1 : 0));
     }
     std::sort(exterior.begin(), exterior.end());
+
+    // the pieces: tetrahedra of one material joined through shared faces
+    std::vector<size_t> marked;
+    std::vector<int> index(T, -1);
+    for (size_t t = 0; t < T; ++t)
+        if (parts.material[t] >= 0) {
+            index[t] = int(marked.size());
+            marked.push_back(t);
+        }
+    UnionFind joined(marked.size());
+    {
+        const std::vector<FaceRecord> records = faceRecords(m, marked);
+        for (size_t i = 0; i + 1 < records.size(); ++i)
+            if (records[i].key == records[i + 1].key && parts.material[records[i].tet] == parts.material[records[i + 1].tet])
+                joined.unite(index[records[i].tet], index[records[i + 1].tet]);
+    }
+    std::vector<int> piece(T, -1);
+    std::vector<std::vector<size_t>> tets;
+    for (size_t i = 0; i < marked.size(); ++i) {
+        const size_t root = marked[size_t(joined.find(int(i)))]; // the piece's first tetrahedron
+        if (root == marked[i]) {
+            piece[root] = int(tets.size());
+            tets.emplace_back();
+        }
+        piece[marked[i]] = piece[root];
+        tets[size_t(piece[root])].push_back(marked[i]);
+    }
+
+    // the sides: which pieces go on there, and into which, so many sectors on
+    struct Link {
+        int to, turn;
+    };
+    std::vector<std::vector<Link>> links(tets.size());
     std::vector<SideFace> sides;
+    std::set<NodeTriple> open; // the faces that a conductor goes through
     for (const TetMesh::JoinedFace& f : m.joinedFaces) {
         NodeTriple a = f.a, b = f.b;
         std::sort(a.begin(), a.end());
         std::sort(b.begin(), b.end());
-        sides.push_back({a, size_t(f.tetB)});
-        sides.push_back({b, size_t(f.tetA)});
+        const size_t ta = size_t(f.tetA), tb = size_t(f.tetB);
+        size_t otherA = tb, otherB = ta;
+        if (!parts.next.empty() && piece[ta] >= 0 && piece[tb] >= 0) {
+            // face a is face b turned by f.turn sectors: beyond the side at a lies b's copy
+            const int copy = f.turn > 0 ? parts.next[tb] : parts.next[ta], there = f.turn > 0 ? parts.material[ta] : parts.material[tb];
+            if (copy >= 0 && copy == there) {
+                links[size_t(piece[ta])].push_back({piece[tb], f.turn});
+                links[size_t(piece[tb])].push_back({piece[ta], -f.turn});
+                open.insert(a);
+                open.insert(b);
+            } else if (copy >= 0) {
+                otherA = otherB = kNoTet;
+            }
+        }
+        sides.push_back({a, otherA});
+        sides.push_back({b, otherB});
     }
     std::sort(sides.begin(), sides.end());
-    // faces of the marked tetrahedra; components through shared faces
-    std::vector<FaceRecord> records;
-    std::vector<int> index(T, -1);
-    std::vector<size_t> marked;
-    for (size_t t = 0; t < T; ++t) {
-        if (!inside[t]) continue;
-        index[t] = int(marked.size());
-        marked.push_back(t);
-        for (int k = 0; k < 4; ++k) {
-            NodeTriple key{};
-            for (int j = 0, n = 0; j < 4; ++j)
-                if (j != k) key[size_t(n++)] = m.tets[t][size_t(j)];
-            std::sort(key.begin(), key.end());
-            records.push_back({key, t, k});
-        }
-    }
-    std::sort(records.begin(), records.end());
-    UnionFind joined(marked.size());
-    for (size_t i = 0; i + 1 < records.size(); ++i)
-        if (records[i].key == records[i + 1].key) joined.unite(index[records[i].tet], index[records[i + 1].tet]);
-    std::vector<int> component(marked.size(), -1);
-    std::vector<std::vector<size_t>> tets;
-    for (size_t i = 0; i < marked.size(); ++i) {
-        const int r = joined.find(int(i));
-        if (component[size_t(r)] < 0) {
-            component[size_t(r)] = int(tets.size());
-            tets.emplace_back();
-        }
-        tets[size_t(component[size_t(r)])].push_back(marked[i]);
-    }
-    std::vector<std::vector<FaceRecord>> faceOf(tets.size());
-    for (const FaceRecord& r : records) faceOf[size_t(component[size_t(joined.find(index[r.tet]))])].push_back(r);
+
     std::vector<int> nodeScratch(m.nodes.size(), -1), edgeScratch(m.edges.size(), -1);
     std::vector<Conductor> out;
-    for (size_t k = 0; k < tets.size(); ++k) out.push_back(analyse(m, std::move(tets[k]), faceOf[k], exterior, sides, options, nodeScratch, edgeScratch));
+    std::vector<int> turn(tets.size());
+    std::vector<uint8_t> seen(tets.size(), 0);
+    for (size_t k = 0; k < tets.size(); ++k) {
+        if (seen[k]) continue;
+        seen[k] = 1;
+        std::vector<int> found{int(k)}; // the conductor's pieces
+        bool around = false;
+        turn[k] = 0;
+        for (size_t q = 0; q < found.size(); ++q)
+            for (const Link& link : links[size_t(found[q])]) {
+                const int at = turn[size_t(found[q])] + link.turn;
+                if (!seen[size_t(link.to)]) {
+                    seen[size_t(link.to)] = 1;
+                    turn[size_t(link.to)] = at;
+                    found.push_back(link.to);
+                } else {
+                    around = around || turn[size_t(link.to)] != at;
+                }
+            }
+        // at home where its first material is, in the lowest of the sectors when it has that in several
+        const auto materialOf = [&](int p) { return parts.material[tets[size_t(p)].front()]; };
+        int home = found[0];
+        for (int p : found)
+            if (std::make_pair(materialOf(p), turn[size_t(p)]) < std::make_pair(materialOf(home), turn[size_t(home)])) home = p;
+        const int material = materialOf(home), from = turn[size_t(home)];
+        try {
+            if (found.size() == 1) { // whole in the sector, or a ring round the axis
+                const std::vector<FaceRecord> records = faceRecords(m, tets[k]);
+                const size_t first = tets[k].front();
+                out.push_back(analyse(m, std::move(tets[k]), records, exterior, sides, options, first, nodeScratch, edgeScratch));
+                out.back().material = material;
+                continue;
+            }
+            std::vector<std::pair<size_t, int>> all;
+            for (int p : found)
+                for (size_t t : tets[size_t(p)]) all.push_back({t, turn[size_t(p)] - from});
+            std::sort(all.begin(), all.end());
+            if (around)
+                throw std::runtime_error("Coil conductor at tetrahedron " + std::to_string(all.front().first) + " (" + std::to_string(all.size()) +
+                                         " tetrahedra): it goes on through the sector's sides into a copy of itself. Coils of one material that touch "
+                                         "each other are one conductor: keep them apart, or give them materials of their own");
+            Unfolded u = unfold(m, all, exterior, sides, open);
+            std::vector<size_t> own(all.size());
+            std::iota(own.begin(), own.end(), size_t(0));
+            const std::vector<FaceRecord> records = faceRecords(u.mesh, own);
+            std::vector<int> nodes(u.mesh.nodes.size(), -1), edges(u.mesh.edges.size(), -1);
+            Conductor c = analyse(u.mesh, std::move(own), records, u.exterior, u.sides, options, all.front().first, nodes, edges);
+            for (size_t i = 0; i < u.tets.size(); ++i) {
+                if (u.turn[i] == 0) continue;
+                const double back = -u.turn[i] * m.sector.angle();
+                c.density[i] = scaled(turnedAboutZ(c.density[i], std::cos(back), std::sin(back)), m.sector.sign(u.turn[i]));
+            }
+            c.material = material;
+            c.tets = std::move(u.tets);
+            c.turn = std::move(u.turn);
+            out.push_back(std::move(c));
+        } catch (const std::runtime_error& e) {
+            throw ConductorError(material, e.what());
+        }
+    }
     return out;
 }
 

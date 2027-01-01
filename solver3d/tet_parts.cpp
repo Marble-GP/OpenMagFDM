@@ -313,35 +313,48 @@ Json findTetCoils(const MachineCase& c, TetParts& p, std::ostream& log) {
     p.coilGroups.clear();
     p.area.assign(c.materials.size(), 0.0);
     Json out = Json::object();
+    ConductorParts parts;
+    parts.material.assign(T, -1);
+    if (sector.count > 0) parts.next.assign(T, -1);
+    std::vector<uint8_t> any(c.materials.size(), 0);
+    for (size_t t = 0; t < T; ++t) {
+        const int mi = p.material[t];
+        if (mi < 0 || !c.materials[size_t(mi)].winding) continue;
+        any[size_t(mi)] = 1;
+        parts.material[t] = mi;
+        if (sector.count == 0) continue;
+        // the copy one sector on: the CAD file tells; else it is alike, which an anti-periodic one is but for the current
+        const auto it = p.copies.find(m.tetEntity[t]);
+        parts.next[t] = it != p.copies.end() ? it->second[1] : sector.anti ? -1 : mi;
+    }
+    for (size_t mi = 0; mi < c.materials.size(); ++mi) // (in a sector: in another one, or nowhere)
+        require(!c.materials[mi].winding || any[mi] || !p.copies.empty(), "materials." + c.materials[mi].name + ": a winding (jz or flux_linkage) with no volume in the mesh");
+    std::vector<Conductor> conductors;
+    try {
+        conductors = findConductors(m, parts, p.model.naturalSurfaces, c.tet.coils);
+    } catch (const ConductorError& e) {
+        throw std::runtime_error("materials." + c.materials[size_t(e.material)].name + ": " + e.what());
+    }
     for (size_t mi = 0; mi < c.materials.size(); ++mi) {
         const CaseMaterial& cm = c.materials[mi];
-        if (!cm.winding) continue;
-        std::vector<uint8_t> inside(T, 0);
-        bool any = false;
-        for (size_t t = 0; t < T; ++t) {
-            inside[t] = p.material[t] == int(mi);
-            any = any || inside[t];
-        }
-        if (!any && !p.copies.empty()) continue; // in another sector, or nowhere
-        require(any, "materials." + cm.name + ": a winding (jz or flux_linkage) with no volume in the mesh");
-        Json list = Json::array();
-        std::vector<Conductor> found;
-        try {
-            found = findConductors(m, inside, p.model.naturalSurfaces, c.tet.coils);
-        } catch (const std::exception& e) {
-            throw std::runtime_error("materials." + cm.name + ": " + e.what());
-        }
-        for (Conductor& cd : found) {
+        if (!any[mi]) continue;
+        Json list = Json::array(); // empty: its pieces here are of coils at home in another sector
+        for (Conductor& cd : conductors) {
+            if (cd.material != int(mi)) continue;
             const bool rotor = p.machine.rotorTet[cd.tets.front()] != 0;
             for (size_t t : cd.tets)
                 if ((p.machine.rotorTet[t] != 0) != rotor) throw std::runtime_error("materials." + cm.name + ": a conductor on both sides of the sliding surface");
             // the coils of the other sectors
             CoilGroup group{int(mi), {}};
-            for (size_t t : cd.tets) {
-                const auto it = p.copies.find(m.tetEntity[t]);
+            std::set<std::pair<int, int>> volumes; // and the sectors to where the conductor has them
+            for (size_t i = 0; i < cd.tets.size(); ++i) volumes.insert({m.tetEntity[cd.tets[i]], cd.turn.empty() ? 0 : cd.turn[i]});
+            for (const auto& [volume, turn] : volumes) {
+                const auto it = p.copies.find(volume);
                 if (it == p.copies.end()) continue;
-                if (group.copies.empty()) group.copies = it->second;
-                else if (group.copies != it->second)
+                std::vector<int> copies = it->second; // from where the conductor is at home
+                std::rotate(copies.begin(), copies.begin() + ((turn % sector.count) + sector.count) % sector.count, copies.end());
+                if (group.copies.empty()) group.copies = copies;
+                else if (group.copies != copies)
                     throw std::runtime_error("materials." + cm.name + ": solids that touch each other, one conductor, are of different materials in another sector");
             }
             // (a ring round the axis is one conductor with them)
@@ -372,8 +385,9 @@ Json findTetCoils(const MachineCase& c, TetParts& p, std::ostream& log) {
                 }
                 list.back()["sectors"] = names;
             }
+            if (!cd.turn.empty()) list.back()["through_sides"] = true;
             log << "materials." << cm.name << ": " << kindName(cd.kind) << " conductor, " << cd.tets.size() << " tetrahedra, section " << cd.area * 1e6 << " mm^2, length "
-                << length * 1e3 << " mm" << (rotor ? " (rotor)" : "") << '\n';
+                << length * 1e3 << " mm" << (rotor ? " (rotor)" : "") << (cd.turn.empty() ? "" : ", through the sector's sides") << '\n';
             p.coils[mi].push_back({std::move(cd), rotor, groupIndex});
         }
         out[cm.name] = {{"conductors", list}};

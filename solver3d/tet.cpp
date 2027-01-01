@@ -500,36 +500,59 @@ struct GradientPart {
         const TetMesh& m = ctx.m;
         const Numbering& num = ctx.num;
         const size_t nn = size_t(num.nn), T = m.tets.size();
-        // connected conductors over their free nodes; a conductor touching a fixed node needs no pin
+        // connected conductors over their free nodes; one that touches a fixed node needs no pin, nor one that meets itself
+        // reversed (through the sides of an anti-periodic sector): no constant potential is free there
         std::vector<int> parent(nn, -1);
+        std::vector<int8_t> sign(nn, 1); // a constant potential's unknown there against the parent's
         std::vector<uint8_t> in(nn, 0), anchored(nn, 0);
-        const auto root = [&](int i) {
-            while (parent[size_t(i)] != i) i = parent[size_t(i)] = parent[size_t(parent[size_t(i)])];
-            return i;
+        const auto root = [&](int i) { // and its sign against i's
+            int at = i, s = 1;
+            while (parent[size_t(at)] != at) {
+                s *= sign[size_t(at)];
+                at = parent[size_t(at)];
+            }
+            for (int s1 = s; parent[size_t(i)] != at && i != at;) { // shorter next time
+                const int up = parent[size_t(i)], s0 = sign[size_t(i)];
+                parent[size_t(i)] = at;
+                sign[size_t(i)] = int8_t(s1);
+                s1 *= s0;
+                i = up;
+            }
+            return std::make_pair(at, s);
         };
         for (size_t t = 0; t < T; ++t) {
             if (!(*conductor)[t]) continue;
             int first = -1;
+            double firstSign = 1;
             bool fixed = false;
             for (int v : m.tets[t]) {
                 const int i = num.node[size_t(v)];
                 if (i < 0) { fixed = true; continue; }
                 if (!in[size_t(i)]) { in[size_t(i)] = 1; parent[size_t(i)] = i; }
-                if (first < 0) first = i;
-                else {
-                    const int a = root(first), b = root(i);
-                    if (a != b) parent[size_t(std::max(a, b))] = std::min(a, b);
+                if (first < 0) {
+                    first = i;
+                    firstSign = num.ns(v);
+                } else {
+                    const auto [a, sa] = root(first);
+                    const auto [b, sb] = root(i);
+                    const int between = (firstSign * num.ns(v) < 0 ? -1 : 1) * sa * sb; // a's against b's
+                    if (a != b) {
+                        parent[size_t(std::max(a, b))] = std::min(a, b);
+                        sign[size_t(std::max(a, b))] = int8_t(between);
+                    } else if (between < 0) {
+                        fixed = true;
+                    }
                 }
             }
-            if (fixed && first >= 0) anchored[size_t(root(first))] = 1;
+            if (fixed && first >= 0) anchored[size_t(root(first).first)] = 1;
         }
         for (size_t i = 0; i < nn; ++i)
-            if (in[i] && anchored[i]) anchored[size_t(root(int(i)))] = 1;
+            if (in[i] && anchored[i]) anchored[size_t(root(int(i)).first)] = 1;
         std::vector<Eigen::Triplet<double>> sel;
         int nc = 0;
         for (size_t i = 0; i < nn; ++i) {
             if (!in[i]) continue;
-            const int r = root(int(i));
+            const int r = root(int(i)).first;
             if (r == int(i) && !anchored[i]) continue; // the pinned node of a free-floating conductor
             sel.emplace_back(int(i), nc++, 1.0);
         }

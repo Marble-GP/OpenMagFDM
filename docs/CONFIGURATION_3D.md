@@ -462,11 +462,16 @@ another divisor of the machine's symmetry.
   the sector out of it with Gmsh, and gives its two sides the same mesh. From the
   other solids it reads what each part is in the other sectors: the opposite magnet,
   the winding's return side.
-- The sides may cut iron, magnets, air and coil sides lengthwise. They must not cut
-  a coil where its current would go through the side, as in an end winding:
-  choose `start_deg` so that the sides pass between the coils. A winding whose end
-  turns overlap all round the machine needs the whole model. A ring coil about the axis
-  is the exception: it closes through the sides (with a periodic sector only).
+- The sides may cut anything: iron, magnets, air, coil sides and end windings. A current that
+  leaves through one side comes back in through the other, reversed when anti-periodic. So a
+  distributed winding whose end turns overlap all round the machine can be solved as one pole.
+  A `start_deg` that leaves thin slices of a part at the sides costs elements.
+- Coils are joined through the sides by their materials. In an anti-periodic machine the coils one
+  sector on carry the opposite current: give them a material of their own, such as
+  `coil_A_pos` and `coil_A_neg` with `jz` of the other sign. Coils of one material must not touch
+  each other, as in a whole model.
+- A ring coil about the axis closes through the sides too. It carries the same current all
+  round, so it needs a periodic sector.
 - `sliding_surface.sectors` is still counted over the full turn. It must be a multiple of
   `count`, and with 2 or 3 sectors of `2 * count`. The rotor may turn as far as you like.
 - Without a rotor, parts can move along z only. The air is a cylinder about z, and
@@ -476,7 +481,9 @@ another divisor of the machine's symmetry.
 The results are the whole machine's: torque, energies, linkages, iron loss, and in `jz` the area
 `$A`. A force body is a part with its copies in all sectors, named by their materials
 (for example `magnet_north+magnet_south`): its force along z and its torque about z are the whole
-machine's, its forces across the axis zero. `Mesh/` and `Fields/` show the sector. Once the
+machine's, its forces across the axis zero. Where such parts lie side by side, as the coils of a
+slot, the whole model has them as two bodies and divides the air around them otherwise, so the rows of
+the iron and the magnets beside them can differ a little (0.4 % in a small test machine). `Mesh/` and `Fields/` show the sector. Once the
 rotor has turned out of it, the field files show the copy of the rotor that has
 turned in.
 
@@ -488,7 +495,8 @@ run stops.
 
 A CAD file with the sector alone, drawn to its sides, and a [Gmsh mesh](#finished-gmsh-meshes-msh)
 of one work too. The copies are then taken to be alike (with reversed magnets and
-currents when anti-periodic) and nothing can be checked. `parts` has
+currents when anti-periodic) and nothing can be checked. End windings through the sides of an
+anti-periodic sector need the file of the whole machine, which tells how the coils go on. `parts` has
 the sector's coil sides only, and `$A` is their area times `count`. In `flux_linkage` name a coil side that is in
 the sector as `material_a`. If the winding's return side is in the next pole, it is not there to be `material_b`:
 double the value. A mesh needs the same triangles on both sides (in Gmsh
@@ -1117,7 +1125,8 @@ With `mesh_3d` the folder differs as follows:
   Of a sector cut from a CAD file also its solids, `sector.brep`.
 - `Fields/step_NNNN.vtu`: tetrahedra in the step's position, the same arrays.
 - `fem_report.json`: `mesh` (as `mesh_check.json`; of a sector also `sector`), `coils` (in a
-  sector each conductor's `sectors`: its materials from sector to sector), `torque` (the
+  sector each conductor's `sectors`: its materials from sector to sector, and `through_sides` when
+  it goes on through the sides; it is listed once, under its first material), `torque` (the
   weight's ramp as distances from the sliding surface, positive on the rotor's
   side; with a cylinder also its radii and `outer_rotor`; `largest_gap_spread_Nm`,
   `relative_gap_spread`), `steps` (`sliding_steps_per_step`,
