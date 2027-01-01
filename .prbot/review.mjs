@@ -133,7 +133,7 @@ export async function runReview(options) {
   const { text: rawDiff, local } = fetchPrDiff({
     repo: config.repo, pr, baseRefName: meta.baseRefName, headSha: meta.headRefOid, env: ghEnv,
   });
-  if (local) log("GitHub が差分を返せない大きさのため、マージベースと head のコミットから差分を作りました");
+  if (local) log("gh pr diff では差分を受け取れないため、マージベースと head のコミットから差分を作りました");
   const filtered = filterDiff(rawDiff, config.excludePaths, config.excludeDeletedPaths);
   if (!filtered.text.trim()) {
     log(`PR #${meta.number} にレビュー対象の差分がないためスキップします`);
