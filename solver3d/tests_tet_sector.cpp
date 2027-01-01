@@ -449,6 +449,7 @@ int main() {
             {"4 anti-periodic, about the axis", 4, 10, true, 0, false, true, true},
             {"2 anti-periodic, about the axis", 2, 20, true, 0, false, true, true},
             {"3 periodic, about the axis", 3, 12, false, 0, false, true, true},
+            {"2 periodic, about the axis", 2, 20, false, 0, false, true, true},
             {"2 periodic, about the axis, saturated", 2, 20, false, 0, true, false, true},
             {"6 anti-periodic, about the axis, saturated", 6, 8, true, 0, true, true, true},
         };
@@ -478,7 +479,22 @@ int main() {
                 const TetResult a = solveTet(s, options(c), newton), b = solveTet(w, options(c), newton);
                 const Difference d = compare(s, a, b);
                 check(d.converged, "converged, CG iterations of the sector (whole " + std::to_string(d.wholeIterations) + ")", d.sectorIterations);
-                below(d.sectorIterations, 1.6 * d.wholeIterations + 5, "the sector's CG about as fast as the whole machine's");
+                if (c.nonlinear) {
+                    // Newton's steps with solves that are not cut short: the same residuals. (Otherwise the two take different
+                    // ways to the solution, and their CG iterations say nothing about the sector.)
+                    NewtonOptions full = newton;
+                    full.inexact = false;
+                    full.tolerance = 1e-5;
+                    const std::vector<double> rs = solveTet(s, options(c), full).residualHistory, rw = solveTet(w, options(c), full).residualHistory;
+                    double worst = 0;
+                    int steps = 0;
+                    for (size_t k = 0; k < std::min(rs.size(), rw.size()) && std::min(rs[k], rw[k]) > full.tolerance; ++k, ++steps)
+                        worst = std::max(worst, std::abs(rs[k] / rw[k] - 1));
+                    check(steps >= 4, "Newton's steps compared", steps);
+                    below(worst, 1e-6, "residuals of Newton's steps");
+                } else {
+                    below(d.sectorIterations, 1.3 * d.wholeIterations + 5, "the sector's CG about as fast as the whole machine's");
+                }
                 below(d.B, c.nonlinear ? 1e-6 : 2e-7, "flux density in every copy");
                 below(d.energy, 1e-8, "energy");
                 below(d.coenergy, 1e-8, "co-energy");
